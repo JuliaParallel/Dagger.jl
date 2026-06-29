@@ -11,6 +11,9 @@ USE_GPU = USE_CUDA || USE_ROCM || USE_ONEAPI || USE_METAL || USE_OPENCL
 # not a default test dependency. The dedicated Finch CI job signals via this
 # variable to `Pkg.add` Finch and run only the Finch-backed tests.
 USE_FINCH = parse(Bool, get(ENV, "CI_TEST_FINCH", "0"))
+# Enzyme-based autodiff tests run in a dedicated job: Enzyme is heavy to load,
+# is only a weak dependency, and is `Pkg.add`ed on demand by that job.
+USE_ENZYME = parse(Bool, get(ENV, "CI_ENZYME", "0"))
 
 tests = [
     # Runs first deliberately: its steady-state allocation measurements need a
@@ -78,6 +81,12 @@ if USE_FINCH
     # Only run the Finch-backed tests in the dedicated Finch CI job.
     tests = [
         ("Array - LinearAlgebra - Matmul (Finch)", "array/linalg/matmul_finch.jl"),
+    ]
+end
+if USE_ENZYME
+    # Only run the autodiff tests in the Enzyme job.
+    tests = [
+        ("Autodiff - Enzyme", "enzyme.jl"),
     ]
 end
 all_test_names = map(test -> replace(last(test), ".jl"=>""), tests)
