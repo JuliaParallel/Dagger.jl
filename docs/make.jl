@@ -34,6 +34,7 @@ makedocs(;
             "Basics" => "datadeps.md",
             "Stencils" => "stencils.md",
         ],
+        "Automatic Differentiation" => "autodiff.md",
         "GPUs" => "gpu.md",
         "MPI" => "mpi.md",
         "Option Propagation" => "propagation.md",
