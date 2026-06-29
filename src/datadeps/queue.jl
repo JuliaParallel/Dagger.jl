@@ -267,6 +267,30 @@ function written_positions(task_arg_ws, deps_vec)
     return something(writes, Int[])
 end
 
+# Per-argument accesses, for the `arg_accesses` option (see `ArgumentAccess`).
+# Arguments Datadeps doesn't track are recorded with neither a read nor a write
+# dependency; they are still passed to (and so read by) the task.
+function arg_accesses(task_arg_ws, deps_vec)
+    accesses = Vector{ArgumentAccess}(undef, length(task_arg_ws) - 1)
+    for idx in 2:length(task_arg_ws)
+        arg_ws = task_arg_ws[idx]
+        tracked = arg_ws.may_alias && arg_ws.inplace_move
+        readdep = !tracked || any(di->deps_vec[di].readdep, arg_deps_range(arg_ws))
+        writedep = tracked && any(di->deps_vec[di].writedep, arg_deps_range(arg_ws))
+        accesses[idx-1] = ArgumentAccess(raw_position(arg_ws.pos), readdep, writedep, arg_ws.arg)
+    end
+    return accesses
+end
+arg_access(options::Options, pos::ArgPosition) = arg_access(options, raw_position(pos))
+function arg_access(options::Options, pos::Union{Int,Symbol})
+    accesses = options.arg_accesses
+    accesses === nothing && return nothing
+    for acc in accesses
+        acc.pos == pos && return acc
+    end
+    return nothing
+end
+
 function distribute_task!(queue::DataDepsTaskQueue, state::DataDepsState, all_procs, all_scope, spec::DTaskSpec{typed}, task::DTask, fargs, proc_to_scope_lfu, write_num::Int; ownership=nothing) where typed
     @specialize spec fargs
 
@@ -443,6 +467,9 @@ function distribute_task!(queue::DataDepsTaskQueue, state::DataDepsState, all_pr
     new_spec.options.scope = our_scope
     new_spec.options.exec_scope = our_scope
     new_spec.options.writes = written_positions(task_arg_ws, deps_vec)
+    if RECORD_ARG_ACCESSES[]
+        new_spec.options.arg_accesses = arg_accesses(task_arg_ws, deps_vec)
+    end
     if uniform
         new_spec.options.occupancy = Dict(Any=>0)
     end
