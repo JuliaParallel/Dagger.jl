@@ -2510,11 +2510,14 @@ Executes a single task specified by `task` on `to_proc`.
                         Dagger.DTASK_CANCEL_TOKEN[], logging_enabled,
                         Dagger.current_acceleration())
 
+        reactant_mode = options.reactant
         result = Dagger.with_options(propagated) do
             # Execute
+            if reactant_mode isa Dagger.ReactantInner
+                Dagger.reactant_execute!(reactant_mode, to_proc, f, fetched_args...; fetched_kwargs...)
             # N.B. Splatting an empty kwargs Vector still materializes a
             # NamedTuple via merge; skip it in the common no-kwargs case
-            if isempty(fetched_kwargs)
+            elseif isempty(fetched_kwargs)
                 execute!(to_proc, f, fetched_args...)
             else
                 execute!(to_proc, f, fetched_args...; fetched_kwargs...)
