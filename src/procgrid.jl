@@ -65,6 +65,14 @@ normalize_procgrid(procgrid::AbstractArray{<:Processor,N}) where {N} = DenseProc
 
 function build_procgrid(assignment::AssignmentType{N}, sizeA::NTuple{N,Int},
                         blocksize::NTuple{N,Int}, accel::Acceleration) where {N}
+    if assignment === :arbitrary && _autotune_active()
+        return autotune_procgrid(sizeA, blocksize, accel)
+    end
+    return _build_procgrid(assignment, sizeA, blocksize, accel)
+end
+
+function _build_procgrid(assignment::AssignmentType{N}, sizeA::NTuple{N,Int},
+                         blocksize::NTuple{N,Int}, accel::Acceleration) where {N}
     # N.B. Collect with the abstract `Processor` eltype: the grid structs store
     # `Vector{Processor}` (invariant), so a concrete `Vector{ThreadProc}` from
     # `compatible_processors` would not match their constructors.

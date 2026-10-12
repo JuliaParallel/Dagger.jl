@@ -23,6 +23,7 @@ tests = [
     ("Processors", "processors.jl"),
     ("Uniform Placement", "uniform-placement.jl"),
     ("Processor Grids", "procgrid.jl"),
+    ("Autotuning", "autotune.jl"),
     ("Memory Spaces", "memory-spaces.jl"),
     ("Logging", "logging.jl"),
     ("Checkpointing", "checkpoint.jl"),

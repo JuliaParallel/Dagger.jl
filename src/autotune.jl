@@ -1,0 +1,612 @@
+export autotune, autotune!, autotune_save!, autotune_decide, autotune_configure!
+export AutotuneFailure, AutotuneResult
+import Statistics
+
+"""Throw from a benchmark to reject its current configuration with infinite cost."""
+struct AutotuneFailure <: Exception end
+Base.showerror(io::IO, ::AutotuneFailure) = print(io, "autotuning configuration rejected")
+
+struct AutotuneConfig
+    strategy::Symbol
+    trials::Int
+    samples::Int
+    warmup::Int
+    seconds::Float64
+    block_sizes::Vector{Tuple{Vararg{Int}}}
+    block_scales::Vector{Float64}
+    assignments::Vector{Symbol}
+end
+const AUTOTUNE_CONFIG = Ref(AutotuneConfig(:random, 32, 3, 1, Inf,
+    Tuple{Vararg{Int}}[], [0.5, 1.0, 2.0],
+    [:arbitrary, :cyclicrow, :cycliccol, :blockrow, :blockcol]))
+const AUTOTUNE_ENABLED = Threads.Atomic{Bool}(false)
+const AUTOTUNE_SESSIONS = Threads.Atomic{Int}(0)
+const AUTOTUNE_LOCK = ReentrantLock()
+
+struct AutotuneChoice
+    index::Int
+    value::Union{Nothing,Symbol,Tuple{Vararg{Int}}}
+    cost::Float64
+    files::Dict{String,String}
+end
+const AUTOTUNE_CHOICES = Dict{String,AutotuneChoice}()
+const AUTOTUNE_FILE_HASHES = Dict{String,Tuple{Float64,Int64,String}}()
+const AUTOTUNE_DIRTY = Ref(false)
+const AUTOTUNE_CODE_ID = Ref("")
+
+struct AutotuneTrace
+    prefixes::Vector{String}
+    files::Dict{String,String}
+    found_root::Bool
+    contexts::Dict{String,Vector{String}}
+end
+const AutotuneIP = Union{Ptr{Cvoid},Base.InterpreterIP}
+const AUTOTUNE_TRACES = Dict{Tuple{Union{Nothing,Method},Vector{AutotuneIP}},AutotuneTrace}()
+const AUTOTUNE_MAX_TRACES = 1024
+
+mutable struct AutotuneSession
+    root::Method
+    config::AutotuneConfig
+    rng::AbstractRNG
+    explore::Bool
+    sites::Vector{String}
+    counts::Dict{String,Int}
+    plan::Dict{String,Int}
+    observed::Dict{String,Int}
+    values::Dict{String,Union{Nothing,Symbol,Tuple{Vararg{Int}}}}
+    files::Dict{String,String}
+    lock::ReentrantLock
+end
+const AUTOTUNE_SESSION = ScopedValue{Union{Nothing,AutotuneSession}}(nothing)
+# The global gate keeps the disabled allocation path free of TLS, traces and
+# candidate construction. Other tasks do not explore an unrelated session.
+@inline _autotune_active() = AUTOTUNE_ENABLED[] || AUTOTUNE_SESSIONS[] > 0
+
+"""
+    autotune!(enabled::Bool)
+
+Enable learned choices in normal application execution. This only exploits;
+unknown call paths retain their defaults. `false` restores normal heuristics.
+Does not affect an explicit `autotune` session.
+"""
+autotune!(enabled::Bool) = (AUTOTUNE_ENABLED[] = enabled; enabled)
+
+function _autotune_config(base::AutotuneConfig; strategy=base.strategy,
+        trials=base.trials, samples=base.samples, warmup=base.warmup,
+        seconds=base.seconds, block_sizes=base.block_sizes,
+        block_scales=base.block_scales, assignments=base.assignments)
+    strategy in (:grid, :random) || throw(ArgumentError("strategy must be :grid or :random"))
+    trials > 0 || throw(ArgumentError("trials must be positive"))
+    samples > 0 || throw(ArgumentError("samples must be positive"))
+    warmup >= 0 || throw(ArgumentError("warmup must be nonnegative"))
+    seconds > 0 || throw(ArgumentError("seconds must be positive"))
+    sizes = Tuple{Vararg{Int}}[Tuple(Int.(s)) for s in block_sizes]
+    all(s -> all(>(0), s), sizes) || throw(ArgumentError("block sizes must be positive"))
+    scales = Float64[block_scales...]
+    all(s -> isfinite(s) && s > 0, scales) || throw(ArgumentError("block scales must be finite and positive"))
+    assigns = Symbol[assignments...]
+    !isempty(assigns) && first(assigns) == :arbitrary ||
+        throw(ArgumentError("assignments must start with :arbitrary (the fallback)"))
+    all(a -> a in (:arbitrary, :cyclicrow, :cycliccol, :blockrow, :blockcol), assigns) ||
+        throw(ArgumentError("unsupported assignment"))
+    return AutotuneConfig(strategy, trials, samples, warmup, Float64(seconds),
+        unique(sizes), unique(scales), unique(assigns))
+end
+
+"""
+    autotune_configure!(; kwargs...)
+
+Set session and exploitation defaults. Keywords are the same as `autotune`.
+"""
+function autotune_configure!(; kwargs...)
+    lock(AUTOTUNE_LOCK) do
+        AUTOTUNE_CONFIG[] = _autotune_config(AUTOTUNE_CONFIG[]; kwargs...)
+    end
+    return nothing
+end
+
+_autotune_digest(x) = bytes2hex(SHA.sha256(x))
+function _autotune_file_hash(file::String)
+    info = stat(file)
+    previous = get(AUTOTUNE_FILE_HASHES, file, nothing)
+    if previous !== nothing && previous[1] == info.mtime && previous[2] == info.size
+        return previous[3]
+    end
+    digest = isfile(file) ? _autotune_digest(read(file)) : ""
+    AUTOTUNE_FILE_HASHES[file] = (info.mtime, info.size, digest)
+    return digest
+end
+
+# A path is a stack sampled at a decision, not a task ID or an iteration
+# count. Repeated loop iterations therefore intern the same site. During
+# replay, check prefixes from the innermost frame outward: the trained entry
+# function can now be called from any application wrapper.
+function _autotune_path_keys(kind, context, choices, session)
+    # Resolving stack frames on every allocation costs milliseconds on short
+    # GPU workloads. Raw return addresses are only an in-process cache key;
+    # persistent identity still uses source and callsite fingerprints.
+    trace_key = (session === nothing ? nothing : session.root, backtrace())
+    trace = get(AUTOTUNE_TRACES, trace_key, nothing)
+    if trace === nothing
+        trace = _autotune_resolve_trace(trace_key[2], session)
+        length(AUTOTUNE_TRACES) >= AUTOTUNE_MAX_TRACES && empty!(AUTOTUNE_TRACES)
+        AUTOTUNE_TRACES[trace_key] = trace
+    end
+    io = IOBuffer()
+    print(io, AUTOTUNE_CODE_ID[], ':', VERSION, ':', Sys.ARCH, ':', Sys.CPU_NAME,
+        ':', typeof(current_acceleration()), ':', kind, ':', repr(context), ':')
+    kind === :user && print(io, repr(choices), ':')
+    ps = sort!(string.(collect(compatible_processors(current_acceleration()))))
+    print(io, ps, ':')
+    context_id = String(take!(io))
+    keys = get(trace.contexts, context_id, nothing)
+    if keys === nothing
+        keys = [_autotune_digest(context_id * prefix) for prefix in trace.prefixes]
+        # Dynamic dimensions/candidate collections must not grow a cache forever.
+        length(trace.contexts) >= 64 && empty!(trace.contexts)
+        trace.contexts[context_id] = keys
+    end
+    return keys, trace.files, trace.found_root
+end
+
+function _autotune_resolve_trace(bt, session)
+    frames = stacktrace(bt)
+    io = IOBuffer()
+    prefixes = String[]
+    files = Dict{String,String}()
+    found_root = false
+    for frame in frames
+        frame.from_c && continue
+        file = String(frame.file)
+        file == (@__FILE__) && continue
+        linfo = frame.linfo
+        if linfo isa Core.CodeInstance
+            linfo = linfo.def
+        end
+        m = linfo isa Core.MethodInstance ? linfo.def : nothing
+        # Skip generic interpreter/loader frames, retaining the user's and
+        # Dagger's algorithm frames (including inlined allocation callsites).
+        if m isa Method
+            first(Base.fullname(m.module)) in (:Base, :Core) && continue
+        elseif startswith(file, "./") && file != "./none"
+            continue
+        end
+        file = isfile(file) ? abspath(file) : file
+        # Inlined frames have linfo=nothing. Use the same source identity for
+        # inline and physical frames: optimizer decisions differ between the
+        # benchmark wrapper and normal execution (and across fresh processes).
+        print(io, file, ':', frame.func, ':', frame.line, ':')
+        if isfile(file)
+            files[file] = _autotune_file_hash(file)
+            print(io, files[file])
+        end
+        print(io, ';')
+        push!(prefixes, String(take!(copy(io))))
+        if session !== nothing
+            rootfile = String(session.root.file)
+            rootfile = isfile(rootfile) ? abspath(rootfile) : rootfile
+            if m === session.root || (frame.func === session.root.name && file == rootfile)
+                found_root = true
+                break
+            end
+        end
+    end
+    return AutotuneTrace(prefixes, files, found_root, Dict{String,Vector{String}}())
+end
+
+"""
+    autotune_decide(choices; key=nothing)
+
+Choose one value from a nonempty, indexable collection. During training this
+is a new degree of freedom, scored using the total runtime of the benchmark.
+Repeated calls on the same path share a choice. Outside training it returns
+the learned value when enabled, otherwise `first(choices)`. `key` distinguishes
+semantic contexts that are not represented by the call path or candidate list.
+Only candidate indices and fingerprints are persisted; values are never
+serialized or evaluated from preferences.
+"""
+Base.@noinline function autotune_decide(choices; key=nothing)
+    isempty(choices) && throw(ArgumentError("autotune_decide requires at least one choice"))
+    _autotune_active() || return first(choices)
+    return _autotune_decide(choices, :user, key)
+end
+
+function _autotune_decide(choices, kind, context)
+    session = AUTOTUNE_SESSION[]
+    session === nothing && !AUTOTUNE_ENABLED[] && return first(choices)
+    # Registry and fingerprint caches are shared; a session has its own lock
+    # so concurrently called sites cannot race discovery or plan selection.
+    keys, files, found_root = lock(AUTOTUNE_LOCK) do
+        _autotune_path_keys(kind, context, choices, session)
+    end
+    isempty(keys) && return first(choices)
+    if session !== nothing
+        # A Julia child task's stack omits its spawning frame. Such decisions
+        # fall back rather than learning a key that cannot be replayed later.
+        found_root || return first(choices)
+        site = last(keys)
+        idx = lock(session.lock) do
+            if !haskey(session.counts, site)
+                session.counts[site] = length(choices)
+                push!(session.sites, site)
+            end
+            merge!(session.files, files)
+            if !isfile(String(session.root.file))
+                session.files["__source_unavailable__"] = ""
+            end
+            i = get!(session.plan, site) do
+                session.config.strategy == :random && session.explore ? rand(session.rng, 1:length(choices)) : 1
+            end
+            session.observed[site] = i
+            session.values[site] = kind === :user ? nothing : choices[firstindex(choices) + i - 1]
+            i
+        end
+        return choices[firstindex(choices) + idx - 1]
+    end
+    learned = lock(AUTOTUNE_LOCK) do
+        # Prefer the most specific trained path (e.g. a chain over an isolated
+        # algorithm). Missing sites and changed choices fall back safely.
+        for site in Iterators.reverse(keys)
+            candidate = get(AUTOTUNE_CHOICES, site, nothing)
+            if candidate !== nothing && (candidate.value !== nothing || 1 <= candidate.index <= length(choices))
+                return candidate
+            end
+        end
+        return nothing
+    end
+    learned === nothing && return first(choices)
+    learned.value === nothing || return learned.value
+    return choices[firstindex(choices) + learned.index - 1]
+end
+
+function _autotune_block_choices(dims::Dims{N}, config) where N
+    baseline = default_auto_blocks(dims).blocksize
+    choices = NTuple{N,Int}[baseline]
+    if !isempty(config.block_sizes)
+        for bs in config.block_sizes
+            length(bs) == N || continue
+            push!(choices, ntuple(i -> max(1, min(dims[i], bs[i])), N))
+        end
+    else
+        for scale in config.block_scales
+            push!(choices, ntuple(i -> max(1, min(dims[i], round(Int, baseline[i] * scale))), N))
+        end
+        # Square/cubic tiles and stripes along other axes complement the
+        # existing last-axis-only heuristic. Bound the automatic candidate set.
+        for edge in (64, 128, 256, 512, 1024)
+            push!(choices, ntuple(i -> max(1, min(dims[i], edge)), N))
+        end
+        np = max(1, num_processors())
+        for axis in 1:N
+            push!(choices, ntuple(i -> max(1, i == axis ? cld(dims[i], np) : dims[i]), N))
+        end
+    end
+    return unique!(choices)
+end
+function autotune_blocks(dims::Dims{N}) where N
+    session = AUTOTUNE_SESSION[]
+    session === nothing && !AUTOTUNE_ENABLED[] && return default_auto_blocks(dims)
+    config = session === nothing ? AUTOTUNE_CONFIG[] : session.config
+    choices = _autotune_block_choices(dims, config)
+    return Blocks(_autotune_decide(choices, :blocks, dims)::NTuple{N,Int})
+end
+
+function autotune_procgrid(dims::Dims{N}, bs::Dims{N}, accel) where N
+    session = AUTOTUNE_SESSION[]
+    if N == 0 || (session === nothing && !AUTOTUNE_ENABLED[]) || uniform_execution(accel)
+        return _build_procgrid(:arbitrary, dims, bs, accel)
+    end
+    config = session === nothing ? AUTOTUNE_CONFIG[] : session.config
+    assignment = _autotune_decide(config.assignments, :assignment, dims)::Symbol
+    assignment === :arbitrary && return _build_procgrid(:arbitrary, dims, bs, accel)
+    # Scope-aware named layouts must include GPU processors. The historical
+    # symbolic-grid API filters to ThreadProc; do not send GPU trials to CPUs.
+    ps = sort!(collect(Processor, compatible_processors(accel)); by=string)
+    isempty(ps) && return _build_procgrid(:arbitrary, dims, bs, accel)
+    np = length(ps)
+    axis = assignment in (:cyclicrow, :blockrow) ? 1 : N
+    if assignment in (:cyclicrow, :cycliccol)
+        shape = ntuple(i -> i == axis ? np : 1, N)
+        return CyclicProcGrid(ps, shape)
+    end
+    shape = ntuple(i -> i == axis ? cld(dims[i], bs[i]) : 1, N)
+    count, extra = divrem(shape[axis], np)
+    return BlockedProcGrid(ps, [count + (i <= extra) for i in 1:np], shape, axis)
+end
+
+"""Measurements from `autotune`: costs in seconds, the best complete choice
+configuration, and the number of unique call paths discovered."""
+struct AutotuneResult
+    costs::Vector{Float64}
+    best_cost::Float64
+    best_choices::Dict{String,Int}
+    sites::Int
+end
+
+# Wait for all work submitted by f, including discarded asynchronous outputs,
+# before stopping the clock or running teardown. Drain on failure as well.
+function _autotune_evaluate(f, args, setup, teardown)
+    queue = WaitAllQueue(get_options(:task_queue, DefaultTaskQueue()), DTask[])
+    cost = Inf
+    try
+        # Setup can submit asynchronous Dagger initializers too. Finish them
+        # before the timer starts, and keep teardown after all submitted work.
+        with_options(; task_queue=queue) do
+            setup === nothing || setup(args...)
+        end
+        for task in queue.tasks
+            fetch(task; move_value=false)
+        end
+        cleanup_tasks_accel!(current_acceleration(), queue.tasks)
+        empty!(queue.tasks)
+        try
+            start = time_ns()
+            with_options(; task_queue=queue) do
+                f(args...)
+            end
+            for task in queue.tasks
+                fetch(task; move_value=false)
+            end
+            cost = Float64(time_ns() - start) / 1e9
+        catch err
+            err isa AutotuneFailure || rethrow()
+        end
+    finally
+        try
+            # A failure can leave other submitted tasks running. Teardown must
+            # not free their storage; errors here were checked above or f failed.
+            for task in queue.tasks
+                wait(task)
+            end
+            cleanup_tasks_accel!(current_acceleration(), queue.tasks)
+        finally
+            empty!(queue.tasks)
+            try
+                with_options(; task_queue=queue) do
+                    teardown === nothing || teardown(args...)
+                end
+                for task in queue.tasks
+                    fetch(task; move_value=false)
+                end
+            finally
+                for task in queue.tasks
+                    wait(task)
+                end
+                cleanup_tasks_accel!(current_acceleration(), queue.tasks)
+            end
+        end
+    end
+    return cost
+end
+
+function _autotune_next_grid!(session, visited)
+    empty!(session.plan)
+    for site in session.sites
+        session.plan[site] = 1
+    end
+    while true
+        signature = Tuple(session.plan[site] for site in session.sites)
+        signature in visited || return true
+        carry = true
+        for site in session.sites
+            i = session.plan[site] + 1
+            if i <= session.counts[site]
+                session.plan[site] = i
+                carry = false
+                break
+            end
+            session.plan[site] = 1
+        end
+        carry && return false
+    end
+end
+
+"""
+    autotune(f, args...; setup=nothing, teardown=nothing, kwargs...) -> AutotuneResult
+
+Repeatedly benchmark application code and learn a complete configuration of
+`AutoBlocks()`/implicit block sizes, `assignment=:arbitrary`, and explicit
+`autotune_decide` calls. `setup(args...)` and `teardown(args...)` run outside the
+timer for every invocation, including warmups; teardown also runs on failure.
+Submitted Dagger tasks are awaited before timing ends. Other asynchronous work
+must be synchronized by `f`.
+
+Keywords: `strategy=:random` (`:grid` also supported), `trials=32`, `samples=3`,
+`warmup=1` per configuration, `seconds=Inf`, `rng=Random.default_rng()`,
+`block_sizes=[]` (additional tuples), `block_scales=[0.5,1,2]`, and
+`assignments=[:arbitrary,:cyclicrow,:cycliccol,:blockrow,:blockcol]`. A trial's
+cost is the median of its samples. The time budget is checked between trials.
+Global defaults can be set with `autotune_configure!` or the `autotune_config`
+preference. Training doesn't change the global enable flag.
+
+Ordinary errors propagate; throwing `AutotuneFailure()` rejects a configuration.
+Existing explicit block sizes and assignments are respected. Exploration is
+currently supported on the calling task with Distributed (including GPUs),
+not SPMD/MPI. Repeated sites in loops share a decision; distinct call chains
+have independent decisions. Custom candidate lists must match during replay;
+built-in block sizes and placements replay without repeating session keywords.
+"""
+function autotune(f, args...; setup=nothing, teardown=nothing,
+        rng::AbstractRNG=Random.default_rng(), kwargs...)
+    AUTOTUNE_SESSION[] === nothing || throw(ArgumentError("nested autotune sessions are unsupported"))
+    uniform_execution() && throw(ArgumentError("autotune exploration requires the Distributed backend"))
+    config = _autotune_config(AUTOTUNE_CONFIG[]; kwargs...)
+    root = which(f, Tuple{map(typeof, args)...})
+    session = AutotuneSession(root, config, rng, false, String[], Dict{String,Int}(),
+        Dict{String,Int}(), Dict{String,Int}(),
+        Dict{String,Union{Nothing,Symbol,Tuple{Vararg{Int}}}}(), Dict{String,String}(), ReentrantLock())
+    costs = Float64[]
+    best = Dict{String,Int}()
+    best_values = copy(session.values)
+    best_cost = Inf
+    visited = Set{Tuple{Vararg{Int}}}()
+    started = time_ns()
+    Threads.atomic_add!(AUTOTUNE_SESSIONS, 1)
+    try
+        with(AUTOTUNE_SESSION => session) do
+            for trial in 1:config.trials
+                trial > 1 && Float64(time_ns() - started) / 1e9 >= config.seconds && break
+                empty!(session.observed)
+                session.explore = trial > 1
+                if config.strategy == :grid
+                    _autotune_next_grid!(session, visited) || break
+                else
+                    empty!(session.plan)
+                end
+                # Discover new sites and compile each configuration untimed.
+                rejected = false
+                for _ in 1:config.warmup
+                    if !isfinite(_autotune_evaluate(f, args, setup, teardown))
+                        rejected = true
+                        break
+                    end
+                end
+                measurements = Float64[]
+                if !rejected
+                    for _ in 1:config.samples
+                        measurement = _autotune_evaluate(f, args, setup, teardown)
+                        push!(measurements, measurement)
+                        if !isfinite(measurement)
+                            rejected = true
+                            break
+                        end
+                    end
+                end
+                cost = rejected ? Inf : Statistics.median(measurements)
+                push!(costs, cost)
+                # An inactive branch still consumed this proposed combination.
+                # Recording only observed sites would retry that combination
+                # forever and starve the branch which introduces another axis.
+                if config.strategy == :grid
+                    push!(visited, Tuple(session.plan[site] for site in session.sites))
+                end
+                if cost < best_cost
+                    best_cost = cost
+                    best = copy(session.observed)
+                    best_values = copy(session.values)
+                end
+            end
+        end
+        if isfinite(best_cost)
+            lock(AUTOTUNE_LOCK) do
+                # Replace the complete winner together; independent per-site
+                # minima can produce a configuration that was never measured.
+                for (site, idx) in best
+                    AUTOTUNE_CHOICES[site] = AutotuneChoice(idx, best_values[site], best_cost, copy(session.files))
+                end
+                AUTOTUNE_DIRTY[] |= !isempty(best)
+            end
+        end
+    finally
+        Threads.atomic_sub!(AUTOTUNE_SESSIONS, 1)
+    end
+    return AutotuneResult(costs, best_cost, best, length(session.sites))
+end
+
+function _autotune_saved_data()
+    entries = Dict{String,Any}()
+    for (site, choice) in AUTOTUNE_CHOICES
+        # Source-less definitions (e.g. the REPL) can be learned in memory,
+        # but cannot be safely validated in a subsequent Julia session.
+        (isempty(choice.files) || haskey(choice.files, "__source_unavailable__")) && continue
+        entry = Dict{String,Any}("index" => choice.index, "cost" => choice.cost, "files" => choice.files)
+        if choice.value isa Symbol
+            entry["assignment"] = String(choice.value)
+        elseif choice.value isa Tuple
+            entry["blocks"] = collect(choice.value)
+        end
+        entries[site] = entry
+    end
+    return Dict("version" => 1, "code" => AUTOTUNE_CODE_ID[], "entries" => entries)
+end
+
+"""
+    autotune_save!()
+
+Write learned indices and source fingerprints to Dagger's `autotune_data`
+local preference. Also called on Julia exit when training changed the data.
+Restore is automatic at initialization unless `autotune_restore=false`.
+Changed Dagger or application source invalidates saved choices.
+"""
+function autotune_save!()
+    lock(AUTOTUNE_LOCK) do
+        Preferences.set_preferences!(@__MODULE__, "autotune_data" => _autotune_saved_data(); force=true)
+        AUTOTUNE_DIRTY[] = false
+    end
+    return nothing
+end
+
+function _autotune_restore!(data)
+    data isa AbstractDict || return
+    get(data, "version", 0) == 1 || return
+    get(data, "code", "") == AUTOTUNE_CODE_ID[] || return
+    for (site, entry) in get(data, "entries", Dict())
+        try
+            files = Dict{String,String}(entry["files"])
+            isempty(files) && continue
+            all(p -> isfile(p.first) && _autotune_file_hash(p.first) == p.second, files) || continue
+            index, cost = Int(entry["index"]), Float64(entry["cost"])
+            index > 0 && isfinite(cost) || continue
+            value = if haskey(entry, "assignment")
+                a = Symbol(entry["assignment"])
+                a in (:arbitrary, :cyclicrow, :cycliccol, :blockrow, :blockcol) || continue
+                a
+            elseif haskey(entry, "blocks")
+                bs = Tuple(Int.(entry["blocks"]))
+                all(>(0), bs) || continue
+                bs
+            else
+                nothing
+            end
+            AUTOTUNE_CHOICES[site] = AutotuneChoice(index, value, cost, files)
+        catch err
+            @warn "Ignoring invalid autotuning entry" site exception=(err, catch_backtrace())
+        end
+    end
+end
+
+function autotune_init!()
+    empty!(AUTOTUNE_CHOICES)
+    empty!(AUTOTUNE_FILE_HASHES)
+    empty!(AUTOTUNE_TRACES)
+    AUTOTUNE_ENABLED[] = false
+    AUTOTUNE_DIRTY[] = false
+    # Hash source contents, not mtimes or a release version: development builds
+    # and extension changes must invalidate old tuning too.
+    io = IOBuffer()
+    for dir in ("src", "ext")
+        for (root, _, files) in walkdir(joinpath(dirname(@__DIR__), dir))
+            for file in sort!(files)
+                endswith(file, ".jl") || continue
+                write(io, read(joinpath(root, file)))
+            end
+        end
+    end
+    AUTOTUNE_CODE_ID[] = _autotune_digest(take!(io))
+    try
+        prefs = Preferences.load_preference(@__MODULE__, "autotune_config", Dict())
+        kwargs = (; (Symbol(k) => v for (k, v) in prefs)...)
+        # TOML stores symbols as strings.
+        if haskey(kwargs, :strategy)
+            kwargs = merge(kwargs, (; strategy=Symbol(kwargs.strategy)))
+        end
+        if haskey(kwargs, :assignments)
+            kwargs = merge(kwargs, (; assignments=Symbol.(kwargs.assignments)))
+        end
+        AUTOTUNE_CONFIG[] = _autotune_config(AUTOTUNE_CONFIG[]; kwargs...)
+        if Preferences.load_preference(@__MODULE__, "autotune_restore", true)
+            _autotune_restore!(Preferences.load_preference(@__MODULE__, "autotune_data", nothing))
+        end
+    catch err
+        @warn "Could not restore autotuning preferences" exception=(err, catch_backtrace())
+    end
+    atexit() do
+        AUTOTUNE_DIRTY[] || return
+        try
+            autotune_save!()
+        catch err
+            @warn "Could not save autotuning preferences" exception=(err, catch_backtrace())
+        end
+    end
+    return nothing
+end
