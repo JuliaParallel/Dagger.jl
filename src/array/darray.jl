@@ -623,6 +623,10 @@ This may construct any kind of `Dagger.AbstractBlocks` partitioning.
 """
 struct AutoBlocks end
 function auto_blocks(dims::Dims{N}) where N
+    _autotune_active() && return autotune_blocks(dims)
+    return default_auto_blocks(dims)
+end
+function default_auto_blocks(dims::Dims{N}) where N
     # TODO: Allow other partitioning schemes
     np = num_processors()
     p = N > 0 ? cld(dims[end], np) : 1

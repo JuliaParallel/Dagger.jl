@@ -686,3 +686,26 @@ lesson.
     running; MPICH had placed each rank in its own process group. After a
     timeout, inspect rank PIDs/PGIDs and stop those groups too. Killing only
     the wrapper's group is not sufficient for this launcher.
+
+67. **Autotuning scores a complete configuration, and inactive grid axes still
+    consume a proposal.** A whole-application runtime cannot credit each site's
+    candidate independently: combining those minima can produce a layout that
+    was never measured. Keep the winning choices together. A branch may reveal
+    an additional tuning site only under one candidate; when enumerating its
+    expanded grid, record the *proposed* indices, including inactive sites.
+    Recording only observed indices retries an inactive combination forever
+    and never reaches the branch's remaining candidates. Random trials need
+    not populate indices for inactive sites at all.
+
+68. **Native backtraces are cache keys, not persistent tuning identities.**
+    Resolving every allocation's stack repeatedly cost more than a small GPU
+    matrix product itself. Cache resolved traces by raw return addresses inside
+    the process, with bounded trace/context caches, but save choices under
+    source/callsite fingerprints: addresses change on recompilation and restart.
+    Julia 1.12 stack frames can carry a `Core.CodeInstance`, whose `def` is the
+    `MethodInstance`; earlier versions provide the `MethodInstance` directly.
+    A tracer that handles only the latter silently discovers zero tuning sites.
+    Inlined frames have `linfo === nothing` on both Julia 1.10 and 1.12;
+    normalize physical and inlined frames to the same source/function/line
+    identity. Otherwise a small benchmark can discover no sites at all, or
+    training and replay disagree solely because the compiler inlined a helper.

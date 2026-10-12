@@ -1,0 +1,315 @@
+using Random
+
+# Keep definitions outside testset closures: replay deliberately invokes these
+# same entry methods from different callers, as a user's main script would.
+function autotune_pair(seen)
+    x = Dagger.autotune_decide((1, 2))
+    y = Dagger.autotune_decide((10, 20))
+    push!(seen, (x, y))
+    # Only the jointly selected configuration is acceptable. Independent
+    # per-site winners must not synthesize an unmeasured combination.
+    (x, y) == (2, 10) || throw(Dagger.AutotuneFailure())
+end
+function autotune_loop(seen)
+    for _ in 1:5
+        push!(seen, Dagger.autotune_decide((:a, :b)))
+    end
+end
+function autotune_slow_choice(seen)
+    choice = Dagger.autotune_decide((:slow, :fast))
+    push!(seen, choice)
+    choice === :slow && sleep(0.02)
+end
+function autotune_allocation(seen)
+    A = zeros(AutoBlocks(), 24, 24)
+    push!(seen, A.partitioning.blocksize)
+    wait(A)
+    @test collect(A) == zeros(24, 24)
+end
+function autotune_explicit(seen)
+    A = ones(Blocks(6, 6), 12, 12; assignment=:cyclicrow)
+    push!(seen, A.partitioning.blocksize)
+    wait(A)
+end
+function autotune_force_blocks()
+    A = zeros(AutoBlocks(), 24, 24)
+    wait(A)
+    A.partitioning.blocksize == (4, 4) || throw(Dagger.AutotuneFailure())
+    return A
+end
+function autotune_force_grid()
+    pg = Dagger.build_procgrid(:arbitrary, (12, 12), (6, 6), Dagger.current_acceleration())
+    pg isa Dagger.BlockedProcGrid || throw(Dagger.AutotuneFailure())
+    return pg
+end
+function autotune_mark!(done)
+    sleep(0.015)
+    done[] = true
+end
+function autotune_async(done)
+    Dagger.@spawn scope=Dagger.ExactScope(Dagger.ThreadProc(Dagger.myid(), 1)) autotune_mark!(done)
+    return nothing
+end
+function autotune_fatal(done)
+    Dagger.@spawn scope=Dagger.ExactScope(Dagger.ThreadProc(Dagger.myid(), 1)) autotune_mark!(done)
+    error("fatal benchmark")
+end
+function autotune_branch(seen)
+    branch = Dagger.autotune_decide((false, true))
+    if branch
+        push!(seen, Dagger.autotune_decide((1, 2)))
+    else
+        push!(seen, 0)
+    end
+end
+function autotune_chain_leaf(seen)
+    push!(seen, Dagger.autotune_decide((1, 2)))
+end
+function autotune_chain_a(seen)
+    autotune_chain_leaf(seen)
+end
+function autotune_chain_b(seen)
+    autotune_chain_leaf(seen)
+end
+function autotune_reject_sample(counter)
+    Dagger.autotune_decide((1,))
+    counter[] += 1
+    counter[] == 2 && throw(Dagger.AutotuneFailure())
+end
+
+@testset "Application autotuning" begin
+    old_choices = copy(Dagger.AUTOTUNE_CHOICES)
+    old_config = Dagger.AUTOTUNE_CONFIG[]
+    old_enabled = Dagger.AUTOTUNE_ENABLED[]
+    old_dirty = Dagger.AUTOTUNE_DIRTY[]
+    empty!(Dagger.AUTOTUNE_CHOICES)
+    try
+        Dagger.autotune!(false)
+        @test Dagger.autotune_decide((4, 5)) == 4
+        @test_throws ArgumentError Dagger.autotune_decide(Int[])
+        for kwargs in ((; strategy=:other), (; trials=0), (; samples=0),
+                       (; warmup=-1), (; seconds=0), (; block_scales=[NaN]),
+                       (; block_sizes=[(0, 2)]), (; assignments=[:cyclicrow]))
+            @test_throws ArgumentError Dagger.autotune(identity, 1; kwargs...)
+        end
+        @test_throws ArgumentError Dagger.autotune(() -> Dagger.autotune(identity, 1);
+            trials=1, warmup=0, samples=1)
+        @test Dagger.AUTOTUNE_SESSIONS[] == 0
+
+        @testset "Joint grid, hooks, rejection and replay" begin
+            seen = Tuple{Int,Int}[]
+            setups, teardowns = Ref(0), Ref(0)
+            result = Dagger.autotune(autotune_pair, seen; strategy=:grid,
+                trials=10, samples=2, warmup=1,
+                setup=s -> (setups[] += 1), teardown=s -> (teardowns[] += 1))
+            @test result.sites == 2
+            @test length(result.costs) == 4
+            @test count(isfinite, result.costs) == 1
+            @test isfinite(result.best_cost)
+            @test Set(seen) == Set(((1,10), (2,10), (1,20), (2,20)))
+            @test setups[] == teardowns[] == length(seen)
+            @test !Dagger.AUTOTUNE_ENABLED[]
+            Dagger.autotune!(true)
+            empty!(seen)
+            autotune_pair(seen)
+            @test seen == [(2, 10)]
+            Dagger.autotune!(false)
+            @test_throws Dagger.AutotuneFailure autotune_pair(seen)
+        end
+
+        @testset "Loop deduplication and random search" begin
+            seen = Symbol[]
+            result = Dagger.autotune(autotune_loop, seen; strategy=:grid,
+                trials=10, samples=1, warmup=0)
+            @test result.sites == 1
+            @test length(result.costs) == 2
+            @test seen == [:a,:a,:a,:a,:a,:b,:b,:b,:b,:b]
+            a, b = Symbol[], Symbol[]
+            Dagger.autotune(autotune_loop, a; strategy=:random,
+                trials=6, samples=1, warmup=0, rng=MersenneTwister(42))
+            Dagger.autotune(autotune_loop, b; strategy=:random,
+                trials=6, samples=1, warmup=0, rng=MersenneTwister(42))
+            @test a == b
+            @test :a in a && :b in a
+        end
+
+        @testset "Runtime guides search" begin
+            seen = Symbol[]
+            result = Dagger.autotune(autotune_slow_choice, seen;
+                strategy=:grid, trials=2, samples=3, warmup=1)
+            @test result.best_cost < result.costs[1]
+            Dagger.autotune!(true)
+            autotune_slow_choice(seen)
+            @test last(seen) === :fast
+            Dagger.autotune!(false)
+        end
+
+        @testset "Changing paths and algorithm chains" begin
+            seen = Int[]
+            result = Dagger.autotune(autotune_branch, seen;
+                strategy=:grid, trials=10, samples=1, warmup=0)
+            @test result.sites == 2
+            @test Set(seen) == Set((0, 1, 2))
+            a = Dagger.autotune(autotune_chain_a, seen; trials=1, samples=1, warmup=0)
+            b = Dagger.autotune(autotune_chain_b, seen; trials=1, samples=1, warmup=0)
+            @test isempty(intersect(keys(a.best_choices), keys(b.best_choices)))
+        end
+
+        @testset "Allocation hooks and explicit choices" begin
+            seen = Tuple{Int,Int}[]
+            result = Dagger.autotune(autotune_allocation, seen; strategy=:grid,
+                trials=30, samples=1, warmup=0, block_sizes=[(4,4), (12,12)],
+                assignments=[:arbitrary, :cyclicrow])
+            @test result.sites == 2
+            @test (4,4) in seen && (12,12) in seen
+            @test length(result.costs) == 6
+            Dagger.autotune!(true)
+            # Built-in learned values replay even when candidate kwargs were
+            # supplied to this session instead of configured globally.
+            autotune_allocation(seen)
+            @test last(seen) in seen[1:end-1]
+            @test Dagger.auto_blocks((31, 31)) == Dagger.default_auto_blocks((31, 31))
+            Dagger.autotune!(false)
+            result = Dagger.autotune(autotune_explicit, seen;
+                trials=2, samples=1, warmup=0)
+            @test result.sites == 0
+            @test all(==((6,6)), seen[end-length(result.costs)+1:end])
+            @test Dagger.auto_blocks((24,24)) == Dagger.default_auto_blocks((24,24))
+            result = Dagger.autotune(autotune_force_blocks; strategy=:grid,
+                trials=4, samples=1, warmup=0, block_sizes=[(4,4)], assignments=[:arbitrary])
+            @test isfinite(result.best_cost)
+            Dagger.autotune!(true)
+            @test autotune_force_blocks().partitioning.blocksize == (4,4)
+            Dagger.autotune!(false)
+            result = Dagger.autotune(autotune_force_grid; strategy=:grid,
+                trials=2, samples=1, warmup=0, assignments=[:arbitrary, :blockrow])
+            @test isfinite(result.best_cost)
+            Dagger.autotune!(true)
+            @test autotune_force_grid() isa Dagger.BlockedProcGrid
+            Dagger.autotune!(false)
+        end
+
+        @testset "Async work and fatal failures" begin
+            done, cleaned = Ref(false), Ref(false)
+            result = Dagger.autotune(autotune_async, done; trials=1, samples=1, warmup=0,
+                setup=d -> (d[] = false), teardown=d -> (cleaned[] = d[]))
+            @test done[] && cleaned[]
+            @test result.best_cost >= 0.01
+            done[] = false
+            cleaned[] = false
+            @test_throws ErrorException Dagger.autotune(autotune_fatal, done;
+                trials=1, samples=1, warmup=0, teardown=d -> (cleaned[] = d[]))
+            @test done[] && cleaned[]
+            @test Dagger.AUTOTUNE_SESSIONS[] == 0
+            @test Dagger.AUTOTUNE_SESSION[] === nothing
+            before = copy(Dagger.AUTOTUNE_CHOICES)
+            result = Dagger.autotune(() -> throw(Dagger.AutotuneFailure());
+                trials=2, samples=1, warmup=0)
+            @test all(isinf, result.costs)
+            @test isempty(result.best_choices)
+            @test Dagger.AUTOTUNE_CHOICES == before
+            result = Dagger.autotune(autotune_reject_sample, Ref(0);
+                trials=1, samples=3, warmup=0)
+            @test isinf(result.best_cost)
+            @test Dagger.AUTOTUNE_CHOICES == before
+
+            done[] = false
+            Dagger.autotune(d -> (@test d[]), done; trials=1, samples=1, warmup=0,
+                setup=autotune_async, teardown=d -> (d[] = false; autotune_async(d)))
+            @test done[] # Teardown's async task was also awaited.
+            cleaned[] = false
+            @test_throws ErrorException Dagger.autotune(identity, done;
+                trials=1, samples=1, warmup=0, setup=d -> error("setup failed"),
+                teardown=d -> (cleaned[] = true))
+            @test cleaned[]
+        end
+
+        @testset "Persistence validation" begin
+            saved = Dagger._autotune_saved_data()
+            @test !isempty(saved["entries"])
+            before = copy(Dagger.AUTOTUNE_CHOICES)
+            empty!(Dagger.AUTOTUNE_CHOICES)
+            Dagger._autotune_restore!(saved)
+            @test Set(keys(Dagger.AUTOTUNE_CHOICES)) == Set(keys(saved["entries"]))
+            Dagger.autotune!(true)
+            autotune_pair(Tuple{Int,Int}[])
+            Dagger.autotune!(false)
+            empty!(Dagger.AUTOTUNE_CHOICES)
+            invalid = deepcopy(saved)
+            invalid["code"] = "changed"
+            Dagger._autotune_restore!(invalid)
+            @test isempty(Dagger.AUTOTUNE_CHOICES)
+            invalid = deepcopy(saved)
+            for entry in values(invalid["entries"])
+                entry["files"] = Dict((@__FILE__) => "changed source")
+            end
+            Dagger._autotune_restore!(invalid)
+            @test isempty(Dagger.AUTOTUNE_CHOICES)
+            merge!(Dagger.AUTOTUNE_CHOICES, before)
+        end
+        @testset "Fresh-process preferences" begin
+            prefs = Dagger.Preferences
+            mktempdir() do dir
+                # An isolated environment prevents other tests or benchmarks
+                # from replacing these preferences between subprocesses.
+                toml = prefs.TOML
+                pkg = toml.parsefile(joinpath(dirname(dirname(pathof(Dagger))), "Project.toml"))
+                write(joinpath(dir, "Project.toml"), "[deps]\nDagger = \"$(pkg["uuid"])\"\n")
+                manifest_path = joinpath(dirname(Base.active_project()), "Manifest.toml")
+                manifest = toml.parsefile(manifest_path)
+                manifest["deps"]["Dagger"] = [Dict("uuid" => pkg["uuid"],
+                    "path" => dirname(dirname(pathof(Dagger))), "version" => pkg["version"],
+                    "deps" => sort!(collect(keys(pkg["deps"]))))]
+                open(joinpath(dir, "Manifest.toml"), "w") do io
+                    toml.print(io, manifest)
+                end
+                script = joinpath(dir, "application.jl")
+                write(script, """
+                    using Dagger
+                    function application()
+                        x = Dagger.autotune_decide((:bad, :good))
+                        x === :good || throw(Dagger.AutotuneFailure())
+                        return x
+                    end
+                    if ARGS[1] == "train"
+                        Dagger.autotune(application; strategy=:grid, trials=2, samples=1, warmup=0)
+                        Dagger.autotune_save!()
+                    elseif ARGS[1] == "replay"
+                        Dagger.autotune!(true)
+                        @assert application() === :good
+                    else
+                        Dagger.autotune!(true)
+                        try
+                            application()
+                            error("unexpected learned choice")
+                        catch err
+                            @assert err isa Dagger.AutotuneFailure
+                        end
+                    end
+                    """)
+                load_path = join([dir; Base.load_path()], Sys.iswindows() ? ';' : ':')
+                cmd = addenv(`$(Base.julia_cmd()) --startup-file=no --project=$dir $script`,
+                    "JULIA_LOAD_PATH" => load_path)
+                @test success(pipeline(`$cmd train`; stdout=stdout, stderr=stderr))
+                @test success(pipeline(`$cmd replay`; stdout=stdout, stderr=stderr))
+                target = joinpath(dir, "LocalPreferences.toml")
+                prefs.set_preferences!(target, "Dagger", "autotune_restore" => false; force=true)
+                @test success(pipeline(`$cmd fallback`; stdout=stdout, stderr=stderr))
+                prefs.set_preferences!(target, "Dagger", "autotune_restore" => true; force=true)
+                open(script, "a") do io
+                    write(io, "\n# changed application source\n")
+                end
+                @test success(pipeline(`$cmd fallback`; stdout=stdout, stderr=stderr))
+            end
+        end
+        Dagger.autotune_configure!(strategy=:grid, trials=2)
+        @test Dagger.AUTOTUNE_CONFIG[].strategy === :grid
+        @test Dagger.AUTOTUNE_CONFIG[].trials == 2
+    finally
+        empty!(Dagger.AUTOTUNE_CHOICES)
+        merge!(Dagger.AUTOTUNE_CHOICES, old_choices)
+        Dagger.AUTOTUNE_CONFIG[] = old_config
+        Dagger.autotune!(old_enabled)
+        Dagger.AUTOTUNE_DIRTY[] = old_dirty
+    end
+end

@@ -22,6 +22,7 @@ tests = [
     ("Scheduler", "scheduler.jl"),
     ("Processors", "processors.jl"),
     ("Processor Grids", "procgrid.jl"),
+    ("Autotuning", "autotune.jl"),
     ("Memory Spaces", "memory-spaces.jl"),
     ("Logging", "logging.jl"),
     ("Checkpointing", "checkpoint.jl"),

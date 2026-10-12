@@ -1,6 +1,7 @@
 module Dagger
 
 import Serialization
+import SHA
 import Serialization: AbstractSerializer, serialize, deserialize
 
 import MemPool
@@ -34,6 +35,7 @@ import Adapt
 import GPUArraysCore
 
 import Preferences: @load_preference, @set_preferences!
+import Preferences
 
 if @load_preference("distributed-package") == "DistributedNext"
     import DistributedNext
@@ -124,6 +126,7 @@ include("file-io.jl")
 # Array computations
 include("procgrid.jl")
 include("array/darray.jl")
+include("autotune.jl")
 include("array/alloc.jl")
 include("array/map-reduce.jl")
 include("array/copy.jl")
@@ -243,6 +246,7 @@ function __init__()
     end
 
     HIER_TIMING[] = parse(Bool, get(ENV, "JULIA_DAGGER_HIER_TIMING", "0"))
+    autotune_init!()
 end
 
 end # module
