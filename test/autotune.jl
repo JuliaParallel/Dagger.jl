@@ -86,6 +86,8 @@ end
     try
         Dagger.autotune!(false)
         @test Dagger.autotune_decide((4, 5)) == 4
+        @test (@inferred Dagger.autotune_decide((4, 5))) == 4
+        @test (@inferred Dagger.autotune_decide([4, 5])) == 4
         @test_throws ArgumentError Dagger.autotune_decide(Int[])
         for kwargs in ((; strategy=:other), (; trials=0), (; samples=0),
                        (; warmup=-1), (; seconds=0), (; block_scales=[NaN]),
