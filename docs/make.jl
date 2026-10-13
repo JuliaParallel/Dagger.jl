@@ -46,6 +46,7 @@ makedocs(;
         ],
         "Checkpointing" => "checkpointing.md",
         "Benchmarking" => "benchmarking.md",
+        "Application Autotuning" => "autotuning.md",
         "Dynamic Scheduler Control" => "dynamic.md",
         "Scheduler Internals" => "scheduler-internals.md",
         "Dagger API" => [

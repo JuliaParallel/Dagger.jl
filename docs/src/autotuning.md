@@ -1,0 +1,151 @@
+# Tuning application allocations
+
+`Dagger.autotune` benchmarks application code repeatedly to learn block sizes
+and tile placement for the allocations it encounters. Train on representative
+portions of your application, then enable the learned choices for the full run:
+
+```julia
+using Dagger
+
+function workload(n)
+    A = ones(AutoBlocks(), n, n)
+    return A * A
+end
+
+if get(ENV, "TUNE_APP", "0") == "1"
+    result = Dagger.autotune(workload, 1024;
+        strategy=:random, trials=32, samples=3, teardown=n -> GC.gc())
+end
+Dagger.autotune!(true)
+C = workload(1024)
+wait(C)
+```
+
+Run the script once with `TUNE_APP=1` to train. Later runs restore the saved
+choices without repeating the benchmark or editing the application source.
+
+Training awaits Dagger tasks submitted by the benchmark, even when its result
+is discarded. Other asynchronous work, including independently created Julia
+tasks or backend operations outside Dagger, must be synchronized by the
+benchmark. The reported costs are seconds; `result.best_cost` is the best
+median runtime and `result.costs` contains one median per configuration.
+`result.best_choices` reports the candidate indices of the winning configuration.
+
+Each invocation calls `setup(args...)`, runs and awaits `f(args...)`, and calls
+`teardown(args...)`. Setup and teardown are outside the timer. Both also run
+for untimed warmups. Reinitialize mutable inputs in setup when the benchmark
+updates them in place; training intentionally repeats your code:
+
+```julia
+function update!(input)
+    scale = Dagger.autotune_decide((1, 2, 4))
+    # Your algorithm uses scale here.
+    input .*= scale
+end
+
+input = ones(100)
+Dagger.autotune(update!, input;
+    setup=input -> fill!(input, 1), teardown=input -> GC.gc())
+```
+
+Ordinary errors terminate training and propagate after submitted work is
+drained and teardown runs. Catch an expected error in your benchmark and
+throw `Dagger.AutotuneFailure()` to reject the current configuration instead.
+A rejected configuration has infinite cost. Training never commits a failed
+configuration and does not automatically enable exploitation.
+
+## Search and call paths
+
+`:grid` enumerates the Cartesian product of the choices discovered along the
+executed paths. `:random` samples combinations using the supplied `rng`.
+Both have a `trials` limit, a `seconds` budget checked between trials,
+`samples` timed invocations per trial, and `warmup` untimed invocations per
+configuration. Compilation warmups matter when comparing different layouts.
+Grid search stops when the known grid is exhausted; its size grows quickly
+with the number of allocations. Random search is the default.
+
+Decisions are traced by sampling the Julia call stack at each allocation or
+`autotune_decide` call. Identical paths in loops share a decision. An allocation
+in a helper called by two different algorithm chains can have separate learned
+choices. Replay recognizes the trained entry function even when it is called
+from a different outer function in the real application. This traces decision
+paths, rather than instrumenting every Julia branch or instruction. Branches
+without a decision and iteration numbers do not create separate sites; supply
+`key` to `autotune_decide` when additional semantic context matters.
+
+Block-size choices include the usual heuristic, scaled versions of it, square
+or cubic tiles, and stripes along each axis. Supply additional explicit tuples
+with `block_sizes=[(64,64), (128,128)]` to narrow exploration to those tuples
+plus the default. `block_scales` controls the scaled heuristic candidates when
+`block_sizes` is empty. Placement choices default to `:arbitrary`, `:cyclicrow`,
+`:cycliccol`, `:blockrow`, and `:blockcol`; `assignments` can restrict this list
+and must begin with `:arbitrary`. Learned block sizes and placements replay
+without repeating these session keywords. Explicit `Blocks(...)` and explicit
+assignments remain fixed.
+
+The complete winning configuration is retained together, because choices at
+different allocations can interact. Costs include path tracing during training;
+measure a separate warmed application run with exploitation enabled to assess
+the improvement. The runnable `benchmark/autotune/applications.jl` compares a
+matrix product and a product/broadcast/product chain and checks their results.
+
+In a four-thread CPU run with 1024×1024 Float32 matrices, 24 random trials
+and seven warmed validation samples reduced the product's median from
+39.84 ms to 20.36 ms (1.96×) and the chain's from 78.32 ms to 47.06 ms
+(1.66×). A fresh process restored the saved choices and reversed the timing
+order: 1.85× and 1.78× respectively. These are application-specific measurements. On Aurora's single NVIDIA RTX 5060, the same
+examples measured 0.99× and 0.90×: the default single-device layout was already
+competitive, and tracing still adds overhead to short GPU operations.
+
+## Replay and persistence
+
+`Dagger.autotune!(true)` only exploits learned choices. Unknown paths, changed
+candidate lists for custom decisions, and unseen allocation dimensions use the
+usual defaults. `Dagger.autotune!(false)` restores the normal `auto_blocks`
+heuristic and arbitrary assignment. Training sessions still explore while the
+global flag is disabled. `autotune_configure!(; kwargs...)` sets process-wide
+defaults for later sessions.
+
+Learned choices are stored in the active environment's `LocalPreferences.toml`
+when Julia exits, or immediately with `Dagger.autotune_save!()`. Restore happens
+when Dagger initializes. Enable exploitation explicitly in your main script.
+Source fingerprints invalidate saved choices when Dagger or the source files
+on a trained call path change. Julia version, CPU, available processors,
+backend, workload dimensions, source callsites, and custom candidate lists also
+participate in decision identity. REPL and other source-less definitions can be
+trained in memory but are not saved. Changes outside the observed call path
+are not a general dependency analysis; retrain when application behavior changes.
+
+Preferences can also configure defaults or disable automatic restore:
+
+```toml
+[Dagger]
+autotune_restore = false
+
+[Dagger.autotune_config]
+strategy = "random"
+trials = 32
+samples = 3
+warmup = 1
+assignments = ["arbitrary", "cyclicrow", "cycliccol"]
+```
+
+Current exploration supports allocations on the calling task using the
+Distributed backend, including GPU scopes. Named tuned placement layouts use
+processors in that scope, including devices. Decisions inside remote Dagger
+kernels or spawned Julia child tasks do not inherit a replayable caller stack
+and fall back to defaults. SPMD/MPI exploration is currently rejected: it needs
+a rank-uniform search and collective cost reduction before it can safely use
+this API. Nested tuning sessions are also rejected.
+
+## API
+
+```@docs
+Dagger.autotune
+Dagger.autotune!
+Dagger.autotune_decide
+Dagger.autotune_configure!
+Dagger.autotune_save!
+Dagger.AutotuneFailure
+Dagger.AutotuneResult
+```
