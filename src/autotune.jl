@@ -208,7 +208,9 @@ serialized or evaluated from preferences.
 Base.@noinline function autotune_decide(choices; key=nothing)
     isempty(choices) && throw(ArgumentError("autotune_decide requires at least one choice"))
     _autotune_active() || return first(choices)
-    return _autotune_decide(choices, :user, key)
+    # The registry also stores built-in tuple/symbol layouts. Keep those
+    # unrelated value types out of inference for custom thresholds/kernels.
+    return _autotune_decide(choices, :user, key)::eltype(choices)
 end
 
 function _autotune_decide(choices, kind, context)

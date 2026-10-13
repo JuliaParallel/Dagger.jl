@@ -709,3 +709,11 @@ lesson.
     normalize physical and inlined frames to the same source/function/line
     identity. Otherwise a small benchmark can discover no sites at all, or
     training and replay disagree solely because the compiler inlined a helper.
+
+69. **A shared tuning registry must not widen custom decisions' return types.**
+    The registry stores tuple/symbol layouts alongside indexed custom choices.
+    Returning that field's union through `autotune_decide((16, 32, 64))` made
+    the threshold infer as `Union{Nothing,Int,Symbol,Tuple}`, even with tuning
+    disabled. Assert `eltype(choices)` at the public boundary so numeric
+    thresholds and homogeneous kernel arguments remain concrete; exercise
+    both tuple and vector choices with `@inferred`.
