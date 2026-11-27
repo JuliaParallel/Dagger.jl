@@ -4,6 +4,12 @@ Lessons learned the hard way while working on this codebase. Follow them, and
 when you learn a new hard-won truth of your own, record it here as a new
 lesson.
 
+## Reviewing changes
+
+When asked to review a change (a diff, a branch, a pull request), follow
+`review/REVIEW.md`. It produces a fixed-format brief whose claims are checked
+against the repository; do not improvise a different review format.
+
 ## Lessons
 
 1. **Record hard-won truths here.** When you discover something non-obvious

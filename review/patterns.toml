@@ -1,0 +1,185 @@
+# Lexical red flags, matched against the lines a change ADDS.
+#
+# This file is the ratchet: whenever a review misses something that a regex
+# could have caught, add a pattern here so it can never be missed silently
+# again. Patterns are deliberately dumb; the reviewer decides what they mean.
+#
+# Fields
+#   id          stable name, shown in reports
+#   level       "address": the reviewer must disposition every hit as real or
+#                          benign, and a real hit blocks `pass` in `categories`
+#               "info":    shown to the reviewer of `categories`, no obligation
+#   categories  category ids (see categories.toml) the flag is evidence for
+#   regex       Python regular expression, searched in each added line
+#   paths       fnmatch globs the file path must match (`*` crosses `/`)
+#   exclude     fnmatch globs that exempt a path (optional)
+#   match_comments  also match comment lines (default false: comments and
+#               docstrings are skipped)
+#   note        why this matters; cite the AGENTS.md lesson when there is one
+
+# ---------------------------------------------------------------- address ---
+
+[[pattern]]
+id = "nworkers-gate"
+level = "address"
+categories = ["heterogeneity", "scalable"]
+regex = 'nworkers\(\)\s*(==|!=|>|<|>=|<=)\s*1\b'
+paths = ["src/*", "ext/*", "lib/*"]
+note = "`nworkers() == 1` means 'this process', not 'there are workers'; gate on `length(procs()) > 1` (AGENTS.md lesson 28)."
+
+[[pattern]]
+id = "myid-is-one"
+level = "address"
+categories = ["heterogeneity", "scalable"]
+regex = 'myid\(\)\s*(==|!=)\s*1\b'
+paths = ["src/*", "ext/*", "lib/*"]
+note = "Assumes the driver is process 1; breaks under MPI acceleration and when Dagger is driven from a worker."
+
+[[pattern]]
+id = "extension-reaches-into-extension"
+level = "address"
+categories = ["genericity", "extensible"]
+regex = 'get_extension\(\s*Dagger\b'
+paths = ["src/*", "ext/*"]
+note = "Extension load order is unspecified; declare the generic in core and add methods from each extension (AGENTS.md lesson 17)."
+
+[[pattern]]
+id = "backend-type-in-core"
+level = "address"
+categories = ["genericity", "heterogeneity"]
+regex = '\b(CuArray|ROCArray|oneArray|MtlArray|CLArray)\b|\b(CUDA|AMDGPU|oneAPI|Metal|OpenCL)\.\w'
+paths = ["src/*"]
+note = "Vendor-specific name in core Dagger; core should dispatch on Processor / MemorySpace / AbstractArray and leave vendors to ext/."
+
+[[pattern]]
+id = "allowscalar"
+level = "address"
+categories = ["heterogeneity", "performance"]
+regex = 'allowscalar'
+paths = ["src/*", "ext/*"]
+note = "Scalar GPU indexing is a per-element device round trip; usually hides a host-only code path."
+
+[[pattern]]
+id = "test-weakened"
+level = "address"
+categories = ["tested", "semantics"]
+regex = '@test_broken|@test_skip'
+paths = ["test/*", "lib/*/test/*"]
+note = "A test was marked broken or skipped; say what stopped working and why that is acceptable."
+
+[[pattern]]
+id = "test-commented-out"
+level = "address"
+match_comments = true
+categories = ["tested", "semantics"]
+regex = '^\s*#+\s*@test(set|_throws|_logs)?\b'
+paths = ["test/*", "lib/*/test/*"]
+note = "A test was commented out rather than fixed or removed."
+
+[[pattern]]
+id = "debug-output"
+level = "address"
+categories = ["necessity"]
+regex = '^\s*(@show\b|Core\.println\(|println\(|@info\s+"(DEBUG|XXX|HERE))'
+paths = ["src/*", "ext/*"]
+exclude = ["src/ui/*", "src/visualization.jl", "src/utils/dagdebug.jl", "src/utils/viz.jl"]
+note = "Looks like leftover debugging output in library code."
+
+# ------------------------------------------------------------------- info ---
+
+[[pattern]]
+id = "concrete-processor-check"
+level = "info"
+categories = ["heterogeneity", "extensible"]
+regex = '\bisa\s+(Dagger\.)?(ThreadProc|OSProc)\b|::\s*(Dagger\.)?(ThreadProc|OSProc)\b'
+paths = ["src/*", "ext/*"]
+note = "Branches on a concrete CPU processor type; MPI processor wrappers and GPU processors take the other branch (AGENTS.md lesson 55)."
+
+[[pattern]]
+id = "host-materialization"
+level = "info"
+categories = ["heterogeneity", "allocations"]
+regex = '(?<![\w.])Array\(|(?<![\w.])collect\('
+paths = ["src/array/*", "src/datadeps/*", "ext/*"]
+note = "Materializes on the host; on a GPU or remote chunk this is a transfer plus an allocation."
+
+[[pattern]]
+id = "untyped-container"
+level = "info"
+categories = ["type_stable", "allocations"]
+regex = '\bAny\[|Vector\{Any\}|Dict\{Any\s*,\s*Any\}|=\s*\[\]\s*(#.*)?$|\bDict\(\)|\bSet\(\)'
+paths = ["src/*", "ext/*"]
+note = "Container without a concrete element type (AGENTS.md lesson 5)."
+
+[[pattern]]
+id = "nospecialize"
+level = "info"
+categories = ["type_stable"]
+regex = '@nospecialize'
+paths = ["src/*", "ext/*"]
+note = "Only correct where the value is stored or passed through, never where its type feeds later dispatch (AGENTS.md lesson 6)."
+
+[[pattern]]
+id = "dynamic-eval"
+level = "info"
+categories = ["type_stable", "performance"]
+regex = '@eval\b|invokelatest|Core\.eval\('
+paths = ["src/*", "ext/*"]
+exclude = ["src/precompile.jl"]
+note = "Dynamic evaluation or world-age hop on a library path."
+
+[[pattern]]
+id = "hot-path-container"
+level = "info"
+categories = ["allocations"]
+regex = '(?<![\w.!])(collect|map|filter|Set|Dict|unique|sort)\('
+paths = ["src/sch/*", "src/submission.jl", "src/thunk.jl", "src/dtask.jl", "src/queue.jl", "src/datadeps/*", "src/memory-spaces.jl"]
+note = "Per-task or per-argument path; a fresh container here multiplies by the task count. Prefer `@reusable_vector` / scratch buffers (AGENTS.md lesson 3)."
+
+[[pattern]]
+id = "hardcoded-eltype"
+level = "info"
+categories = ["genericity"]
+regex = '\bFloat(64|32)\b|\bInt64\b'
+paths = ["src/array/*", "src/datadeps/*"]
+note = "Hard-coded element or index type in array code; check it should not be `T` / `eltype(A)`."
+
+[[pattern]]
+id = "concrete-array-signature"
+level = "info"
+categories = ["genericity", "heterogeneity"]
+regex = '::\s*(Array|Vector|Matrix)(\{|\b)'
+paths = ["src/array/*", "src/datadeps/*", "src/memory-spaces.jl", "src/chunks.jl"]
+note = "Concrete host array type in a signature or assertion; GPU and wrapped arrays will not match."
+
+[[pattern]]
+id = "raw-julia-task"
+level = "info"
+categories = ["heterogeneity", "scalable"]
+regex = 'Threads\.@(spawn|threads)|@async\b'
+paths = ["src/*", "ext/*"]
+note = "Work outside Dagger's scheduler: invisible to processors and scopes; an escaped exception is a hang (AGENTS.md lessons 9, 12)."
+
+[[pattern]]
+id = "yield-wait"
+level = "info"
+categories = ["performance", "scalable"]
+regex = '^\s*yield\(\)\s*(#.*)?$'
+paths = ["src/*", "ext/*"]
+note = "Never wait by spinning on `yield()`; spin briefly then `sleep` (AGENTS.md lesson 12)."
+
+[[pattern]]
+id = "serial-remote-call"
+level = "info"
+categories = ["scalable", "performance"]
+regex = 'remotecall_(fetch|wait)\('
+paths = ["src/*", "ext/*"]
+note = "Blocking round trip; inside a loop over workers this is O(workers) latency, and to `myid()` it deadlocks (AGENTS.md lesson 28)."
+
+[[pattern]]
+id = "finalizer"
+level = "info"
+categories = ["heterogeneity"]
+regex = '(?<![\w.])finalizer\('
+paths = ["src/*", "ext/*"]
+note = "Finalizers must not block or touch device state that may already be gone (AGENTS.md lesson 71)."

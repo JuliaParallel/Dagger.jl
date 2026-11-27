@@ -1,0 +1,611 @@
+"""Tests for the review tooling. Run with:  python3 -m unittest discover -s review/tests"""
+import copy
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import textwrap
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+
+from reviewlib import calibrate, collect, config, julia_static as js, render, tasks, validate  # noqa: E402
+from reviewlib.gitutil import WORKTREE, changes  # noqa: E402
+
+
+def sh(repo, *args):
+    subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True,
+                   env={**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
+                        "GIT_COMMITTER_EMAIL": "t@t"})
+
+
+def write(repo, path, text):
+    full = os.path.join(repo, path)
+    os.makedirs(os.path.dirname(full), exist_ok=True)
+    with open(full, "w") as fh:
+        fh.write(textwrap.dedent(text).lstrip("\n"))
+
+
+BASE = {
+    "Project.toml": """
+        name = "Mini"
+        version = "0.1.0"
+        [deps]
+        A = "00000000-0000-0000-0000-000000000001"
+        [compat]
+        A = "1"
+        """,
+    "src/Mini.jl": '''
+        module Mini
+        export spawn, Blocks, distribute
+        """
+            spawn(f, args...)
+
+        Runs `f`.
+        """
+        function spawn(f, args...; scope=nothing)
+            return f(args...)
+        end
+        distribute(x::AbstractVector, n::Int) = distribute(x, (n,))
+        distribute(x::AbstractArray, n::Tuple) = x
+        struct Blocks{N}
+            size::NTuple{N,Int}
+        end
+        helper(x) = x + 1
+        function old_internal(a, b)
+            return a + b
+        end
+        end
+        ''',
+    "ext/CUDAExt.jl": """
+        module CUDAExt
+        function stage_copy!(dest::CuArray, src::Array, n::Int)
+            total = zero(eltype(dest))
+            for index in 1:n
+                value = src[index] * 2 + offset_for(dest)
+                dest[index] = value
+                total += value
+                record_transfer!(CUDA.device(), index, value)
+            end
+            synchronize_stream!(CUDA.stream())
+            return total
+        end
+        end
+        """,
+    "ext/ROCExt.jl": """
+        module ROCExt
+        end
+        """,
+    "test/runtests.jl": """
+        using Test
+        include("core.jl")
+        """,
+    "test/core.jl": """
+        @testset "core" begin
+            @test spawn(+, 1, 2) == 3
+            @test distribute([1, 2], 2) == [1, 2]
+            @test helper(1) == 2
+        end
+        """,
+    "docs/src/api.md": """
+        # API
+        ```@docs
+        spawn
+        Mini.with_thing
+        ```
+        """,
+}
+
+HEAD = {
+    "Project.toml": """
+        name = "Mini"
+        version = "0.2.0"
+        [deps]
+        A = "00000000-0000-0000-0000-000000000001"
+        B = "00000000-0000-0000-0000-000000000002"
+        [compat]
+        A = "2"
+        """,
+    "src/Mini.jl": '''
+        module Mini
+        export spawn, Blocks, distribute, tilecount
+        """
+            spawn(f, args...)
+
+        Runs `f` somewhere.
+        """
+        function spawn(f, args...; scope=nothing, eager=true)
+            if nworkers() == 1
+                println("local")
+            end
+            return f(args...)
+        end
+        distribute(x::AbstractArray, n::Tuple) = x
+        struct Blocks{N}
+            size::NTuple{N,Int}
+            halo::Int
+        end
+        abstract type AbstractPolicy end
+        function choose_policy end
+        tilecount(x) = length(x)
+        helper(x) = x + 1
+        function relocated_internal(a, b)
+            return a + b
+        end
+        end
+        ''',
+    "ext/ROCExt.jl": """
+        module ROCExt
+        function stage_copy!(dest::ROCArray, src::Array, n::Int)
+            total = zero(eltype(dest))
+            for index in 1:n
+                value = src[index] * 2 + offset_for(dest)
+                dest[index] = value
+                total += value
+                record_transfer!(AMDGPU.device(), index, value)
+            end
+            synchronize_stream!(AMDGPU.stream())
+            return total
+        end
+        end
+        """,
+    "test/core.jl": """
+        @testset "core" begin
+            @test spawn(+, 1, 2) == 3
+            @test_broken helper(1) == 2
+        end
+        """,
+    "test/extra.jl": """
+        @testset "extra" begin
+            @test tilecount([1, 2]) == 2
+        end
+        """,
+}
+
+
+class Fixture(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.repo = cls.tmp.name
+        sh(cls.repo, "init", "-q", "-b", "master")
+        for path, text in BASE.items():
+            write(cls.repo, path, text)
+        sh(cls.repo, "add", "-A")
+        sh(cls.repo, "commit", "-qm", "base")
+        cls.base = subprocess.run(["git", "rev-parse", "HEAD"], cwd=cls.repo, capture_output=True, text=True).stdout.strip()
+        for path, text in HEAD.items():
+            write(cls.repo, path, text)
+        sh(cls.repo, "add", "-A")
+        sh(cls.repo, "commit", "-qm", "Add tilecount and policy hook")
+        cls.ev = collect.collect(cls.repo, cls.base, "HEAD")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def flag(self, pattern):
+        return next(f for f in self.ev["flags"] if f["pattern"] == pattern)
+
+    def good_report(self):
+        """A report that satisfies every rule for the fixture change."""
+        cats = {}
+        for c in config.categories():
+            cats[c["id"]] = {"verdict": "unverified", "summary": "Not established in this fixture.", "claims": []}
+        cats["compatible"] = {
+            "verdict": "fail", "summary": "Exported distribute(::AbstractVector, ::Int) was removed.",
+            "claims": [
+                {"text": "The static scan lists a removed public method.", "basis": "measured", "evidence": ["/api/removed/0"]},
+                {"text": "The method existed at base and is gone.", "basis": "traced", "problem": True,
+                 "cites": [{"file": "src/Mini.jl", "lines": [11, 11], "side": "base",
+                            "quote": "distribute(x::AbstractVector, n::Int) = distribute(x, (n,))"}]},
+            ]}
+        cats["documented"] = {
+            "verdict": "fail", "summary": "tilecount is exported with no docstring.",
+            "claims": [{"text": "New export lacks a docstring.", "basis": "measured", "problem": True,
+                        "evidence": ["/docs/new_public_without_docstring/0"]}]}
+        cats["heterogeneity"] = {
+            "verdict": "concern", "summary": "spawn gates on nworkers() == 1.",
+            "claims": [{"text": "The gate treats one remote worker as none.", "basis": "traced", "problem": True,
+                        "cites": [{"file": "src/Mini.jl", "lines": [9, 11], "quote": "if nworkers() == 1"}]}],
+            "flags": [{"id": self.flag("nworkers-gate")["id"], "disposition": "real", "note": "false with one remote worker"}]}
+        cats["necessity"] = {
+            "verdict": "concern", "summary": "Leftover println in spawn.",
+            "claims": [{"text": "Debug output on the spawn path.", "basis": "traced", "problem": True,
+                        "cites": [{"file": "src/Mini.jl", "lines": [10, 10], "quote": 'println("local")'}]}],
+            "flags": [{"id": self.flag("debug-output")["id"], "disposition": "real", "note": "debugging leftover"}]}
+        cats["tested"] = {
+            "verdict": "fail", "summary": "helper assertion marked broken; new test file is never included.",
+            "claims": [{"text": "extra.jl is not referenced by any runner.", "basis": "measured", "problem": True,
+                        "evidence": ["/tests/new_test_files_not_referenced"]}],
+            "flags": [{"id": self.flag("test-weakened")["id"], "disposition": "real", "note": "no source reason"}]}
+        return {"schema_version": 1, "evidence_id": self.ev["evidence_id"], "title": "Add tilecount",
+                "intent": "Expose the number of tiles and a policy hook.",
+                "reviewer": {"harness": "unittest", "model": "none", "authored_change": False},
+                "categories": cats}
+
+    def codes(self, report, **kw):
+        return [e.code for e in validate.validate(report, self.ev, self.repo, **kw).errors]
+
+
+class TestScan(unittest.TestCase):
+    def test_definitions_and_docstrings(self):
+        sc = js.scan(textwrap.dedent(BASE["src/Mini.jl"]))
+        self.assertEqual(sc.exports, {"spawn", "Blocks", "distribute"})
+        by = {(d.name, d.kind): d for d in sc.defs}
+        self.assertTrue(by[("spawn", "function")].has_doc)
+        self.assertFalse(by[("helper", "function")].has_doc)
+        self.assertEqual(by[("Blocks", "struct")].fields, ["size::NTuple{N,Int}"])
+        self.assertEqual(sum(d.name == "distribute" for d in sc.defs), 2)
+        self.assertIn("scope=nothing", by[("spawn", "function")].sig)
+
+    def test_docstring_examples_are_not_definitions(self):
+        sc = js.scan('"""\n    f(x)\n\nfunction fake(y)\nend\n"""\nf(x) = 1\n')
+        self.assertEqual([d.name for d in sc.defs], ["f"])
+        self.assertTrue(sc.defs[0].has_doc)
+
+    def test_multiline_signature_and_export(self):
+        sc = js.scan("export a,\n    b\nfunction g(x::Int,\n           y::T) where T\n    x\nend\n")
+        self.assertEqual(sc.exports, {"a", "b"})
+        self.assertEqual(sc.defs[0].sig, "(x::Int,y::T)whereT")
+
+    def test_calls_are_not_definitions(self):
+        sc = js.scan("push!(xs, 1)\nfoo(x) == 2 || error()\nbar(x) = 3\n")
+        self.assertEqual([d.name for d in sc.defs], ["bar"])
+
+    def test_docs_api_names(self):
+        self.assertEqual(js.docs_api_names("```@docs\nspawn\nDagger.@spawn\nmove(a, b)\n```\n"),
+                         {"spawn", "Dagger.@spawn", "move"})
+
+
+class TestCollect(Fixture):
+    def test_diff_and_areas(self):
+        t = self.ev["diff"]["totals"]
+        self.assertEqual(t["files"], 5)
+        self.assertEqual(set(self.ev["diff"]["by_area"]), {"src", "ext", "test", "other"})
+
+    def test_api(self):
+        api = self.ev["api"]
+        self.assertEqual(api["exports_added"], ["tilecount"])
+        removed = {(e["name"], e["public"]) for e in api["removed"]}
+        self.assertIn(("distribute", True), removed)
+        self.assertIn(("old_internal", False), removed)
+        changed = {e["name"]: e for e in api["changed"]}
+        self.assertIn("eager=true", changed["spawn"]["after"][0])
+        self.assertEqual(api["struct_fields_changed"][0]["fields_added"], ["halo::Int"])
+        self.assertEqual({e["name"] for e in api["extension_points_added"]}, {"AbstractPolicy", "choose_policy"})
+
+    def test_docs(self):
+        names = [e["name"] for e in self.ev["docs"]["new_public_without_docstring"]]
+        self.assertEqual(names, ["tilecount"])
+        self.assertEqual([e["name"] for e in self.ev["docs"]["docstrings_changed"]], ["spawn"])
+
+    def test_tests(self):
+        t = self.ev["tests"]
+        self.assertEqual(t["assertions"]["removed"], 2)
+        self.assertEqual(t["new_test_files_not_referenced"], ["test/extra.jl"])
+        self.assertFalse(t["code_changed_without_test_change"])
+
+    def test_flags(self):
+        pats = {f["pattern"]: f for f in self.ev["flags"]}
+        self.assertEqual(pats["nworkers-gate"]["level"], "address")
+        self.assertEqual(pats["nworkers-gate"]["line"], 9)
+        self.assertIn("debug-output", pats)
+        self.assertIn("test-weakened", pats)
+        self.assertEqual(self.ev["flag_summary"]["address"], 3)
+
+    def test_duplication_across_vendors(self):
+        dup = self.ev["duplication"]
+        self.assertEqual(len(dup), 1)
+        self.assertEqual(dup[0]["file"], "ext/ROCExt.jl")
+        self.assertEqual(dup[0]["elsewhere"]["file"], "ext/CUDAExt.jl")
+        self.assertTrue(dup[0]["differs_only_by_vendor_name"])
+
+    def test_backend_family(self):
+        fam = self.ev["backends"]["families"][0]
+        self.assertEqual(fam["touched"], ["ext/ROCExt.jl"])
+        self.assertIn("ext/CUDAExt.jl", fam["untouched_siblings"])
+
+    def test_churn_counts_moved_lines(self):
+        from reviewlib.gitutil import FileChange
+        a = FileChange("src/a.jl", "M", removed=2, removed_nonws=2,
+                       removed_lines=[(1, "    result = compute_something(x, y)"), (2, "    return result")])
+        b = FileChange("src/b.jl", "M", added=3, added_nonws=3,
+                       added_lines=[(1, "result = compute_something(x, y)"), (2, "# a comment"), (3, "brand_new_line(result)")])
+        churn = collect._churn_section([a, b])
+        self.assertEqual(churn["moved_code_lines"], 1)        # `return result` is too short to count
+        self.assertEqual(churn["net_new_code_lines"], 1)
+        self.assertEqual(churn["comment_lines_added"], 1)
+
+    def test_project(self):
+        p = self.ev["project"]
+        self.assertEqual(p["version"], {"before": "0.1.0", "after": "0.2.0"})
+        self.assertEqual(p["deps"]["added"], ["B"])
+        self.assertEqual(p["compat"]["changed"]["A"], {"before": "1", "after": "2"})
+
+    def test_not_collected_is_named(self):
+        self.assertEqual({n["what"] for n in self.ev["not_collected"]},
+                         {"pr", "checks", "coverage", "external/benchmarks"})
+
+    def test_worktree_includes_untracked(self):
+        write(self.repo, "src/untracked.jl", "newthing(x) = x\n")
+        try:
+            files, _ = changes(self.repo, self.base, WORKTREE)
+            self.assertIn("src/untracked.jl", [f.path for f in files])
+        finally:
+            os.remove(os.path.join(self.repo, "src/untracked.jl"))
+
+    def test_coverage_checks_and_attachments(self):
+        with tempfile.TemporaryDirectory() as d:
+            lcov = os.path.join(d, "lcov.info")
+            with open(lcov, "w") as fh:
+                fh.write("SF:src/Mini.jl\nDA:8,3\nDA:9,3\nDA:10,0\nDA:21,0\nend_of_record\n")
+            checks = os.path.join(d, "checks.json")
+            with open(checks, "w") as fh:
+                json.dump([{"name": "Julia 1.11 (CUDA)", "bucket": "pass"},
+                           {"name": "Julia 1.11 (ROCm)", "bucket": "fail"},
+                           {"name": "Julia 1 - ubuntu-latest (x64)", "bucket": "pass", "workflow": "CI"}], fh)
+            bench = os.path.join(d, "summary.json")
+            with open(bench, "w") as fh:
+                json.dump({"regressions": [{"name": "cholesky", "metric": "time", "ratio": 1.4}], "improvements": [],
+                           "within_noise": [], "insufficient": []}, fh)
+            pr = os.path.join(d, "pr.json")
+            with open(pr, "w") as fh:
+                json.dump({"number": 7, "title": "T", "body": "Fixes #12.", "labels": [], "author": {"login": "x"}}, fh)
+            ev = collect.collect(self.repo, self.base, "HEAD", lcov=[lcov], checks_json=checks, pr_json=pr,
+                                 attach={"benchmarks": bench})
+        self.assertEqual(ev["coverage"]["changed_lines_instrumented"], 4)
+        self.assertEqual(ev["coverage"]["changed_line_coverage"], 0.5)
+        cfg = ev["checks"]["configs"]
+        self.assertEqual((cfg["cuda"], cfg["rocm"], cfg["metal"], cfg["cpu-distributed"]), ("pass", "fail", "absent", "pass"))
+        self.assertEqual(ev["pr"]["linked_issues"], [12])
+        self.assertEqual(ev["not_collected"], [])
+        self.assertNotEqual(ev["evidence_id"], self.ev["evidence_id"])
+        self.assertIn("1 regressions", dict(render.tool_facts(ev))["Benchmarks"])
+
+
+class TestGitHubFetch(Fixture):
+    GH = """#!/bin/sh
+case "$*" in
+  *pulls/7*) echo '{"number":7,"title":"T","body":"Closes #3","html_url":"u","user":{"login":"x"},"labels":[{"name":"gpu"}],"head":{"sha":"abc123def"}}';;
+  *check-runs*) echo '{"name":"Julia 1.11 (CUDA)","status":"completed","conclusion":"success"}'
+                echo '{"name":"Julia 1 - ubuntu-latest (x64)","status":"in_progress","conclusion":null}';;
+  *status*) echo '{"context":"buildkite/dagger","state":"failure"}';;
+  *) echo "HTTP 403: nope" >&2; exit 1;;
+esac
+"""
+
+    def with_fake_gh(self, script):
+        d = tempfile.TemporaryDirectory()
+        path = os.path.join(d.name, "gh")
+        with open(path, "w") as fh:
+            fh.write(script)
+        os.chmod(path, 0o755)
+        old = os.environ["PATH"]
+        os.environ["PATH"] = d.name + os.pathsep + old
+        self.addCleanup(lambda: (os.environ.__setitem__("PATH", old), d.cleanup()))
+
+    def test_pr_and_checks_over_rest(self):
+        self.with_fake_gh(self.GH)
+        ev = collect.collect(self.repo, self.base, "HEAD", pr="7")
+        self.assertEqual((ev["pr"]["title"], ev["pr"]["author"], ev["pr"]["labels"], ev["pr"]["linked_issues"]),
+                         ("T", "x", ["gpu"], [3]))
+        cfg = ev["checks"]["configs"]
+        self.assertEqual((cfg["cuda"], cfg["cpu-distributed"], cfg["buildkite-aggregate"], cfg["rocm"]),
+                         ("pass", "pending", "fail", "absent"))
+        self.assertIs(ev["checks"]["commit_is_reviewed_head"], False)
+        self.assertIn("NOT the reviewed head", dict(render.tool_facts(ev))["CI"])
+
+    def test_failure_is_recorded_not_raised(self):
+        self.with_fake_gh("#!/bin/sh\necho 'HTTP 403: no access' >&2\nexit 1\n")
+        ev = collect.collect(self.repo, self.base, "HEAD", pr="7")
+        self.assertNotIn("pr", ev)
+        self.assertNotIn("checks", ev)
+        why = {n["what"]: n["why"] for n in ev["not_collected"]}
+        self.assertIn("HTTP 403", why["pr"])
+        self.assertIn("checks", why)
+
+
+class TestValidate(Fixture):
+    def test_good_report_is_accepted(self):
+        res = validate.validate(self.good_report(), self.ev, self.repo)
+        self.assertEqual([(e.code, e.where, e.message) for e in res.errors], [])
+
+    def test_missing_and_unknown_category(self):
+        r = self.good_report()
+        del r["categories"]["scalable"]
+        r["categories"]["vibes"] = {"verdict": "pass", "summary": "x", "claims": []}
+        self.assertEqual(self.codes(r).count("E010"), 2)
+
+    def test_evidence_id_must_match(self):
+        r = self.good_report()
+        r["evidence_id"] = "stale"
+        self.assertIn("E003", self.codes(r))
+
+    def test_unresolvable_pointer(self):
+        r = self.good_report()
+        r["categories"]["documented"]["claims"][0]["evidence"] = ["/docs/no_such_key"]
+        self.assertIn("E021", self.codes(r))
+
+    def test_cite_outside_file(self):
+        r = self.good_report()
+        r["categories"]["necessity"]["claims"][0]["cites"][0]["lines"] = [900, 901]
+        self.assertIn("E022", self.codes(r))
+
+    def test_cite_of_missing_file_suggests_base(self):
+        r = self.good_report()
+        r["categories"]["necessity"]["claims"][0]["cites"][0]["file"] = "src/Gone.jl"
+        errs = validate.validate(r, self.ev, self.repo).errors
+        self.assertTrue(any(e.code == "E022" and "side" in e.message for e in errs))
+
+    def test_misplaced_quote_reports_true_location(self):
+        r = self.good_report()
+        r["categories"]["necessity"]["claims"][0]["cites"][0]["lines"] = [20, 21]
+        errs = validate.validate(r, self.ev, self.repo).errors
+        self.assertTrue(any(e.code == "E023" and "lines 10-10" in e.message for e in errs), [e.message for e in errs])
+
+    def test_invented_quote(self):
+        r = self.good_report()
+        r["categories"]["necessity"]["claims"][0]["cites"][0]["quote"] = "this text is not in the file at all"
+        self.assertIn("E023", self.codes(r))
+
+    def test_quote_tolerates_whitespace_and_small_line_drift(self):
+        r = self.good_report()
+        c = r["categories"]["necessity"]["claims"][0]["cites"][0]
+        c["quote"], c["lines"] = 'println(   "local" )', [12, 12]
+        self.assertEqual(self.codes(r), [])
+
+    def test_inference_cannot_support_a_verdict(self):
+        r = self.good_report()
+        r["categories"]["scalable"] = {"verdict": "pass", "summary": "Looks linear.",
+                                       "claims": [{"text": "Probably fine.", "basis": "inferred"}]}
+        self.assertIn("E030", self.codes(r))
+
+    def test_pass_refused_without_required_evidence(self):
+        r = self.good_report()
+        r["categories"]["performance"] = {
+            "verdict": "pass", "summary": "No slow code.",
+            "claims": [{"text": "Nothing slow.", "basis": "traced",
+                        "cites": [{"file": "src/Mini.jl", "lines": [21, 21], "quote": "tilecount(x) = length(x)"}]}]}
+        self.assertIn("E031", self.codes(r))
+
+    def test_pass_needs_measured_claim_under_required_prefix(self):
+        r = self.good_report()
+        r["categories"]["documented"] = {
+            "verdict": "pass", "summary": "All documented.",
+            "claims": [{"text": "Read it.", "basis": "traced",
+                        "cites": [{"file": "src/Mini.jl", "lines": [21, 21], "quote": "tilecount(x) = length(x)"}]}]}
+        self.assertIn("E031", self.codes(r))
+
+    def test_concern_must_mark_its_problem(self):
+        r = self.good_report()
+        del r["categories"]["necessity"]["claims"][0]["problem"]
+        self.assertIn("E032", self.codes(r))
+
+    def test_pass_cannot_carry_a_problem(self):
+        r = self.good_report()
+        r["categories"]["extensible"] = {
+            "verdict": "pass", "summary": "Fine.",
+            "claims": [{"text": "Hard-coded.", "basis": "traced", "problem": True,
+                        "cites": [{"file": "src/Mini.jl", "lines": [21, 21], "quote": "tilecount(x) = length(x)"}]}]}
+        self.assertIn("E033", self.codes(r))
+
+    def test_address_flag_must_be_dispositioned(self):
+        r = self.good_report()
+        del r["categories"]["heterogeneity"]["flags"]
+        self.assertIn("E040", self.codes(r))
+
+    def test_real_flag_blocks_pass(self):
+        r = self.good_report()
+        r["categories"]["heterogeneity"]["verdict"] = "pass"
+        self.assertIn("E041", self.codes(r))
+
+    def test_flag_in_wrong_category(self):
+        r = self.good_report()
+        r["categories"]["documented"]["flags"] = [{"id": self.flag("nworkers-gate")["id"], "disposition": "benign", "note": "x"}]
+        self.assertIn("E042", self.codes(r))
+
+    def test_summary_must_be_one_short_line(self):
+        r = self.good_report()
+        r["categories"]["tested"]["summary"] = "x" * 201
+        self.assertIn("E012", self.codes(r))
+
+    def test_stale_evidence_is_rejected(self):
+        ev = copy.deepcopy(self.ev)
+        ev["repo"]["diff_id"] = "0" * 16
+        res = validate.validate(self.good_report(), ev, self.repo)
+        self.assertEqual([e.code for e in res.errors], ["E002"])
+
+    def test_self_review_is_flagged(self):
+        r = self.good_report()
+        r["reviewer"]["authored_change"] = True
+        res = validate.validate(r, self.ev, self.repo)
+        self.assertEqual(res.errors, [])
+        self.assertTrue(any("authored" in w for w in res.warnings))
+
+    def test_schema_file_is_current(self):
+        with open(os.path.join(config.REVIEW_DIR, "report.schema.json")) as fh:
+            self.assertEqual(json.load(fh), validate.json_schema(), "run `python3 review/review.py schema`")
+
+
+class TestRenderAndTasks(Fixture):
+    def final(self):
+        r = self.good_report()
+        return validate.finalize(r, self.ev, validate.validate(r, self.ev, self.repo))
+
+    def test_brief(self):
+        final = self.final()
+        self.assertEqual(final["tally"], {"pass": 0, "concern": 2, "fail": 3, "unverified": 8, "na": 0})
+        text = render.brief(final, self.ev)
+        self.assertIn("VERDICTS  3 fail · 2 concern · 8 unverified", text)
+        self.assertLess(text.index("FAIL"), text.index("CONCERN"))
+        self.assertIn("src/Mini.jl:9-11", text)
+        self.assertIn("reviewer called 3 real, 0 benign", text)
+        self.assertIn("ext/ROCExt.jl", text)
+        md = render.brief(final, self.ev, fmt="md")
+        self.assertIn("| **FAIL** | Compatible | measured + traced |", md)
+
+    def test_read_these_merges_overlapping_cites(self):
+        spans = [(r["file"], r["side"], r["lines"], [x["category"] for x in r["reasons"]]) for r in self.final()["read_these"]]
+        self.assertEqual(spans, [("src/Mini.jl", "base", [11, 11], ["compatible"]),
+                                 ("src/Mini.jl", "head", [9, 11], ["heterogeneity", "necessity"])])
+
+    def test_supporting_cites_stay_off_the_reading_list(self):
+        r = self.good_report()
+        r["categories"]["tested"]["claims"].append(
+            {"text": "The remaining assertion still runs.", "basis": "traced",
+             "cites": [{"file": "test/core.jl", "lines": [2, 2], "quote": "@test spawn(+, 1, 2) == 3"}]})
+        final = validate.finalize(r, self.ev, validate.validate(r, self.ev, self.repo))
+        self.assertNotIn("test/core.jl", [x["file"] for x in final["read_these"]])
+
+    def test_task_prompt_contains_rubric_evidence_and_flags(self):
+        prompt = tasks.task_prompt("heterogeneity", self.ev)
+        self.assertIn("### Establish", prompt)
+        self.assertIn("| MPI ranks |", prompt)
+        self.assertIn("### /backends", prompt)
+        self.assertIn("nworkers-gate", prompt)
+        self.assertIn("fragments/heterogeneity.json", prompt)
+        self.assertIn("requires a measured claim", tasks.task_prompt("performance", self.ev))
+
+    def test_assemble(self):
+        good = self.good_report()
+        with tempfile.TemporaryDirectory() as d:
+            for cid, entry in good["categories"].items():
+                with open(os.path.join(d, cid + ".json"), "w") as fh:
+                    json.dump(entry, fh)
+            with open(os.path.join(d, "_meta.json"), "w") as fh:
+                json.dump({k: good[k] for k in ("title", "intent", "reviewer")}, fh)
+            self.assertEqual(tasks.assemble(d, self.ev), good)
+
+
+class TestCalibration(unittest.TestCase):
+    def report(self, **verdicts):
+        cats = {c["id"]: {"verdict": "pass", "claims": []} for c in config.categories()}
+        for cid, (verdict, cited) in verdicts.items():
+            cats[cid] = {"verdict": verdict, "claims": [{"problem": True, "cites": [{"file": cited}]}] if cited else []}
+        return {"categories": cats}
+
+    def test_outcomes(self):
+        case = {"expect": {"allocations": "concern", "scalable": "fail", "tested": "concern", "semantics": "fail"},
+                "must_cite": {"allocations": "src/sch/util.jl", "tested": "src/a.jl"}, "expect_pass": ["documented"]}
+        rep = self.report(allocations=("fail", "src/sch/util.jl"), scalable=("concern", "x"), tested=("concern", "src/b.jl"),
+                          semantics=("unverified", None), documented=("concern", "x"), genericity=("fail", "x"))
+        got = calibrate.score_report(case, rep)
+        self.assertEqual({k: v["result"] for k, v in got["outcomes"].items()},
+                         {"allocations": "caught", "scalable": "underrated", "tested": "wrong-place",
+                          "semantics": "unverified"})
+        self.assertEqual(got["false_alarms"], ["documented", "genericity"])
+
+    def test_shipped_cases_are_well_formed(self):
+        cases = calibrate.cases()
+        self.assertGreaterEqual(len(cases), 10)
+
+    def test_config_is_consistent(self):
+        self.assertEqual(len(config.categories()), 13)
+        config.patterns()
+        config.backends()
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,99 @@
+# How to review a change to Dagger.jl
+
+This is the procedure for an agent asked to review a change. It is the same in every harness. The output
+is a short brief that the maintainer reads *instead of* the diff, so its value is entirely in being
+checkable: every verdict rests on a measurement or on cited lines, and the tool rejects a report that does
+not.
+
+All commands run from the repository root. `R` below means `python3 review/review.py`.
+
+## Ground rules
+
+- **You read the whole diff.** The maintainer will not. Anything you skip, nobody reads.
+- **You are looking for reasons to send the change back.** A `pass` is what remains after you looked
+  properly and found none. You are not the author's advocate.
+- **`unverified` is a correct answer.** If you cannot support a verdict with evidence or cited lines, say
+  so and say what is missing. A guessed `pass` is the worst outcome this process can produce.
+- **Do not edit code, tests or docs during a review.** Do not fix what you find; report it.
+- **Do not review your own work as if it were someone else's.** If this session wrote or modified the
+  change under review, set `"authored_change": true`. Better: have a fresh session do the review.
+- **Never change a verdict to get the report accepted.** When the validator rejects a claim, fix the
+  citation, or downgrade the claim to `inferred` and the verdict to `unverified`.
+
+## 1. Collect evidence
+
+```
+R collect --base <base> --head <head>
+```
+
+- Omit `--base` to use the merge base with `origin/master`. Use `--head WORKTREE` for uncommitted work.
+- For a pull request, add `--pr <number>`: it fetches the description and CI results with `gh`.
+- Attach whatever measurements exist. Do not run long jobs unless asked; report them as not collected.
+  - Benchmarks: `--attach benchmarks=benchmark_results/summary.json` (written by `benchmark/ci.jl`).
+  - Coverage: `--lcov lcov.info` from a test run of head.
+  - Anything else as JSON: `--attach <name>=<file>` appears under `/external/<name>`.
+
+This writes `review/out/evidence.json` and prints an overview. If the change is modified after this point,
+collect again; fragments already written are moved to `review/out/fragments.previous/` and each must be
+re-checked against the new evidence before it is reused. Evidence is computed by scripts, not by a
+model. Cite it by JSON pointer (`/api/removed/0`, `/coverage/changed_line_coverage`).
+
+## 2. Read the change
+
+`git diff <base> <head>`, every file. Read enough surrounding code to know what each hunk does and what
+calls it. Then write `review/out/fragments/_meta.json`:
+
+```json
+{
+ "title": "Short name for the change",
+ "intent": "One sentence: what this change is for.",
+ "reviewer": {"harness": "claude-code", "model": "model-id", "authored_change": false}
+}
+```
+
+## 3. Review each category
+
+```
+R task all          # lists the category ids
+R task <category>   # prints the question, rules, rubric and relevant evidence for one category
+```
+
+For each category, follow what `R task <category>` prints and write
+`review/out/fragments/<category>.json`.
+
+If your harness can start sub-agents with fresh context, give each category (or a few related ones) to its
+own sub-agent: pass it the output of `R task <category>` as its instructions and nothing about what the
+other categories concluded. Independent reviewers disagree usefully; one reviewer talking to itself does
+not. Otherwise, do the categories one at a time, in the order listed, re-reading the rubric for each.
+
+Claims have a basis:
+
+| basis | means | must include |
+|---|---|---|
+| `measured` | it is in `evidence.json` | `evidence`: JSON pointers |
+| `traced` | you read it in the code | `cites`: file, `[start, end]` lines, and a verbatim `quote` from those lines |
+| `inferred` | anything else | nothing; cannot support a verdict |
+
+Mark a claim that states something wrong with the change with `"problem": true`. The lines those claims
+cite are the only code the maintainer is sent to read, so cite precisely and make each one stand alone.
+
+## 4. Submit
+
+```
+R submit
+```
+
+This assembles the fragments, checks every pointer and every quote against the repository, and either
+prints the brief or lists what is wrong. Fix and resubmit until it is accepted. Typical rejections:
+
+- a quote that is not at the cited lines (the message says where it actually is);
+- a `pass` in a category whose required evidence was never collected (the verdict is `unverified`);
+- an `address`-level flag nobody dispositioned;
+- a `concern` or `fail` with no claim marked as the problem, or a `pass` that has one;
+- a verdict supported only by inference.
+
+## 5. Report
+
+Give the maintainer the brief exactly as printed (`review/out/brief.txt`; `brief.md` for a PR comment).
+Do not summarize it, soften it, or add a recommendation. If you have something to say that fits no
+category, add at most three sentences after the brief, clearly separated from it.

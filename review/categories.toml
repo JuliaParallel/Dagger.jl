@@ -1,0 +1,108 @@
+# The review categories, in the order they appear in a report.
+#
+# Every report must give a verdict for every category listed here. To add a
+# category: add an entry, add `rubric/<id>.md`, then run
+# `python3 review/review.py schema` to regenerate `report.schema.json`.
+#
+# Fields
+#   id        stable key used in reports and rubric file names
+#   title     display name
+#   question  the one question the category answers
+#   evidence  evidence.json sections (JSON pointers) shown to the reviewer of
+#             this category by `review.py task <id>`
+#   pass_requires_evidence
+#             JSON pointer prefixes; a `pass` verdict needs a *measured* claim
+#             citing a pointer under one of them. If none of them exists in
+#             evidence.json, the best available verdict is `unverified`.
+#             Leave empty for categories that a careful trace can pass.
+
+[[category]]
+id = "necessity"
+title = "Necessity"
+question = "Is the change really necessary, or is it churn with minimal benefit?"
+evidence = ["/pr", "/diff/totals", "/diff/by_area", "/diff/commits", "/churn"]
+pass_requires_evidence = []
+
+[[category]]
+id = "semantics"
+title = "Semantics"
+question = "Does the change break from user-facing semantics, and if so are the new semantics self-consistent and an improvement?"
+evidence = ["/api", "/tests/assertions", "/docs/docs_files_changed", "/docs/docstrings_changed"]
+pass_requires_evidence = []
+
+[[category]]
+id = "compatible"
+title = "Compatible"
+question = "Do the changes break existing users or applications?"
+evidence = ["/api", "/tests/assertions", "/project"]
+pass_requires_evidence = ["/api"]
+
+[[category]]
+id = "performance"
+title = "Performance"
+question = "How fast do the affected algorithms run on the various processors, before and after?"
+evidence = ["/external/benchmarks", "/diff/by_area", "/tests/benchmark_files_changed"]
+pass_requires_evidence = ["/external/benchmarks"]
+
+[[category]]
+id = "allocations"
+title = "Allocations"
+question = "Does the code minimize allocations wherever possible?"
+evidence = ["/external/benchmarks", "/external/allocations", "/tests/allocation_bounds_changed"]
+pass_requires_evidence = ["/external/benchmarks", "/external/allocations"]
+
+[[category]]
+id = "type_stable"
+title = "Type-stable"
+question = "Is the code type-stable where that is possible and desirable?"
+evidence = ["/external/inference", "/external/benchmarks"]
+pass_requires_evidence = []
+
+[[category]]
+id = "heterogeneity"
+title = "Heterogeneity"
+question = "Do the code paths support CPUs, GPUs, local execution and distributed execution?"
+evidence = ["/backends", "/checks", "/tests/entrypoints_changed"]
+pass_requires_evidence = []
+
+[[category]]
+id = "genericity"
+title = "Genericity"
+question = "Is the code generic, rather than copy-pasted with tweaks for each backend?"
+evidence = ["/backends", "/duplication"]
+pass_requires_evidence = []
+
+[[category]]
+id = "extensible"
+title = "Extensible"
+question = "Can users modify the behavior from outside Dagger's codebase via multiple dispatch?"
+evidence = ["/api"]
+pass_requires_evidence = []
+
+[[category]]
+id = "applicable"
+title = "Applicable"
+question = "Is the change beneficial for many or all algorithms and data structures in Dagger and its ecosystem?"
+evidence = ["/diff/by_area", "/diff/files"]
+pass_requires_evidence = []
+
+[[category]]
+id = "scalable"
+title = "Scalable"
+question = "Will the change work well at both small and large scales, from laptop to supercomputer?"
+evidence = ["/external/benchmarks"]
+pass_requires_evidence = []
+
+[[category]]
+id = "documented"
+title = "Documented"
+question = "Is the change documented in docstrings and/or the manual, as appropriate?"
+evidence = ["/docs", "/api"]
+pass_requires_evidence = ["/docs"]
+
+[[category]]
+id = "tested"
+title = "Tested"
+question = "Is the change adequately tested, under all applicable backend configurations?"
+evidence = ["/tests", "/coverage", "/checks", "/backends"]
+pass_requires_evidence = ["/coverage", "/checks"]

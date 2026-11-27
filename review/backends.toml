@@ -1,0 +1,107 @@
+# What "all backends" means for this repository. Data only; edit as backends
+# come and go. Used for the backend-symmetry evidence and the checks matrix.
+
+# Families of sibling files that implement the same interface for different
+# vendors. A change that touches some siblings and not others is reported, so
+# the reviewer can say whether the others need the same change.
+[[family]]
+id = "gpu"
+files = ["ext/CUDAExt.jl", "ext/ROCExt.jl", "ext/IntelExt.jl", "ext/MetalExt.jl", "ext/OpenCLExt.jl"]
+
+[[family]]
+id = "gpu-sparse"
+files = [
+    "ext/CUDASparseArraysExt.jl", "ext/ROCSparseArraysExt.jl", "ext/IntelSparseArraysExt.jl",
+    "ext/MetalSparseArraysExt.jl", "ext/OpenCLSparseArraysExt.jl",
+]
+
+[[family]]
+id = "mpi"
+files = ["ext/MPIExt.jl", "ext/MPISparseExt.jl"]
+
+[[family]]
+id = "gpu-test-env"
+files = ["test/cudaenv/Project.toml", "test/rocmenv/Project.toml", "test/oneapienv/Project.toml",
+         "test/metalenv/Project.toml", "test/openclenv/Project.toml"]
+
+[[family]]
+id = "mpi-gpu-tests"
+files = ["test/mpi/cuda.jl", "test/mpi/rocm.jl", "test/mpi/oneapi.jl", "test/mpi/metal.jl", "test/mpi/opencl.jl"]
+
+# Vendor names, replaced by a placeholder before looking for duplicated code,
+# so that "the same block with the vendor name swapped" counts as a duplicate.
+# `vendor_tokens` match anywhere, case-insensitively; `vendor_prefixes` match
+# only at the start of a CamelCase name (CuSparseMatrixCSC, ROCSparseVector).
+[duplication]
+vendor_tokens = [
+    "CuArray", "ROCArray", "oneArray", "MtlArray", "CLArray",
+    "CUDA", "AMDGPU", "ROCm", "oneAPI", "Metal", "OpenCL", "Intel",
+]
+vendor_prefixes = ["Cu", "ROC", "Mtl", "CL", "one", "Ze", "ZE"]
+
+# Configurations a change can be tested under. `match` is a regular expression
+# searched (case-insensitively) in CI check names; a configuration with no
+# matching check is reported as "absent" rather than silently treated as fine.
+#
+# CHECK THESE AGAINST REAL CHECK NAMES. They were written from the job names in
+# .github/workflows/CI.yml and the step labels in .buildkite/pipeline.yml. If
+# Buildkite reports one aggregate commit status instead of one per step, the
+# GPU and MPI configurations below will read "absent" even when they ran; the
+# `buildkite-aggregate` entry is there to make that case visible. Either point
+# the patterns at the names GitHub actually shows, or feed per-step results in
+# with `--checks-json`.
+[[config]]
+id = "cpu-distributed"
+match = '^(CI / )?Julia \S+ - ubuntu\S* \(x64\)$'
+
+[[config]]
+id = "cpu-multithreaded"
+match = '\(multithreaded\)'
+
+[[config]]
+id = "windows"
+match = 'windows'
+
+[[config]]
+id = "macos"
+match = 'macos'
+
+[[config]]
+id = "cuda"
+match = '\(CUDA\)'
+
+[[config]]
+id = "rocm"
+match = '\(ROCm\)'
+
+[[config]]
+id = "oneapi"
+match = '\(oneAPI\)'
+
+[[config]]
+id = "metal"
+match = '\(Metal\)'
+
+[[config]]
+id = "opencl"
+match = '\(OpenCL\)'
+
+[[config]]
+id = "mpi-cuda"
+match = '\(CUDA, MPI\)'
+
+[[config]]
+id = "mpi-rocm"
+match = '\(ROCm, MPI\)'
+
+[[config]]
+id = "mpi-oneapi"
+match = '\(oneAPI, MPI\)'
+
+[[config]]
+id = "benchmarks"
+match = '^(CI / )?Benchmarks'
+
+[[config]]
+id = "buildkite-aggregate"
+match = '^buildkite/'
