@@ -8,7 +8,7 @@ import os
 import re
 from dataclasses import dataclass, field
 
-from . import config
+from . import answers as answers_mod, config
 from .collect import resolve_pointer
 from .gitutil import WORKTREE, changes, show
 
@@ -209,6 +209,31 @@ def _check_explain(res: Result, where: str, explain, claims: list, supported_ids
                 res.err("E071", w, f"claim {i} is not a valid measured or traced claim, so it cannot support an answer")
 
 
+def _check_questions(res: Result, where: str, entry: dict, claims: list) -> None:
+    qs = entry.get("questions")
+    ids = set()
+    if qs is not None:
+        if not isinstance(qs, list) or len(qs) > answers_mod.QUESTIONS_MAX:
+            res.err("E080", f"{where}.questions", f"must be an array of at most {answers_mod.QUESTIONS_MAX} questions")
+            qs = []
+        for k, q in enumerate(qs):
+            w = f"{where}.questions[{k}]"
+            if not isinstance(q, dict) or not isinstance(q.get("id"), str) or not answers_mod.QUESTION_ID.match(q["id"]) \
+                    or q["id"] in ids:
+                res.err("E080", w, "needs a unique `id` of the form q1, q2")
+                continue
+            ids.add(q["id"])
+            text, why = q.get("text"), q.get("why", "")
+            if not isinstance(text, str) or not text.strip() or "\n" in text or len(text) > answers_mod.QUESTION_TEXT_MAX:
+                res.err("E080", w, f"`text`: one line, at most {answers_mod.QUESTION_TEXT_MAX} characters, answerable "
+                                   "by the maintainer without reading the diff")
+            if not isinstance(why, str) or len(why) > answers_mod.QUESTION_TEXT_MAX:
+                res.err("E080", w, f"`why` (what the answer would change): at most {answers_mod.QUESTION_TEXT_MAX} characters")
+    for k, c in enumerate(claims):
+        if isinstance(c, dict) and "question" in c and c["question"] not in ids:
+            res.err("E080", f"{where}.claims[{k}]", f"`question` {c['question']!r} is not one of this fragment's questions")
+
+
 def explained(categories: dict) -> list[dict]:
     """Every `explain` entry, in category order."""
     out = []
@@ -383,6 +408,15 @@ def validate(report, ev: dict, repo: str, check_stale: bool = True) -> Result:
                                        f"{' or '.join(available)}")
 
         _check_explain(res, where, entry.get("explain"), claims, {id(c) for c in supported})
+        _check_questions(res, where, entry, claims)
+        considered = entry.get("answers_considered") or []
+        if not isinstance(considered, list) or not all(isinstance(x, str) for x in considered):
+            res.err("E081", where, "`answers_considered` must be an array of answer ids")
+            considered = []
+        for a in report.get("answers") or []:
+            if cid in a["applies_to"] and a["id"] not in considered:
+                res.err("E081", where, f"answer {a['id']} applies to {cid} (see `review.py task {cid}`), but this "
+                                       "fragment does not list it in `answers_considered`; re-review with it in mind")
 
         fl = entry.get("flags") or []
         if not isinstance(fl, list):
@@ -412,6 +446,10 @@ def validate(report, ev: dict, repo: str, check_stale: bool = True) -> Result:
         elif len({d for _, d in dispositions.get(fid, [])}) > 1:
             res.warnings.append(f"flag {fid} ({f['pattern']}) is `real` in one category and `benign` in another")
     _check_findings(res, report)
+    pending = report.get("answers_pending") or []
+    if pending:
+        res.warnings.append(f"answer(s) {', '.join(a['id'] for a in pending)} in answers.toml have not been applied; "
+                            "run `review.py rerun` so the reviewers see them")
     return res
 
 
@@ -432,12 +470,29 @@ def finalize(report: dict, ev: dict, result: Result) -> dict:
         "tally": tally,
         "findings": findings,
         "explained": explained(cats),
+        "questions": _question_status(report, findings),
+        "answers": report.get("answers") or [],
+        "verdict_changes": [{"category": c, "before": v, "after": cats[c]["verdict"]}
+                            for c, v in (report.get("previous_verdicts") or {}).items()
+                            if c in cats and cats[c]["verdict"] != v],
         "read_these_lines": sum(sp["lines"][1] - sp["lines"][0] + 1
                                 for f in findings if f["severity"] != "nit" for sp in f["read"]),
         "flag_dispositions": {"real": real, "benign": benign},
         "inferred_claims": inferred,
         "warnings": result.warnings,
     }
+
+
+def _question_status(report: dict, findings: list[dict]) -> list[dict]:
+    """Every reviewer question, whether the maintainer has answered it, and the findings that hang on it."""
+    answered = {a["question"] for a in (report.get("answers") or []) + (report.get("answers_pending") or [])
+                if a.get("question")}
+    out = []
+    for q in answers_mod.questions(report["categories"]):
+        deps = set(q["claims"])
+        out.append({**q, "answered": q["ref"] in answered,
+                    "findings": [f["id"] for f in findings if deps & {c["ref"] for c in f["claims"]}]})
+    return out
 
 
 def _merge_spans(cites: list[dict]) -> list[dict]:
@@ -515,6 +570,8 @@ def json_schema() -> dict:
             "evidence": {"type": "array", "items": {"type": "string", "pattern": "^/"},
                          "description": "JSON pointers into evidence.json; required when basis is `measured`"},
             "cites": {"type": "array", "items": cite, "description": "required when basis is `traced`"},
+            "question": {"type": "string", "pattern": "^q[0-9]+$", "description": "id of a question in the same "
+                         "fragment whose answer could withdraw this claim"},
         },
     }
     category = {
@@ -529,6 +586,14 @@ def json_schema() -> dict:
                 "properties": {"question": {"type": "string", "maxLength": EXPLAIN_Q_MAX},
                                "answer": {"type": "string", "maxLength": EXPLAIN_A_MAX},
                                "claims": {"type": "array", "minItems": 1, "items": {"type": "integer", "minimum": 0}}}}},
+            "questions": {"type": "array", "maxItems": answers_mod.QUESTIONS_MAX, "description": "what only the "
+                          "maintainer can answer, and that a finding depends on", "items": {
+                "type": "object", "additionalProperties": False, "required": ["id", "text"],
+                "properties": {"id": {"type": "string", "pattern": "^q[0-9]+$"},
+                               "text": {"type": "string", "maxLength": answers_mod.QUESTION_TEXT_MAX},
+                               "why": {"type": "string", "maxLength": answers_mod.QUESTION_TEXT_MAX}}}},
+            "answers_considered": {"type": "array", "items": {"type": "string"},
+                                   "description": "ids of the maintainer answers this fragment took into account"},
             "flags": {"type": "array", "items": {
                 "type": "object", "additionalProperties": False, "required": ["id", "disposition", "note"],
                 "properties": {"id": {"type": "string"}, "disposition": {"enum": ["real", "benign"]},
@@ -553,6 +618,9 @@ def json_schema() -> dict:
                                "authored_change": {"type": "boolean"}}},
             "categories": {"type": "object", "additionalProperties": False, "required": ids,
                            "properties": {i: {"$ref": "#/$defs/category"} for i in ids}},
+            "answers": {"type": "array", "description": "assembled from rerun.json: maintainer answers sent to reviewers"},
+            "answers_pending": {"type": "array", "description": "assembled: answers in answers.toml not yet sent"},
+            "previous_verdicts": {"type": "object", "description": "assembled from report.before.json"},
             "findings": {"type": "array", "description": "problem claims grouped by the defect they describe; "
                          "required when there is more than one problem claim", "items": {
                 "type": "object", "additionalProperties": False, "required": ["id", "title", "claims"],

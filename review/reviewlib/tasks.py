@@ -5,7 +5,7 @@ import json
 import os
 import re
 
-from . import config
+from . import answers as answers_mod, config
 from .collect import resolve_pointer
 
 SECTION_MAX = 7000
@@ -23,7 +23,44 @@ def _section(ev: dict, pointer: str) -> str:
     return f"### {pointer}\n```json\n{text}\n```\n"
 
 
-def task_prompt(cat_id: str, ev: dict, out_dir: str = "review/out") -> str:
+def _maintainer_section(cat_id: str, repo: str | None, out_path: str | None) -> list[str]:
+    inv = answers_mod.invariants(repo) if repo else None
+    ans = answers_mod.for_category(out_path, cat_id) if out_path else []
+    if not inv and not ans:
+        return []
+    out = ["## What the maintainer has told reviewers", "",
+           "These are facts from the maintainer about intent and usage. Do not report as a problem anything they "
+           "say is intended, relied upon or accepted, and do not ask about it again. If the code contradicts one of "
+           "them, that contradiction *is* a finding.", ""]
+    if inv:
+        out += ["### Project invariants (AGENTS.md)", "", inv, ""]
+    if ans:
+        out += ["### Answers for this review", "",
+                "List the id of every answer below in your fragment's `answers_considered`.", ""]
+        for a in ans:
+            q = f" (to {a['question']}: \"{a.get('question_text') or '?'}\")" if a["question"] else " (general feedback)"
+            out.append(f"- **{a['id']}**{q}: {a['text']}")
+        out.append("")
+    return out
+
+
+def _previous_section(cat_id: str, out_path: str | None) -> list[str]:
+    if not out_path or os.path.isfile(os.path.join(out_path, "fragments", f"{cat_id}.json")):
+        return []
+    prev = os.path.join(out_path, "fragments.previous", f"{cat_id}.json")
+    if not os.path.isfile(prev):
+        return []
+    with open(prev, encoding="utf-8") as fh:
+        text = fh.read().strip()
+    return ["## Your previous fragment", "",
+            "This category was reviewed before, then set aside because the maintainer answered questions or the "
+            "change was re-collected. Revise it rather than starting over: keep the claims that still hold "
+            "(re-check their citations), withdraw or re-grade what the maintainer's answers settle, and keep a "
+            "question only if it is still open.", "", "```json", text, "```", ""]
+
+
+def task_prompt(cat_id: str, ev: dict, out_dir: str = "review/out", repo: str | None = None,
+                out_path: str | None = None) -> str:
     cats = {c["id"]: c for c in config.categories()}
     if cat_id not in cats:
         raise ValueError(f"unknown category {cat_id!r}; known: {', '.join(cats)}")
@@ -78,6 +115,11 @@ def task_prompt(cat_id: str, ev: dict, out_dir: str = "review/out") -> str:
         "change merely fails to fix, is at most a `nit`, and say that it predates the change.",
         "- The lines cited by problem claims become the maintainer's reading list, so cite exactly the lines he "
         "should look at, keep ranges tight, and write the claim so it makes sense on its own.",
+        "- When a problem hinges on something only the maintainer can know (whether a behavior is intended, who "
+        "may call this, whether a limitation is accepted) and the maintainer's notes below do not settle it, ask: "
+        "add it to `questions` (at most two, each answerable without reading the diff, with `why`: what the answer "
+        "would change), and set `\"question\": \"q1\"` on each claim a reassuring answer would withdraw. Still "
+        "report the claim as you see it now. Never ask what more reading of the code would tell you.",
         "- The summary is one line, at most 200 characters, stating the impact on this category in plain words. "
         "No hedging, no restating the question.",
         "- Optionally add `explain`: at most two questions the maintainer is likely to ask about this change that "
@@ -91,6 +133,8 @@ def task_prompt(cat_id: str, ev: dict, out_dir: str = "review/out") -> str:
         "",
         rubric,
         "",
+        *_maintainer_section(cat_id, repo, out_path),
+        *_previous_section(cat_id, out_path),
         "## Evidence",
         "",
         "Collected mechanically; trust it over your own impression, and say so in a claim if you think it is wrong.",
@@ -120,17 +164,22 @@ def task_prompt(cat_id: str, ev: dict, out_dir: str = "review/out") -> str:
         "claims": [
             {"text": "What the evidence shows.", "basis": "measured", "evidence": ["/pointer/into/evidence"]},
             {"text": "What is wrong, where, and why it matters.", "basis": "traced", "problem": True, "severity": "should-fix",
+             "question": "q1",
              "cites": [{"file": "src/example.jl", "lines": [120, 134], "quote": "text copied from those lines"}]},
         ],
         "explain": [{"question": "Why is this needed?", "answer": "Two or three plain sentences.", "claims": [0, 1]}],
+        "questions": [{"id": "q1", "text": "Is f ever called outside a Dagger task?",
+                       "why": "If it is, claim 1 is a regression; if not, it is moot."}],
+        "answers_considered": [],
         "flags": [{"id": "F1", "disposition": "benign", "note": "why"}],
     }
     out += [
         "## Output",
         "",
         f"Write `{out_dir}/fragments/{cat_id}.json` with exactly this shape "
-        "(`explain` is optional; `flags` only if this category has `address` flags; add `\"side\": \"base\"` "
-        "to cite removed code):",
+        "(`explain` and `questions` are optional, as is a claim's `question`; `answers_considered` lists the ids "
+        "of the maintainer answers shown above, if any; `flags` only if this category has `address` flags; add "
+        "`\"side\": \"base\"` to cite removed code):",
         "",
         "```json",
         json.dumps(example, indent=1),
@@ -162,6 +211,18 @@ def assemble(frag_dir: str, ev: dict) -> dict:
             except json.JSONDecodeError as err:
                 raise ValueError(f"{findings_path} is not valid JSON: {err}") from None
         report["findings"] = data.get("findings") if isinstance(data, dict) else data
+    out_dir = os.path.dirname(os.path.abspath(frag_dir))
+    applied = answers_mod.applied_answers(out_dir)
+    if applied:
+        report["answers"] = applied
+    pending = [{"id": a["id"], "question": a["question"]} for a in answers_mod.load_answers(out_dir)
+               if a["id"] not in {x["id"] for x in applied}]
+    if pending:
+        report["answers_pending"] = pending
+    before = os.path.join(out_dir, answers_mod.BEFORE_FILE)
+    if os.path.isfile(before):
+        with open(before, encoding="utf-8") as fh:
+            report["previous_verdicts"] = {c: e["verdict"] for c, e in json.load(fh).get("categories", {}).items()}
     for cat in config.categories():
         path = os.path.join(frag_dir, f"{cat['id']}.json")
         if os.path.isfile(path):

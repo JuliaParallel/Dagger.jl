@@ -130,3 +130,27 @@ It opens with at most three blocker or should-fix findings to decide on; further
 verdict table, and nits are counted but not listed (`R render --nits` lists them; `brief.md` folds them).
 Do not summarize it, soften it, or add a recommendation. If you have something to say that fits no
 category, add at most three sentences after the brief, clearly separated from it.
+
+## 7. When the maintainer answers
+
+Reviewers ask the maintainer (`questions` in a fragment) when a finding hinges on something the code
+cannot tell them: whether a behavior is intended, who may call a function, whether a limitation is
+accepted. The brief lists open questions under "Questions for you". A claim that a reassuring answer would
+withdraw names its question (`"question": "q1"`), so the brief can say which findings hang on which answer.
+
+The maintainer answers in `review/out/answers.toml` (`R questions --write` adds a stub per open question),
+optionally adding general feedback with no `question`. Then:
+
+```
+R rerun
+```
+
+sends each new answer to the category that asked and to every category with a claim in the same finding
+(one defect, one answer), sets those fragments aside, and lists the categories to redo. Re-review each of
+them as in step 3: `R task <category>` now shows the answers and that category's previous fragment to
+revise, and the fragment must list the answer ids in `answers_considered` (`submit` checks). Then
+consolidate and submit again; the brief shows which verdicts the answers changed.
+
+Treat an answer as a fact about intent. If the code contradicts it, that contradiction is the finding. An
+answer with `scope = "project"` is a rule about Dagger in general, not about this change: `R promote` adds
+it to the Invariants section of `AGENTS.md`, which `R task` gives every reviewer of every later change.

@@ -108,6 +108,18 @@
     }
    }
   },
+  "answers": {
+   "type": "array",
+   "description": "assembled from rerun.json: maintainer answers sent to reviewers"
+  },
+  "answers_pending": {
+   "type": "array",
+   "description": "assembled: answers in answers.toml not yet sent"
+  },
+  "previous_verdicts": {
+   "type": "object",
+   "description": "assembled from report.before.json"
+  },
   "findings": {
    "type": "array",
    "description": "problem claims grouped by the defect they describe; required when there is more than one problem claim",
@@ -248,6 +260,11 @@
          }
         },
         "description": "required when basis is `traced`"
+       },
+       "question": {
+        "type": "string",
+        "pattern": "^q[0-9]+$",
+        "description": "id of a question in the same fragment whose answer could withdraw this claim"
        }
       }
      }
@@ -283,6 +300,40 @@
        }
       }
      }
+    },
+    "questions": {
+     "type": "array",
+     "maxItems": 2,
+     "description": "what only the maintainer can answer, and that a finding depends on",
+     "items": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "id",
+       "text"
+      ],
+      "properties": {
+       "id": {
+        "type": "string",
+        "pattern": "^q[0-9]+$"
+       },
+       "text": {
+        "type": "string",
+        "maxLength": 300
+       },
+       "why": {
+        "type": "string",
+        "maxLength": 300
+       }
+      }
+     }
+    },
+    "answers_considered": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     },
+     "description": "ids of the maintainer answers this fragment took into account"
     },
     "flags": {
      "type": "array",

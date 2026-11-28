@@ -703,6 +703,120 @@ class TestRenderAndTasks(Fixture):
             self.assertEqual(tasks.assemble(d, self.ev), good)
 
 
+class TestAnswerLoop(Fixture):
+    """Reviewers ask, the maintainer answers, `rerun` sends the answers where they matter."""
+
+    def setUp(self):
+        sys.path.insert(0, config.REVIEW_DIR)
+        import review as cli
+        self.cli = cli
+        self.out = tempfile.mkdtemp()
+        self.addCleanup(lambda: subprocess.run(["rm", "-rf", self.out]))
+        with open(os.path.join(self.out, "evidence.json"), "w") as fh:
+            json.dump(self.ev, fh)
+        r = self.good_report()
+        nec = r["categories"]["necessity"]
+        nec["questions"] = [{"id": "q1", "text": "Is the println meant to stay?", "why": "If so, claim 0 is moot."}]
+        nec["claims"][0]["question"] = "q1"
+        r["findings"] = [f for f in r["findings"] if f["id"] not in ("F3", "F4")]
+        r["findings"].append({"id": "F3", "title": "spawn's local path", "claims": ["heterogeneity.0", "necessity.0"]})
+        self.write_fragments(r)
+
+    def write_fragments(self, r):
+        d = os.path.join(self.out, "fragments")
+        os.makedirs(d, exist_ok=True)
+        for cid, entry in r["categories"].items():
+            with open(os.path.join(d, cid + ".json"), "w") as fh:
+                json.dump(entry, fh)
+        with open(os.path.join(d, "_meta.json"), "w") as fh:
+            json.dump({k: r[k] for k in ("title", "intent", "reviewer")}, fh)
+        with open(os.path.join(d, "_findings.json"), "w") as fh:
+            json.dump({"findings": r["findings"]}, fh)
+
+    def run_cli(self, *argv):
+        import contextlib, io
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = self.cli.main(["--repo", self.repo, "--out", self.out, *argv])
+        return code, buf.getvalue()
+
+    def test_full_loop(self):
+        code, text = self.run_cli("submit")
+        self.assertEqual(code, 0, text)
+        self.assertIn("QUESTIONS FOR YOU", text)
+        self.assertIn("necessity.q1", text)
+        self.assertIn("depends on your answer to necessity.q1", text)
+
+        code, text = self.run_cli("questions", "--write")
+        self.assertIn("[OPEN] Is the println meant to stay?", text)
+        path = os.path.join(self.out, "answers.toml")
+        with open(path) as fh:
+            stub = fh.read()
+        with open(path, "w") as fh:
+            fh.write(stub.replace('text = """\n"""', 'text = """Yes: spawn always logs its local path."""')
+                         .replace('scope = "change"', 'scope = "project"'))
+        code, text = self.run_cli("submit")
+        self.assertIn("have not been applied", text)
+
+        code, text = self.run_cli("rerun")
+        self.assertEqual(code, 0, text)
+        # The answer reaches Heterogeneity too: its claim is in the same finding as the question's claim.
+        state = json.load(open(os.path.join(self.out, "rerun.json")))
+        self.assertEqual(state["applied"]["A1"]["applies_to"], ["necessity", "heterogeneity"])
+        frags = os.listdir(os.path.join(self.out, "fragments"))
+        self.assertNotIn("necessity.json", frags)
+        self.assertNotIn("heterogeneity.json", frags)
+        self.assertNotIn("_findings.json", frags)
+        self.assertIn("compatible.json", frags)
+
+        _, prompt = self.run_cli("task", "necessity")
+        self.assertIn("A1", prompt)
+        self.assertIn("spawn always logs its local path", prompt)
+        self.assertIn("## Your previous fragment", prompt)
+        _, prompt = self.run_cli("task", "compatible")
+        self.assertNotIn("spawn always logs", prompt)
+        self.assertNotIn("## Your previous fragment", prompt)
+
+        # Redo the two categories: the println is intended, so Necessity passes; Heterogeneity keeps its finding.
+        r = self.good_report()
+        r["categories"]["necessity"] = {
+            "verdict": "pass", "summary": "The println is intended (A1).", "answers_considered": ["A1"],
+            "claims": [{"text": "spawn's local path logs, as the maintainer says it should.", "basis": "traced",
+                        "cites": [{"file": "src/Mini.jl", "lines": [10, 10], "quote": 'println("local")'}]}],
+            "flags": [{"id": self.flag("debug-output")["id"], "disposition": "benign", "note": "intended, per A1"}]}
+        r["findings"] = [f for f in r["findings"] if f["id"] != "F4"]
+        het = r["categories"]["heterogeneity"]
+        self.write_fragments(r)
+        code, text = self.run_cli("submit")
+        self.assertIn("E081", text)                     # Heterogeneity did not say it considered A1
+        het["answers_considered"] = ["A1"]
+        self.write_fragments(r)
+        code, text = self.run_cli("submit")
+        self.assertEqual(code, 0, text)
+        self.assertIn("applied A1 (necessity.q1 → 2 categories)", text)
+        self.assertIn("since your answers: Necessity concern → pass", text)
+        self.assertNotIn("QUESTIONS FOR YOU", text)
+
+        agents = os.path.join(self.repo, "AGENTS.md")
+        with open(agents, "w") as fh:
+            fh.write("# Guide\n\n## Invariants\n\n- An existing rule.\n\n## Lessons\n\n1. One.\n")
+        self.addCleanup(os.remove, agents)
+        code, text = self.run_cli("promote")
+        self.assertIn("spawn always logs its local path", text)
+        body = open(agents).read()
+        self.assertLess(body.index("spawn always logs"), body.index("## Lessons"))
+        self.assertIn("spawn always logs", tasks.task_prompt("semantics", self.ev, repo=self.repo))
+        code, text = self.run_cli("promote")              # idempotent
+        self.assertIn("Nothing to add", text)
+
+    def test_question_must_exist_and_be_well_formed(self):
+        r = self.good_report()
+        r["categories"]["necessity"]["claims"][0]["question"] = "q9"
+        self.assertIn("E080", self.codes(r))
+        r["categories"]["necessity"]["questions"] = [{"id": "nine", "text": "?"}]
+        self.assertIn("E080", self.codes(r))
+
+
 class TestCalibration(unittest.TestCase):
     def report(self, **verdicts):
         cats = {c["id"]: {"verdict": "pass", "claims": []} for c in config.categories()}

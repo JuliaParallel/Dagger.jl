@@ -5,6 +5,9 @@
     python3 review/review.py task     <category>
     python3 review/review.py findings
     python3 review/review.py submit   [report.json]
+    python3 review/review.py questions [--write]      # the reviewers' questions for the maintainer
+    python3 review/review.py rerun                    # after answering: which categories to redo
+    python3 review/review.py promote                  # project-wide answers -> AGENTS.md Invariants
     python3 review/review.py render   [report.json] [--format text|md]
     python3 review/review.py schema
     python3 review/review.py calibrate list|setup|score|summary ...
@@ -21,7 +24,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from reviewlib import calibrate, collect as collect_mod, config, render, tasks, validate  # noqa: E402
+from reviewlib import answers, calibrate, collect as collect_mod, config, render, tasks, validate  # noqa: E402
 from reviewlib.gitutil import WORKTREE, GitError, default_base, repo_root  # noqa: E402
 
 
@@ -78,7 +81,105 @@ def cmd_task(args) -> int:
     if args.category == "all":
         print("\n".join(c["id"] for c in config.categories()))
         return 0
-    print(tasks.task_prompt(args.category, ev, out_dir=os.path.relpath(out)))
+    print(tasks.task_prompt(args.category, ev, out_dir=os.path.relpath(out), repo=args.repo, out_path=out))
+    return 0
+
+
+def _current_report(out: str) -> dict:
+    return tasks.assemble(os.path.join(out, "fragments"), _load(os.path.join(out, "evidence.json")))
+
+
+def cmd_questions(args) -> int:
+    out = _out_dir(args)
+    report = _current_report(out)
+    given = answers.load_answers(out)
+    answered = {a["question"] for a in given if a["question"]}
+    qs = answers.questions(report["categories"])
+    open_q = [q for q in qs if q["ref"] not in answered]
+    if not qs:
+        print("The reviewers asked no questions.")
+    for q in qs:
+        state = "answered" if q["ref"] in answered else "OPEN"
+        print(f"{q['ref']:<18} [{state}] {q['text']}")
+        if q["why"]:
+            print(f"{'':<18} why: {q['why']}")
+        if q["claims"]:
+            print(f"{'':<18} claims that depend on it: {', '.join(q['claims'])}")
+    if not open_q:
+        return 0
+    stubs = "".join(f'\n[[answer]]\nquestion = "{q["ref"]}"   # {q["text"]}\nscope = "change"   # or "project": '
+                    f'true of Dagger in general\ntext = """\n"""\n' for q in open_q)
+    path = os.path.join(out, answers.ANSWERS_FILE)
+    if args.write:
+        new = not os.path.isfile(path)
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write((answers.ANSWERS_HEADER if new else "") + stubs)
+        print(f"\nappended {len(open_q)} stub(s) to {os.path.relpath(path)}; fill in each `text` (or delete a stub "
+              "you do not want to answer), then run `review.py rerun`")
+    else:
+        print(f"\nTo answer, add to {os.path.relpath(path)} (or run `review.py questions --write`):\n{stubs}")
+    return 0
+
+
+def cmd_rerun(args) -> int:
+    out = _out_dir(args)
+    report = _current_report(out)
+    state = answers.load_state(out)
+    new = [a for a in answers.load_answers(out) if a["id"] not in state["applied"]]
+    if not new:
+        print(f"No new answers in {os.path.relpath(os.path.join(out, answers.ANSWERS_FILE))}; nothing to re-run.")
+        return 0
+    qs = {q["ref"]: q for q in answers.questions(report["categories"])}
+    asked_before = {a["question"]: a.get("question_text") for a in state["applied"].values() if a["question"]}
+    affected: list[str] = []
+    for a in new:
+        if a["question"] and a["question"] not in qs and a["question"] not in asked_before:
+            raise ValueError(f"answer {a['id']} answers {a['question']}, which no current fragment asks")
+        a["question_text"] = (qs.get(a["question"]) or {}).get("text") or asked_before.get(a["question"])
+        a["applies_to"] = answers.applies_to(a, report)
+        affected += [c for c in a["applies_to"] if c not in affected]
+    validated = os.path.join(out, "report.validated.json")
+    if os.path.isfile(validated):
+        shutil.copyfile(validated, os.path.join(out, answers.BEFORE_FILE))
+    frag_dir, prev_dir = os.path.join(out, "fragments"), os.path.join(out, "fragments.previous")
+    os.makedirs(prev_dir, exist_ok=True)
+    moved = []
+    for name in [f"{c}.json" for c in affected] + [tasks.FINDINGS_FILE]:
+        src = os.path.join(frag_dir, name)
+        if os.path.isfile(src):
+            os.replace(src, os.path.join(prev_dir, name))
+            moved.append(name)
+    state["rounds"] += 1
+    for a in new:
+        state["applied"][a["id"]] = a
+    answers.save_state(out, state)
+    order = [c["id"] for c in config.categories()]
+    print(f"Round {state['rounds']}: {len(new)} answer(s) sent to {len(affected)} categor"
+          f"{'y' if len(affected) == 1 else 'ies'}.")
+    for a in new:
+        print(f"  {a['id']:<4} {a['question'] or 'general feedback':<18} → {', '.join(a['applies_to'])}")
+    print(f"\nSet aside in {os.path.relpath(prev_dir)}: {', '.join(moved) or 'nothing'}.")
+    print("Next, for each category below, give a reviewer `review.py task <category>`: it now shows the answers "
+          "and the category's previous fragment to revise. Then `review.py findings` (the old grouping is in "
+          f"{os.path.relpath(prev_dir)}/{tasks.FINDINGS_FILE}) and `review.py submit`; the brief will show which "
+          "verdicts your answers changed.")
+    print("  " + " ".join(c for c in order if c in affected))
+    if any(a["scope"] == "project" for a in new):
+        print("\nSome answers are `scope = \"project\"`: run `review.py promote` to add them to AGENTS.md's "
+              "Invariants, so every future review knows them.")
+    return 0
+
+
+def cmd_promote(args) -> int:
+    out = _out_dir(args)
+    meta_path = os.path.join(out, "fragments", "_meta.json")
+    title = _load(meta_path).get("title") if os.path.isfile(meta_path) else None
+    added = answers.promote(args.repo, answers.load_answers(out), title)
+    if not added:
+        print("Nothing to add: no `scope = \"project\"` answer whose text is not already in AGENTS.md.")
+        return 0
+    print(f"Added to the Invariants section of AGENTS.md ({len(added)}); review the wording and commit it:")
+    print("\n".join("  " + a for a in added))
     return 0
 
 
@@ -172,6 +273,17 @@ def main(argv=None) -> int:
 
     p = sub.add_parser("findings", help="list every problem claim, to group them into findings before submitting")
     p.set_defaults(fn=cmd_findings)
+
+    p = sub.add_parser("questions", help="list the reviewers' questions for the maintainer, with answer stubs")
+    p.add_argument("--write", action="store_true", help=f"append stubs for open questions to <out>/{answers.ANSWERS_FILE}")
+    p.set_defaults(fn=cmd_questions)
+
+    p = sub.add_parser("rerun", help="send new maintainer answers to the categories they bear on, and set those "
+                                     "fragments aside to be redone")
+    p.set_defaults(fn=cmd_rerun)
+
+    p = sub.add_parser("promote", help="add answers marked scope = \"project\" to AGENTS.md's Invariants section")
+    p.set_defaults(fn=cmd_promote)
 
     p = sub.add_parser("submit", help="validate a report against the evidence and print the brief")
     p.add_argument("report", nargs="?", help="report JSON (default: assemble <out>/fragments/*.json)")

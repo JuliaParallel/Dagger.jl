@@ -15,6 +15,12 @@ and added/removed counts per file. Nits are counted, not listed.
     python3 review/review.py findings                # 3. merge duplicate problem claims into findings
     python3 review/review.py submit                  # 4. validate the agent's report, print the brief
 
+Then, if the reviewers asked you something (the brief's "Questions for you"):
+
+    python3 review/review.py questions --write       # stubs in review/out/answers.toml; fill them in
+    python3 review/review.py rerun                   # sends answers to the categories they affect
+    python3 review/review.py promote                 # copies `scope = "project"` answers to AGENTS.md
+
 Agents follow [`REVIEW.md`](REVIEW.md). Requires Python 3.11+ and git; `gh` only for `--pr`.
 
 ## The categories
@@ -124,3 +130,11 @@ Everything above is files and one CLI, so any agent with a shell can run it.
     calibration/         known-defect cases, results
     tests/               tests for the tooling:  python3 -m unittest discover -s review/tests
     out/                 working files (ignored by git)
+
+## Teaching the reviewers what you know
+
+A fresh reviewer knows only what the code and the evidence say, so it reports reliance on an unwritten rule
+as a bug. Two places fix that. Answers to its questions (`answers.toml`) settle a point for one review and
+are re-sent to every category that raised the same finding. Rules that hold for all of Dagger belong in the
+`## Invariants` section of `AGENTS.md`, which every reviewer is given verbatim; `review.py promote` moves
+answers marked `scope = "project"` there, so a question answered once is not asked again.

@@ -233,13 +233,44 @@ def _unmeasured(final: dict, ev: dict) -> tuple[list[str], list[str]]:
     return ids, needs
 
 
-def _finding_lines(n: int, f: dict, verbose: bool) -> list[str]:
+def _numbers(final: dict) -> dict[str, int]:
+    """Finding id -> the number the brief shows it under."""
+    major, minor = _major_minor(final)
+    return {f["id"]: n for n, f in enumerate(major + minor, 1)}
+
+
+def _open_questions(final: dict) -> list[dict]:
+    return [q for q in final.get("questions", []) if not q["answered"]]
+
+
+def _depends(final: dict, f: dict) -> list[str]:
+    return [q["ref"] for q in _open_questions(final) if f["id"] in q["findings"]]
+
+
+def _answers_line(final: dict) -> str | None:
+    ans = final.get("answers") or []
+    if not ans:
+        return None
+    return "applied " + ", ".join(f"{a['id']} ({a['question'] or 'feedback'} → {len(a['applies_to'])} "
+                                  f"categor{'y' if len(a['applies_to']) == 1 else 'ies'})" for a in ans)
+
+
+def _changes_line(final: dict) -> str | None:
+    ch = final.get("verdict_changes") or []
+    if not ch:
+        return None
+    titles = _titles()
+    return ", ".join(f"{titles[c['category']]} {LABEL[c['before']].lower()} → {LABEL[c['after']].lower()}" for c in ch)
+
+
+def _finding_lines(n: int, f: dict, verbose: bool, final: dict | None = None) -> list[str]:
     titles = _titles()
     tag = "" if f["basis"] == "supported" else "  [inferred only: not verified]"
     out = [f"  {n}. {SEV_LABEL[f['severity']]:<10} {f['title']}{tag}"]
     if f["detail"]:
         out.append(f"     {f['detail']}")
-    out.append(f"     {_raised_by(f)}")
+    deps = _depends(final, f) if final else []
+    out.append(f"     {_raised_by(f)}" + (f" · depends on your answer to {', '.join(deps)}" if deps else ""))
     if f["read"]:
         out.append(f"     read {_locs(f)}")
     elif f["evidence"]:
@@ -266,15 +297,27 @@ def _brief_text(final: dict, ev: dict, nits: bool = False, verbose: bool = False
         f"  intent: {final['intent']}",
         f"  reviewer: {rev['harness']} / {rev['model']}",
     ]
+    if _answers_line(final):
+        out.append(f"  answers: {_answers_line(final)}")
     out += [f"  WARNING: {w}" for w in final["warnings"]]
     major, minor = _major_minor(final)
     out += ["", f"DECIDE  {_decide_header(final)}"]
     if not major:
         out.append("  Nothing above a nit was found.")
     for n, f in enumerate(major[:DECIDE_MAX], 1):
-        out += _finding_lines(n, f, verbose)
+        out += _finding_lines(n, f, verbose, final)
 
     titles = _titles()
+    nums = _numbers(final)
+    open_q = _open_questions(final)
+    if open_q:
+        out += ["", f"QUESTIONS FOR YOU  (answer in answers.toml: `review.py questions --write`, then `review.py rerun`)"]
+        for q in open_q:
+            hangs = ", ".join(str(nums[i]) for i in q["findings"] if i in nums)
+            out.append(f"  {q['ref']:<16} {q['text']}")
+            tail = (f"finding {hangs}" if hangs else "") + (" · " if hangs and q["why"] else "") + (q["why"] or "")
+            if tail:
+                out.append(f"  {'':<16} ({tail})")
     asked = final.get("explained", [])[:EXPLAIN_SHOWN]
     if asked:
         out += ["", "YOU MIGHT ASK"]
@@ -287,15 +330,17 @@ def _brief_text(final: dict, ev: dict, nits: bool = False, verbose: bool = False
     if collapsed:
         out.append(f"  {'UNMEASURED':<10} {', '.join(titles[c] for c in collapsed)}: nothing raised; "
                    f"a verdict needs {', '.join(needs)}, which was not collected")
+    if _changes_line(final):
+        out.append(f"  since your answers: {_changes_line(final)}")
     if major[DECIDE_MAX:]:
         out += ["", "OTHER FINDINGS"]
         for n, f in enumerate(major[DECIDE_MAX:], DECIDE_MAX + 1):
-            out += _finding_lines(n, f, verbose)
+            out += _finding_lines(n, f, verbose, final)
     if minor:
         if nits:
             out += ["", "NITS"]
             for n, f in enumerate(minor, len(major) + 1):
-                out += _finding_lines(n, f, verbose)
+                out += _finding_lines(n, f, verbose, final)
         else:
             out += ["", f"NITS  {len(minor)} not shown (`review.py render --nits`)"]
     out += ["", "TOOL FACTS  (computed, not from the reviewer)"]
@@ -310,14 +355,16 @@ def _brief_text(final: dict, ev: dict, nits: bool = False, verbose: bool = False
     return "\n".join(out)
 
 
-def _finding_md(n: int, f: dict) -> list[str]:
+def _finding_md(n: int, f: dict, final: dict | None = None) -> list[str]:
     titles = _titles()
     esc = lambda s: str(s).replace("<", "&lt;")
     tag = "" if f["basis"] == "supported" else " *(inferred only: not verified)*"
     out = [f"{n}. **{SEV_LABEL[f['severity']]}** {esc(f['title'])}{tag}  "]
     if f["detail"]:
         out.append(f"   {esc(f['detail'])}  ")
-    out.append(f"   *{_raised_by(f)}*" + ("  " if f["read"] or f["evidence"] else ""))
+    deps = _depends(final, f) if final else []
+    out.append(f"   *{_raised_by(f)}*" + (f" · depends on your answer to {', '.join(deps)}" if deps else "")
+               + ("  " if f["read"] or f["evidence"] else ""))
     if f["read"]:
         out.append("   Read: " + ", ".join(f"`{loc}`" for loc in _locs(f).split(", ")))
     elif f["evidence"]:
@@ -340,15 +387,28 @@ def _brief_md(final: dict, ev: dict) -> str:
         f"**Intent:** {final['intent']}  ",
         f"**Reviewer:** {rev['harness']} / {rev['model']} · **Verdicts:** {_tally(final)}",
     ]
+    if _answers_line(final):
+        out[-1] += "  "
+        out.append(f"**Answers:** {_answers_line(final)}")
     out += [f"\n> **Warning:** {w}" for w in final["warnings"]]
     major, minor = _major_minor(final)
     out += ["", f"### Decide ({_decide_header(final)})", ""]
     if not major:
         out += ["Nothing above a nit was found.", ""]
     for n, f in enumerate(major[:DECIDE_MAX], 1):
-        out += _finding_md(n, f)
+        out += _finding_md(n, f, final)
 
     titles = _titles()
+    nums = _numbers(final)
+    open_q = _open_questions(final)
+    if open_q:
+        out += ["### Questions for you", "",
+                "Answer in `answers.toml` (`review.py questions --write` adds stubs), then run `review.py rerun`.", ""]
+        for q in open_q:
+            hangs = ", ".join(str(nums[i]) for i in q["findings"] if i in nums)
+            tail = (f"finding {hangs}" if hangs else "") + (" · " if hangs and q["why"] else "") + (q["why"] or "")
+            out.append(f"- `{q['ref']}` {q['text']}" + (f"  \n  *{tail}*" if tail else ""))
+        out.append("")
     asked = final.get("explained", [])[:EXPLAIN_SHOWN]
     if asked:
         out += ["### You might ask", ""]
@@ -365,14 +425,16 @@ def _brief_md(final: dict, ev: dict) -> str:
     if collapsed:
         out.append(f"| unmeasured | {', '.join(titles[c] for c in collapsed)} | – | Nothing raised; a verdict needs "
                    f"{', '.join('`' + n + '`' for n in needs)}, which was not collected |")
+    if _changes_line(final):
+        out += ["", f"**Since your answers:** {_changes_line(final)}"]
     if major[DECIDE_MAX:]:
         out += ["", "### Other findings", ""]
         for n, f in enumerate(major[DECIDE_MAX:], DECIDE_MAX + 1):
-            out += _finding_md(n, f)
+            out += _finding_md(n, f, final)
     if minor:
         out += ["", f"<details><summary>Nits ({len(minor)})</summary>", ""]
         for n, f in enumerate(minor, len(major) + 1):
-            out += _finding_md(n, f)
+            out += _finding_md(n, f, final)
         out += ["</details>"]
     out += ["", "### Tool facts (computed, not from the reviewer)", ""]
     out += [f"- **{label}:** {text}" for label, text in tool_facts(ev, final)]

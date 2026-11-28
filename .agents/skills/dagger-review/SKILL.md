@@ -14,6 +14,9 @@ prints the instructions for each category, you write one fragment per category,
 `_findings.json`, and `python3 review/review.py submit` validates the result and prints the brief.
 Present that brief verbatim.
 
+If the maintainer answers the reviewers' questions (`review/out/answers.toml`), run
+`python3 review/review.py rerun` and re-review only the categories it lists (REVIEW.md step 7).
+
 Three things that are easy to get wrong:
 
 - Do not review a change this session wrote without saying so (`"authored_change": true`).
