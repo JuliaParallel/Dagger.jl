@@ -635,10 +635,11 @@ function set_key_stored!(accel::DistributedAcceleration, cache::AliasedObjectCac
 end
 
 function aliased_object!(f, cache::AliasedObjectCache, x; ainfo=aliasing(cache.accel, x, identity))
-    # `NoAliasing` has no identity: every such value would share one cache key,
-    # so the second distinct argument would be handed the first one's slot.
-    # There is no aliasing to preserve, so each value gets its own copy.
-    (ainfo isa NoAliasing || (ainfo isa AliasingWrapper && ainfo.inner isa NoAliasing)) && return f(x)::Chunk
+    # Aliasing that describes no memory has no identity: every such value would
+    # share one cache key, so the second distinct argument would be handed the
+    # first one's slot. There is no aliasing to preserve, so each value gets its
+    # own copy. See `describes_memory`.
+    describes_memory(ainfo)::Bool || return f(x)::Chunk
     x_space = memory_space(x)
     if !is_key_present(cache, x_space, ainfo)
         # Preserve the object's memory-space/processor pairing when inserting
@@ -1132,6 +1133,10 @@ function get_read_deps!(state::DataDepsState, dest_space::MemorySpace, ainfo::Ab
 end
 
 function _get_write_deps!(state::DataDepsState, dest_space::MemorySpace, ainfo::AbstractAliasing, write_num, syncdeps)
+    # N.B. Deliberately bare `NoAliasing`, here and in the helpers below, not
+    # `!describes_memory`: an empty `CombinedAliasing` (e.g. a struct holding a
+    # `NoAliasing` value) is still tracked, so successive uses of one such
+    # argument stay ordered through its own ainfo, as they always have been.
     ainfo.inner isa NoAliasing && return
     for other_ainfo in state.ainfos_overlaps[ainfo]
         other_task_write_num = state.ainfos_owner[other_ainfo]

@@ -541,6 +541,35 @@ Base.:(==)(ca1::CombinedAliasing, ca2::CombinedAliasing) =
 Base.hash(ca1::CombinedAliasing, h::UInt) =
     hash(ca1.sub_ainfos, hash(CombinedAliasing, h))
 
+"""
+    describes_memory(ainfo::AbstractAliasing) -> Bool
+
+Whether `ainfo` refers to any memory at all. `false` means a value with this
+aliasing shares no memory with any other value: `NoAliasing`, and a
+`CombinedAliasing` made only of such parts -- including an empty one, which is
+what a struct whose fields all report `NoAliasing` gets.
+
+Datadeps shares one slot per memory space between arguments whose aliasing
+compares equal (see `aliased_object!`). Aliasing that describes no memory cannot
+be used that way: it carries no identity (every `NoAliasing()` compares equal),
+so sharing would hand one argument another argument's value, and there is no
+shared memory to preserve. Such arguments get a slot of their own instead. A
+custom `AbstractAliasing` that likewise describes no memory should add a method
+returning `false`.
+
+`UnknownAliasing` returns `true`: it means "may alias any memory", not "aliases
+none". Two arguments with unknown aliasing may be one object reached through
+different wrappers, which separate copies would silently split. (Dagger's own
+`aliasing` methods throw rather than return it.)
+
+This only decides slot sharing. Dependency tracking skips bare `NoAliasing`
+alone, and is unaffected.
+"""
+describes_memory(::AbstractAliasing) = true
+describes_memory(::NoAliasing) = false
+describes_memory(ca::CombinedAliasing) = any(describes_memory, ca.sub_ainfos)
+describes_memory(x::AliasingWrapper) = describes_memory(x.inner)
+
 struct ObjectAliasing{S<:MemorySpace} <: AbstractAliasing
     ptr::RemotePtr{Cvoid,S}
     sz::UInt

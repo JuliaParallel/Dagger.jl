@@ -1165,7 +1165,7 @@ include("noaliasing_defs.jl")
 # The same bodies run under MPI from test/mpi/noaliasing_args.jl.
 @testset "NoAliasing Arguments" begin
     on(w) = Dagger.scope(worker=w)
-    @testset "$(nameof(mk)), hierarchical=$hierarchical" for mk in (noalias_val,), hierarchical in (false, true)
+    @testset "$(nameof(mk)), hierarchical=$hierarchical" for mk in (noalias_val, noalias_wrap), hierarchical in (false, true)
         @testset "in place" begin
             test_noaliasing_args(; mk, hierarchical, src_scope=_->on(1), dst_scope=_->on(1))
         end

@@ -9,7 +9,7 @@ include(joinpath(@__DIR__, "..", "noaliasing_defs.jl"))
     owner(i) = (i - 1) % nranks
     on(r) = Dagger.scope(mpi_rank=r)
     nvals = 2 * nranks
-    @testset "$(nameof(mk)), hierarchical=$hierarchical" for mk in (noalias_val,), hierarchical in (false, true)
+    @testset "$(nameof(mk)), hierarchical=$hierarchical" for mk in (noalias_val, noalias_wrap), hierarchical in (false, true)
         @testset "in place" begin
             test_noaliasing_args(; mk, hierarchical, nvals,
                                  src_scope=i->on(owner(i)),
