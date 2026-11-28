@@ -77,7 +77,10 @@ PackageSpec(path="<worktree>/lib/TimespanLogging")])'`. Every worktree is the sa
 concurrent reviews contend for one set of precompile caches; for timings, put a scratch depot first in
 `JULIA_DEPOT_PATH` (`JULIA_DEPOT_PATH=<scratch>/depot:` with the trailing colon) so the measurement is not
 disturbed and does not evict the maintainer's caches. Keep everything in your scratch directory, never in
-the worktree.
+the worktree. Running `test/runtests.jl` as a script activates `test/` and rewrites its `Project.toml`
+(and creates a `Manifest.toml`) even under `--project=<scratch>`; use
+`julia --project=<scratch>/env -e 'include("test/runtests.jl")' -- --test <name>` instead, and check
+`git status` is clean afterwards.
 
 ## 2. Read the change
 
