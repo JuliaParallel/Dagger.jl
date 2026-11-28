@@ -1023,3 +1023,21 @@ lesson.
     and MPI paths. When diagnosing MPI uniformity errors, check for an earlier
     task failure that left ranks on different operations. Compare the actual
     Julia versions behind rolling CI labels such as `pre`.
+
+100. **An argument's write history must stay sorted by write number.**
+    `compute_remainder_for_arg!` walks `arg_history` backwards and treats each
+    entry as newer than the ones before it. It uses each entry both to choose
+    the space a region is copied from and to choose the task that copy waits
+    on. `merge_history!` used to append entries whose write number matched no
+    existing entry. That put an older write through an overlapping argument
+    after the argument's own newer write. For example, `InOut(A)`, then
+    `InOut(view(A, ...))`, then `Deps(A, InOut(UpperTriangular))` in a new
+    space: the view's write-back waited on the `A` writer instead of the view
+    writer. With both writers in one space, this is a race, not stale data.
+    It appeared as an intermittent MPI x CUDA failure that seemed to depend on
+    unrelated precompile-workload changes, because those changes only moved
+    the timing. A Distributed reproduction of the same plan failed only 1 time
+    in 20. Instrumenting the history walk (entry task, space, write number)
+    and the copy tasks' start and end times found it in one run. Test
+    planner-ordering invariants directly on `DataDepsState`; end-to-end tests
+    catch them only at whatever rate the timing allows.
