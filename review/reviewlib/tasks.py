@@ -215,6 +215,7 @@ def assemble(frag_dir: str, ev: dict) -> dict:
         "evidence_id": ev["evidence_id"],
         "title": meta.get("title"),
         "intent": meta.get("intent"),
+        "summary": meta.get("summary"),
         "reviewer": meta.get("reviewer"),
         "categories": {},
     }

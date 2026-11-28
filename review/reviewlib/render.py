@@ -1,6 +1,8 @@
 """Renders the brief: verdicts from the reviewer, facts from the tool."""
 from __future__ import annotations
 
+import textwrap
+
 from . import config
 from .validate import SEVERITY
 
@@ -333,7 +335,13 @@ def _verdict_rows(final: dict, ev: dict) -> tuple[list[tuple[dict, dict]], list[
 def _brief_text(final: dict, ev: dict, nits: bool = False, verbose: bool = False) -> str:
     t = ev["diff"]["totals"]
     rev = final["reviewer"]
-    out = [
+    pr = ev.get("pr") or {}
+    out = []
+    if pr.get("title"):
+        out += [f"PR #{pr['number']}  {pr['title']}" + (f"  ({pr['url']})" if pr.get("url") else "")]
+    if final.get("summary"):
+        out += textwrap.wrap(final["summary"], 100, initial_indent="  ", subsequent_indent="  ") + [""]
+    out += [
         f"REVIEW  {final['title']}",
         f"  {_short(ev['repo']['base'])} → {_short(ev['repo']['head'])} · {t['files']} files · +{t['added']} −{t['removed']} ({_areas(ev)})",
         f"  intent: {final['intent']}",
@@ -423,7 +431,14 @@ def _brief_md(final: dict, ev: dict) -> str:
     t = ev["diff"]["totals"]
     rev = final["reviewer"]
     esc = lambda s: str(s).replace("|", "\\|")
-    out = [
+    pr = ev.get("pr") or {}
+    out = []
+    if pr.get("title"):
+        num = f"[#{pr['number']}]({pr['url']})" if pr.get("url") else f"#{pr['number']}"
+        out += [f"# {esc(pr['title'])} ({num})", ""]
+    if final.get("summary"):
+        out += [esc(final["summary"]), ""]
+    out += [
         f"## Review: {final['title']}",
         "",
         f"`{_short(ev['repo']['base'])}` → `{_short(ev['repo']['head'])}` · {t['files']} files · "

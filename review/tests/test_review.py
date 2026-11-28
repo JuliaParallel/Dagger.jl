@@ -223,6 +223,8 @@ class Fixture(unittest.TestCase):
             "flags": [{"id": self.flag("test-weakened")["id"], "disposition": "real", "note": "no source reason"}]}
         return {"schema_version": config.SCHEMA_VERSION, "evidence_id": self.ev["evidence_id"], "title": "Add tilecount",
                 "intent": "Expose the number of tiles and a policy hook.",
+                "summary": "Adds an exported tilecount function that reports how many tiles a distributed array "
+                           "has, and a policy hook for spawn. It also removes the two-argument distribute method.",
                 "reviewer": {"harness": "unittest", "model": "none", "authored_change": False},
                 "categories": cats,
                 "findings": [
@@ -649,6 +651,16 @@ class TestRenderAndTasks(Fixture):
         final["reviewer"]["independent"] = True
         self.assertIn("raised independently by 2 reviewers: Necessity, Heterogeneity", render.brief(final, self.ev))
 
+    def test_pr_title_and_summary_lead_the_brief(self):
+        r = self.good_report()
+        final = validate.finalize(r, self.ev, validate.validate(r, self.ev, self.repo))
+        ev = {**self.ev, "pr": {"number": 7, "title": "Add tilecount", "url": "https://example/7"}}
+        md = render.brief(final, ev, fmt="md")
+        self.assertTrue(md.startswith("# Add tilecount ([#7](https://example/7))\n\nAdds an exported tilecount"))
+        self.assertTrue(render.brief(final, ev).startswith("PR #7  Add tilecount"))
+        del r["summary"]
+        self.assertIn("E001", self.codes(r))
+
     def test_rejected_claim_holds_back_verdict_checks(self):
         r = self.good_report()
         r["categories"]["necessity"]["claims"][0]["cites"][0]["quote"] = "nowhere in the file at all"
@@ -737,7 +749,7 @@ class TestRenderAndTasks(Fixture):
                 with open(os.path.join(d, cid + ".json"), "w") as fh:
                     json.dump(entry, fh)
             with open(os.path.join(d, "_meta.json"), "w") as fh:
-                json.dump({k: good[k] for k in ("title", "intent", "reviewer")}, fh)
+                json.dump({k: good[k] for k in ("title", "intent", "summary", "reviewer")}, fh)
             with open(os.path.join(d, "_findings.json"), "w") as fh:
                 json.dump({"findings": good["findings"]}, fh)
             self.assertEqual(tasks.assemble(d, self.ev), good)
@@ -769,7 +781,7 @@ class TestAnswerLoop(Fixture):
             with open(os.path.join(d, cid + ".json"), "w") as fh:
                 json.dump(entry, fh)
         with open(os.path.join(d, "_meta.json"), "w") as fh:
-            json.dump({k: r[k] for k in ("title", "intent", "reviewer")}, fh)
+            json.dump({k: r[k] for k in ("title", "intent", "summary", "reviewer")}, fh)
         with open(os.path.join(d, "_findings.json"), "w") as fh:
             json.dump({"findings": r["findings"]}, fh)
 

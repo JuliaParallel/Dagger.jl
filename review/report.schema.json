@@ -9,6 +9,7 @@
   "evidence_id",
   "title",
   "intent",
+  "summary",
   "reviewer",
   "categories"
  ],
@@ -27,6 +28,12 @@
    "type": "string",
    "maxLength": 240,
    "description": "what the change is for, in one sentence"
+  },
+  "summary": {
+   "type": "string",
+   "minLength": 120,
+   "maxLength": 900,
+   "description": "what the PR changes and why, in 3-4 plain sentences; shown at the top of the brief"
   },
   "reviewer": {
    "type": "object",

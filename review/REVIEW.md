@@ -91,9 +91,13 @@ calls it. Then write `<out>/fragments/_meta.json`:
 {
  "title": "Short name for the change",
  "intent": "One sentence: what this change is for.",
+ "summary": "Three or four plain sentences: what the PR changes and why, for someone who has not seen it.",
  "reviewer": {"harness": "claude-code", "model": "model-id", "authored_change": false, "independent": false}
 }
 ```
+
+The `summary` opens the brief, under the PR's title: describe the work itself (what changes, for whom,
+and how), not your verdict on it. Aim for 3-4 sentences.
 
 Set `"independent": true` only if each category (or small group of related ones) is reviewed by a separate
 sub-agent with fresh context (step 3). The brief then calls agreement between categories independent;
