@@ -70,14 +70,29 @@ end
         # the halt itself is announced by a warning
         path, io = mktemp()
         try
-            redirect_stderr(io) do
-                @test_logs (:warn, r"Cancelled every Dagger task and halted Dagger's eager scheduler") Dagger.cancel!(;halt_sch=true)
+            elapsed = redirect_stderr(io) do
+                @test_logs (:warn, r"Cancelled every Dagger task and halted Dagger's eager scheduler") @elapsed Dagger.cancel!(;halt_sch=true)
             end
             close(io)
             @test !occursin("Error in eager scheduler", read(path, String))
+            # The halt drains running work for at most 5 s, and the root task it
+            # no longer interrupts must not count as running work: waiting for
+            # it ran out the whole timeout on every halt (it takes about 0.1 s)
+            @test elapsed < 3.0
         finally
             rm(path; force=true)
         end
+        Dagger.Sch.EAGER_CONTEXT[] = nothing
+        @test fetch(Dagger.@spawn 1+1) == 2
+        # ...while a real task's cancellation is still drained before the halt:
+        # its result comes from the scheduler, not from the halt's teardown
+        t = Dagger.@spawn sleep(10)
+        sleep(0.5)
+        elapsed = @test_logs (:warn, r"halted Dagger's eager scheduler") @elapsed Dagger.cancel!(;halt_sch=true)
+        err = try fetch(t); nothing catch e; e end
+        @test err isa Dagger.DTaskFailedException
+        @test Dagger.Sch.unwrap_nested_exception(err) isa InterruptException
+        @test elapsed < 3.0
         Dagger.Sch.EAGER_CONTEXT[] = nothing
         @test fetch(Dagger.@spawn 1+1) == 2
     end

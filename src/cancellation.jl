@@ -156,6 +156,21 @@ function _put_sched_signal!(chan, signal)
     return
 end
 
+# The eager scheduler's root thunk (`eager_thunk`), or `nothing` if it has
+# already finished (or `state` is not an eager scheduler's)
+function _eager_root_thunk(state)
+    lock(state.thunk_dict) do d
+        for (_, wt) in d
+            t = Dagger.unwrap_weak(wt)
+            t === nothing && continue
+            (@atomic t.finished) && continue
+            isempty(t.inputs) && continue
+            Dagger.value(first(t.inputs)) === Sch.eager_thunk && return t
+        end
+        return nothing
+    end
+end
+
 function _cancel!(state, tid, force, graceful, halt_sch)
     @assert islocked(state.lock)
 
@@ -346,6 +361,10 @@ function _cancel!(state, tid, force, graceful, halt_sch)
     _put_sched_signal!(state.chan, Sch.RescheduleSignal())
 
     if halt_sch
+        # The eager scheduler's root thunk is skipped by both passes above, so
+        # it keeps its `running_count` credit until the halt itself ends it
+        root = _eager_root_thunk(state)
+        root_id = root === nothing ? 0 : root.id
         unlock(state.lock)
         try
             # Wait (bounded) for the cancellation results to actually be
@@ -363,13 +382,21 @@ function _cancel!(state, tid, force, graceful, halt_sch)
             # stored and per-thunk future lists sealed). Once a task finishes,
             # `fill_registered_futures!` seals its list and fulfills all
             # registered futures; any future registered after that is fulfilled
-            # immediately in `_register_future!`. So `running_count == 0` is
-            # the right termination signal. We cap the wait so a task that
-            # refuses to cancel cannot block the halt indefinitely.
+            # immediately in `_register_future!`. So `running_count` dropping
+            # to the root thunk's own credit is the right termination signal:
+            # 1 while the root thunk is alive (it only ends once we notify
+            # `state.halt` below), 0 if it is already gone. We cap the wait so
+            # a task that refuses to cancel cannot block the halt indefinitely.
             deadline = time() + 5.0
             while time() < deadline
                 drained = @lock state.lock begin
-                    state.running_count[] == 0
+                    # Read the count before the root's liveness: the root keeps
+                    # its credit until after it is marked finished, so a root
+                    # still unfinished now was counted in `n`
+                    n = state.running_count[]
+                    root_alive = root !== nothing && root.id == root_id &&
+                                 !(@atomic root.finished)
+                    n <= (root_alive ? 1 : 0)
                 end
                 drained && break
                 sleep(0.05)
