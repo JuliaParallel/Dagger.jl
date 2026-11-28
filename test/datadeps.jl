@@ -1160,6 +1160,34 @@ include(joinpath(@__DIR__, "array", "sparse_defs.jl"))
     end
 end
 
+include("noaliasing_defs.jl")
+
+# The same bodies run under MPI from test/mpi/noaliasing_args.jl.
+@testset "NoAliasing Arguments" begin
+    on(w) = Dagger.scope(worker=w)
+    @testset "$(nameof(mk)), hierarchical=$hierarchical" for mk in (noalias_val,), hierarchical in (false, true)
+        @testset "in place" begin
+            test_noaliasing_args(; mk, hierarchical, src_scope=_->on(1), dst_scope=_->on(1))
+        end
+        if nprocs() >= 3
+            w1, w2 = workers()[1], workers()[2]
+            @testset "in place, on a worker" begin
+                test_noaliasing_args(; mk, hierarchical, src_scope=_->on(w1), dst_scope=_->on(w1))
+            end
+            # Every value lands in the same destination space, each needing a
+            # slot of its own there.
+            @testset "across memory spaces" begin
+                test_noaliasing_args(; mk, hierarchical, src_scope=_->on(w1), dst_scope=_->on(w2))
+            end
+            @testset "across memory spaces, mixed" begin
+                test_noaliasing_args(; mk, hierarchical, nvals=6,
+                                     src_scope=i->on(isodd(i) ? 1 : w1),
+                                     dst_scope=i->on(isodd(i) ? w2 : 1))
+            end
+        end
+    end
+end
+
 # Custom scheduler tests
 
 struct DummyErrorScheduler <: Dagger.DataDepsScheduler end
