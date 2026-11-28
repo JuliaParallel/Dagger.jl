@@ -495,7 +495,8 @@ function resolve_pending!(cache::AliasedObjectCacheStore)
     end
     for (i, value_ainfo) in enumerate(batch_ainfos(cache.accel, values, dep_mods))
         key, value = entries[i]
-        cache.derived[value_ainfo] = key
+        # Copies under a `CopyKey` are never looked up by aliasing.
+        key isa CopyKey || (cache.derived[value_ainfo] = key)
         # Keep `value_ainfo` around: this is the one point where the buffer's own
         # aliasing is computed on every rank, and the free loop needs it later.
         ainfos_dict = get!(Dict{AbstractAliasing,AbstractAliasing}, cache.value_ainfos, memory_space(value))
@@ -585,6 +586,42 @@ function set_key_stored!(cache::AliasedObjectCacheStore, space::MemorySpace, ain
     return
 end
 
+"""
+    CopyKey(id)
+
+Cache key of a copy made for a value whose aliasing has no identity (see
+`aliasing_has_identity`). Never looked up by aliasing, only walked by teardown.
+"""
+struct CopyKey <: AbstractAliasing
+    id::Int
+end
+memory_spans(::CopyKey) = MemorySpan{CPURAMMemorySpace}[]
+
+"""
+    aliasing_has_identity(ainfo) -> Bool
+
+Whether `ainfo` distinguishes the object it describes from every other object.
+`false` for aliasings that compare equal for all values (`NoAliasing`, an empty
+`CombinedAliasing`); the object cache cannot key such values by their aliasing.
+"""
+aliasing_has_identity(::AbstractAliasing) = true
+aliasing_has_identity(::NoAliasing) = false
+aliasing_has_identity(ca::CombinedAliasing) = any(aliasing_has_identity, ca.sub_ainfos)
+aliasing_has_identity(w::AliasingWrapper) = aliasing_has_identity(w.inner)
+
+# Records `value` as a Datadeps-allocated copy under a fresh key. It is not an
+# original (so it is freed) and not in `derived` (nothing can look it up).
+function set_copy_stored!(cache::AliasedObjectCacheStore, space::MemorySpace, value::Chunk)
+    @check_uniform(value)
+    key = CopyKey(length(cache.keys) + 1)
+    push!(cache.keys, key)
+    push!(get!(Set{AbstractAliasing}, cache.stored, space), key)
+    values_dict = get!(Dict{AbstractAliasing,Chunk}, cache.values, space)
+    values_dict[key] = value
+    push!(cache.pending, key => value)
+    return
+end
+
 struct AliasedObjectCache
     accel::Acceleration
     space::MemorySpace
@@ -625,6 +662,15 @@ function set_stored!(accel::DistributedAcceleration, cache::AliasedObjectCache, 
     return
 end
 
+function set_copy_stored!(cache::AliasedObjectCache, value::Chunk)
+    wid = root_worker_id(cache.chunk)
+    if wid != myid()
+        return remotecall_fetch(set_copy_stored!, wid, cache, value)
+    end
+    set_copy_stored!(unwrap(cache.chunk)::AliasedObjectCacheStore, cache.space, value)
+    return
+end
+
 function set_key_stored!(accel::DistributedAcceleration, cache::AliasedObjectCache, space::MemorySpace, ainfo::AbstractAliasing, value::Chunk)
     wid = root_worker_id(cache.chunk)
     if wid != myid()
@@ -635,10 +681,12 @@ function set_key_stored!(accel::DistributedAcceleration, cache::AliasedObjectCac
 end
 
 function aliased_object!(f, cache::AliasedObjectCache, x; ainfo=aliasing(cache.accel, x, identity))
-    # `NoAliasing` has no identity: every such value would share one cache key,
-    # so the second distinct argument would be handed the first one's slot.
-    # There is no aliasing to preserve, so each value gets its own copy.
-    (ainfo isa NoAliasing || (ainfo isa AliasingWrapper && ainfo.inner isa NoAliasing)) && return f(x)::Chunk
+    # An aliasing without identity (`NoAliasing`, an empty `CombinedAliasing`,
+    # ...) is equal for every value that has it, so it cannot be the cache key:
+    # the second distinct argument would be handed the first one's slot. There is
+    # no aliasing to preserve, so each value gets its own copy, which is recorded
+    # under a fresh key so that region teardown still frees it.
+    aliasing_has_identity(ainfo) || return aliased_object_unkeyed!(f, cache, x)
     x_space = memory_space(x)
     if !is_key_present(cache, x_space, ainfo)
         # Preserve the object's memory-space/processor pairing when inserting
@@ -660,6 +708,19 @@ function aliased_object!(f, cache::AliasedObjectCache, x; ainfo=aliasing(cache.a
         set_stored!(cache.accel, cache, y, ainfo)
         return y
     end
+end
+
+function aliased_object_unkeyed!(f, cache::AliasedObjectCache, x)
+    x_space = memory_space(x)
+    y = f(x)
+    @assert y isa Chunk "Didn't get a Chunk from functor"
+    # Only a copy made for another space is ours to free. `y === x` is the
+    # already-in-place case, and anything in `x`'s own space is user data.
+    if y !== x && x_space != cache.space
+        @assert memory_space(y) == cache.space "Space mismatch! $(memory_space(y)) != $(cache.space)"
+        set_copy_stored!(cache, y)
+    end
+    return y
 end
 
 # N.B. Declared `mutable` (despite no field ever being rebound) purely for

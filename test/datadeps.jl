@@ -1312,3 +1312,57 @@ end
         end
     end
 end
+
+# Values whose aliasing carries no identity must get a slot of their own per
+# value, and the copies made for another worker must be freed at region end.
+@everywhere begin
+import Dagger
+struct IdlessBuf; part::Int; v::Vector{Float64}; end
+Dagger.aliasing(::IdlessBuf) = Dagger.NoAliasing()
+Dagger.move!(dep_mod, to_space::Dagger.MemorySpace, from_space::Dagger.MemorySpace, to::IdlessBuf, from::IdlessBuf) = (copyto!(to.v, from.v); nothing)
+struct IdlessOuter; x::IdlessBuf; end
+Dagger.move!(dep_mod, to_space::Dagger.MemorySpace, from_space::Dagger.MemorySpace, to::IdlessOuter, from::IdlessOuter) = (copyto!(to.x.v, from.x.v); nothing)
+idless_check!(out::Vector{Float64}, x::IdlessBuf, expect::Int) = (out[1] = x.part == expect ? 0.0 : 1.0; out[2] = x.part; nothing)
+idless_check!(out::Vector{Float64}, x::IdlessOuter, expect::Int) = idless_check!(out, x.x, expect)
+end
+function count_free_tasks(logs)
+    n = 0
+    for wl in keys(logs)
+        _logs = logs[wl]
+        for idx in 1:length(_logs[:core])
+            core_log = _logs[:core][idx]
+            if core_log.category == :add_thunk && core_log.kind == :start &&
+               _logs[:taskfuncnames][idx] == "unsafe_free!"
+                n += 1
+            end
+        end
+    end
+    return n
+end
+@testset "Identity-less aliasing: own slot per value, copies freed" begin
+    @test !Dagger.aliasing_has_identity(Dagger.NoAliasing())
+    @test !Dagger.aliasing_has_identity(Dagger.AliasingWrapper(Dagger.NoAliasing()))
+    @test !Dagger.aliasing_has_identity(Dagger.aliasing(IdlessOuter(IdlessBuf(1, zeros(1)))))
+    @test Dagger.aliasing_has_identity(Dagger.aliasing(zeros(2)))
+    if nprocs() >= 2
+        w = workers()[1]
+        for mk in (IdlessBuf, p -> IdlessOuter(IdlessBuf(p, fill(Float64(p), 4))))
+            mkv = mk === IdlessBuf ? (p -> IdlessBuf(p, fill(Float64(p), 4))) : mk
+            P = 3
+            # Built on the driver so every value has to cross to the worker.
+            vals = [Dagger.@spawn(scope=Dagger.scope(worker=1), mkv(i)) for i in 1:P]
+            outs = [zeros(2) for _ in 1:P]
+            logs = with_logs() do
+                Dagger.spawn_datadeps() do
+                    for i in 1:P
+                        Dagger.@spawn scope=Dagger.scope(worker=w) idless_check!(Dagger.InOut(outs[i]), vals[i], i)
+                    end
+                end
+            end
+            @test all(o -> o[1] == 0.0, outs)
+            @test [Int(o[2]) for o in outs] == collect(1:P)
+            # One free per distinct argument copy, plus one per `outs` copy.
+            @test count_free_tasks(logs) == 2P
+        end
+    end
+end
