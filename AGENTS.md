@@ -24,6 +24,15 @@ this section verbatim). Each entry is one bullet starting with `- `.
   state (`get_tls()`, `sch_handle()`) without an `in_task()` guard, even
   though `execute!` is listed in the manual as a processor extension point:
   that listing is for *defining* methods, not for calling them directly.
+- **A Datadeps argument whose aliasing describes no memory (`NoAliasing`) is
+  read-only and passed by value.** Only `In` is permitted for it; writing to
+  it (`Out`/`InOut`, or a `move!`/`copyto!` into it) is not. Its slot in
+  another memory space is therefore a by-value copy made by `move` (or the
+  original argument itself, in its own space), never an uninitialized buffer
+  filled by a later copy task, and nothing is ever copied back to it.
+- **Datadeps frees only slots it allocated itself.** User-provided data,
+  including an argument that serves as its own slot, is freed by the user or
+  by whatever originally allocated it, never by Datadeps' region-end frees.
 
 ## Lessons
 
