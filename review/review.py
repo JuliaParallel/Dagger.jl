@@ -11,6 +11,7 @@
     python3 review/review.py questions [--write]      # the reviewers' questions for the maintainer
     python3 review/review.py rerun                    # after answering: which categories to redo
     python3 review/review.py promote                  # project-wide answers -> AGENTS.md Invariants
+    python3 review/review.py changes                  # findings the maintainer wants fixed: the work list
     python3 review/review.py render   [report.json] [--format text|md]
     python3 review/review.py schema
     python3 review/review.py calibrate list|setup|score|summary ...
@@ -60,6 +61,66 @@ def _dump(path: str, data) -> None:
     with open(path, "w", encoding="utf-8") as fh:
         json.dump(data, fh, indent=1, ensure_ascii=False)
         fh.write("\n")
+
+
+AGENT_REVIEW_NOTE = ("*This review was written by an AI agent, acting on {who}'s review feedback: {who} agreed "
+                     "with the findings below and asked for them to be addressed before merging. They could not be "
+                     "pushed to this branch directly ({why}).*")
+
+
+def cmd_changes(args) -> int:
+    """The work list for findings the maintainer wants fixed: what to change, the commit message for each,
+    and where to push (or, failing that, what to post)."""
+    out = _out_dir(args)
+    validated = os.path.join(out, "report.validated.json")
+    if not os.path.isfile(validated):
+        sys.exit(f"no brief yet ({validated}); submit the review first")
+    final = _load(validated)
+    pr = worktree.load_pr(args.repo) or {}
+    requested = answers.load_changes(out)
+    if not requested:
+        print(f"No [[change]] entries in {_shown(os.path.join(out, answers.ANSWERS_FILE))}: the maintainer has not "
+              "asked for any finding to be fixed.")
+        return 0
+    numbers = render._numbers(final)
+    by_id = {f["id"]: f for f in final.get("findings", [])}
+    by_num = {n: by_id[i] for i, n in numbers.items()}
+    titles = {c["id"]: c["title"] for c in config.categories()}
+    num = f"PR #{pr['number']}" if pr.get("number") else "this change"
+    print(f"Requested changes for {num}: one commit per finding, in this order.\n")
+    for k, c in enumerate(requested, 1):
+        f = by_num.get(c["finding"]) if isinstance(c["finding"], int) else by_id.get(c["finding"])
+        if f is None:
+            raise ValueError(f"change {k}: no finding {c['finding']!r} in the brief "
+                             f"(numbers 1-{len(numbers)}, ids {', '.join(by_id)})")
+        n = numbers[f["id"]]
+        how = c["solution"] or "Address it as the review reported it."
+        print(f"## {k}. Finding {n} ({f['id']}, {f['severity']}): {f['title']}")
+        if f.get("detail"):
+            print(f"   {f['detail']}")
+        for cl in f["claims"]:
+            print(f"   - {titles[cl['category']]} ({cl['severity']}): {cl['text']}")
+        if f.get("read"):
+            print("   read: " + ", ".join(f"{r['file']}:{r['lines'][0]}-{r['lines'][1]}" for r in f["read"]))
+        print(f"   The maintainer asks: {how}")
+        print("\n   Commit message:\n")
+        print("     <one-line summary of what this commit changes>\n")
+        print(f"     Review finding {n} on {num} ({f['severity']}): {f['title']}")
+        print(f"     Requested: {how}" if c["solution"] else
+              "     Requested: address as reported; the solution below is the agent's.")
+        print("\n     <what was changed and why, and how it was verified>\n")
+    if pr.get("head_repo") and pr.get("head_ref"):
+        url = f"git@github.com:{pr['head_repo']}.git"
+        print(f"Push to the author's branch: `git push {url} HEAD:{pr['head_ref']}` (fast-forward only: if the author "
+              f"pushed meanwhile, `git fetch {url} {pr['head_ref']}` and rebase onto it first; never force-push).")
+        if pr.get("maintainer_can_modify") is False:
+            print("NOTE: the PR does not allow maintainers to push to its branch, so expect the push to be refused.")
+    print("\nThen run `review.py start <N>` again, so the review records the new head.")
+    print("\nIf the commits cannot be pushed (refused, or a fix needs the author's decision), post them as a PR "
+          "review instead (`gh pr review <N> --comment --body-file <file>`), one section per finding with the "
+          "proposed change, opening with:\n\n  "
+          + AGENT_REVIEW_NOTE.format(who="<maintainer>", why="<reason>"))
+    return 0
 
 
 def _maintainer_repo(args) -> str:
@@ -404,6 +465,10 @@ def main(argv=None) -> int:
     p = sub.add_parser("rerun", help="send new maintainer answers to the categories they bear on, and set those "
                                      "fragments aside to be redone")
     p.set_defaults(fn=cmd_rerun)
+
+    p = sub.add_parser("changes", help="the work list for findings the maintainer wants fixed ([[change]] in "
+                                       "answers.toml): commit messages, and where to push")
+    p.set_defaults(fn=cmd_changes)
 
     p = sub.add_parser("promote", help="add answers marked scope = \"project\" to AGENTS.md's Invariants section")
     p.set_defaults(fn=cmd_promote)

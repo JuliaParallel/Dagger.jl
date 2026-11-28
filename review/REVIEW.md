@@ -201,3 +201,33 @@ consolidate and submit again; the brief shows which verdicts the answers changed
 Treat an answer as a fact about intent. If the code contradicts it, that contradiction is the finding. An
 answer with `scope = "project"` is a rule about Dagger in general, not about this change: `R promote` adds
 it to the Invariants section of `AGENTS.md` in the main checkout (not the worktree), which `R task` gives every reviewer of every later change.
+
+## 8. When the maintainer wants findings fixed
+
+When the maintainer agrees with findings and wants them changed before the PR merges, they say so in
+`<out>/answers.toml`, one `[[change]]` per finding: `finding` is the number the brief shows it under (or
+its id, `"F4"`), and `solution`, if given, is how they want it fixed; without one, fix it as the reviewers
+reported it. Unless they say otherwise, the default is that an agent makes the changes and pushes them to
+the PR:
+
+```
+R changes
+```
+
+prints the work list: each finding with what the reviewers said, the maintainer's request, a commit
+message skeleton, and the author's branch to push to.
+
+- Work in the PR's review worktree, on its review branch, which starts at the PR head.
+- **One commit per finding.** The commit message states the finding (number, severity, title) and the
+  requested solution, or says the solution is the agent's when the maintainer asked only for the finding
+  to be addressed; then what was changed, and how it was verified (the test that fails without the change).
+- Follow AGENTS.md as for any change, and run the tests the change touches.
+- **Push directly to the original author's branch** (`R changes` prints the command). Fast-forward only:
+  if the author pushed meanwhile, fetch and rebase onto their branch first. Never force-push someone
+  else's branch. Then run `R start <N>` so the review records the new head.
+- **If a change cannot be pushed** (the PR does not allow maintainer edits, the push is refused, or a fix
+  needs a decision only the author can make), post it as a PR review instead (`gh pr review <N> --comment`),
+  one section per finding with the proposed change. A posted review must open by saying it was written by
+  an AI agent acting on the maintainer's review feedback (`R changes` prints the sentence to use).
+- Do not post or push anything else, and do not merge.
+

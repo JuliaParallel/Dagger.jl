@@ -35,6 +35,11 @@ ANSWERS_HEADER = """\
 #   scope      = "change"  : true of this change only
 #                "project" : a rule about Dagger in general; `review.py promote` adds it to AGENTS.md
 #   categories = [...]     : optional, for general feedback: the categories it bears on (default: all)
+#
+# To have findings fixed rather than answered, add one [[change]] per finding, then run `review.py changes`:
+#
+#   finding  = 4 (the number the brief shows it under) or "F4" (its id)
+#   solution = how you want it fixed (omit to have it fixed as the reviewers reported it)
 """
 
 
@@ -111,6 +116,25 @@ def load_answers(out_dir: str) -> list[dict]:
         if cats is not None and (not isinstance(cats, list) or set(cats) - known):
             raise ValueError(f"{where}: `categories` must list known category ids")
         out.append({"id": aid, "question": q, "text": text.strip(), "scope": scope, "categories": cats})
+    return out
+
+
+def load_changes(out_dir: str) -> list[dict]:
+    """The maintainer's requested changes in answers.toml: [{finding, solution}] (solution may be None)."""
+    path = os.path.join(out_dir, ANSWERS_FILE)
+    if not os.path.isfile(path):
+        return []
+    with open(path, "rb") as fh:
+        data = tomllib.load(fh)
+    out = []
+    for n, c in enumerate(data.get("change", []), 1):
+        f = c.get("finding")
+        if isinstance(f, bool) or not isinstance(f, (int, str)) or (isinstance(f, str) and not f.strip()):
+            raise ValueError(f"{ANSWERS_FILE} change {n}: `finding` must be the brief's number (4) or the id (\"F4\")")
+        sol = c.get("solution")
+        if sol is not None and not isinstance(sol, str):
+            raise ValueError(f"{ANSWERS_FILE} change {n}: `solution` must be text")
+        out.append({"finding": f, "solution": (sol or "").strip() or None})
     return out
 
 

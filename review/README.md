@@ -23,6 +23,12 @@ Then, if the reviewers asked you something (the brief's "Questions for you"):
     python3 review/review.py rerun                   # sends answers to the categories they affect
     python3 review/review.py promote                 # copies `scope = "project"` answers to AGENTS.md
 
+And if you want findings fixed rather than answered (`[[change]]` in answers.toml), an agent makes one
+commit per finding and pushes it to the PR author's branch, or posts a PR review saying it was written by
+an agent when it cannot push:
+
+    python3 review/review.py changes                 # the work list, commit messages, and where to push
+
 Each PR's review lives in its own worktree, with its state in `.review/` there, so several reviews can run
 for days side by side; `python3 review/review.py status` lists them. Agents follow [`REVIEW.md`](REVIEW.md). Requires Python 3.11+ and git; `gh` only for `--pr`.
 

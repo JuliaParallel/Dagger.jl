@@ -22,6 +22,11 @@ Present that brief verbatim.
 If the maintainer answers the reviewers' questions (`answers.toml` in the worktree's `.review/`), run
 `python3 review/review.py rerun` and re-review only the categories it lists (REVIEW.md step 7).
 
+If the maintainer asks for findings to be fixed (`[[change]]` in `answers.toml`), `python3 review/review.py
+changes` lists them: make one commit per finding on the review branch and push it to the PR author's
+branch, or post a PR review saying it was written by an agent if that is not possible (REVIEW.md step 8).
+This is the one case where the review agent edits code.
+
 Three things that are easy to get wrong:
 
 - Do not review a change this session wrote without saying so (`"authored_change": true`).

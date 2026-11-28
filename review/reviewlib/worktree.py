@@ -115,7 +115,8 @@ def pr_info(repo: str, number: int, gh_repo: str | None = None, pr_json: str | N
             raw = json.load(fh)
     else:
         cmd = ["gh", "pr", "view", str(number), "--json",
-               "number,title,state,url,headRefOid,headRefName,baseRefName,author"]
+               "number,title,state,url,headRefOid,headRefName,baseRefName,author,headRepository,"
+               "headRepositoryOwner,isCrossRepository,maintainerCanModify"]
         if gh_repo:
             cmd += ["-R", gh_repo]
         proc = subprocess.run(cmd, cwd=repo, capture_output=True, text=True)
@@ -192,6 +193,12 @@ def start(repo: str, number: int, *, prefix: str | None = None, branch: str | No
         "author": (info.get("author") or {}).get("login"), "state": info["state"],
         "head": head, "previous_heads": heads, "base_ref": base_ref, "gh_repo": gh_repo,
         "branch": branch, "worktree": path,
+        # Where the PR's commits live, for pushing requested changes back to the author's branch.
+        "head_ref": info.get("headRefName"),
+        "head_repo": (info.get("headRepository") or {}).get("nameWithOwner")
+                     or ((info.get("headRepositoryOwner") or {}).get("login", "") + "/"
+                         + (info.get("headRepository") or {}).get("name", "")).strip("/") or None,
+        "maintainer_can_modify": info.get("maintainerCanModify"),
         "started": old.get("started", now), "updated": now,
     }
     with open(os.path.join(sdir, PR_FILE), "w", encoding="utf-8") as fh:

@@ -863,6 +863,21 @@ class TestAnswerLoop(Fixture):
         code, text = self.run_cli("submit")
         self.assertEqual(code, 0, text)
 
+    def test_changes_work_list(self):
+        code, text = self.run_cli("submit")
+        self.assertEqual(code, 0, text)
+        with open(os.path.join(self.out, "answers.toml"), "w") as fh:
+            fh.write('[[change]]\nfinding = 1\n\n[[change]]\nfinding = "F2"\nsolution = "Add a docstring with an example."\n')
+        code, text = self.run_cli("changes")
+        self.assertEqual(code, 0, text)
+        self.assertIn("Requested: address as reported; the solution below is the agent's.", text)
+        self.assertIn("Requested: Add a docstring with an example.", text)
+        self.assertIn("written by an AI agent", text)
+        with open(os.path.join(self.out, "answers.toml"), "w") as fh:
+            fh.write('[[change]]\nfinding = 99\n')
+        code, _ = self.run_cli("changes")
+        self.assertEqual(code, 2)
+
     def test_question_must_exist_and_be_well_formed(self):
         r = self.good_report()
         r["categories"]["necessity"]["claims"][0]["question"] = "q9"
