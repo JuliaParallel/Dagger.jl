@@ -110,7 +110,7 @@ end
 
         A = rand(Float64, 128)
         B = zeros(Float64, 128)
-        Dagger.with_options(scope=Dagger.scope(worker=1,thread=1)) do
+        Dagger.with_options(scope=Dagger.scope(worker=1,thread=Dagger.first_default_tid())) do
             fetch(Dagger.@spawn Kernel(copy_kernel)(B, A; ndrange=length(A)))
             Dagger.gpu_synchronize(:CPU)
         end

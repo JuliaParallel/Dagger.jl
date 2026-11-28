@@ -45,7 +45,9 @@ function init_eager()
     # wakes up. Further testing is needed.
     sched_task = @task try
         sopts = SchedulerOptions(;allow_errors=true)
-        opts = Dagger.Options((;scope=Dagger.ExactScope(Dagger.ThreadProc(1, 1)),
+        # The first default-pool thread, not thread 1: when an interactive
+        # thread exists it is thread 1, and Dagger has no processor for it.
+        opts = Dagger.Options((;scope=Dagger.ExactScope(Dagger.ThreadProc(1, Dagger.first_default_tid())),
                                 occupancy=Dict(Dagger.ThreadProc=>0),
                                 time_util=Dict(Dagger.ThreadProc=>0)))
         Dagger.compute(ctx, Dagger._delayed(eager_thunk, opts)();

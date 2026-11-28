@@ -388,7 +388,8 @@ end
     @testset "parent fetch child, one thread" begin
         # Issue #282
 
-        s = p -> p == Dagger.ThreadProc(1, 1)
+        thread1 = Dagger.first_thread_proc(1)
+        s = p -> p == thread1
         f = (x) -> 10 + x
         g = (x) -> fetch(Dagger.@spawn proclist=s f(x))
         fetch(Dagger.@spawn proclist=s g(10))

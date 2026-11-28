@@ -19,7 +19,7 @@
         end
     end
     Dagger.move(from::Union{OSProc,Dagger.ThreadProc}, to::Dagger.ThreadProc, sf::SpecialFunc) =
-        (to.owner == 1 && to.tid == 1) ? SpecialFunc(1) : sf
+        (to.owner == 1 && to.tid == Dagger.first_default_tid()) ? SpecialFunc(1) : sf
 end
 
 option_default_target(x; ignored=nothing) = x
@@ -114,12 +114,12 @@ end
     sf = SpecialFunc(0)
     obj = Dagger.tochunk(42)
     if nprocs() > 1
-        Dagger.with_options(;scope=Dagger.ExactScope(Dagger.ThreadProc(first_wid,1))) do
+        Dagger.with_options(;scope=Dagger.ExactScope(Dagger.first_thread_proc(first_wid))) do
             @test fetch(Dagger.@spawn sf(obj)) == 0
             @test fetch(Dagger.@spawn sf(obj)) == 0
         end
     end
-    Dagger.with_options(;scope=Dagger.ExactScope(Dagger.ThreadProc(1,1)), meta=true) do
+    Dagger.with_options(;scope=Dagger.ExactScope(Dagger.first_thread_proc(1)), meta=true) do
         @test fetch(Dagger.@spawn sf(obj)) == 43
         @test fetch(Dagger.@spawn sf(obj)) == 43
     end
@@ -130,7 +130,7 @@ end
     # filter, or reorder them, however many tasks are spawned.
     scoped_props = Symbol[:scope]
     Dagger.with_options(; propagates=scoped_props,
-                          scope=Dagger.ExactScope(Dagger.ThreadProc(1,1))) do
+                          scope=Dagger.ExactScope(Dagger.first_thread_proc(1))) do
         @test fetch(Dagger.@spawn 1+1) == 2
         @test fetch(Dagger.@spawn 1+1) == 2
     end

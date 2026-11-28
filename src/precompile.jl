@@ -1,7 +1,13 @@
 @compile_workload begin
     system_uuid()
-    add_processor_callback!("__cpu_thread_1__") do
-        ThreadProc(1, 1)
+    # `__init__` has not run yet, so register the one thread the workload
+    # needs (the default pool's first, which is not thread 1 when an
+    # interactive thread exists), and remove it again below: this Dict is
+    # saved in the package image, and `__init__` registers the real threads.
+    precompile_tid = first_default_tid()
+    precompile_cb = Symbol("__cpu_thread_$(precompile_tid)__")
+    add_processor_callback!(precompile_cb) do
+        ThreadProc(1, precompile_tid)
     end
     # FIXME: t1 = @spawn 1+1
     t1 = spawn(+, 1, 1)
@@ -90,6 +96,7 @@
     @assert isempty(Sch.WORKER_MONITOR_CHANS)
     @assert isempty(Sch.WORKER_MONITOR_TASKS)
     ID_COUNTER[] = 1
+    delete_processor_callback!(precompile_cb)
     # Clear the precompile-time UUID cache so it is not baked into the compiled
     # image; __init__ re-populates it from the shared UUID file at load time.
     delete!(SYSTEM_UUIDS, myid())

@@ -1025,7 +1025,9 @@ function test_datadeps(;args_chunks::Bool,
         @test proc in scope_procs
     end
     for proc in scope_procs
-        proc == Dagger.ThreadProc(1, 1) && continue
+        # These few tasks need not reach the processor running the eager
+        # scheduler's thunk (worker 1's first default-pool thread)
+        proc == Dagger.first_thread_proc(1) && continue
         @test proc in exec_procs
     end
 
@@ -1135,7 +1137,7 @@ end
         for nt in (1, 2)
             if nprocs() >= nw && Threads.nthreads() >= nt
                 @testset "$nw Workers, $nt Threads" begin
-                    Dagger.with_options(;scope=Dagger.scope(workers=1:nw, threads=1:nt)) do
+                    Dagger.with_options(;scope=Dagger.scope(workers=1:nw, threads=Dagger.default_pool_tids()[1:nt])) do
                         test_datadeps(;args_chunks, args_thunks, args_loc)
                     end
                 end

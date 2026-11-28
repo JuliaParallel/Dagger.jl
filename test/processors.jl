@@ -101,4 +101,59 @@ end
         end
         @test Dagger.num_processors(;all=true) == length(all_procs)
     end
+
+    @testset "ThreadProcs are the default thread pool" begin
+        # Holds however this process was started, including with an
+        # interactive thread (Julia 1.12's default).
+        thread_tids(pid) = sort!([p.tid for p in get_processors(OSProc(pid)) if p isa ThreadProc])
+        @test thread_tids(myid()) == Threads.threadpooltids(:default)
+        @test Dagger.first_default_tid() == first(Threads.threadpooltids(:default))
+
+        # Make sure an interactive thread exists, whatever the Julia version or
+        # the flags this suite was started with. It takes thread 1, so the
+        # default pool is threads 2 and 3.
+        script = """
+            using Dagger
+            default_tids = Threads.threadpooltids(:default)
+            interactive_tids = Threads.threadpooltids(:interactive)
+            threadprocs = sort!([p for p in Dagger.get_processors(Dagger.OSProc())
+                                 if p isa Dagger.ThreadProc]; by=p->p.tid)
+            proc_tids = [p.tid for p in threadprocs]
+            # Where a task pinned to each ThreadProc actually runs
+            exact_tids = [fetch(Dagger.@spawn scope=Dagger.ExactScope(p) Threads.threadid())
+                          for p in threadprocs]
+            # Where unconstrained tasks run
+            sleep_tid() = (sleep(0.05); Threads.threadid())
+            free_tids = sort!(unique(fetch.([Dagger.@spawn sleep_tid() for _ in 1:16])))
+            println(repr((; default_tids, interactive_tids, proc_tids, exact_tids,
+                            free_tids)))
+            """
+        # Resolve packages and preferences (the transport) like this process
+        load_path = join(Base.load_path(), Sys.iswindows() ? ';' : ':')
+        cmd = addenv(`$(Base.julia_cmd()) --startup-file=no -t 2,1 -e $script`,
+                     "JULIA_LOAD_PATH" => load_path)
+        out = IOBuffer()
+        child = run(pipeline(cmd; stdout=out, stderr=out); wait=false)
+        deadline = time() + 600
+        while process_running(child) && time() < deadline
+            sleep(0.5)
+        end
+        process_running(child) && kill(child, Base.SIGKILL)
+        wait(child)
+        output = String(take!(out))
+        @test success(child)
+        if !success(child)
+            println(stderr, "Interactive-thread subprocess output:\n", output)
+        else
+            result = eval(Meta.parse(last(split(chomp(output), '\n'))))
+            @test result.interactive_tids == [1]
+            @test result.default_tids == [2, 3]
+            # A ThreadProc for every default thread, and none for the
+            # interactive one
+            @test result.proc_tids == result.default_tids
+            @test result.exact_tids == result.default_tids
+            @test isempty(intersect(result.free_tids, result.interactive_tids))
+            @test result.free_tids ⊆ result.default_tids
+        end
+    end
 end

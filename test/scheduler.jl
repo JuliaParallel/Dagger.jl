@@ -391,8 +391,8 @@ end
         end
 
         state = Dagger.Sch.EAGER_STATE[]
-        tproc1_1 = Dagger.ThreadProc(1, 1)
-        tproc2_1 = Dagger.ThreadProc(first(workers()), 1)
+        tproc1_1 = Dagger.first_thread_proc(1)
+        tproc2_1 = Dagger.first_thread_proc(first(workers()))
         procs = [tproc1_1, tproc2_1]
 
         # Ensure that this worker has been used at least once
@@ -779,7 +779,7 @@ end
 @testset "Cancellation" begin
     # Ready task cancellation
     start_time = time_ns()
-    t = Dagger.@spawn scope=Dagger.scope(worker=1, thread=1) sleep(100)
+    t = Dagger.@spawn scope=Dagger.scope(worker=1, thread=Dagger.first_default_tid()) sleep(100)
     Dagger.cancel!(t)
     @test timedwait(()->istaskdone(t), 10) == :ok
     if istaskdone(t)
@@ -789,7 +789,7 @@ end
 
     # Running task cancellation
     start_time = time_ns()
-    t = Dagger.@spawn scope=Dagger.scope(worker=1, thread=1) sleep(100)
+    t = Dagger.@spawn scope=Dagger.scope(worker=1, thread=Dagger.first_default_tid()) sleep(100)
     sleep(0.1) # Give the scheduler a chance to schedule the task
     Dagger.cancel!(t)
     @test timedwait(()->istaskdone(t), 10) == :ok
@@ -800,7 +800,7 @@ end
 
     # Normal task execution
     start_time = time_ns()
-    t = Dagger.@spawn scope=Dagger.scope(worker=1, thread=1) yield()
+    t = Dagger.@spawn scope=Dagger.scope(worker=1, thread=Dagger.first_default_tid()) yield()
     @test timedwait(()->istaskdone(t), 10) == :ok
     if istaskdone(t)
         @test (time_ns() - start_time) * 1e-9 < 100
