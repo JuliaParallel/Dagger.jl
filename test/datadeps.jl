@@ -1216,6 +1216,16 @@ include("noaliasing_defs.jl")
             other_cache = Dagger.AliasedObjectCache(accel, other, backing)
             @test_throws AssertionError Dagger.aliased_object!(
                 _->Dagger.tochunk(noalias_val(2)), other_cache, x)
+
+            # A copy is recorded for freeing at region end; the argument's own
+            # payload, should a move ever hand it back, never is.
+            store = Dagger.unwrap(backing)
+            proc = first(Dagger.processors(other))
+            y = Dagger.aliased_object!(_->Dagger.tochunk(Dagger.unwrap(x), proc, other), other_cache, x)
+            @test Dagger.unwrap(y) === Dagger.unwrap(x)
+            @test isempty(store.unkeyed)
+            y = Dagger.aliased_object!(_->Dagger.tochunk(noalias_val(1), proc, other), other_cache, x)
+            @test store.unkeyed == [y]
         end
     end
 end

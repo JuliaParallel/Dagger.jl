@@ -687,13 +687,15 @@ compares equal -- so a cached slot would be handed to whichever such argument
 asked next; and there is no shared memory to preserve. Each argument therefore
 gets the slot the cache would give it if its key were unique:
 
-- In its own space, the slot is `x` itself, the user's original data, which is
-  never freed. It must not be a copy: an argument is assumed current where it
-  lives, so writes to a copy there would never be copied back.
-- Elsewhere, `f` makes a private copy. Nothing else can reach it, but the
-  cache's region-end free loop cannot see it either, so it is recorded with
-  `add_unkeyed_copy!` and freed by `free_unkeyed_copies!` once every task that
-  used its slot is done (see `UnkeyedSlot`).
+- In its own space, the slot is `x` itself. Such an argument is read-only and
+  passed by value, and here the value is already present, so there is nothing
+  to copy. Being the user's own data, it is never freed.
+- Elsewhere, `f` makes a by-value copy (`move`'s, never an uninitialized buffer;
+  see `move_rewrap`). Nothing else can reach it, but the cache's region-end free
+  loop cannot see it either, so it is recorded with `add_unkeyed_copy!` and freed
+  by `free_unkeyed_copies!` once every task that used its slot is done (see
+  `UnkeyedSlot`) -- unless `f` handed back `x`'s own payload after all (see
+  `slot_holds_value`), which Datadeps did not allocate and must never free.
 """
 function unkeyed_object!(f, cache::AliasedObjectCache, x)
     x_space = memory_space(x)
@@ -703,8 +705,34 @@ function unkeyed_object!(f, cache::AliasedObjectCache, x)
     y = f(x)
     @assert y isa Chunk "Didn't get a Chunk from functor"
     @assert memory_space(y) == cache.space "Space mismatch! $(memory_space(y)) != $(cache.space)"
-    add_unkeyed_copy!(cache, y)
+    slot_holds_value(cache.accel, x, y) || add_unkeyed_copy!(cache, y)
     return y
+end
+
+"""
+    slot_holds_value(accel, x, y::Chunk) -> Bool
+
+Whether the slot `y` made for `x` holds `x`'s own payload rather than a copy of
+it. `move` between two memory spaces normally copies, and `libc_backed` copies
+any `Array` it did not allocate -- but it returns an already Libc-backed `Array`
+unchanged, so a `move` that is the identity between two spaces of one process
+would hand back the user's own object. Datadeps frees only what it allocated, so
+such a slot must not be recorded for freeing.
+
+Only values in one process can be the same object, so this compares payloads
+only when both are local. Under uniform (MPI) execution it is always `false`:
+whether a copy is recorded must agree across ranks, and no rank holds both
+payloads; there, two spaces of one process are a host and a device, between
+which `move` always copies.
+"""
+function slot_holds_value(accel, x, y::Chunk)
+    uniform_execution(accel) && return false
+    root_worker_id(y) == myid() || return false
+    if x isa Chunk
+        root_worker_id(x) == myid() || return false
+        return unwrap(y) === unwrap(x)
+    end
+    return unwrap(y) === x
 end
 
 """
