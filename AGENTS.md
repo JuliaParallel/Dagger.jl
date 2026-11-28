@@ -1041,7 +1041,10 @@ lesson.
     `free_unkeyed_copies!` waits on every task recorded in `add_reader!`. Test
     ordering with multithreaded workers, frees with slow readers that check the
     buffer is still allocated, and "nothing is copied in" with a `move!` that
-    raises. Beware that aliasing is per *dependency*: `Deps(X, InOut(:field))`
-    on an isbits field of a mutable `X` has `NoAliasing` aliasing, so rejecting
-    writes to `NoAliasing` would break that documented usage (which works only
-    within one memory space; a remote write to the field is already lost).
+    raises. Beware that aliasing is per *dependency*, and "no memory" must
+    mean the dependency truly has none: an isbits field of a mutable `X`
+    (`Deps(X, InOut(:field))`) is memory inside `X`, so `field_aliasing` gives
+    it an `ObjectAliasing` at the field's offset. While it came out as the
+    isbits value's `NoAliasing`, a write to it from another memory space was
+    silently lost, and rejecting writes to `NoAliasing` would have broken that
+    documented usage outright.
