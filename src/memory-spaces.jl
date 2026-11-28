@@ -172,8 +172,15 @@ function unwrap(handle::DRef)
     @assert root_worker_id(handle) == myid() "DRef $handle is not owned by this process: $(root_worker_id(handle)) != $(myid())"
     return MemPool.poolget(handle)
 end
-move!(dep_mod, to_space::MemorySpace, from_space::MemorySpace, to::T, from::F) where {T,F} =
+function move!(dep_mod, to_space::MemorySpace, from_space::MemorySpace, to::T, from::F) where {T,F}
+    # A field dependency (`Deps(x, InOut(:field))`) of any struct. Handled here
+    # rather than by a `dep_mod::Symbol` method, which would be ambiguous with
+    # every `move!` that specializes the values instead (`Chunk`s, arrays, ...).
+    if dep_mod isa Symbol && T === F
+        return move_field!(to_space, from_space, to, from, dep_mod)
+    end
     throw(ArgumentError("No `move!` implementation defined for $F -> $T"))
+end
 function move!(dep_mod, to_space::MemorySpace, from_space::MemorySpace, to::Chunk, from::Chunk)
     to_w = root_worker_id(to_space)
     remotecall_wait(to_w, dep_mod, to_space, from_space, to, from) do dep_mod, to_space, from_space, to, from
@@ -200,16 +207,27 @@ function move!(dep_mod, to_space::MemorySpace, from_space::MemorySpace, to::Base
     to[] = from[]
     return
 end
-function move!(dep_mod::Symbol, to_space::MemorySpace, from_space::MemorySpace, to::Base.RefValue{T}, from::Base.RefValue{T}) where {T}
-    to_f = getfield(to, dep_mod)
-    from_f = getfield(from, dep_mod)
+move!(dep_mod::Symbol, to_space::MemorySpace, from_space::MemorySpace, to::Base.RefValue{T}, from::Base.RefValue{T}) where {T} =
+    move_field!(to_space, from_space, to, from, dep_mod)
+
+"""
+    move_field!(to_space, from_space, to, from, field::Symbol)
+
+Copy one field of `from` into `to`, for a field dependency (see
+`field_aliasing`).
+"""
+function move_field!(to_space::MemorySpace, from_space::MemorySpace, to::T, from::T, field::Symbol) where T
+    to_f = getfield(to, field)
+    from_f = getfield(from, field)
     if to_f isa AbstractArray && from_f isa AbstractArray && axes(to_f) == axes(from_f)
         # Update the field's storage in place: aliasing spans computed when the
         # destination slot was created point into that storage, and rebinding
         # the field would silently disconnect them
         move!(to_space, from_space, to_f, from_f)
+    elseif ismutabletype(T)
+        setfield!(to, field, from_f)
     else
-        setfield!(to, dep_mod, from_f)
+        throw(ArgumentError("Cannot copy field `$field` of an immutable `$T`"))
     end
     return
 end
@@ -594,9 +612,32 @@ end
 aliasing(accel::Acceleration, x, T) = aliasing_unwrapped(x, T)
 function aliasing(x, dep_mod)
     if dep_mod isa Symbol
-        return aliasing(getfield(x, dep_mod))
+        return field_aliasing(x, dep_mod)
     end
     return aliasing(dep_mod(x))
+end
+
+"""
+    field_aliasing(x, field::Symbol) -> AbstractAliasing
+
+The aliasing of a `Deps(x, In(:field))`-style dependency on one field of `x`.
+
+- An isbits field of a mutable struct is stored inline, inside `x`'s own memory:
+  its aliasing is that memory, `sizeof` the field at its `fieldoffset`. It
+  therefore overlaps `x` as a whole, and is copied on its own (see `move_field!`).
+- Any other field -- a reference field, or any field of an immutable struct --
+  aliases whatever it refers to, so writing *through* it (e.g. into an array it
+  holds) is tracked, but rebinding the field itself is not. For an isbits field
+  of an immutable struct that is `NoAliasing`: there is nothing to write.
+"""
+function field_aliasing(x::T, field::Symbol) where T
+    idx = Base.fieldindex(T, field)
+    FT = fieldtype(T, idx)
+    if ismutabletype(T) && isbitstype(FT)
+        addr = UInt(pointer_from_objref(x)) + UInt(fieldoffset(T, idx))
+        return ObjectAliasing(RemotePtr{Cvoid}(addr, CPURAMMemorySpace(myid())), sizeof(FT))
+    end
+    return aliasing(getfield(x, field))
 end
 function aliasing(x::T) where T
     if isbits(x)

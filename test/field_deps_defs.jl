@@ -1,0 +1,42 @@
+# Shared test bodies for Datadeps field dependencies (`Deps(x, InOut(:field))`).
+#
+# An isbits field of a mutable struct is memory inside the struct, so its
+# dependency must describe that memory. It used to come out as `NoAliasing`
+# (the aliasing of the isbits *value*), so a write from another memory space
+# was never copied back, and nothing ordered it against other uses of the field.
+#
+# Run from test/datadeps.jl (threads / Distributed) and test/mpi/cpu.jl (MPI).
+# `writeback_visible` must be false on MPI ranks that do not own the origin,
+# whose replica of a bare Julia object is never written back to.
+
+@everywhere begin
+    mutable struct FieldBox
+        value::Int
+        other::Float64
+        v::Vector{Float64}
+    end
+    field_set_value!(X::FieldBox, x::Int) = (X.value = x; nothing)
+    field_set_other!(X::FieldBox, x::Float64) = (X.other = x; nothing)
+    field_get_value(X::FieldBox) = X.value
+    field_set_ref!(R::Base.RefValue{Int}, x::Int) = (R[] = x; nothing)
+end
+
+function test_isbits_field_writes(; scope, reader_scope=scope, writeback_visible=true, hierarchical=nothing)
+    X = FieldBox(0, 0.0, zeros(4))
+    R = Ref(0)
+    seen = nothing
+    Dagger.spawn_datadeps(; hierarchical) do
+        Dagger.@spawn scope=scope field_set_value!(Deps(X, InOut(:value)), 42)
+        # A different field of the same object: copied back on its own.
+        Dagger.@spawn scope=scope field_set_other!(Deps(X, Out(:other)), 1.5)
+        Dagger.@spawn scope=scope field_set_ref!(Deps(R, InOut(:x)), 42)
+        # Ordered after the write to the same field.
+        seen = Dagger.@spawn scope=reader_scope field_get_value(Deps(X, In(:value)))
+    end
+    @test fetch(seen) == 42
+    if writeback_visible
+        @test X.value == 42
+        @test X.other == 1.5
+        @test R[] == 42
+    end
+end

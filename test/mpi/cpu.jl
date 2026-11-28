@@ -44,6 +44,7 @@ const MPIExt = Base.get_extension(Dagger, :MPIExt)
 include(joinpath(@__DIR__, "..", "util.jl"))
 include(joinpath(@__DIR__, "..", "array", "stencil_defs.jl"))
 include(joinpath(@__DIR__, "..", "array", "sparse_defs.jl"))
+include(joinpath(@__DIR__, "..", "field_deps_defs.jl"))
 
 Dagger.accelerate!(:mpi)
 Dagger.check_uniformity!(true)
@@ -605,6 +606,14 @@ end
     if rank == 0
         @test B ≈ refB
     end
+end
+
+@testset "Isbits field dependencies, hierarchical=$hierarchical" for hierarchical in (false, true)
+    # Shared with test/datadeps.jl; see test/field_deps_defs.jl
+    r1 = min(1, nranks-1)
+    test_isbits_field_writes(; hierarchical, scope=rank_scope(0), writeback_visible = rank == 0)
+    test_isbits_field_writes(; hierarchical, scope=rank_scope(r1), writeback_visible = rank == 0)
+    test_isbits_field_writes(; hierarchical, scope=rank_scope(r1), reader_scope=rank_scope(nranks-1), writeback_visible = rank == 0)
 end
 
 @testset "Field aliasing" begin

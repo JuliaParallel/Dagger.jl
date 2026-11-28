@@ -1160,6 +1160,21 @@ include(joinpath(@__DIR__, "array", "sparse_defs.jl"))
     end
 end
 
+include("field_deps_defs.jl")
+
+# The same body runs under MPI from test/mpi/cpu.jl.
+@testset "Isbits Field Dependencies" begin
+    on(w) = Dagger.scope(worker=w)
+    @testset "hierarchical=$hierarchical" for hierarchical in (false, true)
+        @testset "in place" test_isbits_field_writes(; hierarchical, scope=on(1))
+        if nprocs() >= 3
+            w1, w2 = workers()[1], workers()[2]
+            @testset "on another worker" test_isbits_field_writes(; hierarchical, scope=on(w1))
+            @testset "read on a third worker" test_isbits_field_writes(; hierarchical, scope=on(w1), reader_scope=on(w2))
+        end
+    end
+end
+
 include("noaliasing_defs.jl")
 
 # The same bodies run under MPI from test/mpi/noaliasing_args.jl.

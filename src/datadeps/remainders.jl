@@ -652,7 +652,18 @@ function read_remainder!(copies::Vector{UInt8}, copies_offset::UInt64, from::Den
     copies_typed = unsafe_wrap(Vector{eltype(from)}, Ptr{eltype(from)}(pointer(copies, copies_offset)), n)
     copyto!(copies_typed, 1, from_vec, Int(from_offset_n), Int(n))
 end
+# Whether `[ptr, ptr+n)` lies in the inline storage of the mutable object `x`,
+# as an isbits field of it does (see `field_aliasing`).
+function span_is_inline(x, ptr::UInt64, n::UInt64)
+    ismutable(x) || return false
+    base = UInt64(pointer_from_objref(x))
+    return base <= ptr && ptr + n <= base + UInt64(sizeof(typeof(x)))
+end
 function read_remainder!(copies::Vector{UInt8}, copies_offset::UInt64, from, from_ptr::UInt64, n::UInt64)
+    if span_is_inline(from, from_ptr, n)
+        GC.@preserve from unsafe_copyto!(pointer(copies, copies_offset), Ptr{UInt8}(from_ptr), n)
+        return
+    end
     real_from = find_object_holding_ptr(from, from_ptr)
     return read_remainder!(copies, copies_offset, real_from, from_ptr, n)
 end
@@ -678,6 +689,10 @@ function write_remainder!(copies::Vector{UInt8}, copies_offset::UInt64, to::Dens
     copyto!(to_vec, Int(to_offset_n), copies_typed, 1, Int(n))
 end
 function write_remainder!(copies::Vector{UInt8}, copies_offset::UInt64, to, to_ptr::UInt64, n::UInt64)
+    if span_is_inline(to, to_ptr, n)
+        GC.@preserve to unsafe_copyto!(Ptr{UInt8}(to_ptr), pointer(copies, copies_offset), n)
+        return
+    end
     real_to = find_object_holding_ptr(to, to_ptr)
     return write_remainder!(copies, copies_offset, real_to, to_ptr, n)
 end
