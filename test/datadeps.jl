@@ -1187,6 +1187,14 @@ include("noaliasing_defs.jl")
         end
     end
 
+    if nprocs() >= 3
+        @testset "unkeyed copies are freed, hierarchical=$hierarchical" for hierarchical in (false, true)
+            w1, w2 = workers()[1], workers()[2]
+            test_noaliasing_copy_freed(; hierarchical, src_scope=on(w1), dst_scope=on(w2))
+            test_noaliasing_copy_freed(; hierarchical, src_scope=on(w1), dst_scope=on(1))
+        end
+    end
+
     @testset "unkeyed slot construction" begin
         accel = Dagger.current_acceleration()
         backing = Dagger.tochunk(Dagger.AliasedObjectCacheStore(accel))

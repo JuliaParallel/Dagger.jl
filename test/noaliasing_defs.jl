@@ -60,3 +60,47 @@ function test_noaliasing_args(; mk, src_scope, dst_scope, nvals::Int=4, hierarch
     end
     @test [fetch(ids[i]) for i in 1:nvals] == [(i, 10 + i) for i in 1:nvals]
 end
+
+# An isbits `Array` declared `NoAliasing`. Unlike the values above, Datadeps can
+# free its copies eagerly (they are Libc-backed), so this checks that a copy made
+# outside the aliased-object cache is still freed at region end -- and not
+# before every task reading it has finished.
+@everywhere begin
+    struct NoAliasTile
+        a::Float64
+        b::Int
+    end
+    Dagger.aliasing(::Vector{NoAliasTile}) = Dagger.NoAliasing()
+    noalias_tiles(n::Int) = [NoAliasTile(i, i) for i in 1:n]
+
+    # Readers hold on to the slot they were given, after checking that it was
+    # not freed while they ran.
+    const NOALIAS_SEEN = Vector{Any}()
+    const NOALIAS_SEEN_LOCK = ReentrantLock()
+    function noalias_keep!(x)
+        sleep(0.25)
+        @lock NOALIAS_SEEN_LOCK push!(NOALIAS_SEEN, x)
+        return Dagger.is_libc_allocated(x)
+    end
+    function noalias_seen_freed()
+        @lock NOALIAS_SEEN_LOCK begin
+            freed = !isempty(NOALIAS_SEEN) && !any(Dagger.is_libc_allocated, NOALIAS_SEEN)
+            empty!(NOALIAS_SEEN)
+            return freed
+        end
+    end
+end
+
+function test_noaliasing_copy_freed(; src_scope, dst_scope, nreaders::Int=2, hierarchical=nothing)
+    v = Dagger.@spawn scope=src_scope noalias_tiles(8)
+    kept = Vector{Dagger.DTask}(undef, nreaders)
+    Dagger.spawn_datadeps(; hierarchical) do
+        for i in 1:nreaders
+            kept[i] = Dagger.@spawn scope=dst_scope noalias_keep!(In(v))
+        end
+    end
+    # Each reader got a freeable copy, which was still allocated while it ran...
+    @test all(i->fetch(kept[i]), 1:nreaders)
+    # ...and freed once the region ended.
+    @test fetch(Dagger.@spawn scope=dst_scope noalias_seen_freed())
+end

@@ -242,6 +242,9 @@ function distribute_tasks!(queue::DataDepsTaskQueue)
             Dagger.@spawn scope=free_scope syncdeps=free_syncdeps tag=datadeps_task_tag() Dagger.unsafe_free!(remote_arg)
         end
     end
+    # Copies made outside the cache, for arguments whose aliasing describes no
+    # memory.
+    free_unkeyed_copies!(state)
 end
 map_or_ntuple(f, xs::Vector) = map(f, 1:length(xs))
 # N.B. Accept any `Tuple` (typed specs produce heterogeneous tuples of

@@ -440,6 +440,11 @@ struct AliasedObjectCacheStore
     # Copies whose own (destination-side) ainfo has not been computed yet, as
     # `key => copy`. See `resolve_pending!`.
     pending::Vector{Pair{AbstractAliasing,Chunk}}
+    # Private copies made for arguments whose aliasing describes no memory (see
+    # `unkeyed_object!`). They never enter `values`, so the free loop over it
+    # cannot see them; `free_unkeyed_copies!` frees them instead. In creation
+    # order, which is rank-uniform.
+    unkeyed::Vector{Chunk}
 end
 AliasedObjectCacheStore(accel::Acceleration) =
     AliasedObjectCacheStore(accel,
@@ -449,7 +454,8 @@ AliasedObjectCacheStore(accel::Acceleration) =
                             Dict{MemorySpace,Dict{AbstractAliasing,Chunk}}(),
                             Dict{MemorySpace,Dict{AbstractAliasing,AbstractAliasing}}(),
                             Set{Tuple{MemorySpace,AbstractAliasing}}(),
-                            Vector{Pair{AbstractAliasing,Chunk}}())
+                            Vector{Pair{AbstractAliasing,Chunk}}(),
+                            Vector{Chunk}())
 
 """
     resolve_pending!(cache) -> Bool
@@ -634,6 +640,17 @@ function set_key_stored!(accel::DistributedAcceleration, cache::AliasedObjectCac
     set_key_stored!(cache_raw, space, ainfo, value)
 end
 
+function add_unkeyed_copy!(cache::AliasedObjectCache, value::Chunk)
+    wid = root_worker_id(cache.chunk)
+    if wid != myid()
+        return remotecall_fetch(add_unkeyed_copy!, wid, cache, value)
+    end
+    @check_uniform(value)
+    cache_raw = unwrap(cache.chunk)::AliasedObjectCacheStore
+    push!(cache_raw.unkeyed, value)
+    return
+end
+
 function aliased_object!(f, cache::AliasedObjectCache, x; ainfo=aliasing(cache.accel, x, identity))
     describes_memory(ainfo)::Bool || return unkeyed_object!(f, cache, x)
     x_space = memory_space(x)
@@ -673,7 +690,10 @@ gets the slot the cache would give it if its key were unique:
 - In its own space, the slot is `x` itself, the user's original data, which is
   never freed. It must not be a copy: an argument is assumed current where it
   lives, so writes to a copy there would never be copied back.
-- Elsewhere, `f` makes a private copy.
+- Elsewhere, `f` makes a private copy. Nothing else can reach it, but the
+  cache's region-end free loop cannot see it either, so it is recorded with
+  `add_unkeyed_copy!` and freed by `free_unkeyed_copies!` once every task that
+  used its slot is done (see `UnkeyedSlot`).
 """
 function unkeyed_object!(f, cache::AliasedObjectCache, x)
     x_space = memory_space(x)
@@ -683,8 +703,35 @@ function unkeyed_object!(f, cache::AliasedObjectCache, x)
     y = f(x)
     @assert y isa Chunk "Didn't get a Chunk from functor"
     @assert memory_space(y) == cache.space "Space mismatch! $(memory_space(y)) != $(cache.space)"
+    add_unkeyed_copy!(cache, y)
     return y
 end
+
+"""
+    UnkeyedSlot
+
+A slot whose creation made unkeyed copies (see `unkeyed_object!`): the slot
+itself for a leaf argument, or some of a wrapper slot's children. The copies are
+private to this slot, so the tasks that may touch them are exactly the tasks that
+use the slot -- and all of them, because Datadeps orders nothing on aliasing that
+describes no memory. `add_reader!` records each one in `users`, and
+`free_unkeyed_copies!` frees the copies after all of them.
+"""
+struct UnkeyedSlot
+    # The slot, as stored in `DataDepsState.remote_args`
+    slot::Any
+    space::MemorySpace
+    # Indices into the cache store's `unkeyed`
+    copies::UnitRange{Int}
+    users::Vector{DTask}
+end
+struct UnkeyedSlots
+    # Slot => index into `slots`
+    index::IdDict{Any,Int}
+    # In creation order, which is rank-uniform
+    slots::Vector{UnkeyedSlot}
+end
+UnkeyedSlots() = UnkeyedSlots(IdDict{Any,Int}(), UnkeyedSlot[])
 
 # N.B. Declared `mutable` (despite no field ever being rebound) purely for
 # identity: an immutable struct this large is re-boxed on every dynamic call
@@ -751,6 +798,15 @@ mutable struct DataDepsState
     # The mapping of, for a given memory space, the backing Chunks that an ainfo references
     # Used by slot generation to replace the backing Chunks during move
     ainfo_backing_chunk::Chunk{AliasedObjectCacheStore}
+    # The store `ainfo_backing_chunk` holds. That chunk is created here, by the
+    # planner, so it is always local; holding the store directly lets slot
+    # generation check it without a MemPool lookup per slot.
+    ainfo_backing::AliasedObjectCacheStore
+
+    # Slots holding unkeyed copies, and the tasks using them; see
+    # `UnkeyedSlot`. `nothing` until a region makes one, so that regions
+    # without any pay nothing for it.
+    unkeyed_slots::Union{UnkeyedSlots,Nothing}
 
     # Cache of argument's supports_inplace_move query result
     supports_inplace_cache::IdDict{Any,Bool}
@@ -794,8 +850,9 @@ mutable struct DataDepsState
         arg_current = Dict{ArgumentWrapper,Set{MemorySpace}}()
         arg_overlaps = Dict{ArgumentWrapper,Set{ArgumentWrapper}}()
         accel = current_acceleration()
+        ainfo_backing = AliasedObjectCacheStore(accel)
         ainfo_backing_chunk = _with_default_acceleration() do
-            tochunk(AliasedObjectCacheStore(accel))
+            tochunk(ainfo_backing)
         end
 
         supports_inplace_cache = IdDict{Any,Bool}()
@@ -807,7 +864,7 @@ mutable struct DataDepsState
         ainfos_owner = Dict{AliasingWrapper,Union{Pair{DTask,Int},Pair{CopyBatchOwner,Int},Nothing}}()
         ainfos_readers = Dict{AliasingWrapper,Vector{Pair{DTask,Int}}}()
 
-        return new(arg_to_chunk, sparse_arg_wrap, arg_origin, remote_args, remote_arg_to_original, remote_arg_w, ainfo_arg, arg_history, arg_owner, arg_current, arg_overlaps, ainfo_backing_chunk,
+        return new(arg_to_chunk, sparse_arg_wrap, arg_origin, remote_args, remote_arg_to_original, remote_arg_w, ainfo_arg, arg_history, arg_owner, arg_current, arg_overlaps, ainfo_backing_chunk, ainfo_backing, nothing,
                    supports_inplace_cache, ainfo_cache, ainfos_lookup, ainfos_overlaps, ainfos_owner, ainfos_readers,
                    TaskArgInfo[], DataDepsTaskDependency[], Any[])
     end
@@ -1377,6 +1434,64 @@ function add_writer!(state::DataDepsState, arg_w::ArgumentWrapper, dest_space::M
 end
 function add_reader!(state::DataDepsState, arg_w::ArgumentWrapper, dest_space::MemorySpace, ainfo::AbstractAliasing, task, write_num)
     push!(state.ainfos_readers[ainfo], task=>write_num)
+    # Every task touching a slot comes through here, writers included
+    # (`add_writer!` records them as readers too).
+    unkeyed = state.unkeyed_slots
+    unkeyed === nothing || add_unkeyed_user!(unkeyed, state, arg_w, dest_space, task)
+    return
+end
+
+function add_unkeyed_slot!(state::DataDepsState, space::MemorySpace, slot, copies::UnitRange{Int})
+    unkeyed = state.unkeyed_slots
+    if unkeyed === nothing
+        unkeyed = state.unkeyed_slots = UnkeyedSlots()
+    end
+    push!(unkeyed.slots, UnkeyedSlot(slot, space, copies, DTask[]))
+    unkeyed.index[slot] = length(unkeyed.slots)
+    return
+end
+function add_unkeyed_user!(unkeyed::UnkeyedSlots, state::DataDepsState, arg_w::ArgumentWrapper, space::MemorySpace, task::DTask)
+    space_args = get(state.remote_args, space, nothing)
+    space_args === nothing && return
+    slot = get(space_args, arg_w.arg, nothing)
+    slot === nothing && return
+    idx = get(unkeyed.index, slot, 0)
+    idx == 0 && return
+    push!(unkeyed.slots[idx].users, task)
+    return
+end
+
+"""
+    free_unkeyed_copies!(state[, owner_syncdep!])
+
+Launch an `unsafe_free!` for every unkeyed copy in `state` (see
+`unkeyed_object!`), once every task that used its slot has finished.
+
+The object cache's free loop cannot cover these: they are not in the cache, and
+even if they were, their aliasing describes no memory, so `get_write_deps!`
+would find no tasks to wait for and the free would race the slot's users.
+`owner_syncdep!(syncdeps, slot)`, if given, may add further syncdeps (the
+hierarchical planner's cross-partition owner). Slots are visited in creation
+order, so under uniform (MPI) execution every rank launches the same frees in
+the same order.
+"""
+function free_unkeyed_copies!(state::DataDepsState, owner_syncdep! = nothing)
+    unkeyed = state.unkeyed_slots
+    unkeyed === nothing && return
+    copies = state.ainfo_backing.unkeyed
+    for entry in unkeyed.slots
+        free_scope = ExactScope(first(processors(entry.space)))
+        for i in entry.copies
+            free_syncdeps = Set{ThunkSyncdep}()
+            for user in entry.users
+                push!(free_syncdeps, ThunkSyncdep(user))
+            end
+            owner_syncdep! === nothing || owner_syncdep!(free_syncdeps, entry.slot)
+            # `tag` keeps the free task rank-uniform under MPI/uniform execution.
+            Dagger.@spawn scope=free_scope syncdeps=free_syncdeps tag=datadeps_task_tag() Dagger.unsafe_free!(copies[i])
+        end
+    end
+    return
 end
 
 # Make a copy of each piece of data on each worker
@@ -1460,6 +1575,8 @@ function generate_slot!(state::DataDepsState, dest_space, data)
     tid = something(DATADEPS_CURRENT_TASK[], (;uid=0)).uid
     timing = HIER_TIMING[]
     t0 = timing ? time_ns() : UInt64(0)
+    unkeyed = state.ainfo_backing.unkeyed
+    n_unkeyed = length(unkeyed)
     data_chunk = if slot_is_already_in_place(data, orig_space, dest_space)
         # Nothing to move: the slot for data already in `dest_space` is the data
         # itself. Going through `move_rewrap` here would allocate a second Chunk
@@ -1483,6 +1600,10 @@ function generate_slot!(state::DataDepsState, dest_space, data)
     end
     timing && hier_log!(LogHierSlot, 0x01, LogHierSlotId(:total), time_ns() - t0)
     logging && @logfinish ctx LogMove LogMoveId(0, ArgPosition(), to_proc, id) data_chunk
+    # Any unkeyed copies made just now belong to this slot alone.
+    if length(unkeyed) > n_unkeyed
+        add_unkeyed_slot!(state, dest_space, data_chunk, (n_unkeyed + 1):length(unkeyed))
+    end
     @assert memory_space(data_chunk) == dest_space "space mismatch! $dest_space (dest) != $(memory_space(data_chunk)) (actual) ($(typeof(data)) (data) vs. $(typeof(data_chunk)) (chunk)), spaces ($orig_space -> $dest_space)"
     dest_space_args[data] = data_chunk
     state.remote_arg_to_original[data_chunk] = data

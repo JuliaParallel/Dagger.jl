@@ -1959,17 +1959,28 @@ function _hierarchical_copy_from_and_free!(partition_states::Vector{DataDepsStat
                 buf_ainfo = stored_value_ainfo(obj_cache, remote_space, ainfo)
                 gather_free_syncdeps!(state, remote_space, buf_ainfo, remote_arg,
                                       write_num, chunk_to_ainfos, free_syncdeps)
-                if registry !== nothing
-                    orig = get(state.remote_arg_to_original, remote_arg, nothing)
-                    if orig !== nothing
-                        entry = get(registry.entries, orig, nothing)
-                        if entry !== nothing && entry.owner_task !== nothing
-                            push!(free_syncdeps, ThunkSyncdep(entry.owner_task))
-                        end
-                    end
-                end
+                registry === nothing ||
+                    push_shared_owner_syncdep!(free_syncdeps, registry, state, remote_arg)
                 Dagger.@spawn scope=free_scope syncdeps=free_syncdeps tag=datadeps_task_tag() Dagger.unsafe_free!(remote_arg)
             end
         end
+        # Copies made outside the cache, for arguments whose aliasing describes
+        # no memory; they need the same final-owner syncdep.
+        if registry === nothing
+            free_unkeyed_copies!(state)
+        else
+            free_unkeyed_copies!(state, (syncdeps, slot) ->
+                push_shared_owner_syncdep!(syncdeps, registry, state, slot))
+        end
     end
+end
+# For a slot of a shared chunk, sync on the chunk's final global writer (see above).
+function push_shared_owner_syncdep!(free_syncdeps, registry, state::DataDepsState, remote_arg)
+    orig = get(state.remote_arg_to_original, remote_arg, nothing)
+    orig === nothing && return
+    entry = get(registry.entries, orig, nothing)
+    if entry !== nothing && entry.owner_task !== nothing
+        push!(free_syncdeps, ThunkSyncdep(entry.owner_task))
+    end
+    return
 end
