@@ -99,7 +99,11 @@ end
     end
 end
 
-function test_noaliasing_copy_freed(; src_scope, dst_scope, nreaders::Int=2, hierarchical=nothing)
+#
+# `freeable=false` is for transports whose copies are ordinary GC-managed
+# arrays, which there is nothing to free eagerly; it then only checks that
+# nothing is left allocated.
+function test_noaliasing_copy_freed(; src_scope, dst_scope, nreaders::Int=2, freeable::Bool=true, hierarchical=nothing)
     v = Dagger.@spawn scope=src_scope noalias_tiles(8)
     kept = Vector{Dagger.DTask}(undef, nreaders)
     Dagger.spawn_datadeps(; hierarchical) do
@@ -108,7 +112,7 @@ function test_noaliasing_copy_freed(; src_scope, dst_scope, nreaders::Int=2, hie
         end
     end
     # Each reader got a freeable copy, which was still allocated while it ran...
-    @test all(i->fetch(kept[i]), 1:nreaders)
+    freeable && @test all(i->fetch(kept[i]), 1:nreaders)
     # ...and freed once the region ended.
     @test fetch(Dagger.@spawn scope=dst_scope noalias_seen_freed())
 end

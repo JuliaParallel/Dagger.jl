@@ -28,7 +28,9 @@ include(joinpath(@__DIR__, "..", "noaliasing_defs.jl"))
             test_noaliasing_by_value(; hierarchical, src_scope=on(0), dst_scope=on(1))
         end
         @testset "unkeyed copies are freed, hierarchical=$hierarchical" for hierarchical in (false, true)
-            test_noaliasing_copy_freed(; hierarchical, src_scope=on(0), dst_scope=on(1))
+            # MPI's slot transfer returns a `Chunk`, which `libc_backed` leaves
+            # as it is, so its copies are not Libc-backed.
+            test_noaliasing_copy_freed(; hierarchical, freeable=false, src_scope=on(0), dst_scope=on(1))
         end
     end
 end
