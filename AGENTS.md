@@ -1024,17 +1024,24 @@ lesson.
     task failure that left ranks on different operations. Compare the actual
     Julia versions behind rolling CI labels such as `pre`.
 
-100. **Datadeps orders nothing on `NoAliasing`, not even a slot against its own
-    copies.** The dependency helpers (`_get_write_deps!` and friends) return
-    early for a `NoAliasing` ainfo, so `get_write_deps!` yields no tasks for
-    such a slot. Anything that must wait for a slot's users therefore has to
-    track them itself: a region-end free keyed on the slot's ainfo races the
-    tasks still reading it (what happened to cached `NoAliasing` copies before
-    PR #792), which is why `free_unkeyed_copies!` waits on every task recorded
-    in `add_reader!`. The same gap means a consumer does not wait for its own
-    copy-to: an isbits `Vector` declared `NoAliasing`, created on one worker
-    and summed on another, gave a wrong sum 10 times out of 10 with 4-thread
-    workers -- and 0 out of 10 with 1-thread workers, where the copy and the
-    consumer happen to run in submission order. Test such ordering with
-    multithreaded workers, and test frees with slow readers that check the
-    buffer is still allocated.
+100. **Datadeps orders nothing on `NoAliasing`, so such arguments must be
+    passed by value.** The dependency helpers (`_get_write_deps!` and friends)
+    return early for a `NoAliasing` ainfo, so no task ever waits on such a slot
+    through dependency tracking. Two consequences. First, the slot must be
+    complete when it is created: `move_rewrap` gives it `move`'s copy (never
+    the uninitialized-slot path), and `compute_remainder_for_arg!` schedules no
+    copy into or out of it. Otherwise the reader is not ordered after the copy
+    that fills its slot: an isbits `Vector` declared `NoAliasing`, created on
+    one worker and summed on another, gave a wrong sum 10 times out of 10 with
+    4-thread workers -- and 0 out of 10 with 1-thread workers, where the copy
+    and the reader happen to run in submission order. Second, anything that
+    must wait for a slot's users has to track them itself: a region-end free
+    keyed on the slot's ainfo races the tasks still reading it (what happened
+    to cached `NoAliasing` copies before PR #792), which is why
+    `free_unkeyed_copies!` waits on every task recorded in `add_reader!`. Test
+    ordering with multithreaded workers, frees with slow readers that check the
+    buffer is still allocated, and "nothing is copied in" with a `move!` that
+    raises. Beware that aliasing is per *dependency*: `Deps(X, InOut(:field))`
+    on an isbits field of a mutable `X` has `NoAliasing` aliasing, so rejecting
+    writes to `NoAliasing` would break that documented usage (which works only
+    within one memory space; a remote write to the field is already lost).
