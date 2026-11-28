@@ -10,6 +10,21 @@ When asked to review a change (a diff, a branch, a pull request), follow
 `review/REVIEW.md`. It produces a fixed-format brief whose claims are checked
 against the repository; do not improvise a different review format.
 
+## Invariants
+
+Rules about how Dagger is meant to be used that the code does not enforce or
+state, as given by the maintainer. Code may rely on them; reviewers must not
+report a change for relying on one (`review/review.py task` gives reviewers
+this section verbatim). Each entry is one bullet starting with `- `.
+`review/review.py promote` appends maintainer answers marked
+`scope = "project"` here.
+
+- **`execute!` is only ever called inside a Dagger task**, by the scheduler
+  (`Sch.do_task`). An `execute!` method may therefore rely on task-local
+  state (`get_tls()`, `sch_handle()`) without an `in_task()` guard, even
+  though `execute!` is listed in the manual as a processor extension point:
+  that listing is for *defining* methods, not for calling them directly.
+
 ## Lessons
 
 1. **Record hard-won truths here.** When you discover something non-obvious
@@ -1029,3 +1044,16 @@ against the repository; do not improvise a different review format.
     and MPI paths. When diagnosing MPI uniformity errors, check for an earlier
     task failure that left ranks on different operations. Compare the actual
     Julia versions behind rolling CI labels such as `pre`.
+
+99. **`NoAliasing` does not keep a value out of Datadeps' slot machinery.**
+    `type_may_alias` decides whether an argument goes through aliasing
+    analysis, and it looks only at the type's *fields*: a struct holding a
+    `Vector` answers `true` even when its `aliasing` method returns
+    `NoAliasing()`. Such values therefore reach `aliased_object!`, whose cache
+    is keyed by the aliasing value, and every `NoAliasing()` compares equal, so
+    before PR #792 a second distinct argument silently received the first
+    one's slot. A user declaring `NoAliasing` means "shares no memory with
+    anything", not "is interchangeable with every other such value". When
+    reasoning about which arguments Datadeps touches, check `type_may_alias`,
+    not `aliasing`. A single-process `spawn_datadeps` with two such values
+    reproduces it; it is not MPI-specific.
