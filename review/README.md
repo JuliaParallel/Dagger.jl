@@ -10,18 +10,21 @@ What comes back is a brief of about a screen: at most three findings to decide o
 however many categories raised it, with its severity and the lines to read), then one line per category,
 and added/removed counts per file. Nits are counted, not listed.
 
-    python3 review/review.py collect --pr 123        # 1. evidence   (script, deterministic)
+    python3 review/review.py start 123 --prefix jps  # 0. worktree ../Dagger-123, branch jps/review/pr123
+    cd ../Dagger-123                                 #    then run the main checkout's review.py from here
+    python3 review/review.py collect                 # 1. evidence   (script, deterministic)
     python3 review/review.py task <category>         # 2. per-category instructions for the agent
     python3 review/review.py findings                # 3. merge duplicate problem claims into findings
     python3 review/review.py submit                  # 4. validate the agent's report, print the brief
 
 Then, if the reviewers asked you something (the brief's "Questions for you"):
 
-    python3 review/review.py questions --write       # stubs in review/out/answers.toml; fill them in
+    python3 review/review.py questions --write       # stubs in <out>/answers.toml; fill them in
     python3 review/review.py rerun                   # sends answers to the categories they affect
     python3 review/review.py promote                 # copies `scope = "project"` answers to AGENTS.md
 
-Agents follow [`REVIEW.md`](REVIEW.md). Requires Python 3.11+ and git; `gh` only for `--pr`.
+Each PR's review lives in its own worktree, with its state in `.review/` there, so several reviews can run
+for days side by side; `python3 review/review.py status` lists them. Agents follow [`REVIEW.md`](REVIEW.md). Requires Python 3.11+ and git; `gh` only for `--pr`.
 
 ## The categories
 

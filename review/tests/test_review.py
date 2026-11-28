@@ -7,6 +7,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
@@ -815,6 +816,115 @@ class TestAnswerLoop(Fixture):
         self.assertIn("E080", self.codes(r))
         r["categories"]["necessity"]["questions"] = [{"id": "nine", "text": "?"}]
         self.assertIn("E080", self.codes(r))
+
+
+class TestWorktree(unittest.TestCase):
+    """`start` gives each PR its own worktree and branch; later commands find the PR from the worktree."""
+
+    def setUp(self):
+        sys.path.insert(0, config.REVIEW_DIR)
+        import review as cli
+        self.cli = cli
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(lambda: subprocess.run(["rm", "-rf", self.tmp]))
+        remote = os.path.join(self.tmp, "remote.git")
+        seed = os.path.join(self.tmp, "seed")
+        os.makedirs(seed)
+        sh(seed, "init", "-q", "-b", "master")
+        for path, text in BASE.items():
+            write(seed, path, text)
+        sh(seed, "add", "-A")
+        sh(seed, "commit", "-qm", "base")
+        sh(seed, "checkout", "-qb", "feature")
+        for path, text in HEAD.items():
+            write(seed, path, text)
+        sh(seed, "add", "-A")
+        sh(seed, "commit", "-qm", "Add tilecount")
+        self.head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=seed, capture_output=True, text=True).stdout.strip()
+        subprocess.run(["git", "clone", "-q", "--bare", seed, remote], check=True)
+        sh(remote, "update-ref", "refs/pull/7/head", self.head)
+        sh(remote, "branch", "-D", "feature")
+        self.main = os.path.join(self.tmp, "Proj")
+        subprocess.run(["git", "clone", "-q", remote, self.main], check=True)
+        self.pr_json = os.path.join(self.tmp, "pr.json")
+        self.set_pr("OPEN")
+
+    def set_pr(self, state):
+        with open(self.pr_json, "w") as fh:
+            json.dump({"number": 7, "title": "Add tilecount", "state": state, "url": "https://example/pr/7",
+                       "headRefOid": self.head, "headRefName": "feature", "baseRefName": "master",
+                       "author": {"login": "someone"}}, fh)
+
+    def run_cli(self, cwd, *argv):
+        import contextlib, io
+        buf = io.StringIO()
+        old = os.getcwd()
+        os.chdir(cwd)
+        try:
+            with contextlib.redirect_stdout(buf):
+                code = self.cli.main(list(argv))
+        finally:
+            os.chdir(old)
+        return code, buf.getvalue()
+
+    def git_out(self, cwd, *args):
+        return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True).stdout.strip()
+
+    def test_prefix_is_required_then_remembered(self):
+        code, _ = self.run_cli(self.main, "start", "7", "--pr-json", self.pr_json)
+        self.assertEqual(code, 2)
+        code, text = self.run_cli(self.main, "start", "7", "--prefix", "ab", "--pr-json", self.pr_json)
+        self.assertEqual(code, 0, text)
+        self.assertEqual(self.git_out(self.main, "config", "dagger-review.prefix"), "ab")
+
+    def test_start_collect_status(self):
+        code, text = self.run_cli(self.main, "start", "7", "--prefix", "ab", "--pr-json", self.pr_json)
+        self.assertEqual(code, 0, text)
+        wt = os.path.join(self.tmp, "Proj-7")
+        self.assertTrue(os.path.isdir(wt))
+        self.assertEqual(self.git_out(wt, "branch", "--show-current"), "ab/review/pr7")
+        self.assertEqual(self.git_out(wt, "rev-parse", "HEAD"), self.head)
+        # The state directory is ignored, so a fixer's `git add -A` never picks it up.
+        self.assertEqual(self.git_out(wt, "status", "--porcelain"), "")
+        # A commit on the review branch is not part of what collect reviews: it reads the PR head.
+        write(wt, "src/fix.jl", "fix() = 1\n")
+        sh(wt, "add", "-A")
+        sh(wt, "commit", "-qm", "a fix")
+        with mock.patch.object(collect, "fetch_pr", return_value=(None, None, [])):
+            code, text = self.run_cli(wt, "collect")
+        self.assertEqual(code, 0, text)
+        ev = json.load(open(os.path.join(wt, ".review", "evidence.json")))
+        self.assertEqual(ev["repo"]["head"], self.head)
+        self.assertNotIn("src/fix.jl", [f["path"] for f in ev["diff"]["files"]])
+        self.assertFalse(os.path.exists(os.path.join(wt, "review")))
+        # Starting again reuses the worktree and leaves the branch where it is.
+        code, text = self.run_cli(self.main, "start", "7", "--pr-json", self.pr_json)
+        self.assertEqual(code, 0, text)
+        self.assertNotIn("created worktree", text)
+        self.assertNotEqual(self.git_out(wt, "rev-parse", "HEAD"), self.head)
+        code, text = self.run_cli(self.main, "status")
+        self.assertIn("#7", text)
+        self.assertIn("collected", text)
+        self.assertIn("ab/review/pr7", text)
+
+    def test_invariants_come_from_the_main_checkout(self):
+        self.run_cli(self.main, "start", "7", "--prefix", "ab", "--pr-json", self.pr_json)
+        wt = os.path.join(self.tmp, "Proj-7")
+        with open(os.path.join(self.main, "AGENTS.md"), "w") as fh:
+            fh.write("# G\n\n## Invariants\n\n- Main checkout rule.\n")
+        with mock.patch.object(collect, "fetch_pr", return_value=(None, None, [])):
+            self.run_cli(wt, "collect")
+        _, prompt = self.run_cli(wt, "task", "semantics")
+        self.assertIn("Main checkout rule.", prompt)
+
+    def test_merged_pr_branches_from_base(self):
+        self.set_pr("MERGED")
+        code, text = self.run_cli(self.main, "start", "7", "--prefix", "ab", "--pr-json", self.pr_json)
+        self.assertEqual(code, 0, text)
+        wt = os.path.join(self.tmp, "Proj-7")
+        self.assertEqual(self.git_out(wt, "rev-parse", "HEAD"), self.git_out(self.main, "rev-parse", "origin/master"))
+        self.assertIn("follow-up", text)
+        self.assertEqual(json.load(open(os.path.join(wt, ".review", "pr.json")))["head"], self.head)
 
 
 class TestCalibration(unittest.TestCase):

@@ -8,13 +8,18 @@ description: Review a change to Dagger.jl (a diff, branch, commit range or pull 
 Follow `review/REVIEW.md` in this repository exactly. It is the whole procedure; this file only says when
 to use it.
 
+For a pull request, first `python3 review/review.py start <N>`: it creates the worktree `../Dagger-<N>` on
+branch `<prefix>/review/pr<N>` (the prefix is the requesting human's, e.g. `jps`; ask if `start` has none
+remembered), and every later command runs from that worktree with the main checkout's
+`review/review.py`. `python3 review/review.py status` lists the reviews in progress.
+
 In short: `python3 review/review.py collect` gathers evidence, `python3 review/review.py task <category>`
 prints the instructions for each category, you write one fragment per category,
 `python3 review/review.py findings` lists the problem claims so you can merge duplicates into
 `_findings.json`, and `python3 review/review.py submit` validates the result and prints the brief.
 Present that brief verbatim.
 
-If the maintainer answers the reviewers' questions (`review/out/answers.toml`), run
+If the maintainer answers the reviewers' questions (`answers.toml` in the worktree's `.review/`), run
 `python3 review/review.py rerun` and re-review only the categories it lists (REVIEW.md step 7).
 
 Three things that are easy to get wrong:

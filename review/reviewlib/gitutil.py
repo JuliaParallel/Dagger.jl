@@ -42,10 +42,11 @@ def show(repo: str, ref: str, path: str) -> str | None:
     return proc.stdout if proc.returncode == 0 else None
 
 
-def default_base(repo: str) -> str:
-    """Merge base of HEAD with the first of origin/master, master, origin/main, main."""
-    for cand in ("origin/master", "master", "origin/main", "main"):
-        out = git(repo, "merge-base", "HEAD", cand, check=False).strip()
+def default_base(repo: str, head: str = "HEAD", prefer: str | None = None) -> str:
+    """Merge base of `head` with the first of `prefer`, origin/master, master, origin/main, main."""
+    head = "HEAD" if head == WORKTREE else head
+    for cand in ([prefer] if prefer else []) + ["origin/master", "master", "origin/main", "main"]:
+        out = git(repo, "merge-base", head, cand, check=False).strip()
         if out:
             return out
     raise GitError("could not find a base revision; pass --base explicitly")
@@ -57,7 +58,7 @@ def _range(base: str, head: str) -> list[str]:
 
 def untracked(repo: str) -> list[str]:
     out = git(repo, "ls-files", "--others", "--exclude-standard", "-z")
-    return [p for p in out.split("\0") if p and not p.startswith("review/out/")]
+    return [p for p in out.split("\0") if p and not p.startswith(("review/out/", ".review/"))]
 
 
 @dataclass

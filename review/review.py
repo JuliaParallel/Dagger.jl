@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Structured, evidence-backed review of Dagger.jl changes.
 
+    python3 review/review.py start    <PR> [--prefix P]  # worktree ../Dagger-<PR>, branch <P>/review/pr<PR>
+    python3 review/review.py status                   # every review worktree, and where its review stands
     python3 review/review.py collect  [--base REF] [--head REF|WORKTREE] [--pr N] ...
     python3 review/review.py task     <category>
     python3 review/review.py findings
@@ -25,11 +27,18 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from reviewlib import answers, calibrate, collect as collect_mod, config, render, tasks, validate  # noqa: E402
+from reviewlib import worktree  # noqa: E402
 from reviewlib.gitutil import WORKTREE, GitError, default_base, repo_root  # noqa: E402
 
 
 def _out_dir(args) -> str:
-    out = args.out or os.path.join(args.repo, "review", "out")
+    """--out, else the review worktree's .review/, else <repo>/review/out."""
+    if args.out:
+        out = args.out
+    elif worktree.load_pr(args.repo):
+        out = worktree.state_dir(args.repo)
+    else:
+        out = os.path.join(args.repo, "review", "out")
     os.makedirs(out, exist_ok=True)
     return out
 
@@ -45,8 +54,55 @@ def _dump(path: str, data) -> None:
         fh.write("\n")
 
 
+def _maintainer_repo(args) -> str:
+    """Where AGENTS.md's Invariants are read from and promoted to: the main checkout, not a review worktree
+    (which holds the PR's own, possibly older, AGENTS.md and is thrown away when the review ends)."""
+    return worktree.main_worktree(args.repo)
+
+
+def cmd_start(args) -> int:
+    pr, notes = worktree.start(args.repo, args.pr, prefix=args.prefix, branch=args.branch, path=args.path,
+                               remote=args.remote, gh_repo=args.gh_repo, pr_json=args.pr_json)
+    tool = os.path.abspath(__file__)
+    print(f"PR #{pr['number']}: {pr['title']}  ({pr['state'].lower()}, head {pr['head'][:12]})")
+    print(f"worktree: {pr['worktree']}\nbranch:   {pr['branch']}\nreview state: {worktree.state_dir(pr['worktree'])}")
+    for n in notes:
+        print(f"  - {n}")
+    print(f"\nRun every later command from the worktree, with this checkout's tool:\n"
+          f"  cd {pr['worktree']}\n  python3 {tool} collect      # reads the PR head and CI; no arguments needed")
+    return 0
+
+
+def cmd_status(args) -> int:
+    rows = worktree.status(args.repo)
+    if not rows:
+        print("No review worktrees. Start one with `review.py start <PR>`.")
+        return 0
+    for r in rows:
+        v = r["verdicts"]
+        verdicts = (", ".join(f"{n} {k}" for k, n in sorted(v.items(), key=lambda kv: config.VERDICTS.index(kv[0])
+                                                                if kv[0] in config.VERDICTS else 99))
+                    if v else "")
+        extra = []
+        if r["open_questions"]:
+            extra.append(f"{r['open_questions']} open question(s)")
+        if r["unapplied_answers"]:
+            extra.append(f"{r['unapplied_answers']} answer(s) to rerun")
+        print(f"#{r['number']:<5} {r['stage']:<10} {r['state'].lower():<7} {r['title'][:60]}")
+        print(f"       {r['path']}  [{r['branch']}]" + (f"\n       {verdicts}" if verdicts else "")
+              + (f"; {'; '.join(extra)}" if extra else ""))
+    return 0
+
+
 def cmd_collect(args) -> int:
-    base = args.base or default_base(args.repo)
+    pr = worktree.load_pr(args.repo)
+    if pr:
+        # A review worktree reviews its PR's head commit, not the branch: the branch may carry fixes.
+        args.pr = args.pr or str(pr["number"])
+        args.head = args.head or pr["head"]
+        args.gh_repo = args.gh_repo or pr.get("gh_repo")
+    args.head = args.head or "HEAD"
+    base = args.base or default_base(args.repo, args.head, prefer=(pr or {}).get("base_ref"))
     attach = {}
     for item in args.attach or []:
         if "=" not in item:
@@ -81,7 +137,7 @@ def cmd_task(args) -> int:
     if args.category == "all":
         print("\n".join(c["id"] for c in config.categories()))
         return 0
-    print(tasks.task_prompt(args.category, ev, out_dir=os.path.relpath(out), repo=args.repo, out_path=out))
+    print(tasks.task_prompt(args.category, ev, out_dir=os.path.relpath(out), repo=_maintainer_repo(args), out_path=out))
     return 0
 
 
@@ -174,7 +230,7 @@ def cmd_promote(args) -> int:
     out = _out_dir(args)
     meta_path = os.path.join(out, "fragments", "_meta.json")
     title = _load(meta_path).get("title") if os.path.isfile(meta_path) else None
-    added = answers.promote(args.repo, answers.load_answers(out), title)
+    added = answers.promote(_maintainer_repo(args), answers.load_answers(out), title)
     if not added:
         print("Nothing to add: no `scope = \"project\"` answer whose text is not already in AGENTS.md.")
         return 0
@@ -252,12 +308,26 @@ def cmd_schema(args) -> int:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="review.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--repo", help="repository to review (default: the git repository containing the current directory)")
-    ap.add_argument("--out", help="output directory (default: <repo>/review/out)")
+    ap.add_argument("--out", help="output directory (default: .review/ in a review worktree, else <repo>/review/out)")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
+    p = sub.add_parser("start", help="create or refresh the worktree and branch for reviewing a pull request")
+    p.add_argument("pr", type=int, help="pull request number")
+    p.add_argument("--prefix", help=f"your branch prefix, e.g. initials; remembered as git config {worktree.PREFIX_KEY}")
+    p.add_argument("--branch", help="branch name (default: <prefix>/review/pr<N>)")
+    p.add_argument("--path", help="worktree path (default: ../<main checkout name>-<N>)")
+    p.add_argument("--remote", default="origin", help="remote the PR lives on (default: origin)")
+    p.add_argument("--gh-repo", metavar="OWNER/REPO", help="repository the PR lives in (default: the one `gh` infers)")
+    p.add_argument("--pr-json", help="PR metadata from a file instead of `gh pr view N --json ...`")
+    p.set_defaults(fn=cmd_start)
+
+    p = sub.add_parser("status", help="list review worktrees and where each review stands")
+    p.set_defaults(fn=cmd_status)
+
     p = sub.add_parser("collect", help="gather evidence about a change into evidence.json")
-    p.add_argument("--base", help="base revision (default: merge base of HEAD with origin/master)")
-    p.add_argument("--head", default="HEAD", help=f"head revision, or {WORKTREE} to include uncommitted and untracked changes (default: HEAD)")
+    p.add_argument("--base", help="base revision (default: merge base of head with the PR's base branch or origin/master)")
+    p.add_argument("--head", help=f"head revision, or {WORKTREE} to include uncommitted and untracked changes "
+                                  "(default: the PR head in a review worktree, else HEAD)")
     p.add_argument("--pr", help="pull request number; fetches its description and the CI results for its head commit with `gh api`")
     p.add_argument("--gh-repo", metavar="OWNER/REPO", help="repository the PR lives in (default: the one `gh` infers from this clone)")
     p.add_argument("--pr-json", help="PR metadata from a file instead: `gh api repos/OWNER/REPO/pulls/N`, or `gh pr view N --json number,title,body,labels,author,url`")

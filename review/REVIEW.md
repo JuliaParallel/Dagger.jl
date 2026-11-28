@@ -5,7 +5,9 @@ is a short brief that the maintainer reads *instead of* the diff, so its value i
 checkable: every verdict rests on a measurement or on cited lines, and the tool rejects a report that does
 not.
 
-All commands run from the repository root. `R` below means `python3 review/review.py`.
+`R` below means `python3 <checkout>/review/review.py`, where `<checkout>` is the maintainer's main checkout
+(the one holding this file). For a pull request, run `R` from the PR's review worktree (step 0); for any
+other change, from the root of the repository being reviewed.
 
 ## Ground rules
 
@@ -20,28 +22,55 @@ All commands run from the repository root. `R` below means `python3 review/revie
 - **Never change a verdict to get the report accepted.** When the validator rejects a claim, fix the
   citation, or downgrade the claim to `inferred` and the verdict to `unverified`.
 
+## 0. Start: one worktree per pull request
+
+```
+R start <N>            # first time ever: R start <N> --prefix <your prefix>
+```
+
+Every pull request is reviewed in its own worktree, `../Dagger-<N>`, on its own branch,
+`<prefix>/review/pr<N>` (e.g. `jps/review/pr792`), unless the person who asked names another path
+(`--path`) or branch (`--branch`). The prefix is the person running the review's, not yours: use the one
+they give, or the one `R start` remembers (git config `dagger-review.prefix`); if there is none, ask them.
+Reviews last days, with questions, answers and new pushes in between, and this keeps each one separate:
+
+- The review's state (evidence, fragments, answers, the brief) lives in the worktree's `.review/`, which
+  git ignores; `R` finds it, and the PR, from the current directory. Run every later step from there.
+- `R collect` reviews the PR's head commit, recorded by `R start`, never whatever the branch holds, so
+  fixes or experiments committed on the branch do not leak into the review.
+- An open PR's branch starts at the PR head. A merged or closed PR's branch starts at the tip of its base
+  branch: anything committed there is a follow-up PR on top of what was merged.
+- When the author pushes, run `R start <N>` again: it records the new head (the branch is never moved),
+  and the next `R collect` sets earlier fragments aside for re-checking.
+- `R status` lists every review worktree and where its review stands (collected, reviewing, briefed,
+  open questions, answers waiting for `R rerun`).
+
+Never review in the maintainer's main checkout, and never in another PR's worktree.
+
 ## 1. Collect evidence
 
 ```
 R collect --base <base> --head <head>
 ```
 
-- Omit `--base` to use the merge base with `origin/master`. Use `--head WORKTREE` for uncommitted work.
-- For a pull request, add `--pr <number>`: it fetches the description and CI results with `gh`.
+- In a review worktree (step 0) give no `--base`, `--head` or `--pr`: they come from `R start`'s record.
+- Otherwise: omit `--base` to use the merge base with `origin/master`; use `--head WORKTREE` for
+  uncommitted work; for a pull request, add `--pr <number>` to fetch its description and CI results.
 - Attach whatever measurements exist. Do not run long jobs unless asked; report them as not collected.
   - Benchmarks: `--attach benchmarks=benchmark_results/summary.json` (written by `benchmark/ci.jl`).
   - Coverage: `--lcov lcov.info` from a test run of head.
   - Anything else as JSON: `--attach <name>=<file>` appears under `/external/<name>`.
 
-This writes `review/out/evidence.json` and prints an overview. If the change is modified after this point,
-collect again; fragments already written are moved to `review/out/fragments.previous/` and each must be
+This writes `evidence.json` to the output directory (`.review/` in a review worktree, else `review/out/`;
+written `<out>/` below) and prints an overview. If the change is modified after this point,
+collect again; fragments already written are moved to `<out>/fragments.previous/` and each must be
 re-checked against the new evidence before it is reused. Evidence is computed by scripts, not by a
 model. Cite it by JSON pointer (`/api/removed/0`, `/coverage/changed_line_coverage`).
 
 ## 2. Read the change
 
 `git diff <base> <head>`, every file. Read enough surrounding code to know what each hunk does and what
-calls it. Then write `review/out/fragments/_meta.json`:
+calls it. Then write `<out>/fragments/_meta.json`:
 
 ```json
 {
@@ -59,7 +88,7 @@ R task <category>   # prints the question, rules, rubric and relevant evidence f
 ```
 
 For each category, follow what `R task <category>` prints and write
-`review/out/fragments/<category>.json`.
+`<out>/fragments/<category>.json`.
 
 If your harness can start sub-agents with fresh context, give each category (or a few related ones) to its
 own sub-agent: pass it the output of `R task <category>` as its instructions and nothing about what the
@@ -100,7 +129,7 @@ R findings
 
 The categories were reviewed independently, so one defect is often reported by several of them. This
 prints every problem claim (as `<category>.<index>`) with a skeleton; write
-`review/out/fragments/_findings.json`, grouping claims that one fix would resolve into one finding with a
+`<out>/fragments/_findings.json`, grouping claims that one fix would resolve into one finding with a
 plain-words title. Every problem claim goes into exactly one finding. Do not drop claims or change
 severities here: a finding's severity is computed as the worst of its claims, and the brief says how many
 reviewers raised it (independent reviewers converging on a defect is evidence that it is real). Not needed
@@ -125,7 +154,7 @@ prints the brief or lists what is wrong. Fix and resubmit until it is accepted. 
 
 ## 6. Report
 
-Give the maintainer the brief exactly as printed (`review/out/brief.txt`; `brief.md` for a PR comment).
+Give the maintainer the brief exactly as printed (`<out>/brief.txt`; `brief.md` for a PR comment).
 It opens with at most three blocker or should-fix findings to decide on; further findings follow the
 verdict table, and nits are counted but not listed (`R render --nits` lists them; `brief.md` folds them).
 Do not summarize it, soften it, or add a recommendation. If you have something to say that fits no
@@ -138,7 +167,7 @@ cannot tell them: whether a behavior is intended, who may call a function, wheth
 accepted. The brief lists open questions under "Questions for you". A claim that a reassuring answer would
 withdraw names its question (`"question": "q1"`), so the brief can say which findings hang on which answer.
 
-The maintainer answers in `review/out/answers.toml` (`R questions --write` adds a stub per open question),
+The maintainer answers in `<out>/answers.toml` (`R questions --write` adds a stub per open question),
 optionally adding general feedback with no `question`. Then:
 
 ```
@@ -153,4 +182,4 @@ consolidate and submit again; the brief shows which verdicts the answers changed
 
 Treat an answer as a fact about intent. If the code contradicts it, that contradiction is the finding. An
 answer with `scope = "project"` is a rule about Dagger in general, not about this change: `R promote` adds
-it to the Invariants section of `AGENTS.md`, which `R task` gives every reviewer of every later change.
+it to the Invariants section of `AGENTS.md` in the main checkout (not the worktree), which `R task` gives every reviewer of every later change.
