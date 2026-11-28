@@ -2502,7 +2502,9 @@ function mpi_execute_body(proc::MPIProcessor, f, args...; kwargs...)
         elseif local_rank == from_space.rank
             first(processors(from_space.innerSpace))
         else
-            ThreadProc(myid(), 1)
+            # The first default-pool thread; thread 1 is interactive
+            # whenever an interactive thread exists.
+            ThreadProc(myid(), Dagger.first_default_tid())
         end
         execute!(local_proc, f, raw_args...; kwargs...)
         space = memory_space(nothing, proc)::MPIMemorySpace
