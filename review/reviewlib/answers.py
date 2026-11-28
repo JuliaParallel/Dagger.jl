@@ -40,6 +40,16 @@ ANSWERS_HEADER = """\
 #
 #   finding  = 4 (the number the brief shows it under) or "F4" (its id)
 #   solution = how you want it fixed (omit to have it fixed as the reviewers reported it)
+#
+# To park findings until something happens, add a [[hold]] (or run `review.py hold`):
+#
+#   finding = 1 or "F1" (omit to hold the whole review)
+#   until   = the condition, in your words: what you are waiting for
+#   watch   = optional, a condition an agent can check (`review.py holds --check`):
+#             "comment:<login>"  a comment or review on the PR by <login> after `since`
+#             "push"             the PR head moves past the one recorded with the hold
+#             "pr:<N>:merged", "pr:<N>:closed", "issue:<N>:closed"
+#   since   = optional, ISO date-time the hold began (default: when the review started)
 """
 
 
@@ -135,6 +145,68 @@ def load_changes(out_dir: str) -> list[dict]:
         if sol is not None and not isinstance(sol, str):
             raise ValueError(f"{ANSWERS_FILE} change {n}: `solution` must be text")
         out.append({"finding": f, "solution": (sol or "").strip() or None})
+    return out
+
+
+WATCH_KINDS = ("comment:<login>", "push", "pr:<N>:merged", "pr:<N>:closed", "issue:<N>:closed")
+
+
+def parse_watch(spec: str) -> tuple[str, ...]:
+    """A `watch` spec as a tuple: ("comment", login), ("push",), ("pr", N, "merged"|"closed"), ("issue", N, "closed")."""
+    parts = spec.strip().split(":")
+    if parts[0] == "comment" and len(parts) == 2 and parts[1].strip().lstrip("@"):
+        return ("comment", parts[1].strip().lstrip("@"))
+    if parts == ["push"]:
+        return ("push",)
+    if len(parts) == 3 and parts[1].lstrip("#").isdigit():
+        n = int(parts[1].lstrip("#"))
+        if parts[0] == "pr" and parts[2] in ("merged", "closed"):
+            return ("pr", n, parts[2])
+        if parts[0] == "issue" and parts[2] == "closed":
+            return ("issue", n, "closed")
+    raise ValueError(f"`watch` {spec!r} is not one of: {', '.join(WATCH_KINDS)}")
+
+
+def load_holds(out_dir: str) -> list[dict]:
+    """The maintainer's holds in answers.toml: [{id, finding, until, watch, since, head}], ids H1, H2, ..."""
+    path = os.path.join(out_dir, ANSWERS_FILE)
+    if not os.path.isfile(path):
+        return []
+    with open(path, "rb") as fh:
+        data = tomllib.load(fh)
+    out = []
+    for n, h in enumerate(data.get("hold", []), 1):
+        where = f"{ANSWERS_FILE} hold {n}"
+        f = h.get("finding")
+        if f is not None and (isinstance(f, bool) or not isinstance(f, (int, str)) or (isinstance(f, str) and not f.strip())):
+            raise ValueError(f"{where}: `finding` must be the brief's number (1) or the id (\"F1\"), or omitted")
+        until = h.get("until")
+        if not isinstance(until, str) or not until.strip():
+            raise ValueError(f"{where}: needs `until`: what the hold is waiting for")
+        watch = h.get("watch")
+        if watch is not None:
+            if not isinstance(watch, str):
+                raise ValueError(f"{where}: `watch` must be text")
+            parse_watch(watch)
+        since = h.get("since")
+        if since is not None and not isinstance(since, (str, datetime.datetime, datetime.date)):
+            raise ValueError(f"{where}: `since` must be an ISO date or date-time")
+        out.append({"id": h.get("id", f"H{n}"), "finding": f, "until": until.strip(), "watch": watch,
+                    "since": since.isoformat() if isinstance(since, (datetime.date, datetime.datetime)) else since,
+                    "head": h.get("head")})
+    return out
+
+
+def held_findings(holds: list[dict], numbers: dict[str, int]) -> dict[str, list[dict]]:
+    """Finding id -> the holds on it (`numbers`: finding id -> the number the brief shows it under).
+    Holds without a finding are under the key "*"."""
+    by_num = {n: fid for fid, n in numbers.items()}
+    out: dict[str, list[dict]] = {}
+    for h in holds:
+        f = h["finding"]
+        key = "*" if f is None else by_num.get(f) if isinstance(f, int) else f
+        if key is not None:
+            out.setdefault(key, []).append(h)
     return out
 
 

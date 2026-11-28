@@ -234,3 +234,25 @@ message skeleton, and the author's branch to push to.
   an AI agent acting on the maintainer's review feedback (`R changes` prints the sentence to use).
 - Do not post or push anything else, and do not merge.
 
+## 9. Holds: waiting on someone or something
+
+The maintainer may park a finding, or the whole review, until something happens: a co-author's
+feedback, the author's next push, another PR merging.
+
+```
+R hold <N|F1|all> --until "<what we are waiting for>" [--watch <condition>]
+R holds [--check]
+```
+
+`until` is the condition in the maintainer's words. `watch`, if given, is a version of it the tool can
+check with `gh`: `comment:<login>` (a comment or review on the PR by that person after the hold began),
+`push` (the PR head moves), `pr:<N>:merged`, `pr:<N>:closed` or `issue:<N>:closed`. The brief marks held
+findings "ON HOLD until ...", `R changes` skips them, and `R status` lists them for every review;
+`R status --check-holds` checks every watched condition at once, which is what an agent looking in
+periodically should run.
+
+When a watched condition is met, tell the maintainer what happened (the detail line links it) and wait.
+Never act on a held finding or release a hold yourself: the maintainer deletes the `[[hold]]` entry from
+`answers.toml` when they decide. A hold with no `watch` can only be checked by reading the PR: say what you
+see, if anything bears on it.
+

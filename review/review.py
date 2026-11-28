@@ -12,6 +12,8 @@
     python3 review/review.py rerun                    # after answering: which categories to redo
     python3 review/review.py promote                  # project-wide answers -> AGENTS.md Invariants
     python3 review/review.py changes                  # findings the maintainer wants fixed: the work list
+    python3 review/review.py hold <N|all> --until TEXT [--watch SPEC]   # park a finding until something happens
+    python3 review/review.py holds [--check]          # list holds; --check tests their `watch` conditions
     python3 review/review.py render   [report.json] [--format text|md]
     python3 review/review.py schema
     python3 review/review.py calibrate list|setup|score|summary ...
@@ -21,6 +23,7 @@ Needs Python 3.11+ and git; nothing else. See review/README.md.
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
 import os
 import shutil
@@ -29,7 +32,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from reviewlib import answers, calibrate, collect as collect_mod, config, render, tasks, validate  # noqa: E402
-from reviewlib import worktree  # noqa: E402
+from reviewlib import holds as holds_mod, worktree  # noqa: E402
 from reviewlib.gitutil import WORKTREE, GitError, default_base, repo_root  # noqa: E402
 
 
@@ -83,6 +86,7 @@ def cmd_changes(args) -> int:
               "asked for any finding to be fixed.")
         return 0
     numbers = render._numbers(final)
+    held = answers.held_findings(answers.load_holds(out), numbers)
     by_id = {f["id"]: f for f in final.get("findings", [])}
     by_num = {n: by_id[i] for i, n in numbers.items()}
     titles = {c["id"]: c["title"] for c in config.categories()}
@@ -94,6 +98,11 @@ def cmd_changes(args) -> int:
             raise ValueError(f"change {k}: no finding {c['finding']!r} in the brief "
                              f"(numbers 1-{len(numbers)}, ids {', '.join(by_id)})")
         n = numbers[f["id"]]
+        on_hold = held.get(f["id"], []) + held.get("*", [])
+        if on_hold:
+            print(f"## {k}. Finding {n} ({f['id']}): ON HOLD until {on_hold[0]['until']}; skip it until the "
+                  "maintainer releases the hold.\n")
+            continue
         how = c["solution"] or "Address it as the review reported it."
         print(f"## {k}. Finding {n} ({f['id']}, {f['severity']}): {f['title']}")
         if f.get("detail"):
@@ -123,6 +132,71 @@ def cmd_changes(args) -> int:
     return 0
 
 
+def cmd_hold(args) -> int:
+    """Append a [[hold]] to answers.toml, stamped with the time and the PR head it was placed at."""
+    out = _out_dir(args)
+    if args.watch:
+        answers.parse_watch(args.watch)
+    pr = worktree.load_pr(args.repo) or {}
+    now = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+    lines = ["", "[[hold]]"]
+    if args.finding != "all":
+        lines.append(f"finding = {args.finding}" if args.finding.isdigit() else f"finding = {json.dumps(args.finding)}")
+    lines.append(f"until = {json.dumps(args.until)}")
+    if args.watch:
+        lines.append(f"watch = {json.dumps(args.watch)}")
+    lines.append(f"since = {json.dumps(now)}")
+    if pr.get("head"):
+        lines.append(f"head = {json.dumps(pr['head'])}")
+    path = os.path.join(out, answers.ANSWERS_FILE)
+    new = not os.path.isfile(path)
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write((answers.ANSWERS_HEADER if new else "") + "\n".join(lines) + "\n")
+    answers.load_holds(out)              # fail now, not later, if the file no longer parses
+    print(f"held {'the review' if args.finding == 'all' else 'finding ' + args.finding} until {args.until}"
+          + (f" (watch: {args.watch})" if args.watch else "") + f"; recorded in {_shown(path)}. "
+          "`review.py submit` (or `render`) shows it in the brief; delete the entry to release it.")
+    return 0
+
+
+def _hold_rows(out: str, pr: dict, repo: str, check: bool) -> list[tuple[dict, str, str, str]]:
+    """(hold, label, state, detail) for each hold in `out`."""
+    hs = answers.load_holds(out)
+    if not hs:
+        return []
+    validated = os.path.join(out, "report.validated.json")
+    final = _load(validated) if os.path.isfile(validated) else {}
+    numbers = render._numbers(final) if final.get("findings") else {}
+    titles = {f["id"]: f["title"] for f in final.get("findings", [])}
+    by_num = {n: i for i, n in numbers.items()}
+    rows = []
+    for h in hs:
+        f = h["finding"]
+        fid = None if f is None else by_num.get(f) if isinstance(f, int) else f
+        label = "whole review" if f is None else f"finding {numbers.get(fid, f)}" + (f" ({fid}: {titles[fid][:70]})"
+                                                                                 if fid in titles else "")
+        state, detail = holds_mod.check(h, pr, repo, pr.get("started")) if check else \
+            ("unchecked", "") if h.get("watch") else ("manual", "")
+        rows.append((h, label, state, detail))
+    return rows
+
+
+def cmd_holds(args) -> int:
+    out = _out_dir(args)
+    pr = worktree.load_pr(args.repo) or {}
+    rows = _hold_rows(out, pr, args.repo, args.check)
+    if not rows:
+        print("Nothing on hold.")
+        return 0
+    for h, label, state, detail in rows:
+        print(f"{h['id']:<4} {label}\n     until: {h['until']}" + (f"\n     watch: {h['watch']}" if h.get("watch") else "")
+              + (f"\n     [{state.upper()}] {detail}" if args.check else ""))
+    if args.check and any(r[2] == "met" for r in rows):
+        print("\nA watched condition has been met: tell the maintainer, with the detail above. Do not act on the "
+              "finding or release the hold yourself; that is their decision.")
+    return 0
+
+
 def _maintainer_repo(args) -> str:
     """Where AGENTS.md's Invariants are read from and promoted to: the main checkout, not a review worktree
     (which holds the PR's own, possibly older, AGENTS.md and is thrown away when the review ends)."""
@@ -144,6 +218,10 @@ def cmd_start(args) -> int:
 
 def cmd_status(args) -> int:
     rows = worktree.status(args.repo)
+    for r in rows:
+        sdir = worktree.state_dir(r["path"])
+        hrows = _hold_rows(sdir, worktree.load_pr(r["path"]) or {}, r["path"], args.check_holds)
+        r["holds"] = [(label, state, h["until"], detail) for h, label, state, detail in hrows]
     if not rows:
         print("No review worktrees. Start one with `review.py start <PR>`.")
         return 0
@@ -160,6 +238,9 @@ def cmd_status(args) -> int:
         print(f"#{r['number']:<5} {r['stage']:<10} {r['state'].lower():<7} {r['title'][:60]}")
         print(f"       {r['path']}  [{r['branch']}]" + (f"\n       {verdicts}" if verdicts else "")
               + (f"; {'; '.join(extra)}" if extra else ""))
+        for label, state, until, detail in r["holds"]:
+            print(f"       on hold: {label}, until {until}"
+                  + (f"  [{state.upper()}: {detail}]" if args.check_holds and state != "manual" else ""))
     return 0
 
 
@@ -431,6 +512,7 @@ def main(argv=None) -> int:
     p.set_defaults(fn=cmd_start)
 
     p = sub.add_parser("status", help="list review worktrees and where each review stands")
+    p.add_argument("--check-holds", action="store_true", help="also check each hold's `watch` condition with gh")
     p.set_defaults(fn=cmd_status)
 
     p = sub.add_parser("collect", help="gather evidence about a change into evidence.json")
@@ -469,6 +551,16 @@ def main(argv=None) -> int:
     p = sub.add_parser("changes", help="the work list for findings the maintainer wants fixed ([[change]] in "
                                        "answers.toml): commit messages, and where to push")
     p.set_defaults(fn=cmd_changes)
+
+    p = sub.add_parser("hold", help="put a finding (or `all`: the whole review) on hold until a condition holds")
+    p.add_argument("finding", help="the finding's number in the brief, its id (F1), or `all`")
+    p.add_argument("--until", required=True, help="what the hold waits for, in your words")
+    p.add_argument("--watch", help=f"a condition an agent can check: {', '.join(answers.WATCH_KINDS)}")
+    p.set_defaults(fn=cmd_hold)
+
+    p = sub.add_parser("holds", help="list this review's holds")
+    p.add_argument("--check", action="store_true", help="check each hold's `watch` condition with gh")
+    p.set_defaults(fn=cmd_holds)
 
     p = sub.add_parser("promote", help="add answers marked scope = \"project\" to AGENTS.md's Invariants section")
     p.set_defaults(fn=cmd_promote)

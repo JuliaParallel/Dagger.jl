@@ -878,6 +878,35 @@ class TestAnswerLoop(Fixture):
         code, _ = self.run_cli("changes")
         self.assertEqual(code, 2)
 
+    def test_holds(self):
+        code, text = self.run_cli("submit")
+        self.assertEqual(code, 0, text)
+        code, text = self.run_cli("hold", "1", "--until", "the co-author replies", "--watch", "comment:someone")
+        self.assertEqual(code, 0, text)
+        code, text = self.run_cli("hold", "all", "--until", "the release is out")
+        self.assertEqual(code, 0, text)
+        self.assertNotEqual(self.run_cli("hold", "2", "--until", "x", "--watch", "sometime")[0], 0)
+        with open(os.path.join(self.out, "answers.toml"), "a") as fh:
+            fh.write('\n[[change]]\nfinding = 1\n\n[[change]]\nfinding = 2\n')
+        code, text = self.run_cli("submit")
+        self.assertEqual(code, 0, text)
+        self.assertIn("ON HOLD until the co-author replies [watch: comment:someone]", text)
+        self.assertIn("review ON HOLD until the release is out", text)
+        md = open(os.path.join(self.out, "brief.md")).read()
+        self.assertIn("**ON HOLD until the co-author replies", md)
+        code, text = self.run_cli("holds")
+        self.assertIn("H1", text)
+        self.assertIn("whole review", text)
+        # A held finding is skipped by `changes`; so is everything, while the whole review is held.
+        code, text = self.run_cli("changes")
+        self.assertEqual(text.count("ON HOLD"), 2)
+        from reviewlib import holds
+        self.assertEqual(holds.check({"until": "x", "watch": None}, {}, self.repo, None)[0], "manual")
+        with mock.patch.object(holds, "_gh", return_value=[{"user": "Someone", "at": "2099-01-01T00:00:00Z", "url": "u"}]):
+            state, detail = holds.check({"until": "x", "watch": "comment:someone", "since": "2026-01-01"},
+                                        {"number": 7}, self.repo, None)
+        self.assertEqual(state, "met")
+
     def test_question_must_exist_and_be_well_formed(self):
         r = self.good_report()
         r["categories"]["necessity"]["claims"][0]["question"] = "q9"

@@ -29,6 +29,11 @@ an agent when it cannot push:
 
     python3 review/review.py changes                 # the work list, commit messages, and where to push
 
+Findings can also wait on someone or something; an agent can check the `--watch` conditions periodically:
+
+    python3 review/review.py hold 1 --until "@fda-tome's feedback" --watch comment:fda-tome
+    python3 review/review.py status --check-holds    # every review's holds, and whether they are met
+
 Each PR's review lives in its own worktree, with its state in `.review/` there, so several reviews can run
 for days side by side; `python3 review/review.py status` lists them. Agents follow [`REVIEW.md`](REVIEW.md). Requires Python 3.11+ and git; `gh` only for `--pr`.
 

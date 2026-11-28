@@ -234,6 +234,9 @@ def assemble(frag_dir: str, ev: dict) -> dict:
                if a["id"] not in {x["id"] for x in applied}]
     if pending:
         report["answers_pending"] = pending
+    holds = answers_mod.load_holds(out_dir)
+    if holds:
+        report["holds"] = holds
     before = os.path.join(out_dir, answers_mod.BEFORE_FILE)
     if os.path.isfile(before):
         with open(before, encoding="utf-8") as fh:

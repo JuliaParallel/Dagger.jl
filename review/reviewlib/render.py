@@ -291,10 +291,24 @@ def _changes_line(final: dict) -> str | None:
     return ", ".join(f"{titles[c['category']]} {LABEL[c['before']].lower()} → {LABEL[c['after']].lower()}" for c in ch)
 
 
+def _holds_on(final: dict | None, f: dict | None) -> list[dict]:
+    """The maintainer's holds on finding `f` (or on the whole review, for f=None)."""
+    if not final or not final.get("holds"):
+        return []
+    from . import answers as answers_mod
+    held = answers_mod.held_findings(final["holds"], _numbers(final))
+    return held.get("*" if f is None else f["id"], [])
+
+
+def _hold_text(h: dict) -> str:
+    return f"ON HOLD until {h['until']}" + (f" [watch: {h['watch']}]" if h.get("watch") else "")
+
+
 def _finding_lines(n: int, f: dict, verbose: bool, final: dict | None = None) -> list[str]:
     titles = _titles()
     tag = "" if f["basis"] == "supported" else "  [inferred only: not verified]"
     out = [f"  {n}. {SEV_LABEL[f['severity']]:<10} {f['title']}{tag}"]
+    out += [f"     {_hold_text(h)}" for h in _holds_on(final, f)]
     if f["detail"]:
         out.append(f"     {f['detail']}")
     deps = _depends(final, f) if final else []
@@ -327,6 +341,7 @@ def _brief_text(final: dict, ev: dict, nits: bool = False, verbose: bool = False
     ]
     if _answers_line(final):
         out.append(f"  answers: {_answers_line(final)}")
+    out += [f"  review {_hold_text(h)}" for h in _holds_on(final, None)]
     out += [f"  WARNING: {w}" for w in final["warnings"]]
     major, minor = _major_minor(final)
     out += ["", f"DECIDE  {_decide_header(final)}"]
@@ -388,6 +403,7 @@ def _finding_md(n: int, f: dict, final: dict | None = None) -> list[str]:
     esc = lambda s: str(s).replace("<", "&lt;")
     tag = "" if f["basis"] == "supported" else " *(inferred only: not verified)*"
     out = [f"{n}. **{SEV_LABEL[f['severity']]}** {esc(f['title'])}{tag}  "]
+    out += [f"   **{esc(_hold_text(h))}**  " for h in _holds_on(final, f)]
     if f["detail"]:
         out.append(f"   {esc(f['detail'])}  ")
     deps = _depends(final, f) if final else []
@@ -419,6 +435,7 @@ def _brief_md(final: dict, ev: dict) -> str:
         out[-1] += "  "
         out.append(f"**Answers:** {_answers_line(final)}")
     out += [f"\n> **Warning:** {w}" for w in final["warnings"]]
+    out += [f"\n> **Review {esc(_hold_text(h))}**" for h in _holds_on(final, None)]
     major, minor = _major_minor(final)
     out += ["", f"### Decide ({_decide_header(final)})", ""]
     if not major:

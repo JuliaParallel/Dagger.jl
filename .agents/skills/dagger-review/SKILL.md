@@ -27,6 +27,10 @@ changes` lists them: make one commit per finding on the review branch and push i
 branch, or post a PR review saying it was written by an agent if that is not possible (REVIEW.md step 8).
 This is the one case where the review agent edits code.
 
+Findings the maintainer has put on hold (`[[hold]]`, REVIEW.md step 9) are left alone. When asked to look in
+on reviews, run `python3 review/review.py status --check-holds` and report any hold whose condition is met;
+releasing it is the maintainer's call.
+
 Three things that are easy to get wrong:
 
 - Do not review a change this session wrote without saying so (`"authored_change": true`).

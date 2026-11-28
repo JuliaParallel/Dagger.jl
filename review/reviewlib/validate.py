@@ -490,6 +490,7 @@ def finalize(report: dict, ev: dict, result: Result) -> dict:
         "explained": explained(cats),
         "questions": _question_status(report, findings),
         "answers": report.get("answers") or [],
+        "holds": report.get("holds") or [],
         "verdict_changes": [{"category": c, "before": v, "after": cats[c]["verdict"]}
                             for c, v in (report.get("previous_verdicts") or {}).items()
                             if c in cats and cats[c]["verdict"] != v],
@@ -640,6 +641,8 @@ def json_schema() -> dict:
                            "properties": {i: {"$ref": "#/$defs/category"} for i in ids}},
             "answers": {"type": "array", "description": "assembled from rerun.json: maintainer answers sent to reviewers"},
             "answers_pending": {"type": "array", "description": "assembled: answers in answers.toml not yet sent"},
+            "holds": {"type": "array", "description": "assembled: findings (or the whole review) the maintainer "
+                                                      "has put on hold, and what each waits for"},
             "previous_verdicts": {"type": "object", "description": "assembled from report.before.json"},
             "findings": {"type": "array", "description": "problem claims grouped by the defect they describe; "
                          "required when there is more than one problem claim", "items": {

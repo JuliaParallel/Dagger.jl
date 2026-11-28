@@ -120,6 +120,10 @@
    "type": "array",
    "description": "assembled: answers in answers.toml not yet sent"
   },
+  "holds": {
+   "type": "array",
+   "description": "assembled: findings (or the whole review) the maintainer has put on hold, and what each waits for"
+  },
   "previous_verdicts": {
    "type": "object",
    "description": "assembled from report.before.json"
