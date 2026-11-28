@@ -1023,3 +1023,17 @@ lesson.
     and MPI paths. When diagnosing MPI uniformity errors, check for an earlier
     task failure that left ranks on different operations. Compare the actual
     Julia versions behind rolling CI labels such as `pre`.
+
+101. **In eager mode, the scheduler's root thunk counts as running for the
+    scheduler's whole life.** `start_state` credits it to `running_count`, and
+    it gives the credit back only after `state.halt` is notified. So
+    `running_count == 0` never happens before a halt, and any wait for "all
+    running work has drained" must allow for the root (`<= 1` while it is
+    alive, as `cancel!`'s halt drain does via `_eager_root_thunk`). The old
+    halt only looked fast because `cancel!`'s fallback pass interrupted the
+    root, which released its credit; once the fallback skipped the root,
+    every `cancel!(; halt_sch=true)` waited out its full 5 s timeout (PR
+    #803). Note also that thunks waiting on dependencies hold no credit until
+    they become ready, so `running_count` covers running and ready work only.
+    Compare the root by identity and not-finished state, not by id alone:
+    Thunk pooling (lesson 8) hands a recycled thunk a fresh id.
