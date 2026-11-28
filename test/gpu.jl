@@ -91,6 +91,24 @@ end
     end
 end
 
+@testset "Datadeps never frees a device argument ($name)" for (name, scope) in GPU_SCOPES
+    # Datadeps frees only slots it allocated itself. `transpose(X)` has `X`'s
+    # aliasing but defaults to the host memory space, so a host task reading it
+    # registers `X`'s memory there first. The device task's slot for `X` is then
+    # `X` itself, which used to be recorded as a copy, and freed at region end.
+    proc = only(Dagger.compatible_processors(scope))
+    host = Dagger.scope(worker=1, thread=1)
+    X = Dagger.move(Dagger.ThreadProc(1, 1), proc, ones(Float32, 4, 4))
+    Dagger.with_options(; scope=Dagger.UnionScope(host, scope)) do
+        Dagger.spawn_datadeps() do
+            Dagger.@spawn scope=host size(In(transpose(X)))
+            Dagger.@spawn scope=scope addarray!(InOut(X))
+        end
+    end
+    Dagger.gpu_synchronize(proc)
+    @test Dagger.with_context(()->Array(X), proc) == fill(2f0, 4, 4)
+end
+
 function generate_thunks()
     as = [Dagger.spawn(x->x+1, 1) for i in 1:10]
     Dagger.spawn((xs...)->[sum(xs)], as...)

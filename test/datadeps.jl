@@ -1312,3 +1312,85 @@ end
         end
     end
 end
+
+# A memory space and processor defined outside Dagger, as the processor docs
+# invite. It relies on the default `move`, which is the identity, so a slot made
+# in this space for an argument from host memory is the argument itself.
+@everywhere begin
+    struct IdentityMoveSpace <: Dagger.MemorySpace
+        owner::Int
+    end
+    struct IdentityMoveProc <: Dagger.Processor
+        owner::Int
+    end
+    Dagger.get_parent(proc::IdentityMoveProc) = Dagger.OSProc(proc.owner)
+    Dagger.root_worker_id(space::IdentityMoveSpace) = space.owner
+    Dagger.memory_spaces(proc::IdentityMoveProc) = Set([IdentityMoveSpace(proc.owner)])
+    Dagger.processors(space::IdentityMoveSpace) = Set([IdentityMoveProc(space.owner)])
+    Dagger.iscompatible_func(::IdentityMoveProc, opts, f) = true
+    Dagger.iscompatible_arg(::IdentityMoveProc, opts, x) = true
+    Dagger.default_enabled(::IdentityMoveProc) = true
+    Dagger.execute!(::IdentityMoveProc, f, args...) = f(args...)
+end
+
+@testset "Datadeps never frees the user's own object" begin
+    # Datadeps frees only slots it allocated itself. Each case below makes a
+    # slot that is the user's object (or holds its payload), in a space other
+    # than the one its aliasing was first registered in, and checks that the
+    # cache records it as an original -- which the region-end free loop skips --
+    # rather than as a Datadeps-allocated copy.
+    accel = Dagger.current_acceleration()
+    here = Dagger.CPURAMMemorySpace(myid())
+    there = IdentityMoveSpace(myid())
+    proc = IdentityMoveProc(myid())
+    new_cache(space) = (backing = Dagger.tochunk(Dagger.AliasedObjectCacheStore(accel));
+                        (Dagger.AliasedObjectCache(accel, space, backing), Dagger.unwrap(backing)))
+
+    @testset "a move that hands back the argument's payload" begin
+        x = rand(4)
+        key = Dagger.aliasing(accel, x, identity)
+        cache, store = new_cache(there)
+        y = Dagger.aliased_object!(_->Dagger.tochunk(x, proc, there), cache, x)
+        @test Dagger.unwrap(y) === x
+        @test Dagger.is_original(store, there, key)
+
+        # A real copy is still Datadeps' to free
+        cache, store = new_cache(there)
+        Dagger.aliased_object!(_->Dagger.tochunk(copy(x), proc, there), cache, x)
+        @test !Dagger.is_original(store, there, key)
+    end
+
+    @testset "a slot that is the argument itself" begin
+        # Two arguments with the same aliasing, labelled in different spaces of
+        # one process (as `transpose(X)`, which defaults to the host space, and
+        # a device array `X` are). The second one's in-place slot is itself.
+        x = rand(4)
+        x_there = Dagger.tochunk(x, proc, there)
+        x_here = Dagger.tochunk(x)
+        key = Dagger.aliasing(accel, x_here, identity)
+        backing = Dagger.tochunk(Dagger.AliasedObjectCacheStore(accel))
+        store = Dagger.unwrap(backing)
+        Dagger.aliased_object!(Returns(x_there), Dagger.AliasedObjectCache(accel, there, backing), x_there)
+        y = Dagger.aliased_object!(Returns(x_here), Dagger.AliasedObjectCache(accel, here, backing), x_here)
+        @test y === x_here
+        @test Dagger.is_original(store, here, key)
+    end
+
+    @testset "end to end, with a user-defined processor" begin
+        # A Libc-backed array is the one host array `unsafe_free!` releases, and
+        # `libc_backed` passes it through `move_rewrap` unchanged.
+        Dagger.add_processor_callback!(()->IdentityMoveProc(myid()), :identity_move_proc)
+        try
+            A = Dagger.alloc_libc_array(Float64, 4)
+            fill!(A, 1.0)
+            Dagger.spawn_datadeps() do
+                Dagger.@spawn scope=Dagger.ExactScope(proc) (x->(x[1] = 2.0; nothing))(InOut(A))
+            end
+            @test Dagger.is_libc_allocated(A)
+            @test A == [2.0, 1.0, 1.0, 1.0]
+            Dagger.unsafe_free!(A)
+        finally
+            Dagger.delete_processor_callback!(:identity_move_proc)
+        end
+    end
+end
