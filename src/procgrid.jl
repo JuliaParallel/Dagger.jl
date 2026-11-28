@@ -103,7 +103,7 @@ function build_procgrid(assignment::AssignmentType{N}, sizeA::NTuple{N,Int},
     elseif assignment isa AbstractArray{<:Int, N}
         missingprocs = filter(p -> p ∉ procs(), assignment)
         isempty(missingprocs) || error("Specified workers are not available: $missingprocs")
-        return DenseProcGrid([ThreadProc(proc, 1) for proc in assignment])
+        return DenseProcGrid([first_thread_proc(proc) for proc in assignment])
     elseif assignment isa AbstractArray{<:Processor, N}
         missingprocs = filter(p -> p ∉ availprocs, assignment)
         isempty(missingprocs) || error("Specified processors are not available: $missingprocs")

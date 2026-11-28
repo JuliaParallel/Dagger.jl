@@ -125,8 +125,11 @@ end
             # Where unconstrained tasks run
             sleep_tid() = (sleep(0.05); Threads.threadid())
             free_tids = sort!(unique(fetch.([Dagger.@spawn sleep_tid() for _ in 1:16])))
+            # Worker-ID assignment picks the worker's first CPU thread
+            A = Dagger.distribute(ones(4, 4), Dagger.Blocks(2, 2), fill(1, 2, 2))
+            grid_tids = sort!(unique([fetch(c; raw=true).processor.tid for c in A.chunks]))
             println(repr((; default_tids, interactive_tids, proc_tids, exact_tids,
-                            free_tids)))
+                            free_tids, grid_tids)))
             """
         # Resolve packages and preferences (the transport) like this process
         load_path = join(Base.load_path(), Sys.iswindows() ? ';' : ':')
@@ -154,6 +157,7 @@ end
             @test result.exact_tids == result.default_tids
             @test isempty(intersect(result.free_tids, result.interactive_tids))
             @test result.free_tids ⊆ result.default_tids
+            @test result.grid_tids == [first(result.default_tids)]
         end
     end
 end
