@@ -2031,6 +2031,15 @@ end
 # uniform Chunk (real payload on the destination, placeholder elsewhere).
 # Both ranks run move: owner does egress before send, dest does ingress after
 # recv. Chunk type is computed uniformly on every rank via move_type.
+#
+# The result is a Datadeps slot copy, which Datadeps frees at region end. Like
+# the generic leaf (`tochunk(libc_backed(move(...)))`), the payload is made
+# Libc-backed so that free actually releases it; this has to happen here, on
+# the rank holding the payload, because the Chunk returned to every rank is
+# only a handle (`libc_backed` passes a Chunk through unchanged). Only the
+# destination rank's local storage is affected, never the Chunk's type or the
+# messages exchanged, so the ranks stay uniform. `libc_backed` leaves anything
+# but a CPU isbits `Array` alone, so device payloads are unaffected.
 function mpi_endpoint_transfer(accel::MPIAcceleration, from_proc, to_proc, from_space, to_space, w::MPIWireValue{T}) where T
     local_rank = MPI.Comm_rank(accel.comm)
     from_mpi = as_mpi_proc(from_proc, from_space)
@@ -2043,6 +2052,11 @@ function mpi_endpoint_transfer(accel::MPIAcceleration, from_proc, to_proc, from_
         # converting between inner spaces (e.g. CPU -> GPU) when they differ
         if local_rank == from_space.rank
             value = move(from_mpi, to_mpi, wire_value(w))
+            # Within one space `move` is the identity: the "copy" is the value
+            # itself, which must be neither duplicated nor ever freed.
+            if from_space != to_space
+                value = Dagger.libc_backed(value)
+            end
             return tochunk(value, to_proc, to_space; type=T_new)
         else
             return tochunk(nothing, to_proc, to_space; type=T_new)
@@ -2072,6 +2086,7 @@ function mpi_endpoint_transfer(accel::MPIAcceleration, from_proc, to_proc, from_
         value = recv_yield(accel.comm, from_space.rank, tag)
         # Dest: ingress move into this space's native storage
         value = move(from_mpi, to_mpi, value)
+        value = Dagger.libc_backed(value)
         return tochunk(value, to_proc, to_space; type=T_new)
     else
         return tochunk(nothing, to_proc, to_space; type=T_new)
@@ -2146,8 +2161,9 @@ function move_rewrap(accel::MPIAcceleration, cache::AliasedObjectCache, from_pro
                 return mpi_endpoint_alloc(accel, to_proc, to_space, T_dest, w)
             end
         end
+        # The transfer makes its payload freeable on the destination rank
         return aliased_object!(cache, w) do w
-            return Dagger.libc_backed(mpi_endpoint_transfer(accel, from_proc, to_proc, from_space, to_space, w))
+            return mpi_endpoint_transfer(accel, from_proc, to_proc, from_space, to_space, w)
         end
     end
 
