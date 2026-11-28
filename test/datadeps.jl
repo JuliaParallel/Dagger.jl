@@ -1186,6 +1186,25 @@ include("noaliasing_defs.jl")
             end
         end
     end
+
+    @testset "unkeyed slot construction" begin
+        accel = Dagger.current_acceleration()
+        backing = Dagger.tochunk(Dagger.AliasedObjectCacheStore(accel))
+        x = Dagger.tochunk(noalias_val(1))
+        space = Dagger.memory_space(x)
+        # In its own space the value is its own slot, never a copy: a copy
+        # there would not be copied back after a write.
+        cache = Dagger.AliasedObjectCache(accel, space, backing)
+        @test Dagger.aliased_object!(_->error("copied an in-place value"), cache, x) === x
+        # Elsewhere, a copy made in the wrong space is caught, as on the
+        # cached path.
+        if nprocs() >= 2
+            other = Dagger.CPURAMMemorySpace(workers()[1])
+            other_cache = Dagger.AliasedObjectCache(accel, other, backing)
+            @test_throws AssertionError Dagger.aliased_object!(
+                _->Dagger.tochunk(noalias_val(2)), other_cache, x)
+        end
+    end
 end
 
 # Custom scheduler tests

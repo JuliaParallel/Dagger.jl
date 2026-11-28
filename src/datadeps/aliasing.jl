@@ -635,11 +635,7 @@ function set_key_stored!(accel::DistributedAcceleration, cache::AliasedObjectCac
 end
 
 function aliased_object!(f, cache::AliasedObjectCache, x; ainfo=aliasing(cache.accel, x, identity))
-    # Aliasing that describes no memory has no identity: every such value would
-    # share one cache key, so the second distinct argument would be handed the
-    # first one's slot. There is no aliasing to preserve, so each value gets its
-    # own copy. See `describes_memory`.
-    describes_memory(ainfo)::Bool || return f(x)::Chunk
+    describes_memory(ainfo)::Bool || return unkeyed_object!(f, cache, x)
     x_space = memory_space(x)
     if !is_key_present(cache, x_space, ainfo)
         # Preserve the object's memory-space/processor pairing when inserting
@@ -661,6 +657,33 @@ function aliased_object!(f, cache::AliasedObjectCache, x; ainfo=aliasing(cache.a
         set_stored!(cache.accel, cache, y, ainfo)
         return y
     end
+end
+
+"""
+    unkeyed_object!(f, cache, x) -> Chunk
+
+The slot in `cache.space` for `x`, an argument whose aliasing describes no
+memory (see `describes_memory`), made without consulting the cache.
+
+Such aliasing has no identity to key the cache on -- every `NoAliasing()`
+compares equal -- so a cached slot would be handed to whichever such argument
+asked next; and there is no shared memory to preserve. Each argument therefore
+gets the slot the cache would give it if its key were unique:
+
+- In its own space, the slot is `x` itself, the user's original data, which is
+  never freed. It must not be a copy: an argument is assumed current where it
+  lives, so writes to a copy there would never be copied back.
+- Elsewhere, `f` makes a private copy.
+"""
+function unkeyed_object!(f, cache::AliasedObjectCache, x)
+    x_space = memory_space(x)
+    if x_space == cache.space
+        return x isa Chunk ? x : tochunk(x, first(processors(x_space)))
+    end
+    y = f(x)
+    @assert y isa Chunk "Didn't get a Chunk from functor"
+    @assert memory_space(y) == cache.space "Space mismatch! $(memory_space(y)) != $(cache.space)"
+    return y
 end
 
 # N.B. Declared `mutable` (despite no field ever being rebound) purely for
@@ -1443,7 +1466,9 @@ function generate_slot!(state::DataDepsState, dest_space, data)
         # (and DRef) over the very same memory, which costs a MemPool round-trip
         # per argument per region and buys nothing. Still route through
         # `aliased_object!` so the cache records this object as the (never-freed)
-        # original for its aliasing key, exactly as the general path does.
+        # original for its aliasing key, as the general path does -- unless its
+        # aliasing describes no memory, in which case nothing is recorded and the
+        # object is simply its own slot (see `unkeyed_object!`).
         aliased_object!(Returns(data), aliased_object_cache, data)::Chunk
     else
         moved = with(DATADEPS_THUNK_ID=>tid) do
