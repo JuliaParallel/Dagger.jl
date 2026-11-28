@@ -63,10 +63,20 @@ def task_prompt(cat_id: str, ev: dict, out_dir: str = "review/out") -> str:
         out.append(f"- `pass` in this category additionally requires a measured claim citing evidence under "
                    f"{' or '.join('`' + n + '`' for n in needs)}. If that was not collected, do not pass.")
     out += [
-        "- Mark each claim that states something wrong with the change with `\"problem\": true`. `concern` and `fail` "
-        "need at least one; `pass` and `na` may have none. The lines cited by problem claims become the maintainer's "
-        "reading list, so cite exactly the lines he should look at, keep ranges tight, and write the claim so it "
-        "makes sense on its own.",
+        "- Mark each claim that states something wrong with the change with `\"problem\": true` and a `severity`:",
+        "  - `blocker`: the change must not merge as it is (wrong results, a crash or hang, a broken user, a "
+        "regression the rubric calls a `fail`).",
+        "  - `should-fix`: the change can merge only once this is fixed or the maintainer knowingly accepts it "
+        "(the rubric's `concern`).",
+        "  - `nit`: worth one sentence to the author; it does not change the verdict.",
+        "- The worst severity among your measured or traced problem claims *is* the verdict: any `blocker` makes it "
+        "`fail`, else any `should-fix` makes it `concern`, else it is `pass`. So choose each severity from the rubric "
+        "and what the problem costs a user, then let the verdict follow; a category with only nits passes. "
+        "Do not inflate: a maintainer who is sent five should-fix items for a 20-line change stops reading.",
+        "- Report what *this change* gets wrong. A weakness that already existed in the base tree, or one the "
+        "change merely fails to fix, is at most a `nit`, and say that it predates the change.",
+        "- The lines cited by problem claims become the maintainer's reading list, so cite exactly the lines he "
+        "should look at, keep ranges tight, and write the claim so it makes sense on its own.",
         "- The summary is one line, at most 200 characters, stating the impact on this category in plain words. "
         "No hedging, no restating the question.",
         "",
@@ -102,7 +112,7 @@ def task_prompt(cat_id: str, ev: dict, out_dir: str = "review/out") -> str:
         "summary": "One line: the impact on this category.",
         "claims": [
             {"text": "What the evidence shows.", "basis": "measured", "evidence": ["/pointer/into/evidence"]},
-            {"text": "What is wrong, where, and why it matters.", "basis": "traced", "problem": True,
+            {"text": "What is wrong, where, and why it matters.", "basis": "traced", "problem": True, "severity": "should-fix",
              "cites": [{"file": "src/example.jl", "lines": [120, 134], "quote": "text copied from those lines"}]},
         ],
         "flags": [{"id": "F1", "disposition": "benign", "note": "why"}],

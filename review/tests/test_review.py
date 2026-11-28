@@ -197,30 +197,30 @@ class Fixture(unittest.TestCase):
             "verdict": "fail", "summary": "Exported distribute(::AbstractVector, ::Int) was removed.",
             "claims": [
                 {"text": "The static scan lists a removed public method.", "basis": "measured", "evidence": ["/api/removed/0"]},
-                {"text": "The method existed at base and is gone.", "basis": "traced", "problem": True,
+                {"text": "The method existed at base and is gone.", "basis": "traced", "problem": True, "severity": "blocker",
                  "cites": [{"file": "src/Mini.jl", "lines": [11, 11], "side": "base",
                             "quote": "distribute(x::AbstractVector, n::Int) = distribute(x, (n,))"}]},
             ]}
         cats["documented"] = {
             "verdict": "fail", "summary": "tilecount is exported with no docstring.",
-            "claims": [{"text": "New export lacks a docstring.", "basis": "measured", "problem": True,
+            "claims": [{"text": "New export lacks a docstring.", "basis": "measured", "problem": True, "severity": "blocker",
                         "evidence": ["/docs/new_public_without_docstring/0"]}]}
         cats["heterogeneity"] = {
             "verdict": "concern", "summary": "spawn gates on nworkers() == 1.",
-            "claims": [{"text": "The gate treats one remote worker as none.", "basis": "traced", "problem": True,
+            "claims": [{"text": "The gate treats one remote worker as none.", "basis": "traced", "problem": True, "severity": "should-fix",
                         "cites": [{"file": "src/Mini.jl", "lines": [9, 11], "quote": "if nworkers() == 1"}]}],
             "flags": [{"id": self.flag("nworkers-gate")["id"], "disposition": "real", "note": "false with one remote worker"}]}
         cats["necessity"] = {
             "verdict": "concern", "summary": "Leftover println in spawn.",
-            "claims": [{"text": "Debug output on the spawn path.", "basis": "traced", "problem": True,
+            "claims": [{"text": "Debug output on the spawn path.", "basis": "traced", "problem": True, "severity": "should-fix",
                         "cites": [{"file": "src/Mini.jl", "lines": [10, 10], "quote": 'println("local")'}]}],
             "flags": [{"id": self.flag("debug-output")["id"], "disposition": "real", "note": "debugging leftover"}]}
         cats["tested"] = {
             "verdict": "fail", "summary": "helper assertion marked broken; new test file is never included.",
-            "claims": [{"text": "extra.jl is not referenced by any runner.", "basis": "measured", "problem": True,
+            "claims": [{"text": "extra.jl is not referenced by any runner.", "basis": "measured", "problem": True, "severity": "blocker",
                         "evidence": ["/tests/new_test_files_not_referenced"]}],
             "flags": [{"id": self.flag("test-weakened")["id"], "disposition": "real", "note": "no source reason"}]}
-        return {"schema_version": 1, "evidence_id": self.ev["evidence_id"], "title": "Add tilecount",
+        return {"schema_version": config.SCHEMA_VERSION, "evidence_id": self.ev["evidence_id"], "title": "Add tilecount",
                 "intent": "Expose the number of tiles and a policy hook.",
                 "reviewer": {"harness": "unittest", "model": "none", "authored_change": False},
                 "categories": cats}
@@ -505,15 +505,43 @@ class TestValidate(Fixture):
     def test_concern_must_mark_its_problem(self):
         r = self.good_report()
         del r["categories"]["necessity"]["claims"][0]["problem"]
+        del r["categories"]["necessity"]["claims"][0]["severity"]
         self.assertIn("E032", self.codes(r))
 
     def test_pass_cannot_carry_a_problem(self):
         r = self.good_report()
         r["categories"]["extensible"] = {
             "verdict": "pass", "summary": "Fine.",
-            "claims": [{"text": "Hard-coded.", "basis": "traced", "problem": True,
+            "claims": [{"text": "Hard-coded.", "basis": "traced", "problem": True, "severity": "should-fix",
                         "cites": [{"file": "src/Mini.jl", "lines": [21, 21], "quote": "tilecount(x) = length(x)"}]}]}
         self.assertIn("E033", self.codes(r))
+
+    def test_problem_needs_a_severity(self):
+        r = self.good_report()
+        del r["categories"]["necessity"]["claims"][0]["severity"]
+        self.assertIn("E024", self.codes(r))
+        r = self.good_report()
+        r["categories"]["compatible"]["claims"][0]["severity"] = "nit"     # not a problem claim
+        self.assertIn("E024", self.codes(r))
+
+    def test_worst_severity_fixes_the_verdict(self):
+        r = self.good_report()
+        r["categories"]["necessity"]["claims"][0]["severity"] = "blocker"  # under `concern`
+        self.assertIn("E034", self.codes(r))
+        r = self.good_report()
+        r["categories"]["compatible"]["claims"][1]["severity"] = "should-fix"  # under `fail`
+        self.assertIn("E034", self.codes(r))
+        r = self.good_report()
+        r["categories"]["necessity"]["claims"][0]["severity"] = "nit"      # only nits: the verdict is `pass`
+        self.assertIn("E034", self.codes(r))
+        r["categories"]["necessity"]["verdict"] = "pass"
+        r["categories"]["necessity"]["flags"][0]["disposition"] = "benign"
+        self.assertEqual(self.codes(r), [])
+
+    def test_unverified_may_carry_any_problem(self):
+        r = self.good_report()
+        r["categories"]["necessity"]["verdict"] = "unverified"
+        self.assertEqual(self.codes(r), [])
 
     def test_address_flag_must_be_dispositioned(self):
         r = self.good_report()

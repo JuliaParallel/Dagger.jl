@@ -14,7 +14,7 @@
  ],
  "properties": {
   "schema_version": {
-   "const": 1
+   "const": 2
   },
   "evidence_id": {
    "type": "string"
@@ -156,6 +156,14 @@
        "problem": {
         "type": "boolean",
         "description": "true if this claim states something wrong with the change; its cited lines go on the maintainer's reading list"
+       },
+       "severity": {
+        "enum": [
+         "blocker",
+         "should-fix",
+         "nit"
+        ],
+        "description": "required when `problem` is true; the worst supported severity fixes the verdict (blocker: fail, should-fix: concern, nit: pass)"
        },
        "evidence": {
         "type": "array",

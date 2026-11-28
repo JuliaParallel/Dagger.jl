@@ -189,7 +189,7 @@ def _brief_text(final: dict, ev: dict) -> str:
         for r in final["read_these"]:
             loc = f"{r['file']}:{r['lines'][0]}-{r['lines'][1]}" + (" (base)" if r["side"] == "base" else "")
             out.append(f"  {loc}")
-            out += [f"      {titles[x['category']]}: {_clip(x['text'])}" for x in r["reasons"]]
+            out += [f"      {titles[x['category']]} [{x['severity']}]: {_clip(x['text'])}" for x in r["reasons"]]
     out += ["", "TOOL FACTS  (computed, not from the reviewer)"]
     out += [f"  {label:<14} {text}" for label, text in tool_facts(ev, final)]
     out += ["", "FILES"]
@@ -227,7 +227,7 @@ def _brief_md(final: dict, ev: dict) -> str:
         for r in final["read_these"]:
             loc = f"`{r['file']}:{r['lines'][0]}-{r['lines'][1]}`" + (" (base)" if r["side"] == "base" else "")
             out.append(f"- {loc}")
-            out += [f"  - **{titles[x['category']]}:** {_clip(x['text'], 400)}" for x in r["reasons"]]
+            out += [f"  - **{titles[x['category']]}** ({x['severity']}): {_clip(x['text'], 400)}" for x in r["reasons"]]
     out += ["", "### Tool facts (computed, not from the reviewer)", ""]
     out += [f"- **{label}:** {text}" for label, text in tool_facts(ev, final)]
     rows, more = _file_rows(ev)

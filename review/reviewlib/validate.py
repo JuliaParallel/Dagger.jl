@@ -92,6 +92,12 @@ def _check_claim(res: Result, where: str, claim, ev: dict, files: _Files) -> str
     if not isinstance(claim.get("problem", False), bool):
         res.err("E020", where, "`problem` must be true or false")
         ok = False
+    elif claim.get("problem") and claim.get("severity") not in config.SEVERITIES:
+        res.err("E024", where, f"a problem claim needs `severity`: one of {', '.join(config.SEVERITIES)}")
+        ok = False
+    elif not claim.get("problem") and "severity" in claim:
+        res.err("E024", where, "`severity` is only for claims marked `\"problem\": true`")
+        ok = False
     pointers = claim.get("evidence") or []
     cites = claim.get("cites") or []
     if not isinstance(pointers, list) or not isinstance(cites, list):
@@ -247,12 +253,22 @@ def validate(report, ev: dict, repo: str, check_stale: bool = True) -> Result:
             res.err("E030", where, f"verdict `{verdict}` needs at least one valid `measured` or `traced` claim; "
                                    "with only inference, the verdict is `unverified`")
         problems = [c for c in supported if c.get("problem")]
+        rank = {s: i for i, s in enumerate(config.SEVERITIES)}
+        worst = min((c.get("severity") for c in problems if c.get("severity") in rank), key=rank.get, default=None)
         if verdict in ("concern", "fail") and supported and not problems:
             res.err("E032", where, f"verdict `{verdict}` must mark the claim(s) that state the problem with "
                                    "`\"problem\": true` (measured or traced); those are what the maintainer is sent to read")
-        if verdict in ("pass", "na") and any(isinstance(c, dict) and c.get("problem") for c in claims):
-            res.err("E033", where, f"a claim is marked as a problem but the verdict is `{verdict}`; "
-                                   "if the problem is real the verdict is `concern` or `fail`")
+        elif verdict in ("concern", "fail", "pass") and worst and config.VERDICT_FOR_SEVERITY[worst] != verdict:
+            res.err("E034", where, f"the worst supported problem is `{worst}`, so the verdict is "
+                                   f"`{config.VERDICT_FOR_SEVERITY[worst]}`, not `{verdict}`. Either the verdict or "
+                                   "a severity is wrong; decide which from the rubric, not from what gets accepted")
+        unsupported_bad = [c for c in claims if isinstance(c, dict) and c.get("problem") and c.get("severity") != "nit"]
+        if verdict == "pass" and unsupported_bad:
+            res.err("E033", where, "a claim marked as a problem worse than a `nit` cannot sit under `pass`; "
+                                   "if it is real the verdict is `concern` or `fail`, if it cannot be supported "
+                                   "the verdict is `unverified`")
+        if verdict == "na" and any(isinstance(c, dict) and c.get("problem") for c in claims):
+            res.err("E033", where, "a claim is marked as a problem but the verdict is `na`")
         if verdict == "pass" and cat["pass_requires_evidence"]:
             prefixes = cat["pass_requires_evidence"]
             available = [p for p in prefixes if _present(ev, p)]
@@ -309,13 +325,14 @@ def finalize(report: dict, ev: dict, result: Result) -> dict:
                 continue
             for cite in claim.get("cites", []) or []:
                 a, b = cite["lines"]
-                spans.setdefault((cite["file"], cite.get("side", "head")), []).append((a, b, cid, claim["text"]))
+                spans.setdefault((cite["file"], cite.get("side", "head")), []).append(
+                    (a, b, cid, claim["text"], claim["severity"]))
     read_these = []
     for (path, side), items in sorted(spans.items()):
         items.sort()
         cur = None
-        for a, b, cid, text in items:
-            reason = {"category": cid, "text": text}
+        for a, b, cid, text, sev in items:
+            reason = {"category": cid, "text": text, "severity": sev}
             if cur and a <= cur["lines"][1] + 1:
                 cur["lines"][1] = max(cur["lines"][1], b)
                 if reason not in cur["reasons"]:
@@ -362,6 +379,8 @@ def json_schema() -> dict:
             "basis": {"enum": list(config.BASES)},
             "problem": {"type": "boolean", "description": "true if this claim states something wrong with the change; "
                         "its cited lines go on the maintainer's reading list"},
+            "severity": {"enum": list(config.SEVERITIES), "description": "required when `problem` is true; the worst "
+                         "supported severity fixes the verdict (blocker: fail, should-fix: concern, nit: pass)"},
             "evidence": {"type": "array", "items": {"type": "string", "pattern": "^/"},
                          "description": "JSON pointers into evidence.json; required when basis is `measured`"},
             "cites": {"type": "array", "items": cite, "description": "required when basis is `traced`"},

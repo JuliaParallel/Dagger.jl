@@ -53,8 +53,9 @@ be shared, whether a semantic change is consistent. `submit` then enforces:
 - every category has a verdict, and every verdict except `unverified` has a measured or traced claim;
 - every evidence pointer resolves, and every cited quote is really at the cited lines of the cited file;
 - `pass` is refused where the category's required evidence was not collected;
-- `concern` and `fail` must mark which claims are the problem, and only those claims' cited lines make up
-  the brief's "Read these" list;
+- `concern` and `fail` must mark which claims are the problem, each with a severity (blocker, should-fix,
+  nit), and only those claims' cited lines make up the brief's "Read these" list;
+- the worst supported severity decides the verdict, so a category with only nits passes;
 - every `address`-level flag is dispositioned real or benign, and a real one blocks `pass`;
 - the diff has not changed since evidence was collected.
 

@@ -74,8 +74,18 @@ Claims have a basis:
 | `traced` | you read it in the code | `cites`: file, `[start, end]` lines, and a verbatim `quote` from those lines |
 | `inferred` | anything else | nothing; cannot support a verdict |
 
-Mark a claim that states something wrong with the change with `"problem": true`. The lines those claims
-cite are the only code the maintainer is sent to read, so cite precisely and make each one stand alone.
+Mark a claim that states something wrong with the change with `"problem": true` and a `severity`:
+
+| severity | means |
+|---|---|
+| `blocker` | must not merge as it is: wrong results, a crash or hang, a broken user |
+| `should-fix` | can merge only once fixed, or once the maintainer knowingly accepts it |
+| `nit` | worth a sentence to the author; does not change the verdict |
+
+The worst supported severity *is* the verdict (blocker → `fail`, should-fix → `concern`, only nits →
+`pass`), so pick severities from the rubric and let the verdict follow. A weakness that predates the change
+is at most a nit. The lines problem claims cite are the only code the maintainer is sent to read, so cite
+precisely and make each one stand alone.
 
 ## 4. Submit
 
@@ -89,7 +99,8 @@ prints the brief or lists what is wrong. Fix and resubmit until it is accepted. 
 - a quote that is not at the cited lines (the message says where it actually is);
 - a `pass` in a category whose required evidence was never collected (the verdict is `unverified`);
 - an `address`-level flag nobody dispositioned;
-- a `concern` or `fail` with no claim marked as the problem, or a `pass` that has one;
+- a `concern` or `fail` with no claim marked as the problem, or a `pass` with a problem worse than a nit;
+- a verdict that disagrees with the worst severity (fix whichever of the two is wrong);
 - a verdict supported only by inference.
 
 ## 5. Report

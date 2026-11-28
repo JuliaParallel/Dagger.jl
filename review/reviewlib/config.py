@@ -8,7 +8,11 @@ REVIEW_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 VERDICTS = ("pass", "concern", "fail", "unverified", "na")
 BASES = ("measured", "traced", "inferred")
-SCHEMA_VERSION = 1
+# How much a problem matters, worst first. The worst severity among a category's supported
+# problem claims fixes its verdict: blocker -> fail, should-fix -> concern, nit -> pass.
+SEVERITIES = ("blocker", "should-fix", "nit")
+VERDICT_FOR_SEVERITY = {"blocker": "fail", "should-fix": "concern", "nit": "pass"}
+SCHEMA_VERSION = 2
 
 
 def _load(name: str) -> dict:
