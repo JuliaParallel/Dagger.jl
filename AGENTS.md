@@ -1108,3 +1108,20 @@ this section verbatim). Each entry is one bullet starting with `- `.
     (`mpi_slot_alloc`) rather than copying it afterwards; the copy leaves a
     GC-managed buffer of the same size behind, which for 16 8 MB slots per
     region was 989 MiB of GC allocation and 35 collections over 8 regions.
+
+102. **Thread 1 is not always a Dagger thread.** Julia numbers interactive
+    threads first and, since 1.12, starts one by default (`-t N` means N
+    default threads plus one interactive; `-t N,1` does the same on 1.10 and
+    1.11). Thread 1 is then interactive, the main task and REPL run on it, and
+    the default pool is threads `2:N+1`. `Threads.nthreads()` counts only the
+    default pool, so `1:nthreads()` is the wrong set: registering ThreadProcs
+    for it ran Dagger tasks on the interactive thread and never on the last
+    default thread. ThreadProcs come from `default_pool_tids()`; where code
+    means "the first thread", use `first_default_tid()` (or, for another
+    worker, its lowest-tid ThreadProc), never a literal `1`. A scope naming a
+    thread with no processor (`ExactScope(ThreadProc(1, 1))`) fails to
+    schedule rather than falling back, so a stray literal breaks only on
+    configurations with an interactive thread. In CI those are the 1.12+
+    multithreaded jobs (`-t auto`) and MPI ranks (`--threads=2`), not 1.10/1.11
+    or the distributed job (`JULIA_NUM_THREADS=1`); the processors suite runs a
+    `-t 2,1` subprocess so every version covers it.
