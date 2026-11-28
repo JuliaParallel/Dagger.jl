@@ -434,8 +434,10 @@ struct AliasedObjectCacheStore
     # The `(space, key)` pairs identifying the user's original data, as opposed
     # to Datadeps-allocated copies. A `key` ainfo is recorded here at the space
     # where it is first registered (its source space, see `set_key_stored!`),
-    # which is exactly where its value is the user's own object. Every *other*
-    # space holding that key is a copy we allocated and may free.
+    # which is exactly where its value is the user's own object -- and at any
+    # other space whose slot turned out to be the user's object as well (see
+    # `slot_holds_value`). Every other space holding that key is a copy we
+    # allocated and may free.
     originals::Set{Tuple{MemorySpace,AbstractAliasing}}
     # Copies whose own (destination-side) ainfo has not been computed yet, as
     # `key => copy`. See `resolve_pending!`.
@@ -516,8 +518,9 @@ end
     is_original(cache, space, ainfo) -> Bool
 
 Whether `cache.values[space][ainfo]` holds the user's original data (which must
-never be freed) rather than a Datadeps-allocated copy. True only at the `key`
-ainfo's source space (recorded by `set_key_stored!`).
+never be freed) rather than a Datadeps-allocated copy. True at the `key` ainfo's
+source space (recorded by `set_key_stored!`), and at any other space whose slot
+is the user's own object (recorded by `set_stored!`; see `slot_holds_value`).
 """
 is_original(cache::AliasedObjectCacheStore, space::MemorySpace, ainfo::AbstractAliasing) =
     (space, ainfo) in cache.originals
@@ -538,11 +541,19 @@ function get_stored(cache::AliasedObjectCacheStore, space::MemorySpace, ainfo::A
     @assert key !== nothing "Cache does not have derived ainfo $ainfo"
     return cache.values[space][key]
 end
-function set_stored!(cache::AliasedObjectCacheStore, dest_space::MemorySpace, value::Chunk, ainfo::AbstractAliasing)
+# `original` marks `value` as the user's own object rather than a copy (see
+# `slot_holds_value`): it is then never freed, and needs no destination-side
+# ainfo of its own, since its memory is the key's.
+function set_stored!(cache::AliasedObjectCacheStore, dest_space::MemorySpace, value::Chunk, ainfo::AbstractAliasing, original::Bool=false)
     @assert !is_stored(cache, dest_space, ainfo) "Cache already has derived ainfo $ainfo"
     @check_uniform(value)
+    @check_uniform(original)
     key = cache.derived[ainfo]
-    push!(cache.pending, key => value)
+    if original
+        push!(cache.originals, (dest_space, key))
+    else
+        push!(cache.pending, key => value)
+    end
     push!(get!(Set{AbstractAliasing}, cache.stored, dest_space), key)
     values_dict = get!(Dict{AbstractAliasing,Chunk}, cache.values, dest_space)
     values_dict[key] = value
@@ -615,13 +626,13 @@ function get_stored(cache::AliasedObjectCache, ainfo::AbstractAliasing)
     return get_stored(cache_raw, cache.space, ainfo)
 end
 
-function set_stored!(accel::DistributedAcceleration, cache::AliasedObjectCache, value::Chunk, ainfo::AbstractAliasing)
+function set_stored!(accel::DistributedAcceleration, cache::AliasedObjectCache, value::Chunk, ainfo::AbstractAliasing, original::Bool=false)
     wid = root_worker_id(cache.chunk)
     if wid != myid()
-        return remotecall_fetch(set_stored!, wid, accel, cache, value, ainfo)
+        return remotecall_fetch(set_stored!, wid, accel, cache, value, ainfo, original)
     end
     cache_raw = unwrap(cache.chunk)::AliasedObjectCacheStore
-    set_stored!(cache_raw, cache.space, value, ainfo)
+    set_stored!(cache_raw, cache.space, value, ainfo, original)
     return
 end
 
@@ -657,9 +668,45 @@ function aliased_object!(f, cache::AliasedObjectCache, x; ainfo=aliasing(cache.a
         # the space assertion above already implies it, and asking for `y`'s ainfo
         # here would cost a collective per slot (see `resolve_pending!`).
         @assert memory_space(y) == cache.space "Space mismatch! $(memory_space(y)) != $(cache.space)"
-        set_stored!(cache.accel, cache, y, ainfo)
+        # Usually `y` is a copy, which the region-end free loop releases. But it
+        # can be the user's own object: `f` may hand back `x` itself (the
+        # in-place slot of `generate_slot!`, when another argument with the same
+        # aliasing was registered first in another space), or `move` may be the
+        # identity between two spaces of one process. Datadeps frees only what
+        # it allocated, so record such a slot as an original instead.
+        set_stored!(cache.accel, cache, y, ainfo, slot_holds_value(cache.accel, x, y))
         return y
     end
+end
+
+"""
+    slot_holds_value(accel, x, y::Chunk) -> Bool
+
+Whether the slot `y` made for `x` holds `x`'s own payload rather than a copy of
+it. `move` between two memory spaces normally copies, and `libc_backed` copies
+any `Array` it did not allocate -- but it returns an already Libc-backed `Array`
+unchanged, so a `move` that is the identity between two spaces of one process
+(the default `move` for a user-defined processor, say) would hand back the
+user's own object. And a slot that is `x` itself (`y === x`) is the user's
+object by construction. Datadeps frees only what it allocated, so such a slot
+must not be recorded for freeing.
+
+`y === x` is decided identically on every rank, as both are the same uniform
+`Chunk`. Beyond that, only values in one process can be the same object, so this
+compares payloads only when both are local. Under uniform (MPI) execution that
+comparison is skipped (`false`): whether a slot is freed must agree across ranks,
+and no rank holds both payloads; there, two spaces of one process are a host and
+a device, between which `move` always copies.
+"""
+function slot_holds_value(accel, x, y::Chunk)
+    y === x && return true
+    uniform_execution(accel) && return false
+    root_worker_id(y) == myid() || return false
+    if x isa Chunk
+        root_worker_id(x) == myid() || return false
+        return unwrap(y) === unwrap(x)
+    end
+    return unwrap(y) === x
 end
 
 # N.B. Declared `mutable` (despite no field ever being rebound) purely for
