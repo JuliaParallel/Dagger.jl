@@ -34,10 +34,22 @@ def _bench_summaries(node, prefix="benchmarks") -> list[str]:
         worst = sorted(node.get("regressions", []), key=lambda e: -float(e.get("ratio", 0)))[:3]
         tail = "; worst: " + ", ".join(f"{e.get('name')} [{e.get('metric')}] ×{float(e.get('ratio', 0)):.2f}" for e in worst) if worst else ""
         return [f"{prefix}: " + ", ".join(parts) + tail]
+    if not _has_suite(node):
+        # A measurement of some other shape (a reviewer's timing, say): one line, not one per key.
+        return [f"{prefix}: attached ({len(node)} top-level key(s); cite it by pointer)"]
     out = []
     for k, v in node.items():
         out += _bench_summaries(v, f"{prefix}/{k}")
-    return out or [f"{prefix}: attached (format not recognized by the renderer)"]
+    return out
+
+
+def _has_suite(node, depth: int = 4) -> bool:
+    """Whether `node` holds a benchmark/ci.jl summary somewhere within `depth` levels."""
+    if not isinstance(node, dict) or depth < 0:
+        return False
+    if "regressions" in node and "improvements" in node:
+        return True
+    return any(_has_suite(v, depth - 1) for v in node.values())
 
 
 def tool_facts(ev: dict, final: dict | None = None) -> list[tuple[str, str]]:

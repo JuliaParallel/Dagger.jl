@@ -651,6 +651,13 @@ class TestRenderAndTasks(Fixture):
         final["reviewer"]["independent"] = True
         self.assertIn("raised independently by 2 reviewers: Necessity, Heterogeneity", render.brief(final, self.ev))
 
+    def test_unrecognized_benchmark_attachment_is_one_line(self):
+        nested = {"suite-a": {"regressions": [], "improvements": [], "within_noise": [1]},
+                  "timing": {"eos": {"1.13": {"precompile": {"base": 1, "head": 2}}}, "helios": {"x": 1}}}
+        lines = render._bench_summaries(nested)
+        self.assertEqual(len(lines), 2)
+        self.assertIn("benchmarks/timing: attached", lines[1])
+
     def test_pr_title_and_summary_lead_the_brief(self):
         r = self.good_report()
         final = validate.finalize(r, self.ev, validate.validate(r, self.ev, self.repo))
