@@ -1023,3 +1023,18 @@ lesson.
     and MPI paths. When diagnosing MPI uniformity errors, check for an earlier
     task failure that left ranks on different operations. Compare the actual
     Julia versions behind rolling CI labels such as `pre`.
+
+100. **Datadeps orders nothing on `NoAliasing`, not even a slot against its own
+    copies.** The dependency helpers (`_get_write_deps!` and friends) return
+    early for a `NoAliasing` ainfo, so `get_write_deps!` yields no tasks for
+    such a slot. Anything that must wait for a slot's users therefore has to
+    track them itself: a region-end free keyed on the slot's ainfo races the
+    tasks still reading it (what happened to cached `NoAliasing` copies before
+    PR #792), which is why `free_unkeyed_copies!` waits on every task recorded
+    in `add_reader!`. The same gap means a consumer does not wait for its own
+    copy-to: an isbits `Vector` declared `NoAliasing`, created on one worker
+    and summed on another, gave a wrong sum 10 times out of 10 with 4-thread
+    workers -- and 0 out of 10 with 1-thread workers, where the copy and the
+    consumer happen to run in submission order. Test such ordering with
+    multithreaded workers, and test frees with slow readers that check the
+    buffer is still allocated.
