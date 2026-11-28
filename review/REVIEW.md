@@ -87,6 +87,11 @@ The worst supported severity *is* the verdict (blocker â†’ `fail`, should-fix â†
 is at most a nit. The lines problem claims cite are the only code the maintainer is sent to read, so cite
 precisely and make each one stand alone.
 
+A fragment may also `explain` up to two things the maintainer is likely to wonder ("Why is this needed?",
+"Why doesn't the existing X already handle this?"), each backed by that fragment's supported claims. The
+Necessity reviewer always answers "Why is this needed?". These go in the brief under "You might ask", so
+the maintainer does not have to ask the author a question the review already answered.
+
 ## 4. Consolidate findings
 
 ```

@@ -19,6 +19,9 @@ QUOTE_MAX = 200
 CITE_SPAN_MAX = 200
 SLACK = 3
 SEVERITY = {"fail": 0, "concern": 1, "unverified": 2, "pass": 3, "na": 4}
+EXPLAIN_MAX = 2
+EXPLAIN_Q_MAX = 160
+EXPLAIN_A_MAX = 500
 FINDING_TITLE_MAX = 160
 FINDING_DETAIL_MAX = 600
 
@@ -176,6 +179,43 @@ def _check_cite(res: Result, where: str, cite, files: _Files) -> bool:
         last = max(i for i, s in enumerate(starts) if s < pos + len(needle)) + 1
         res.err("E023", where, f"quote is not at lines {a}-{b} of {path}; it is at lines {first}-{last}")
     return False
+
+
+def _check_explain(res: Result, where: str, explain, claims: list, supported_ids: set) -> None:
+    """`explain` answers questions the maintainer is likely to ask (\"why is this needed?\"). An
+    answer is only as good as the claims behind it, so each must name supported claims."""
+    if explain is None:
+        return
+    if not isinstance(explain, list) or len(explain) > EXPLAIN_MAX:
+        res.err("E070", f"{where}.explain", f"must be an array of at most {EXPLAIN_MAX} entries")
+        return
+    for k, e in enumerate(explain):
+        w = f"{where}.explain[{k}]"
+        if not isinstance(e, dict):
+            res.err("E070", w, "must be an object with `question`, `answer`, `claims`")
+            continue
+        q, a, refs = e.get("question"), e.get("answer"), e.get("claims")
+        if not isinstance(q, str) or not q.strip() or "\n" in q or len(q) > EXPLAIN_Q_MAX:
+            res.err("E070", w, f"`question`: one line, at most {EXPLAIN_Q_MAX} characters")
+        if not isinstance(a, str) or not a.strip() or len(a) > EXPLAIN_A_MAX:
+            res.err("E070", w, f"`answer`: at most {EXPLAIN_A_MAX} characters")
+        if not isinstance(refs, list) or not refs:
+            res.err("E071", w, "`claims` must list the indices of the claims that support the answer")
+            continue
+        for i in refs:
+            if not (isinstance(i, int) and not isinstance(i, bool) and 0 <= i < len(claims)):
+                res.err("E071", w, f"{i!r} is not the index of one of this category's claims")
+            elif id(claims[i]) not in supported_ids:
+                res.err("E071", w, f"claim {i} is not a valid measured or traced claim, so it cannot support an answer")
+
+
+def explained(categories: dict) -> list[dict]:
+    """Every `explain` entry, in category order."""
+    out = []
+    for cat in config.categories():
+        for e in (categories.get(cat["id"]) or {}).get("explain") or []:
+            out.append({"category": cat["id"], "question": e["question"], "answer": e["answer"]})
+    return out
 
 
 def problem_claims(categories: dict) -> list[tuple[str, str, dict]]:
@@ -342,6 +382,8 @@ def validate(report, ev: dict, repo: str, check_stale: bool = True) -> Result:
                 res.err("E031", where, f"`pass` here requires a `measured` claim citing evidence under "
                                        f"{' or '.join(available)}")
 
+        _check_explain(res, where, entry.get("explain"), claims, {id(c) for c in supported})
+
         fl = entry.get("flags") or []
         if not isinstance(fl, list):
             res.err("E042", where, "`flags` must be an array")
@@ -389,6 +431,7 @@ def finalize(report: dict, ev: dict, result: Result) -> dict:
         "repo": ev["repo"],
         "tally": tally,
         "findings": findings,
+        "explained": explained(cats),
         "read_these_lines": sum(sp["lines"][1] - sp["lines"][0] + 1
                                 for f in findings if f["severity"] != "nit" for sp in f["read"]),
         "flag_dispositions": {"real": real, "benign": benign},
@@ -480,6 +523,12 @@ def json_schema() -> dict:
             "verdict": {"enum": list(config.VERDICTS)},
             "summary": {"type": "string", "maxLength": SUMMARY_MAX},
             "claims": {"type": "array", "items": claim},
+            "explain": {"type": "array", "maxItems": EXPLAIN_MAX, "description": "questions the maintainer is likely "
+                        "to ask, answered from this category's supported claims", "items": {
+                "type": "object", "additionalProperties": False, "required": ["question", "answer", "claims"],
+                "properties": {"question": {"type": "string", "maxLength": EXPLAIN_Q_MAX},
+                               "answer": {"type": "string", "maxLength": EXPLAIN_A_MAX},
+                               "claims": {"type": "array", "minItems": 1, "items": {"type": "integer", "minimum": 0}}}}},
             "flags": {"type": "array", "items": {
                 "type": "object", "additionalProperties": False, "required": ["id", "disposition", "note"],
                 "properties": {"id": {"type": "string"}, "disposition": {"enum": ["real", "benign"]},

@@ -80,6 +80,12 @@ def task_prompt(cat_id: str, ev: dict, out_dir: str = "review/out") -> str:
         "should look at, keep ranges tight, and write the claim so it makes sense on its own.",
         "- The summary is one line, at most 200 characters, stating the impact on this category in plain words. "
         "No hedging, no restating the question.",
+        "- Optionally add `explain`: at most two questions the maintainer is likely to ask about this change that "
+        "your reading answers (\"Why is this needed?\", \"Why doesn't the existing X already handle this?\", "
+        "\"Why here rather than in Y?\"), each answered in two or three plain sentences and backed by the indices "
+        "of your measured or traced claims. Answer what a reader of the PR would wonder, not what the rubric asks."
+        + (" As the Necessity reviewer, always answer \"Why is this needed?\", including, if the PR description "
+           "does not make it obvious, why the existing code does not already cover the case." if cat_id == "necessity" else ""),
         "",
         "## Rubric",
         "",
@@ -116,13 +122,15 @@ def task_prompt(cat_id: str, ev: dict, out_dir: str = "review/out") -> str:
             {"text": "What is wrong, where, and why it matters.", "basis": "traced", "problem": True, "severity": "should-fix",
              "cites": [{"file": "src/example.jl", "lines": [120, 134], "quote": "text copied from those lines"}]},
         ],
+        "explain": [{"question": "Why is this needed?", "answer": "Two or three plain sentences.", "claims": [0, 1]}],
         "flags": [{"id": "F1", "disposition": "benign", "note": "why"}],
     }
     out += [
         "## Output",
         "",
         f"Write `{out_dir}/fragments/{cat_id}.json` with exactly this shape "
-        "(`flags` only if this category has `address` flags; add `\"side\": \"base\"` to cite removed code):",
+        "(`explain` is optional; `flags` only if this category has `address` flags; add `\"side\": \"base\"` "
+        "to cite removed code):",
         "",
         "```json",
         json.dumps(example, indent=1),

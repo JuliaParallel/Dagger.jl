@@ -629,6 +629,19 @@ class TestRenderAndTasks(Fixture):
         self.assertEqual(f["severity"], "should-fix")
         self.assertIn("raised independently by 2 reviewers: Necessity, Heterogeneity", render.brief(final, self.ev))
 
+    def test_explain_is_backed_by_supported_claims(self):
+        r = self.good_report()
+        r["categories"]["compatible"]["explain"] = [
+            {"question": "Why does this break users?", "answer": "A public method was removed.", "claims": [0, 1]}]
+        self.assertEqual(self.codes(r), [])
+        final = validate.finalize(r, self.ev, validate.validate(r, self.ev, self.repo))
+        self.assertIn("Q: Why does this break users?", render.brief(final, self.ev))
+        r["categories"]["compatible"]["explain"][0]["claims"] = [7]
+        self.assertIn("E071", self.codes(r))
+        r["categories"]["scalable"]["claims"] = [{"text": "Probably fine.", "basis": "inferred"}]
+        r["categories"]["scalable"]["explain"] = [{"question": "Q?", "answer": "A.", "claims": [0]}]
+        self.assertIn("E071", self.codes(r))
+
     def test_nits_are_hidden_unless_asked(self):
         r = self.good_report()
         r["categories"]["extensible"] = {

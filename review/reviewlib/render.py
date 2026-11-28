@@ -167,6 +167,7 @@ def _file_rows(ev: dict) -> tuple[list[dict], str | None]:
 
 
 DECIDE_MAX = 3
+EXPLAIN_SHOWN = 3
 SEV_LABEL = {"blocker": "BLOCKER", "should-fix": "SHOULD-FIX", "nit": "nit"}
 
 
@@ -274,6 +275,11 @@ def _brief_text(final: dict, ev: dict, nits: bool = False, verbose: bool = False
         out += _finding_lines(n, f, verbose)
 
     titles = _titles()
+    asked = final.get("explained", [])[:EXPLAIN_SHOWN]
+    if asked:
+        out += ["", "YOU MIGHT ASK"]
+        for e in asked:
+            out += [f"  Q: {e['question']}", f"  A: {e['answer']}  ({titles[e['category']]})"]
     rows, collapsed, needs = _verdict_rows(final, ev)
     out += ["", f"VERDICTS  {_tally(final)}      (basis: M measured, T traced in code, i inferred only)"]
     for cat, entry in rows:
@@ -343,6 +349,12 @@ def _brief_md(final: dict, ev: dict) -> str:
         out += _finding_md(n, f)
 
     titles = _titles()
+    asked = final.get("explained", [])[:EXPLAIN_SHOWN]
+    if asked:
+        out += ["### You might ask", ""]
+        for e in asked:
+            out += [f"- **{e['question']}**  ", f"  {e['answer']} *({titles[e['category']]})*"]
+        out.append("")
     rows, collapsed, needs = _verdict_rows(final, ev)
     out += ["### Verdicts", "", "| Verdict | Category | Basis | Summary |", "|:--|:--|:--|:--|"]
     basis_names = {"M": "measured", "T": "traced", "M+T": "measured + traced", "i": "inferred only", "-": "none"}

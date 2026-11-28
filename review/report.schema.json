@@ -252,6 +252,38 @@
       }
      }
     },
+    "explain": {
+     "type": "array",
+     "maxItems": 2,
+     "description": "questions the maintainer is likely to ask, answered from this category's supported claims",
+     "items": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "question",
+       "answer",
+       "claims"
+      ],
+      "properties": {
+       "question": {
+        "type": "string",
+        "maxLength": 160
+       },
+       "answer": {
+        "type": "string",
+        "maxLength": 500
+       },
+       "claims": {
+        "type": "array",
+        "minItems": 1,
+        "items": {
+         "type": "integer",
+         "minimum": 0
+        }
+       }
+      }
+     }
+    },
     "flags": {
      "type": "array",
      "items": {
