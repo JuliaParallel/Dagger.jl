@@ -43,13 +43,12 @@ vendor_prefixes = ["Cu", "ROC", "Mtl", "CL", "one", "Ze", "ZE"]
 # searched (case-insensitively) in CI check names; a configuration with no
 # matching check is reported as "absent" rather than silently treated as fine.
 #
-# CHECK THESE AGAINST REAL CHECK NAMES. They were written from the job names in
-# .github/workflows/CI.yml and the step labels in .buildkite/pipeline.yml. If
-# Buildkite reports one aggregate commit status instead of one per step, the
-# GPU and MPI configurations below will read "absent" even when they ran; the
-# `buildkite-aggregate` entry is there to make that case visible. Either point
-# the patterns at the names GitHub actually shows, or feed per-step results in
-# with `--checks-json`.
+# The patterns cover both name styles GitHub shows: GitHub Actions jobs
+# ("Julia 1.11 (OpenCL, MPI)", "MPI CPU - Julia 1 / 2 ranks") and Buildkite
+# steps, which are reported as one commit status per step
+# ("buildkite/dagger-dot-jl/julia-1-dot-11-cuda-mpi"). Re-check them against
+# real check names whenever .github/workflows or .buildkite change: a pattern
+# that matches nothing silently turns a configuration that ran into "absent".
 [[config]]
 id = "cpu-distributed"
 match = '^(CI / )?Julia \S+ - ubuntu\S* \(x64\)$'
@@ -67,20 +66,24 @@ id = "macos"
 match = 'macos'
 
 [[config]]
+id = "mpi-cpu"
+match = '^(CI / )?MPI CPU\b'
+
+[[config]]
 id = "cuda"
-match = '\(CUDA\)'
+match = '\(CUDA\)|^buildkite/[^/]+/julia-[^/]*-cuda$'
 
 [[config]]
 id = "rocm"
-match = '\(ROCm\)'
+match = '\(ROCm\)|^buildkite/[^/]+/julia-[^/]*-rocm$'
 
 [[config]]
 id = "oneapi"
-match = '\(oneAPI\)'
+match = '\(oneAPI\)|^buildkite/[^/]+/julia-[^/]*-oneapi$'
 
 [[config]]
 id = "metal"
-match = '\(Metal\)'
+match = '\(Metal\)|^buildkite/[^/]+/julia-[^/]*-metal$'
 
 [[config]]
 id = "opencl"
@@ -88,20 +91,27 @@ match = '\(OpenCL\)'
 
 [[config]]
 id = "mpi-cuda"
-match = '\(CUDA, MPI\)'
+match = '\(CUDA, MPI\)|^buildkite/[^/]+/julia-[^/]*-cuda-mpi$'
 
 [[config]]
 id = "mpi-rocm"
-match = '\(ROCm, MPI\)'
+match = '\(ROCm, MPI\)|^buildkite/[^/]+/julia-[^/]*-rocm-mpi$'
 
 [[config]]
 id = "mpi-oneapi"
-match = '\(oneAPI, MPI\)'
+match = '\(oneAPI, MPI\)|^buildkite/[^/]+/julia-[^/]*-oneapi-mpi$'
+
+[[config]]
+id = "mpi-opencl"
+match = '\(OpenCL, MPI\)'
 
 [[config]]
 id = "benchmarks"
 match = '^(CI / )?Benchmarks'
 
+# Buildkite's overall status for the pipeline. Its result is the AND of every
+# step, so a failure here says only that *some* step failed; read the per-step
+# configurations above for which one.
 [[config]]
 id = "buildkite-aggregate"
-match = '^buildkite/'
+match = '^buildkite/[^/]+$'

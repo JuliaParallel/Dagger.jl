@@ -365,6 +365,30 @@ class TestCollect(Fixture):
         self.assertIn("1 regressions", dict(render.tool_facts(ev))["Benchmarks"])
 
 
+class TestChecks(unittest.TestCase):
+    def test_real_check_names_map_to_configurations(self):
+        # Names as GitHub reported them for PR #793's head commit.
+        rows = [
+            ("MPI CPU - Julia 1 / 2 ranks", "pass"), ("MPI CPU - Julia 1.10 / 4 ranks", "pass"),
+            ("MPI CPU - Julia 1.10 / 4 ranks", "fail"), ("Julia 1.11 (OpenCL, MPI)", "pass"),
+            ("Julia 1.11 (OpenCL)", "pass"), ("buildkite/dagger-dot-jl", "fail"),
+            ("buildkite/dagger-dot-jl/julia-1-dot-11-cuda", "pass"),
+            ("buildkite/dagger-dot-jl/julia-1-dot-11-cuda-mpi", "pass"),
+            ("buildkite/dagger-dot-jl/julia-1-dot-11-rocm-mpi", "fail"),
+            ("buildkite/dagger-dot-jl/julia-1-dot-11-metal", "fail"),
+        ]
+        cfg = collect._checks_section([{"name": n, "bucket": b} for n, b in rows])["configs"]
+        self.assertEqual(cfg["cuda"], "pass")
+        self.assertEqual(cfg["mpi-cuda"], "pass")
+        self.assertEqual(cfg["mpi-rocm"], "fail")
+        self.assertEqual(cfg["rocm"], "absent")      # only the MPI step ran; `-rocm` must not match `-rocm-mpi`
+        self.assertEqual(cfg["metal"], "fail")
+        self.assertEqual(cfg["opencl"], "pass")
+        self.assertEqual(cfg["mpi-opencl"], "pass")
+        self.assertEqual(cfg["mpi-cpu"], "mixed")    # one job passed on one run and failed on another
+        self.assertEqual(cfg["buildkite-aggregate"], "fail")
+
+
 class TestGitHubFetch(Fixture):
     GH = """#!/bin/sh
 case "$*" in

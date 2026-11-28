@@ -568,23 +568,37 @@ def _checks_section(raw, reviewed: str | None = None) -> dict:
         if r.get("workflow") and not name.startswith(r["workflow"]):
             name = f"{r['workflow']} / {name}"
         norm.append({"name": name, "result": result})
+    # One check name can report several runs (re-runs, or one per triggering event). A name
+    # that both passed and failed is a flaky or since-repaired job, not a failing one; calling
+    # it `fail` sends the reviewer after a breakage the change may not have caused.
+    by_name: dict[str, set[str]] = {}
+    for n in norm:
+        by_name.setdefault(n["name"], set()).add(n["result"])
+    per_name = {name: ("mixed" if {"pass", "fail"} <= rs else rs.pop() if len(rs) == 1 else "/".join(sorted(rs)))
+                for name, rs in by_name.items()}
     configs = {}
     for c in config.backends().get("config", []):
         rx = re.compile(c["match"], re.I)
-        res = [n["result"] for n in norm if rx.search(n["name"])]
+        res = [r for name, r in per_name.items() if rx.search(name)]
         if not res:
             configs[c["id"]] = "absent"
         elif all(r == "pass" for r in res):
             configs[c["id"]] = "pass"
         elif any(r == "fail" for r in res):
             configs[c["id"]] = "fail"
+        elif any(r == "mixed" for r in res):
+            configs[c["id"]] = "mixed"
         else:
             configs[c["id"]] = "/".join(sorted(set(res)))
     tally = collections.Counter(n["result"] for n in norm)
     out = {"configs": configs, "tally": dict(tally), "checks": _cap(sorted(norm, key=lambda n: n["name"]), 120),
            "note": "'absent' means no check name matched that configuration's pattern in review/backends.toml. "
-                   "If `buildkite-aggregate` is present, GPU and MPI steps may have run under it without "
-                   "being reported individually; say so rather than calling them not run."}
+                   "'mixed' means some job of that configuration both passed and failed (a re-run or a "
+                   "flaky job): read its logs before attributing the failure to the change. "
+                   "`fail` means at least one job failed every time it ran, which can still be a failure "
+                   "that predates the change (compare with master before attributing it). "
+                   "`buildkite-aggregate` is the AND of all Buildkite steps; the per-step results are "
+                   "under the GPU and MPI configurations."}
     if commit:
         out["commit"] = commit
         out["commit_is_reviewed_head"] = commit == reviewed
