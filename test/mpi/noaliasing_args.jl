@@ -24,6 +24,9 @@ include(joinpath(@__DIR__, "..", "noaliasing_defs.jl"))
         end
     end
     if nranks > 1
+        @testset "passed by value across ranks, hierarchical=$hierarchical" for hierarchical in (false, true)
+            test_noaliasing_by_value(; hierarchical, src_scope=on(0), dst_scope=on(1))
+        end
         @testset "unkeyed copies are freed, hierarchical=$hierarchical" for hierarchical in (false, true)
             test_noaliasing_copy_freed(; hierarchical, src_scope=on(0), dst_scope=on(1))
         end

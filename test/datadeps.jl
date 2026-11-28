@@ -1188,6 +1188,11 @@ include("noaliasing_defs.jl")
     end
 
     if nprocs() >= 3
+        @testset "passed by value across memory spaces, hierarchical=$hierarchical" for hierarchical in (false, true)
+            w1, w2 = workers()[1], workers()[2]
+            test_noaliasing_by_value(; hierarchical, src_scope=on(w1), dst_scope=on(w2))
+            test_noaliasing_by_value(; hierarchical, src_scope=on(w1), dst_scope=on(1))
+        end
         @testset "unkeyed copies are freed, hierarchical=$hierarchical" for hierarchical in (false, true)
             w1, w2 = workers()[1], workers()[2]
             test_noaliasing_copy_freed(; hierarchical, src_scope=on(w1), dst_scope=on(w2))

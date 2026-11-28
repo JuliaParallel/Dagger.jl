@@ -35,12 +35,14 @@
         x::NoAliasVal
     end
 
-    # Datadeps fills a cross-space slot with `move!`.
+    # Such an argument is read-only and passed by value: its slot in another
+    # space is `move`'s copy, and nothing is ever copied into it afterwards.
+    # Fail loudly if Datadeps tries.
+    noalias_no_copy(T) = error("Datadeps copied into a `$T` argument, whose aliasing describes no memory")
     Dagger.move!(dep_mod, to_space::Dagger.MemorySpace, from_space::Dagger.MemorySpace,
-                 to::NoAliasVal, from::NoAliasVal) = (copyto!(to.v, from.v); nothing)
+                 to::NoAliasVal, from::NoAliasVal) = noalias_no_copy(NoAliasVal)
     Dagger.move!(dep_mod, to_space::Dagger.MemorySpace, from_space::Dagger.MemorySpace,
-                 to::NoAliasWrap, from::NoAliasWrap) =
-        Dagger.move!(dep_mod, to_space, from_space, to.x, from.x)
+                 to::NoAliasWrap, from::NoAliasWrap) = noalias_no_copy(NoAliasWrap)
 
     # Each value is distinguishable by both content and length.
     noalias_val(i::Int) = NoAliasVal(fill(Float64(i), 10 + i))
@@ -61,17 +63,23 @@ function test_noaliasing_args(; mk, src_scope, dst_scope, nvals::Int=4, hierarch
     @test [fetch(ids[i]) for i in 1:nvals] == [(i, 10 + i) for i in 1:nvals]
 end
 
-# An isbits `Array` declared `NoAliasing`. Unlike the values above, Datadeps can
-# free its copies eagerly (they are Libc-backed), so this checks that a copy made
-# outside the aliased-object cache is still freed at region end -- and not
-# before every task reading it has finished.
+# An isbits `Array` declared `NoAliasing`. Unlike the values above, Datadeps
+# could leave such a slot uninitialized, for a later copy task to fill: the
+# reader would not wait for that copy, since nothing orders tasks on aliasing
+# that describes no memory. And Datadeps can free its copies eagerly (they are
+# Libc-backed), so these also check that a copy made outside the aliased-object
+# cache is freed at region end -- and not before every task reading it is done.
 @everywhere begin
     struct NoAliasTile
         a::Float64
         b::Int
     end
     Dagger.aliasing(::Vector{NoAliasTile}) = Dagger.NoAliasing()
+    Dagger.move!(dep_mod, to_space::Dagger.MemorySpace, from_space::Dagger.MemorySpace,
+                 to::Vector{NoAliasTile}, from::Vector{NoAliasTile}) =
+        noalias_no_copy(Vector{NoAliasTile})
     noalias_tiles(n::Int) = [NoAliasTile(i, i) for i in 1:n]
+    noalias_sum(x::Vector{NoAliasTile}) = sum(t->t.b, x)
 
     # Readers hold on to the slot they were given, after checking that it was
     # not freed while they ran.
@@ -103,4 +111,16 @@ function test_noaliasing_copy_freed(; src_scope, dst_scope, nreaders::Int=2, hie
     @test all(i->fetch(kept[i]), 1:nreaders)
     # ...and freed once the region ended.
     @test fetch(Dagger.@spawn scope=dst_scope noalias_seen_freed())
+end
+
+# The slot a reader in another space gets is a complete copy from the start.
+function test_noaliasing_by_value(; src_scope, dst_scope, n::Int=1_000_000, nregions::Int=3, hierarchical=nothing)
+    for _ in 1:nregions
+        v = Dagger.@spawn scope=src_scope noalias_tiles(n)
+        total = nothing
+        Dagger.spawn_datadeps(; hierarchical) do
+            total = Dagger.@spawn scope=dst_scope noalias_sum(In(v))
+        end
+        @test fetch(total) == sum(1:n)
+    end
 end

@@ -110,6 +110,13 @@ function compute_remainder_for_arg!(state::DataDepsState,
         all_local && return NoAliasing(), 0
     end
 
+    target_ainfo = aliasing!(state, target_space, arg_w)
+
+    # An argument whose aliasing describes no memory is read-only and passed by
+    # value: its slot in `target_space` is already `move`'s copy of it (see
+    # `move_rewrap`), so nothing is ever copied into it -- nor back to its origin.
+    describes_memory(target_ainfo)::Bool || return NoAliasing(), 0
+
     # Whole-object containers (e.g. `DSparseArray`) reallocate their entire
     # storage on every write, so they can never be *partially* current in a
     # memory space -- the whole object is current in exactly one space: the most
@@ -128,7 +135,7 @@ function compute_remainder_for_arg!(state::DataDepsState,
     # of a whole-object container (the same container written through one argument
     # and read through a different, overlapping one); supporting that would require
     # sourcing the copy from `history[end].space` instead of `arg_owner`.
-    if aliases_as_whole(aliasing!(state, target_space, arg_w))
+    if aliases_as_whole(target_ainfo)
         history = state.arg_history[arg_w]
         @assert isempty(history) || history[end].space == owner_space "whole-object container reached through a different overlapping argument than its owner; cross-argument aliasing of whole-object containers is unsupported"
         return owner_space == target_space ? (NoAliasing(), 0) : (FullCopy(), 0)

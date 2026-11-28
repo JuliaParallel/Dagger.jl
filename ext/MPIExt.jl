@@ -2139,14 +2139,20 @@ function move_rewrap(accel::MPIAcceleration, cache::AliasedObjectCache, from_pro
         # N.B. The predicate depends only on the two spaces and the destination
         # type, all rank-uniform, so every rank takes the same branch and the
         # collectives below stay matched.
+        #
+        # An argument whose aliasing describes no memory is passed by value: its
+        # slot must be the transferred copy, never an uninitialized buffer (see
+        # the generic `move_rewrap`). The aliasing is the same (collective) query
+        # `aliased_object!` would make, just made first.
+        ainfo = aliasing(cache.accel, w, identity)
         T_dest = move_type(mpi_inner_proc(as_mpi_proc(from_proc, from_space)),
                            mpi_inner_proc(as_mpi_proc(to_proc, to_space)), T)
-        if Dagger.slot_may_be_uninit(from_space, to_space, T_dest)
-            return aliased_object!(cache, w) do w
+        if Dagger.slot_may_be_uninit(from_space, to_space, T_dest) && Dagger.describes_memory(ainfo)::Bool
+            return aliased_object!(cache, w; ainfo) do w
                 return mpi_endpoint_alloc(accel, to_proc, to_space, T_dest, w)
             end
         end
-        return aliased_object!(cache, w) do w
+        return aliased_object!(cache, w; ainfo) do w
             return Dagger.libc_backed(mpi_endpoint_transfer(accel, from_proc, to_proc, from_space, to_space, w))
         end
     end

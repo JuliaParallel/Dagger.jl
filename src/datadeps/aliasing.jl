@@ -1725,13 +1725,20 @@ function move_rewrap(accel, cache::AliasedObjectCache, from_proc::Processor, to_
         # establishes the contents, and for a wrapper (a view, say) it copies
         # only the wrapper's own spans rather than the whole backing array.
         # See `slot_may_be_uninit` for why this is safe.
+        #
+        # Not so for an argument whose aliasing describes no memory: it is
+        # read-only and passed by value, so no copy-to ever fills its slot (see
+        # `compute_remainder_for_arg!`), and the slot must be `move`'s copy.
+        # `aliased_object!` needs the aliasing anyway; computing it here costs
+        # nothing extra.
+        ainfo = aliasing(cache.accel, data, identity)
         T_dest = move_type(from_proc, to_proc, typeof(data))
-        if slot_may_be_uninit(from_space, to_space, T_dest)
-            return aliased_object!(cache, data) do data
+        if slot_may_be_uninit(from_space, to_space, T_dest) && describes_memory(ainfo)::Bool
+            return aliased_object!(cache, data; ainfo) do data
                 return remotecall_endpoint_alloc(accel, to_proc, to_space, T_dest, alloc_header(data))
             end
         end
-        return aliased_object!(cache, data) do data
+        return aliased_object!(cache, data; ainfo) do data
             return remotecall_endpoint_transfer(accel, from_proc, to_proc, from_space, to_space, data) do accel, from_proc, to_proc, from_space, to_space, data
                 return tochunk(libc_backed(move(from_proc, to_proc, data)), to_proc, to_space)
             end
