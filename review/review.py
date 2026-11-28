@@ -3,6 +3,7 @@
 
     python3 review/review.py collect  [--base REF] [--head REF|WORKTREE] [--pr N] ...
     python3 review/review.py task     <category>
+    python3 review/review.py findings
     python3 review/review.py submit   [report.json]
     python3 review/review.py render   [report.json] [--format text|md]
     python3 review/review.py schema
@@ -81,6 +82,13 @@ def cmd_task(args) -> int:
     return 0
 
 
+def cmd_findings(args) -> int:
+    out = _out_dir(args)
+    report = tasks.assemble(os.path.join(out, "fragments"), _load(os.path.join(out, "evidence.json")))
+    print(tasks.findings_prompt(report, out_dir=os.path.relpath(out)))
+    return 0
+
+
 def _report_path(args, out: str) -> str:
     if args.report:
         return args.report
@@ -129,7 +137,7 @@ def cmd_render(args) -> int:
     out = _out_dir(args)
     report = _load(args.report or os.path.join(out, "report.validated.json"))
     ev = _load(args.evidence or os.path.join(out, "evidence.json"))
-    print(render.brief(report, ev, fmt=args.format))
+    print(render.brief(report, ev, fmt=args.format, nits=args.nits, verbose=args.verbose))
     return 0
 
 
@@ -162,6 +170,9 @@ def main(argv=None) -> int:
     p.add_argument("category", help="category id, or `all` to list them")
     p.set_defaults(fn=cmd_task)
 
+    p = sub.add_parser("findings", help="list every problem claim, to group them into findings before submitting")
+    p.set_defaults(fn=cmd_findings)
+
     p = sub.add_parser("submit", help="validate a report against the evidence and print the brief")
     p.add_argument("report", nargs="?", help="report JSON (default: assemble <out>/fragments/*.json)")
     p.add_argument("--evidence")
@@ -172,6 +183,8 @@ def main(argv=None) -> int:
     p.add_argument("report", nargs="?")
     p.add_argument("--evidence")
     p.add_argument("--format", choices=("text", "md"), default="text")
+    p.add_argument("--nits", action="store_true", help="also list findings that are only nits (text format)")
+    p.add_argument("--verbose", action="store_true", help="show what each reviewer said under every finding (text format)")
     p.set_defaults(fn=cmd_render)
 
     p = sub.add_parser("schema", help="regenerate report.schema.json from categories.toml")

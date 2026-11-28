@@ -19,6 +19,8 @@ QUOTE_MAX = 200
 CITE_SPAN_MAX = 200
 SLACK = 3
 SEVERITY = {"fail": 0, "concern": 1, "unverified": 2, "pass": 3, "na": 4}
+FINDING_TITLE_MAX = 160
+FINDING_DETAIL_MAX = 600
 
 
 @dataclass
@@ -176,6 +178,65 @@ def _check_cite(res: Result, where: str, cite, files: _Files) -> bool:
     return False
 
 
+def problem_claims(categories: dict) -> list[tuple[str, str, dict]]:
+    """(ref, category id, claim) for every claim marked as a problem, in category order.
+    A ref is `<category>.<index of the claim>`, which is how findings name their claims."""
+    out = []
+    for cat in config.categories():
+        entry = categories.get(cat["id"])
+        if not isinstance(entry, dict) or not isinstance(entry.get("claims"), list):
+            continue
+        for k, claim in enumerate(entry["claims"]):
+            if isinstance(claim, dict) and claim.get("problem"):
+                out.append((f"{cat['id']}.{k}", cat["id"], claim))
+    return out
+
+
+def _check_findings(res: Result, report: dict) -> None:
+    """Findings group problem claims that describe the same defect, so the maintainer reads each
+    defect once however many categories raised it. Every problem claim belongs to exactly one."""
+    problems = {ref: claim for ref, _, claim in problem_claims(report.get("categories") or {})}
+    findings = report.get("findings")
+    if findings is None:
+        if len(problems) > 1:
+            res.err("E060", "findings", f"{len(problems)} problem claims but no findings: run `review.py findings` "
+                                        "and write fragments/_findings.json, merging claims that describe the same defect")
+        return
+    if not isinstance(findings, list):
+        res.err("E060", "findings", "must be an array")
+        return
+    seen: dict[str, str] = {}
+    ids = set()
+    for k, f in enumerate(findings):
+        where = f"findings[{k}]"
+        if not isinstance(f, dict):
+            res.err("E061", where, "a finding must be an object")
+            continue
+        fid, title, detail, refs = f.get("id"), f.get("title"), f.get("detail", ""), f.get("claims")
+        if not isinstance(fid, str) or not fid or fid in ids:
+            res.err("E061", where, "needs a unique `id`")
+        ids.add(fid)
+        if not isinstance(title, str) or not title.strip() or "\n" in title or len(title) > FINDING_TITLE_MAX:
+            res.err("E061", where, f"needs a `title`: one line, at most {FINDING_TITLE_MAX} characters, "
+                                   "naming the defect so it reads on its own")
+        if not isinstance(detail, str) or len(detail) > FINDING_DETAIL_MAX:
+            res.err("E061", where, f"`detail` is optional text of at most {FINDING_DETAIL_MAX} characters")
+        if not isinstance(refs, list) or not refs:
+            res.err("E062", where, "`claims` must list at least one problem claim as `<category>.<index>`")
+            continue
+        for ref in refs:
+            if ref not in problems:
+                res.err("E062", where, f"{ref!r} is not a claim marked as a problem")
+            elif ref in seen:
+                res.err("E062", where, f"{ref} is already in {seen[ref]}; a claim belongs to one finding")
+            else:
+                seen[ref] = fid
+    missing = [ref for ref in problems if ref not in seen]
+    if missing:
+        res.err("E063", "findings", f"problem claim(s) in no finding: {', '.join(missing)}; "
+                                    "add each to the finding it describes, or as a finding of its own")
+
+
 def validate(report, ev: dict, repo: str, check_stale: bool = True) -> Result:
     res = Result()
     if not isinstance(report, dict):
@@ -308,6 +369,7 @@ def validate(report, ev: dict, repo: str, check_stale: bool = True) -> Result:
                                             f"or `benign` in one of: {', '.join(f['categories'])}")
         elif len({d for _, d in dispositions.get(fid, [])}) > 1:
             res.warnings.append(f"flag {fid} ({f['pattern']}) is `real` in one category and `benign` in another")
+    _check_findings(res, report)
     return res
 
 
@@ -317,33 +379,7 @@ def finalize(report: dict, ev: dict, result: Result) -> dict:
     for entry in cats.values():
         tally[entry["verdict"]] += 1
 
-    # What the maintainer should read: the lines cited by claims marked as problems.
-    spans: dict[tuple[str, str], list[tuple[int, int, str, str]]] = {}
-    for cid, entry in cats.items():
-        for claim in entry.get("claims", []) or []:
-            if not claim.get("problem"):
-                continue
-            for cite in claim.get("cites", []) or []:
-                a, b = cite["lines"]
-                spans.setdefault((cite["file"], cite.get("side", "head")), []).append(
-                    (a, b, cid, claim["text"], claim["severity"]))
-    read_these = []
-    for (path, side), items in sorted(spans.items()):
-        items.sort()
-        cur = None
-        for a, b, cid, text, sev in items:
-            reason = {"category": cid, "text": text, "severity": sev}
-            if cur and a <= cur["lines"][1] + 1:
-                cur["lines"][1] = max(cur["lines"][1], b)
-                if reason not in cur["reasons"]:
-                    cur["reasons"].append(reason)
-            else:
-                cur = {"file": path, "side": side, "lines": [a, b], "reasons": [reason]}
-                read_these.append(cur)
-    order = {c["id"]: i for i, c in enumerate(config.categories())}
-    read_these.sort(key=lambda r: (min(SEVERITY[cats[x["category"]]["verdict"]] for x in r["reasons"]),
-                                   min(order[x["category"]] for x in r["reasons"]), r["file"], r["lines"][0]))
-
+    findings = build_findings(report)
     real = sum(1 for e in cats.values() for d in e.get("flags", []) or [] if d["disposition"] == "real")
     benign = sum(1 for e in cats.values() for d in e.get("flags", []) or [] if d["disposition"] == "benign")
     inferred = sum(1 for e in cats.values() for c in e.get("claims", []) or [] if c["basis"] == "inferred")
@@ -352,12 +388,64 @@ def finalize(report: dict, ev: dict, result: Result) -> dict:
         "validated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
         "repo": ev["repo"],
         "tally": tally,
-        "read_these": read_these,
-        "read_these_lines": sum(r["lines"][1] - r["lines"][0] + 1 for r in read_these),
+        "findings": findings,
+        "read_these_lines": sum(sp["lines"][1] - sp["lines"][0] + 1
+                                for f in findings if f["severity"] != "nit" for sp in f["read"]),
         "flag_dispositions": {"real": real, "benign": benign},
         "inferred_claims": inferred,
         "warnings": result.warnings,
     }
+
+
+def _merge_spans(cites: list[dict]) -> list[dict]:
+    """Union of the cited line ranges, per file and side; adjacent ranges join."""
+    by: dict[tuple[str, str], list[list[int]]] = {}
+    for c in cites:
+        by.setdefault((c["file"], c.get("side", "head")), []).append(list(c["lines"]))
+    out = []
+    for (path, side), spans in sorted(by.items()):
+        spans.sort()
+        merged: list[list[int]] = []
+        for a, b in spans:
+            if merged and a <= merged[-1][1] + 1:
+                merged[-1][1] = max(merged[-1][1], b)
+            else:
+                merged.append([a, b])
+        out += [{"file": path, "side": side, "lines": m} for m in merged]
+    return out
+
+
+def build_findings(report: dict) -> list[dict]:
+    """The report's findings with what the brief needs computed from their claims: the worst
+    severity, which categories raised them, the merged line ranges to read. Most severe first,
+    then most widely raised (independent reviewers converging is evidence it is real)."""
+    cats = report["categories"]
+    problems = problem_claims(cats)
+    findings = report.get("findings")
+    if findings is None:     # zero or one problem claim: nothing to merge
+        findings = [{"id": "F1", "title": claim["text"], "claims": [ref]} for ref, _, claim in problems]
+    order = {c["id"]: i for i, c in enumerate(config.categories())}
+    rank = {s: i for i, s in enumerate(config.SEVERITIES)}
+    by_ref = {ref: (cid, claim) for ref, cid, claim in problems}
+    out = []
+    for f in findings:
+        members = [(ref, *by_ref[ref]) for ref in f["claims"]]
+        categories = sorted({cid for _, cid, _ in members}, key=order.get)
+        supported = [c for _, _, c in members if c["basis"] in ("measured", "traced")]
+        worst = min((c["severity"] for _, _, c in members), key=rank.get)
+        out.append({
+            "id": f["id"], "title": f["title"], "detail": f.get("detail", ""),
+            "severity": worst,
+            "basis": "supported" if supported else "inferred",
+            "categories": categories,
+            "claims": [{"ref": ref, "category": cid, "severity": c["severity"], "basis": c["basis"], "text": c["text"]}
+                       for ref, cid, c in members],
+            "read": _merge_spans([cite for _, _, c in members for cite in c.get("cites", []) or []]),
+            "evidence": sorted({p for _, _, c in members for p in c.get("evidence", []) or []}),
+        })
+    out.sort(key=lambda f: (rank[f["severity"]], f["basis"] != "supported", -len(f["categories"]),
+                            min(order[c] for c in f["categories"])))
+    return out
 
 
 def json_schema() -> dict:
@@ -416,6 +504,15 @@ def json_schema() -> dict:
                                "authored_change": {"type": "boolean"}}},
             "categories": {"type": "object", "additionalProperties": False, "required": ids,
                            "properties": {i: {"$ref": "#/$defs/category"} for i in ids}},
+            "findings": {"type": "array", "description": "problem claims grouped by the defect they describe; "
+                         "required when there is more than one problem claim", "items": {
+                "type": "object", "additionalProperties": False, "required": ["id", "title", "claims"],
+                "properties": {
+                    "id": {"type": "string"},
+                    "title": {"type": "string", "maxLength": FINDING_TITLE_MAX},
+                    "detail": {"type": "string", "maxLength": FINDING_DETAIL_MAX},
+                    "claims": {"type": "array", "minItems": 1, "items": {"type": "string", "pattern": "^[a-z_]+\\.[0-9]+$"},
+                               "description": "problem claims as `<category>.<index into its claims>`"}}}},
         },
         "$defs": {"category": category},
     }

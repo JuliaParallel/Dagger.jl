@@ -107,6 +107,41 @@
      "$ref": "#/$defs/category"
     }
    }
+  },
+  "findings": {
+   "type": "array",
+   "description": "problem claims grouped by the defect they describe; required when there is more than one problem claim",
+   "items": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "id",
+     "title",
+     "claims"
+    ],
+    "properties": {
+     "id": {
+      "type": "string"
+     },
+     "title": {
+      "type": "string",
+      "maxLength": 160
+     },
+     "detail": {
+      "type": "string",
+      "maxLength": 600
+     },
+     "claims": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+       "type": "string",
+       "pattern": "^[a-z_]+\\.[0-9]+$"
+      },
+      "description": "problem claims as `<category>.<index into its claims>`"
+     }
+    }
+   }
   }
  },
  "$defs": {

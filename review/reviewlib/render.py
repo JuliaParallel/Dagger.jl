@@ -166,11 +166,97 @@ def _file_rows(ev: dict) -> tuple[list[dict], str | None]:
     return shown, more
 
 
-def brief(final: dict, ev: dict, fmt: str = "text") -> str:
-    return _brief_md(final, ev) if fmt == "md" else _brief_text(final, ev)
+DECIDE_MAX = 3
+SEV_LABEL = {"blocker": "BLOCKER", "should-fix": "SHOULD-FIX", "nit": "nit"}
 
 
-def _brief_text(final: dict, ev: dict) -> str:
+def brief(final: dict, ev: dict, fmt: str = "text", nits: bool = False, verbose: bool = False) -> str:
+    return _brief_md(final, ev) if fmt == "md" else _brief_text(final, ev, nits=nits, verbose=verbose)
+
+
+def _titles() -> dict:
+    return {c["id"]: c["title"] for c in config.categories()}
+
+
+def _raised_by(f: dict) -> str:
+    """Which categories raised a finding, split by severity when the reviewers disagreed on it."""
+    titles = _titles()
+    order = {c["id"]: i for i, c in enumerate(config.categories())}
+    by_sev: dict[str, list[str]] = {}
+    for c in sorted(f["claims"], key=lambda c: order[c["category"]]):
+        names = by_sev.setdefault(c["severity"], [])
+        if titles[c["category"]] not in names:
+            names.append(titles[c["category"]])
+    if len(by_sev) == 1:
+        names = next(iter(by_sev.values()))
+        lead = f"raised independently by {len(names)} reviewers: " if len(names) > 1 else "raised by "
+        return lead + ", ".join(names)
+    return "raised by " + "; ".join(f"{', '.join(n)} ({sev})" for sev, n in
+                                    sorted(by_sev.items(), key=lambda kv: config.SEVERITIES.index(kv[0])))
+
+
+def _locs(f: dict) -> str:
+    return ", ".join(f"{r['file']}:{r['lines'][0]}" + (f"-{r['lines'][1]}" if r["lines"][1] != r["lines"][0] else "")
+                     + (" (base)" if r["side"] == "base" else "") for r in f["read"])
+
+
+def _major_minor(final: dict) -> tuple[list[dict], list[dict]]:
+    fs = final.get("findings", [])
+    return [f for f in fs if f["severity"] != "nit"], [f for f in fs if f["severity"] == "nit"]
+
+
+def _decide_header(final: dict) -> str:
+    major, minor = _major_minor(final)
+    counts = {s: sum(f["severity"] == s for f in final.get("findings", [])) for s in config.SEVERITIES}
+    bits = [f"{counts['blocker']} blocker" + ("s" if counts["blocker"] != 1 else ""), f"{counts['should-fix']} should-fix",
+            f"{counts['nit']} nit" + ("s" if counts["nit"] != 1 else "")]
+    if major:
+        bits.append(f"{final['read_these_lines']} lines to read")
+    return " · ".join(bits)
+
+
+def _unmeasured(final: dict, ev: dict) -> tuple[list[str], list[str]]:
+    """Categories that are `unverified` only because their required measurement was not collected,
+    and raised nothing: one line for all of them says as much as one line each."""
+    from .validate import _present
+    ids, needs = [], []
+    for cat in config.categories():
+        e = final["categories"][cat["id"]]
+        req = cat["pass_requires_evidence"]
+        if e["verdict"] != "unverified" or not req or any(_present(ev, p) for p in req):
+            continue
+        if any(c.get("problem") for c in e.get("claims", []) or []):
+            continue
+        ids.append(cat["id"])
+        needs += [p for p in req if p not in needs]
+    return ids, needs
+
+
+def _finding_lines(n: int, f: dict, verbose: bool) -> list[str]:
+    titles = _titles()
+    tag = "" if f["basis"] == "supported" else "  [inferred only: not verified]"
+    out = [f"  {n}. {SEV_LABEL[f['severity']]:<10} {f['title']}{tag}"]
+    if f["detail"]:
+        out.append(f"     {f['detail']}")
+    out.append(f"     {_raised_by(f)}")
+    if f["read"]:
+        out.append(f"     read {_locs(f)}")
+    elif f["evidence"]:
+        out.append(f"     evidence {', '.join(f['evidence'])}")
+    if verbose:
+        out += [f"       · {titles[c['category']]} [{c['severity']}]: {c['text']}" for c in f["claims"]]
+    return out
+
+
+def _verdict_rows(final: dict, ev: dict) -> tuple[list[tuple[dict, dict]], list[str], list[str]]:
+    collapsed, needs = _unmeasured(final, ev)
+    if len(collapsed) < 2:
+        collapsed, needs = [], []
+    rows = [(cat, e) for cat, e in _sorted_categories(final) if cat["id"] not in collapsed]
+    return rows, collapsed, needs
+
+
+def _brief_text(final: dict, ev: dict, nits: bool = False, verbose: bool = False) -> str:
     t = ev["diff"]["totals"]
     rev = final["reviewer"]
     out = [
@@ -180,26 +266,60 @@ def _brief_text(final: dict, ev: dict) -> str:
         f"  reviewer: {rev['harness']} / {rev['model']}",
     ]
     out += [f"  WARNING: {w}" for w in final["warnings"]]
+    major, minor = _major_minor(final)
+    out += ["", f"DECIDE  {_decide_header(final)}"]
+    if not major:
+        out.append("  Nothing above a nit was found.")
+    for n, f in enumerate(major[:DECIDE_MAX], 1):
+        out += _finding_lines(n, f, verbose)
+
+    titles = _titles()
+    rows, collapsed, needs = _verdict_rows(final, ev)
     out += ["", f"VERDICTS  {_tally(final)}      (basis: M measured, T traced in code, i inferred only)"]
-    for cat, entry in _sorted_categories(final):
+    for cat, entry in rows:
         out.append(f"  {LABEL[entry['verdict']]:<10} {cat['title']:<13} {_basis(entry):<4} {entry['summary']}")
-    if final["read_these"]:
-        out += ["", f"READ THESE  ({final['read_these_lines']} lines)"]
-        titles = {c["id"]: c["title"] for c in config.categories()}
-        for r in final["read_these"]:
-            loc = f"{r['file']}:{r['lines'][0]}-{r['lines'][1]}" + (" (base)" if r["side"] == "base" else "")
-            out.append(f"  {loc}")
-            out += [f"      {titles[x['category']]} [{x['severity']}]: {_clip(x['text'])}" for x in r["reasons"]]
+    if collapsed:
+        out.append(f"  {'UNMEASURED':<10} {', '.join(titles[c] for c in collapsed)}: nothing raised; "
+                   f"a verdict needs {', '.join(needs)}, which was not collected")
+    if major[DECIDE_MAX:]:
+        out += ["", "OTHER FINDINGS"]
+        for n, f in enumerate(major[DECIDE_MAX:], DECIDE_MAX + 1):
+            out += _finding_lines(n, f, verbose)
+    if minor:
+        if nits:
+            out += ["", "NITS"]
+            for n, f in enumerate(minor, len(major) + 1):
+                out += _finding_lines(n, f, verbose)
+        else:
+            out += ["", f"NITS  {len(minor)} not shown (`review.py render --nits`)"]
     out += ["", "TOOL FACTS  (computed, not from the reviewer)"]
     out += [f"  {label:<14} {text}" for label, text in tool_facts(ev, final)]
     out += ["", "FILES"]
-    rows, more = _file_rows(ev)
-    for f in rows:
+    rows_, more = _file_rows(ev)
+    for f in rows_:
         tag = {"A": " new", "D": " deleted", "R": f" renamed from {f.get('old_path')}"}.get(f["status"], "")
         out.append(f"  +{f['added']:<5} −{f['removed']:<5} {f['path']}{tag}")
     if more:
         out.append(f"  {more}")
     return "\n".join(out)
+
+
+def _finding_md(n: int, f: dict) -> list[str]:
+    titles = _titles()
+    esc = lambda s: str(s).replace("<", "&lt;")
+    tag = "" if f["basis"] == "supported" else " *(inferred only: not verified)*"
+    out = [f"{n}. **{SEV_LABEL[f['severity']]}** {esc(f['title'])}{tag}  "]
+    if f["detail"]:
+        out.append(f"   {esc(f['detail'])}  ")
+    out.append(f"   *{_raised_by(f)}*" + ("  " if f["read"] or f["evidence"] else ""))
+    if f["read"]:
+        out.append("   Read: " + ", ".join(f"`{loc}`" for loc in _locs(f).split(", ")))
+    elif f["evidence"]:
+        out.append("   Evidence: " + ", ".join(f"`{p}`" for p in f["evidence"]))
+    out += ["", "   <details><summary>What each reviewer said</summary>", ""]
+    out += [f"   - **{titles[c['category']]}** ({c['severity']}): {esc(c['text'])}" for c in f["claims"]]
+    out += ["", "   </details>", ""]
+    return out
 
 
 def _brief_md(final: dict, ev: dict) -> str:
@@ -215,24 +335,38 @@ def _brief_md(final: dict, ev: dict) -> str:
         f"**Reviewer:** {rev['harness']} / {rev['model']} · **Verdicts:** {_tally(final)}",
     ]
     out += [f"\n> **Warning:** {w}" for w in final["warnings"]]
-    out += ["", "| Verdict | Category | Basis | Summary |", "|:--|:--|:--|:--|"]
+    major, minor = _major_minor(final)
+    out += ["", f"### Decide ({_decide_header(final)})", ""]
+    if not major:
+        out += ["Nothing above a nit was found.", ""]
+    for n, f in enumerate(major[:DECIDE_MAX], 1):
+        out += _finding_md(n, f)
+
+    titles = _titles()
+    rows, collapsed, needs = _verdict_rows(final, ev)
+    out += ["### Verdicts", "", "| Verdict | Category | Basis | Summary |", "|:--|:--|:--|:--|"]
     basis_names = {"M": "measured", "T": "traced", "M+T": "measured + traced", "i": "inferred only", "-": "none"}
-    for cat, entry in _sorted_categories(final):
+    for cat, entry in rows:
         v = LABEL[entry["verdict"]]
         v = f"**{v}**" if entry["verdict"] in ("fail", "concern", "unverified") else v
         out.append(f"| {v} | {cat['title']} | {basis_names[_basis(entry)]} | {esc(entry['summary'])} |")
-    if final["read_these"]:
-        titles = {c["id"]: c["title"] for c in config.categories()}
-        out += ["", f"### Read these ({final['read_these_lines']} lines)", ""]
-        for r in final["read_these"]:
-            loc = f"`{r['file']}:{r['lines'][0]}-{r['lines'][1]}`" + (" (base)" if r["side"] == "base" else "")
-            out.append(f"- {loc}")
-            out += [f"  - **{titles[x['category']]}** ({x['severity']}): {_clip(x['text'], 400)}" for x in r["reasons"]]
+    if collapsed:
+        out.append(f"| unmeasured | {', '.join(titles[c] for c in collapsed)} | – | Nothing raised; a verdict needs "
+                   f"{', '.join('`' + n + '`' for n in needs)}, which was not collected |")
+    if major[DECIDE_MAX:]:
+        out += ["", "### Other findings", ""]
+        for n, f in enumerate(major[DECIDE_MAX:], DECIDE_MAX + 1):
+            out += _finding_md(n, f)
+    if minor:
+        out += ["", f"<details><summary>Nits ({len(minor)})</summary>", ""]
+        for n, f in enumerate(minor, len(major) + 1):
+            out += _finding_md(n, f)
+        out += ["</details>"]
     out += ["", "### Tool facts (computed, not from the reviewer)", ""]
     out += [f"- **{label}:** {text}" for label, text in tool_facts(ev, final)]
-    rows, more = _file_rows(ev)
+    rows_, more = _file_rows(ev)
     out += ["", f"<details><summary>Files ({t['files']})</summary>", "", "| + | − | File |", "|--:|--:|:--|"]
-    for f in rows:
+    for f in rows_:
         tag = {"A": " (new)", "D": " (deleted)", "R": f" (renamed from `{f.get('old_path')}`)"}.get(f["status"], "")
         out.append(f"| {f['added']} | {f['removed']} | `{f['path']}`{tag} |")
     if more:

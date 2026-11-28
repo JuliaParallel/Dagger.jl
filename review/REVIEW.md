@@ -87,7 +87,21 @@ The worst supported severity *is* the verdict (blocker â†’ `fail`, should-fix â†
 is at most a nit. The lines problem claims cite are the only code the maintainer is sent to read, so cite
 precisely and make each one stand alone.
 
-## 4. Submit
+## 4. Consolidate findings
+
+```
+R findings
+```
+
+The categories were reviewed independently, so one defect is often reported by several of them. This
+prints every problem claim (as `<category>.<index>`) with a skeleton; write
+`review/out/fragments/_findings.json`, grouping claims that one fix would resolve into one finding with a
+plain-words title. Every problem claim goes into exactly one finding. Do not drop claims or change
+severities here: a finding's severity is computed as the worst of its claims, and the brief says how many
+reviewers raised it (independent reviewers converging on a defect is evidence that it is real). Not needed
+when there is at most one problem claim.
+
+## 5. Submit
 
 ```
 R submit
@@ -101,10 +115,13 @@ prints the brief or lists what is wrong. Fix and resubmit until it is accepted. 
 - an `address`-level flag nobody dispositioned;
 - a `concern` or `fail` with no claim marked as the problem, or a `pass` with a problem worse than a nit;
 - a verdict that disagrees with the worst severity (fix whichever of the two is wrong);
-- a verdict supported only by inference.
+- a verdict supported only by inference;
+- a problem claim in no finding, or in two.
 
-## 5. Report
+## 6. Report
 
 Give the maintainer the brief exactly as printed (`review/out/brief.txt`; `brief.md` for a PR comment).
+It opens with at most three blocker or should-fix findings to decide on; further findings follow the
+verdict table, and nits are counted but not listed (`R render --nits` lists them; `brief.md` folds them).
 Do not summarize it, soften it, or add a recommendation. If you have something to say that fits no
 category, add at most three sentences after the brief, clearly separated from it.

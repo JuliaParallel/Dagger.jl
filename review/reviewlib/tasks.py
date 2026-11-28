@@ -9,6 +9,7 @@ from . import config
 from .collect import resolve_pointer
 
 SECTION_MAX = 7000
+FINDINGS_FILE = "_findings.json"
 
 
 def _section(ev: dict, pointer: str) -> str:
@@ -145,6 +146,14 @@ def assemble(frag_dir: str, ev: dict) -> dict:
         "reviewer": meta.get("reviewer"),
         "categories": {},
     }
+    findings_path = os.path.join(frag_dir, FINDINGS_FILE)
+    if os.path.isfile(findings_path):
+        with open(findings_path, encoding="utf-8") as fh:
+            try:
+                data = json.load(fh)
+            except json.JSONDecodeError as err:
+                raise ValueError(f"{findings_path} is not valid JSON: {err}") from None
+        report["findings"] = data.get("findings") if isinstance(data, dict) else data
     for cat in config.categories():
         path = os.path.join(frag_dir, f"{cat['id']}.json")
         if os.path.isfile(path):
@@ -154,3 +163,52 @@ def assemble(frag_dir: str, ev: dict) -> dict:
                 except json.JSONDecodeError as err:
                     raise ValueError(f"{path} is not valid JSON: {err}") from None
     return report
+
+
+def findings_prompt(report: dict, out_dir: str = "review/out") -> str:
+    """Instructions for consolidating problem claims into findings, with every claim listed."""
+    from .validate import problem_claims
+    titles = {c["id"]: c["title"] for c in config.categories()}
+    problems = problem_claims(report.get("categories") or {})
+    out = [
+        "# Consolidate findings",
+        "",
+        "Each category was reviewed independently, so one defect is often reported by several categories, "
+        "each from its own angle. The maintainer should read each defect once. Group the problem claims "
+        "below into findings and write them to "
+        f"`{out_dir}/fragments/{FINDINGS_FILE}`.",
+        "",
+        "## Rules",
+        "",
+        "- Put claims in one finding when fixing one thing would resolve all of them (one root cause). "
+        "Claims that merely cite the same lines are not the same finding: a type instability and a wrong "
+        "result in one function are two findings.",
+        "- Every problem claim goes in exactly one finding. Do not drop a claim because you disagree with it, "
+        "and do not change any severity or verdict: those belong to the category reviewers. A finding's "
+        "severity is computed as the worst of its claims.",
+        "- `title`: one line, at most 160 characters, naming the defect in plain words so it reads on its "
+        "own (\"NoAliasing copies are never freed by region teardown\"), not the category it came from.",
+        "- `detail` (optional, at most 600 characters): the consequence and, if obvious, the fix. "
+        "No new claims: say only what the member claims support.",
+        "",
+        f"## Problem claims ({len(problems)})",
+        "",
+    ]
+    for ref, cid, claim in sorted(problems, key=lambda p: [(c["file"], c["lines"][0]) for c in p[2].get("cites") or []] or [("~", 0)]):
+        cites = ", ".join(f"{c['file']}:{c['lines'][0]}-{c['lines'][1]}" for c in claim.get("cites") or [])
+        ev_ = ", ".join(claim.get("evidence") or [])
+        out.append(f"- **{ref}** [{claim.get('severity')}, {titles[cid]}, {claim.get('basis')}] {claim.get('text')}"
+                   + (f"  \n  cites {cites}" if cites else "") + (f"  \n  evidence {ev_}" if ev_ else ""))
+    skeleton = {"findings": [{"id": f"F{i + 1}", "title": "…", "detail": "", "claims": [ref]}
+                             for i, (ref, _, _) in enumerate(problems)]}
+    out += [
+        "",
+        "## Output",
+        "",
+        "Start from this skeleton (one finding per claim, listed in category order), merge, and fill in the titles:",
+        "",
+        "```json",
+        json.dumps(skeleton, indent=1, ensure_ascii=False),
+        "```",
+    ]
+    return "\n".join(out)

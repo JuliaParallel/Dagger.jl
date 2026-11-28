@@ -6,12 +6,14 @@ agent's word for anything.
 A reviewing agent reads the whole diff and answers thirteen fixed questions. The tooling here makes its
 answers checkable: facts that can be computed are computed by a script, every verdict must rest on one of
 those facts or on cited lines with a verbatim quote, and a report that does not check out is rejected.
-What comes back is a brief of about a screen: one line per category, the handful of lines worth reading
-yourself, and added/removed counts per file.
+What comes back is a brief of about a screen: at most three findings to decide on first (each one defect,
+however many categories raised it, with its severity and the lines to read), then one line per category,
+and added/removed counts per file. Nits are counted, not listed.
 
     python3 review/review.py collect --pr 123        # 1. evidence   (script, deterministic)
     python3 review/review.py task <category>         # 2. per-category instructions for the agent
-    python3 review/review.py submit                  # 3. validate the agent's report, print the brief
+    python3 review/review.py findings                # 3. merge duplicate problem claims into findings
+    python3 review/review.py submit                  # 4. validate the agent's report, print the brief
 
 Agents follow [`REVIEW.md`](REVIEW.md). Requires Python 3.11+ and git; `gh` only for `--pr`.
 
@@ -54,7 +56,8 @@ be shared, whether a semantic change is consistent. `submit` then enforces:
 - every evidence pointer resolves, and every cited quote is really at the cited lines of the cited file;
 - `pass` is refused where the category's required evidence was not collected;
 - `concern` and `fail` must mark which claims are the problem, each with a severity (blocker, should-fix,
-  nit), and only those claims' cited lines make up the brief's "Read these" list;
+  nit), and only those claims' cited lines go on the brief's reading list;
+- every problem claim belongs to exactly one finding;
 - the worst supported severity decides the verdict, so a category with only nits passes;
 - every `address`-level flag is dispositioned real or benign, and a real one blocks `pass`;
 - the diff has not changed since evidence was collected.
@@ -77,7 +80,7 @@ never pass through a model.
 
 [`calibration/`](calibration/README.md) holds changes with known defects and scores reviewers against
 them, giving a catch rate per category for each harness and model. Ten seeded cases are included. Until
-a category has a catch rate you are happy with, read its "Read these" lines.
+a category has a catch rate you are happy with, read the lines its findings cite.
 
 ## Making it yours
 

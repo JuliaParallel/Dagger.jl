@@ -9,8 +9,10 @@ Follow `review/REVIEW.md` in this repository exactly. It is the whole procedure;
 to use it.
 
 In short: `python3 review/review.py collect` gathers evidence, `python3 review/review.py task <category>`
-prints the instructions for each category, you write one fragment per category, and
-`python3 review/review.py submit` validates the result and prints the brief. Present that brief verbatim.
+prints the instructions for each category, you write one fragment per category,
+`python3 review/review.py findings` lists the problem claims so you can merge duplicates into
+`_findings.json`, and `python3 review/review.py submit` validates the result and prints the brief.
+Present that brief verbatim.
 
 Three things that are easy to get wrong:
 

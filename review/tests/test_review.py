@@ -223,7 +223,14 @@ class Fixture(unittest.TestCase):
         return {"schema_version": config.SCHEMA_VERSION, "evidence_id": self.ev["evidence_id"], "title": "Add tilecount",
                 "intent": "Expose the number of tiles and a policy hook.",
                 "reviewer": {"harness": "unittest", "model": "none", "authored_change": False},
-                "categories": cats}
+                "categories": cats,
+                "findings": [
+                    {"id": "F1", "title": "distribute(::AbstractVector, ::Int) was removed", "claims": ["compatible.1"]},
+                    {"id": "F2", "title": "tilecount is exported without a docstring", "claims": ["documented.0"]},
+                    {"id": "F3", "title": "spawn treats one remote worker as no workers", "claims": ["heterogeneity.0"]},
+                    {"id": "F4", "title": "Leftover println on the spawn path", "claims": ["necessity.0"]},
+                    {"id": "F5", "title": "test/extra.jl is never run", "claims": ["tested.0"]},
+                ]}
 
     def codes(self, report, **kw):
         return [e.code for e in validate.validate(report, self.ev, self.repo, **kw).errors]
@@ -590,18 +597,49 @@ class TestRenderAndTasks(Fixture):
         final = self.final()
         self.assertEqual(final["tally"], {"pass": 0, "concern": 2, "fail": 3, "unverified": 8, "na": 0})
         text = render.brief(final, self.ev)
+        self.assertIn("DECIDE  3 blockers · 2 should-fix · 0 nits", text)
         self.assertIn("VERDICTS  3 fail · 2 concern · 8 unverified", text)
-        self.assertLess(text.index("FAIL"), text.index("CONCERN"))
-        self.assertIn("src/Mini.jl:9-11", text)
+        self.assertLess(text.index("DECIDE"), text.index("VERDICTS"))
+        # Three blockers lead; the two should-fix findings follow the verdict table.
+        self.assertLess(text.index("BLOCKER"), text.index("VERDICTS"))
+        self.assertLess(text.index("VERDICTS"), text.index("OTHER FINDINGS"))
+        self.assertIn("read src/Mini.jl:11 (base)", text)
         self.assertIn("reviewer called 3 real, 0 benign", text)
         self.assertIn("ext/ROCExt.jl", text)
         md = render.brief(final, self.ev, fmt="md")
         self.assertIn("| **FAIL** | Compatible | measured + traced |", md)
+        self.assertIn("### Decide", md)
 
-    def test_read_these_merges_overlapping_cites(self):
-        spans = [(r["file"], r["side"], r["lines"], [x["category"] for x in r["reasons"]]) for r in self.final()["read_these"]]
-        self.assertEqual(spans, [("src/Mini.jl", "base", [11, 11], ["compatible"]),
-                                 ("src/Mini.jl", "head", [9, 11], ["heterogeneity", "necessity"])])
+    def test_unmeasured_categories_share_one_line(self):
+        text = render.brief(self.final(), self.ev)
+        # performance, allocations, documented... need evidence this fixture lacks; they raise nothing.
+        line = next(l for l in text.splitlines() if l.strip().startswith("UNMEASURED"))
+        self.assertIn("Performance", line)
+        self.assertIn("Allocations", line)
+        self.assertNotIn("  UNVERIFIED Performance", text)
+
+    def test_findings_merge_categories_and_spans(self):
+        r = self.good_report()
+        r["findings"] = [f for f in r["findings"] if f["id"] not in ("F3", "F4")]
+        r["findings"].append({"id": "F3", "title": "spawn's local path is wrong", "claims": ["heterogeneity.0", "necessity.0"]})
+        final = validate.finalize(r, self.ev, validate.validate(r, self.ev, self.repo))
+        f = next(f for f in final["findings"] if f["id"] == "F3")
+        self.assertEqual(f["categories"], ["necessity", "heterogeneity"])
+        self.assertEqual(f["read"], [{"file": "src/Mini.jl", "side": "head", "lines": [9, 11]}])
+        self.assertEqual(f["severity"], "should-fix")
+        self.assertIn("raised independently by 2 reviewers: Necessity, Heterogeneity", render.brief(final, self.ev))
+
+    def test_nits_are_hidden_unless_asked(self):
+        r = self.good_report()
+        r["categories"]["extensible"] = {
+            "verdict": "pass", "summary": "Fine apart from a naming nit.",
+            "claims": [{"text": "The hook name is vague.", "basis": "traced", "problem": True, "severity": "nit",
+                        "cites": [{"file": "src/Mini.jl", "lines": [21, 21], "quote": "tilecount(x) = length(x)"}]}]}
+        r["findings"].append({"id": "F6", "title": "Vague hook name", "claims": ["extensible.0"]})
+        final = validate.finalize(r, self.ev, validate.validate(r, self.ev, self.repo))
+        self.assertIn("NITS  1 not shown", render.brief(final, self.ev))
+        self.assertIn("Vague hook name", render.brief(final, self.ev, nits=True))
+        self.assertIn("<summary>Nits (1)</summary>", render.brief(final, self.ev, fmt="md"))
 
     def test_supporting_cites_stay_off_the_reading_list(self):
         r = self.good_report()
@@ -609,7 +647,26 @@ class TestRenderAndTasks(Fixture):
             {"text": "The remaining assertion still runs.", "basis": "traced",
              "cites": [{"file": "test/core.jl", "lines": [2, 2], "quote": "@test spawn(+, 1, 2) == 3"}]})
         final = validate.finalize(r, self.ev, validate.validate(r, self.ev, self.repo))
-        self.assertNotIn("test/core.jl", [x["file"] for x in final["read_these"]])
+        self.assertNotIn("test/core.jl", [x["file"] for f in final["findings"] for x in f["read"]])
+
+    def test_findings_must_cover_every_problem_claim_once(self):
+        r = self.good_report()
+        del r["findings"]
+        self.assertIn("E060", self.codes(r))
+        r = self.good_report()
+        r["findings"].pop()
+        self.assertIn("E063", self.codes(r))
+        r = self.good_report()
+        r["findings"][0]["claims"].append("documented.0")
+        self.assertIn("E062", self.codes(r))
+        r = self.good_report()
+        r["findings"][0]["claims"] = ["compatible.0"]       # not a problem claim
+        self.assertIn("E062", self.codes(r))
+
+    def test_findings_prompt_lists_every_problem_claim(self):
+        prompt = tasks.findings_prompt(self.good_report())
+        for ref in ("compatible.1", "documented.0", "heterogeneity.0", "necessity.0", "tested.0"):
+            self.assertIn(f"**{ref}**", prompt)
 
     def test_task_prompt_contains_rubric_evidence_and_flags(self):
         prompt = tasks.task_prompt("heterogeneity", self.ev)
@@ -628,6 +685,8 @@ class TestRenderAndTasks(Fixture):
                     json.dump(entry, fh)
             with open(os.path.join(d, "_meta.json"), "w") as fh:
                 json.dump({k: good[k] for k in ("title", "intent", "reviewer")}, fh)
+            with open(os.path.join(d, "_findings.json"), "w") as fh:
+                json.dump({"findings": good["findings"]}, fh)
             self.assertEqual(tasks.assemble(d, self.ev), good)
 
 
