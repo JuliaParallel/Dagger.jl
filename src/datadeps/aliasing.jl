@@ -1063,10 +1063,30 @@ function _populate_arg_deps!(state::DataDepsState, infos::Vector{TaskArgInfo},
     for dep in raw_deps
         dep_full = DataDepsTaskDependency(arg_chunk, dep)
         push!(deps_vec, dep_full)
-        populate_argument_info!(state, dep_full.arg_w, origin_space)
+        ainfo = populate_argument_info!(state, dep_full.arg_w, origin_space)
+        # N.B. The aliasing is the one planning just computed; checking it costs
+        # one call per written argument and nothing for a read.
+        if dep_full.writedep && !(describes_memory(ainfo)::Bool)
+            throw_unwritable(arg_chunk, dep_full.arg_w.dep_mod)
+        end
     end
     push!(infos, TaskArgInfo(arg_chunk, pos, may_alias, inplace_move, dep_start, length(deps_vec)))
     return
+end
+# An argument whose aliasing describes no memory is read-only and passed by
+# value (see `move_rewrap` and `compute_remainder_for_arg!`): Datadeps never
+# copies a write to it anywhere, so a write would be silently lost. The aliasing
+# is rank-uniform under MPI, so every rank throws together.
+@noinline function throw_unwritable(arg, dep_mod)
+    T = arg isa Chunk ? chunktype(arg) : typeof(arg)
+    target = dep_mod === identity ? "a `$T` argument" : "a `$T` argument (through `$dep_mod`)"
+    throw(ArgumentError("""
+    Datadeps cannot take write access (`Out`/`InOut`) to $target whose aliasing describes no memory.
+
+    Such an argument (e.g. one whose `aliasing` returns `NoAliasing()`) is read-only
+    and passed by value: tasks in other memory spaces get a copy, and nothing is
+    ever copied back, so a write would be lost. Pass it as `In`, or give its type an
+    `aliasing` method that describes the memory it holds."""))
 end
 function populate_argument_info!(state::DataDepsState, arg_w::ArgumentWrapper, origin_space::MemorySpace)
     # Initialize ownership and history

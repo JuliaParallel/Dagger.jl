@@ -1181,6 +1181,12 @@ include("noaliasing_defs.jl")
 @testset "NoAliasing Arguments" begin
     on(w) = Dagger.scope(worker=w)
     @testset "$(nameof(mk)), hierarchical=$hierarchical" for mk in (noalias_val, noalias_wrap), hierarchical in (false, true)
+        @testset "write access is rejected" begin
+            test_noaliasing_write_rejected(; mk, hierarchical, scope=on(1))
+        end
+        mk === noalias_val && @testset "write access to an immutable isbits field is rejected" begin
+            test_immutable_field_write_rejected(; hierarchical, scope=on(1))
+        end
         @testset "in place" begin
             test_noaliasing_args(; mk, hierarchical, src_scope=_->on(1), dst_scope=_->on(1))
         end

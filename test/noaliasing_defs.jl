@@ -128,3 +128,30 @@ function test_noaliasing_by_value(; src_scope, dst_scope, n::Int=1_000_000, nreg
         @test fetch(total) == sum(1:n)
     end
 end
+
+# Such an argument is read-only, so asking to write it is an error rather than
+# a write that would silently be lost.
+function test_noaliasing_write_rejected(; mk, scope, hierarchical=nothing)
+    x = Dagger.@spawn scope=scope mk(1)
+    for dep in (Out, InOut)
+        @test_throws ArgumentError Dagger.spawn_datadeps(; hierarchical) do
+            Dagger.@spawn scope=scope noalias_id(dep(x))
+        end
+    end
+end
+
+# The same holds for an isbits field of an immutable struct, which describes no
+# memory and cannot be written at all.
+@everywhere begin
+    struct NoAliasImmutableBox
+        value::Int
+        v::Vector{Float64}
+    end
+    noalias_touch(x) = nothing
+end
+function test_immutable_field_write_rejected(; scope, hierarchical=nothing)
+    B = NoAliasImmutableBox(0, zeros(2))
+    @test_throws ArgumentError Dagger.spawn_datadeps(; hierarchical) do
+        Dagger.@spawn scope=scope noalias_touch(Deps(B, InOut(:value)))
+    end
+end

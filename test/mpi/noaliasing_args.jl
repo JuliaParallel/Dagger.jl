@@ -10,6 +10,12 @@ include(joinpath(@__DIR__, "..", "noaliasing_defs.jl"))
     on(r) = Dagger.scope(mpi_rank=r)
     nvals = 2 * nranks
     @testset "$(nameof(mk)), hierarchical=$hierarchical" for mk in (noalias_val, noalias_wrap), hierarchical in (false, true)
+        @testset "write access is rejected" begin
+            test_noaliasing_write_rejected(; mk, hierarchical, scope=on(0))
+        end
+        mk === noalias_val && @testset "write access to an immutable isbits field is rejected" begin
+            test_immutable_field_write_rejected(; hierarchical, scope=on(0))
+        end
         @testset "in place" begin
             test_noaliasing_args(; mk, hierarchical, nvals,
                                  src_scope=i->on(owner(i)),
