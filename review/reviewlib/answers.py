@@ -138,9 +138,16 @@ def questions(categories: dict) -> list[dict]:
         for q in entry.get("questions") or []:
             if not isinstance(q, dict):
                 continue
+            ref = f"{cat['id']}.{q.get('id')}"
             deps = [f"{cat['id']}.{k}" for k, c in enumerate(claims)
-                    if isinstance(c, dict) and c.get("question") == q.get("id")]
-            out.append({"ref": f"{cat['id']}.{q.get('id')}", "category": cat["id"], "id": q.get("id"),
+                    if isinstance(c, dict) and c.get("question") in (q.get("id"), ref)]
+            for other in config.categories():         # claims elsewhere that name this question as `<cat>.<id>`
+                if other["id"] == cat["id"]:
+                    continue
+                for k, c in enumerate((categories.get(other["id"]) or {}).get("claims") or []):
+                    if isinstance(c, dict) and c.get("question") == ref:
+                        deps.append(f"{other['id']}.{k}")
+            out.append({"ref": ref, "category": cat["id"], "id": q.get("id"),
                         "text": q.get("text"), "why": q.get("why", ""), "claims": deps})
     return out
 

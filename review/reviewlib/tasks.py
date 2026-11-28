@@ -5,7 +5,8 @@ import json
 import os
 import re
 
-from . import answers as answers_mod, config
+from . import answers as answers_mod
+from . import validate as validate_mod, config
 from .collect import resolve_pointer
 
 SECTION_MAX = 7000
@@ -120,6 +121,10 @@ def task_prompt(cat_id: str, ev: dict, out_dir: str = "review/out", repo: str | 
         "add it to `questions` (at most two, each answerable without reading the diff, with `why`: what the answer "
         "would change), and set `\"question\": \"q1\"` on each claim a reassuring answer would withdraw. Still "
         "report the claim as you see it now. Never ask what more reading of the code would tell you.",
+        f"- Limits `submit` enforces: claim text at most {validate_mod.CLAIM_MAX} characters (split a long claim "
+        f"in two); a quote is copied verbatim from the cited lines, at least {validate_mod.QUOTE_MIN} non-space and at "
+        f"most {validate_mod.QUOTE_MAX} characters, and may span several lines (write the newline as `\\n`); a cite "
+        f"spans at most {validate_mod.CITE_SPAN_MAX} lines; a JSON pointer escapes `/` in a key as `~1`.",
         "- The summary is one line, at most 200 characters, stating the impact on this category in plain words. "
         "No hedging, no restating the question.",
         "- Optionally add `explain`: at most two questions the maintainer is likely to ask about this change that "
@@ -141,6 +146,16 @@ def task_prompt(cat_id: str, ev: dict, out_dir: str = "review/out", repo: str | 
         "",
     ]
     out += [_section(ev, p) for p in cat["evidence"]]
+    shown = {p.split("/")[2] for p in cat["evidence"] if p.startswith("/external/")}
+    extra = {k: v for k, v in (ev.get("external") or {}).items() if k not in shown}
+    if extra:
+        out += ["### Other attached measurements", "",
+                "Attached with `collect --attach` or `attach`; cite them by pointer like any evidence if they bear "
+                "on this category.", ""]
+        for k, v in extra.items():
+            keys = list(v)[:12] if isinstance(v, dict) else []
+            out.append(f"- `/external/{k}`" + (f": keys {', '.join(f'`{x}`' for x in keys)}" if keys else ""))
+        out.append("")
     if flags:
         out += ["### Flags for this category", ""]
         if address:

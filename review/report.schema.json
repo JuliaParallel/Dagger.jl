@@ -45,6 +45,10 @@
     },
     "authored_change": {
      "type": "boolean"
+    },
+    "independent": {
+     "type": "boolean",
+     "description": "true only if each category (or small group) was reviewed by a separate reviewer with fresh context"
     }
    }
   },

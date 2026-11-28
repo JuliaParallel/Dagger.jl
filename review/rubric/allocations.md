@@ -30,8 +30,10 @@ Does the code minimize allocations wherever possible?
   or allocation bounds loosened with a plausible but unmeasured explanation.
 - **fail**: bounds in `test/allocations.jl` loosened to make a regression pass; or a per-task or
   per-argument allocation added with no need.
-- **na**: no code on any runtime path changed.
-- **unverified**: steady-state code changed and no allocation measurement is available.
+- **na**: no steady-state path changed: the changed code runs only once (precompile, a user's startup
+  call), or only after a failure has already happened. Say which, with a traced claim.
+- **unverified**: steady-state code changed and no allocation measurement is available. (`pass` always
+  needs a measurement; when nothing steady-state changed, the answer is `na`, not an unmeasured `pass`.)
 
 ## Dagger-specific
 

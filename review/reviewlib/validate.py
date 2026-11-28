@@ -36,6 +36,7 @@ class Issue:
 @dataclass
 class Result:
     errors: list[Issue] = field(default_factory=list)
+    held: list[str] = field(default_factory=list)   # categories whose verdict checks wait for valid claims
     warnings: list[str] = field(default_factory=list)
 
     def err(self, code: str, where: str, message: str) -> None:
@@ -209,7 +210,7 @@ def _check_explain(res: Result, where: str, explain, claims: list, supported_ids
                 res.err("E071", w, f"claim {i} is not a valid measured or traced claim, so it cannot support an answer")
 
 
-def _check_questions(res: Result, where: str, entry: dict, claims: list) -> None:
+def _check_questions(res: Result, where: str, entry: dict, claims: list, cats: dict | None = None) -> None:
     qs = entry.get("questions")
     ids = set()
     if qs is not None:
@@ -230,8 +231,14 @@ def _check_questions(res: Result, where: str, entry: dict, claims: list) -> None
             if not isinstance(why, str) or len(why) > answers_mod.QUESTION_TEXT_MAX:
                 res.err("E080", w, f"`why` (what the answer would change): at most {answers_mod.QUESTION_TEXT_MAX} characters")
     for k, c in enumerate(claims):
-        if isinstance(c, dict) and "question" in c and c["question"] not in ids:
-            res.err("E080", f"{where}.claims[{k}]", f"`question` {c['question']!r} is not one of this fragment's questions")
+        if not isinstance(c, dict) or "question" not in c or c["question"] in ids:
+            continue
+        ref = c["question"]
+        other, _, qid = ref.partition(".") if isinstance(ref, str) else ("", "", "")
+        theirs = ((cats or {}).get(other) or {}).get("questions") if qid else None
+        if not (isinstance(theirs, list) and any(isinstance(q, dict) and q.get("id") == qid for q in theirs)):
+            res.err("E080", f"{where}.claims[{k}]", f"`question` {ref!r} is neither one of this fragment's questions "
+                                                    "nor `<category>.<id>` of a question another fragment asks")
 
 
 def explained(categories: dict) -> list[dict]:
@@ -327,6 +334,8 @@ def validate(report, ev: dict, repo: str, check_stale: bool = True) -> Result:
     if not isinstance(rev, dict) or not all(isinstance(rev.get(k), str) and rev.get(k) for k in ("harness", "model")) \
             or not isinstance(rev.get("authored_change"), bool):
         res.err("E050", "reviewer", "required: {\"harness\": str, \"model\": str, \"authored_change\": bool}")
+    elif "independent" in rev and not isinstance(rev["independent"], bool):
+        res.err("E050", "reviewer.independent", "must be true or false")
     elif rev["authored_change"]:
         res.warnings.append("the reviewer also authored this change; treat verdicts as self-assessment")
 
@@ -369,10 +378,19 @@ def validate(report, ev: dict, repo: str, check_stale: bool = True) -> Result:
             res.err("E020", where, "`claims` must be an array")
             claims = []
         verified = []
+        before = len(res.errors)
         for k, claim in enumerate(claims):
             basis = _check_claim(res, f"{where}.claims[{k}]", claim, ev, files)
             if basis:
                 verified.append((basis, claim))
+        if len(res.errors) > before:
+            # A rejected claim makes every check that counts supported claims misfire (a rejected
+            # problem claim reads as "no problem marked", a rejected quote as "the verdict is too
+            # high"). Those messages point the reviewer at the verdict when the fault is a citation,
+            # so hold them back until the claims are valid.
+            res.held.append(cid)
+            _check_questions(res, where, entry, claims, got)
+            continue
 
         supported = [c for b, c in verified if b in ("measured", "traced")]
         if verdict != "unverified" and not supported:
@@ -408,7 +426,7 @@ def validate(report, ev: dict, repo: str, check_stale: bool = True) -> Result:
                                        f"{' or '.join(available)}")
 
         _check_explain(res, where, entry.get("explain"), claims, {id(c) for c in supported})
-        _check_questions(res, where, entry, claims)
+        _check_questions(res, where, entry, claims, got)
         considered = entry.get("answers_considered") or []
         if not isinstance(considered, list) or not all(isinstance(x, str) for x in considered):
             res.err("E081", where, "`answers_considered` must be an array of answer ids")
@@ -615,7 +633,9 @@ def json_schema() -> dict:
             "reviewer": {
                 "type": "object", "additionalProperties": False, "required": ["harness", "model", "authored_change"],
                 "properties": {"harness": {"type": "string"}, "model": {"type": "string"},
-                               "authored_change": {"type": "boolean"}}},
+                               "authored_change": {"type": "boolean"},
+                               "independent": {"type": "boolean", "description": "true only if each category "
+                                               "(or small group) was reviewed by a separate reviewer with fresh context"}}},
             "categories": {"type": "object", "additionalProperties": False, "required": ids,
                            "properties": {i: {"$ref": "#/$defs/category"} for i in ids}},
             "answers": {"type": "array", "description": "assembled from rerun.json: maintainer answers sent to reviewers"},

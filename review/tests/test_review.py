@@ -396,6 +396,22 @@ class TestChecks(unittest.TestCase):
         self.assertEqual(cfg["mpi-cpu"], "mixed")    # one job passed on one run and failed on another
         self.assertEqual(cfg["buildkite-aggregate"], "fail")
 
+    def test_failures_compared_with_base(self):
+        head = [("Julia 1 - ubuntu-latest (x64)", "pass"), ("Julia nightly - ubuntu-latest (x64)", "fail"),
+                ("buildkite/dagger-dot-jl/julia-1-dot-11-metal", "fail"),
+                ("buildkite/dagger-dot-jl/julia-1-dot-11-cuda-mpi", "fail"),
+                ("Julia 1.12 - ubuntu-latest (x64) (multithreaded)", "pass"),
+                ("Julia 1.12 - ubuntu-latest (x64) (multithreaded)", "pending")]
+        base = [("Julia 1 - ubuntu-latest (x64)", "pass"), ("Julia nightly - ubuntu-latest (x64)", "fail"),
+                ("buildkite/dagger-dot-jl/julia-1-dot-11-metal", "fail"),
+                ("buildkite/dagger-dot-jl/julia-1-dot-11-cuda-mpi", "pass")]
+        rows = lambda rs: [{"name": n, "bucket": b} for n, b in rs]
+        chk = collect._checks_section(rows(head), None, rows(base))
+        self.assertEqual(chk["new_failures"], ["mpi-cuda"])
+        self.assertIn("metal", chk["failing_on_base_too"])
+        self.assertEqual(chk["failed_jobs_on_base_too"]["cpu-distributed"], ["Julia nightly - ubuntu-latest (x64)"])
+        self.assertEqual(chk["configs"]["cpu-multithreaded"], "pending")   # a re-run in progress, not "pass/pending"
+
 
 class TestGitHubFetch(Fixture):
     GH = """#!/bin/sh
@@ -628,7 +644,30 @@ class TestRenderAndTasks(Fixture):
         self.assertEqual(f["categories"], ["necessity", "heterogeneity"])
         self.assertEqual(f["read"], [{"file": "src/Mini.jl", "side": "head", "lines": [9, 11]}])
         self.assertEqual(f["severity"], "should-fix")
+        # One reviewer wrote every fragment: agreement between its categories is not independent.
+        self.assertIn("raised by 2 categories: Necessity, Heterogeneity", render.brief(final, self.ev))
+        final["reviewer"]["independent"] = True
         self.assertIn("raised independently by 2 reviewers: Necessity, Heterogeneity", render.brief(final, self.ev))
+
+    def test_rejected_claim_holds_back_verdict_checks(self):
+        r = self.good_report()
+        r["categories"]["necessity"]["claims"][0]["cites"][0]["quote"] = "nowhere in the file at all"
+        codes = self.codes(r)
+        self.assertIn("E023", codes)
+        self.assertNotIn("E030", codes)     # the only claim is rejected, but the verdict is not blamed for it
+        self.assertNotIn("E032", codes)
+
+    def test_claim_may_depend_on_another_fragments_question(self):
+        r = self.good_report()
+        r["categories"]["necessity"]["questions"] = [{"id": "q1", "text": "Is the println meant to stay?"}]
+        r["categories"]["heterogeneity"]["claims"][0]["question"] = "necessity.q1"
+        self.assertNotIn("E080", self.codes(r))
+        r["categories"]["heterogeneity"]["claims"][0]["question"] = "necessity.q2"
+        self.assertIn("E080", self.codes(r))
+        r["categories"]["heterogeneity"]["claims"][0]["question"] = "necessity.q1"
+        from reviewlib import answers
+        q = answers.questions(r["categories"])[0]
+        self.assertEqual(q["claims"], ["heterogeneity.0"])
 
     def test_explain_is_backed_by_supported_claims(self):
         r = self.good_report()
@@ -810,6 +849,20 @@ class TestAnswerLoop(Fixture):
         code, text = self.run_cli("promote")              # idempotent
         self.assertIn("Nothing to add", text)
 
+    def test_attach_keeps_fragments(self):
+        m = os.path.join(self.out, "m.json")
+        with open(m, "w") as fh:
+            json.dump({"before_ms": 120, "after_ms": 20}, fh)
+        code, text = self.run_cli("attach", f"timing={m}")
+        self.assertEqual(code, 0, text)
+        ev = json.load(open(os.path.join(self.out, "evidence.json")))
+        self.assertEqual(ev["external"]["timing"]["after_ms"], 20)
+        self.assertIn("necessity.json", os.listdir(os.path.join(self.out, "fragments")))
+        _, prompt = self.run_cli("task", "semantics")
+        self.assertIn("`/external/timing`", prompt)
+        code, text = self.run_cli("submit")
+        self.assertEqual(code, 0, text)
+
     def test_question_must_exist_and_be_well_formed(self):
         r = self.good_report()
         r["categories"]["necessity"]["claims"][0]["question"] = "q9"
@@ -890,7 +943,7 @@ class TestWorktree(unittest.TestCase):
         write(wt, "src/fix.jl", "fix() = 1\n")
         sh(wt, "add", "-A")
         sh(wt, "commit", "-qm", "a fix")
-        with mock.patch.object(collect, "fetch_pr", return_value=(None, None, [])):
+        with mock.patch.object(collect, "fetch_pr", return_value=(None, None, None, [])):
             code, text = self.run_cli(wt, "collect")
         self.assertEqual(code, 0, text)
         ev = json.load(open(os.path.join(wt, ".review", "evidence.json")))
@@ -912,7 +965,7 @@ class TestWorktree(unittest.TestCase):
         wt = os.path.join(self.tmp, "Proj-7")
         with open(os.path.join(self.main, "AGENTS.md"), "w") as fh:
             fh.write("# G\n\n## Invariants\n\n- Main checkout rule.\n")
-        with mock.patch.object(collect, "fetch_pr", return_value=(None, None, [])):
+        with mock.patch.object(collect, "fetch_pr", return_value=(None, None, None, [])):
             self.run_cli(wt, "collect")
         _, prompt = self.run_cli(wt, "task", "semantics")
         self.assertIn("Main checkout rule.", prompt)

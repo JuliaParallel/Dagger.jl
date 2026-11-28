@@ -80,10 +80,30 @@ def tool_facts(ev: dict, final: dict | None = None) -> list[tuple[str, str]]:
                       f"{pct:.0%} of {cov['changed_lines_instrumented']} instrumented changed lines "
                       f"({', '.join(cov['sources'])})"))
     if "checks" in ev:
-        cfg = ev["checks"]["configs"]
+        chk = ev["checks"]
+        cfg = chk["configs"]
+        new, old = set(chk.get("new_failures") or []), set(chk.get("failing_on_base_too") or [])
+
+        def label(k: str, v: str) -> str:
+            j = (chk.get("jobs") or {}).get(k) or {}
+            if v in ("pending", "cancelled") and len(j) > 1:
+                return f"{k} ({', '.join(f'{n} {r}' for r, n in sorted(j.items()))})"
+            if v not in ("fail", "mixed"):
+                return k
+            bits = []
+            j = (chk.get("jobs") or {}).get(k) or {}
+            total, bad = sum(j.values()), j.get("fail", 0) + j.get("mixed", 0)
+            if total > 1 and bad < total:
+                names = (chk.get("failed_jobs") or {}).get(k) or []
+                bits.append(f"{bad} of {total} jobs" + (f": {names[0]}" if len(names) == 1 else ""))
+            if k in new:
+                bits.append("NEW: passes on base")
+            elif k in old:
+                bits.append("also fails on base")
+            return k + (f" ({'; '.join(bits)})" if bits else "")
         groups = {}
         for k, v in cfg.items():
-            groups.setdefault(v, []).append(k)
+            groups.setdefault(v, []).append(label(k, v))
         text = "; ".join(f"{v}: {', '.join(ks)}" for v, ks in sorted(groups.items(), key=lambda kv: kv[0] != "fail"))
         if ev["checks"].get("commit_is_reviewed_head") is False:
             text += f"  [results are for {ev['checks']['commit'][:9]}, which is NOT the reviewed head]"
@@ -179,8 +199,10 @@ def _titles() -> dict:
     return {c["id"]: c["title"] for c in config.categories()}
 
 
-def _raised_by(f: dict) -> str:
-    """Which categories raised a finding, split by severity when the reviewers disagreed on it."""
+def _raised_by(f: dict, independent: bool = False) -> str:
+    """Which categories raised a finding, split by severity when the reviewers disagreed on it. Only when
+    the categories were reviewed by separate reviewers (`reviewer.independent`) is agreement between them
+    called independent: one reviewer writing every fragment agrees with itself."""
     titles = _titles()
     order = {c["id"]: i for i, c in enumerate(config.categories())}
     by_sev: dict[str, list[str]] = {}
@@ -190,10 +212,15 @@ def _raised_by(f: dict) -> str:
             names.append(titles[c["category"]])
     if len(by_sev) == 1:
         names = next(iter(by_sev.values()))
-        lead = f"raised independently by {len(names)} reviewers: " if len(names) > 1 else "raised by "
+        lead = ("raised by " if len(names) == 1 else f"raised independently by {len(names)} reviewers: "
+                if independent else f"raised by {len(names)} categories: ")
         return lead + ", ".join(names)
     return "raised by " + "; ".join(f"{', '.join(n)} ({sev})" for sev, n in
                                     sorted(by_sev.items(), key=lambda kv: config.SEVERITIES.index(kv[0])))
+
+
+def _independent(final: dict | None) -> bool:
+    return bool(((final or {}).get("reviewer") or {}).get("independent"))
 
 
 def _locs(f: dict) -> str:
@@ -212,7 +239,8 @@ def _decide_header(final: dict) -> str:
     bits = [f"{counts['blocker']} blocker" + ("s" if counts["blocker"] != 1 else ""), f"{counts['should-fix']} should-fix",
             f"{counts['nit']} nit" + ("s" if counts["nit"] != 1 else "")]
     if major:
-        bits.append(f"{final['read_these_lines']} lines to read")
+        n = final["read_these_lines"]
+        bits.append(f"{n} lines to read" if n else "no code to read: they rest on measurements")
     return " · ".join(bits)
 
 
@@ -270,7 +298,7 @@ def _finding_lines(n: int, f: dict, verbose: bool, final: dict | None = None) ->
     if f["detail"]:
         out.append(f"     {f['detail']}")
     deps = _depends(final, f) if final else []
-    out.append(f"     {_raised_by(f)}" + (f" · depends on your answer to {', '.join(deps)}" if deps else ""))
+    out.append(f"     {_raised_by(f, _independent(final))}" + (f" · depends on your answer to {', '.join(deps)}" if deps else ""))
     if f["read"]:
         out.append(f"     read {_locs(f)}")
     elif f["evidence"]:
@@ -363,7 +391,7 @@ def _finding_md(n: int, f: dict, final: dict | None = None) -> list[str]:
     if f["detail"]:
         out.append(f"   {esc(f['detail'])}  ")
     deps = _depends(final, f) if final else []
-    out.append(f"   *{_raised_by(f)}*" + (f" · depends on your answer to {', '.join(deps)}" if deps else "")
+    out.append(f"   *{_raised_by(f, _independent(final))}*" + (f" · depends on your answer to {', '.join(deps)}" if deps else "")
                + ("  " if f["read"] or f["evidence"] else ""))
     if f["read"]:
         out.append("   Read: " + ", ".join(f"`{loc}`" for loc in _locs(f).split(", ")))

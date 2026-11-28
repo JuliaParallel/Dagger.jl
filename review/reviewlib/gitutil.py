@@ -196,13 +196,13 @@ def commits(repo: str, base: str, head: str) -> list[dict]:
     """Commits in base..head with subject and (truncated) body: the author's stated reasons."""
     if head == WORKTREE:
         head = "HEAD"
-    out = git(repo, "log", "--no-merges", "--format=%h%x1f%s%x1f%b%x1e", f"{base}..{head}", check=False)
+    out = git(repo, "log", "--no-merges", "--format=%h%x1f%an%x1f%s%x1f%b%x1e", f"{base}..{head}", check=False)
     res = []
     for rec in out.split("\x1e"):
         parts = rec.strip("\n").split("\x1f")
-        if len(parts) == 3:
-            body = parts[2].strip()
-            res.append({"sha": parts[0], "subject": parts[1], "body": body[:3000],
+        if len(parts) == 4:
+            body = parts[3].strip()
+            res.append({"sha": parts[0], "author": parts[1], "subject": parts[2], "body": body[:3000],
                         **({"body_truncated": True} if len(body) > 3000 else {})})
     return res
 

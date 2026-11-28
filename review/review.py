@@ -4,6 +4,7 @@
     python3 review/review.py start    <PR> [--prefix P]  # worktree ../Dagger-<PR>, branch <P>/review/pr<PR>
     python3 review/review.py status                   # every review worktree, and where its review stands
     python3 review/review.py collect  [--base REF] [--head REF|WORKTREE] [--pr N] ...
+    python3 review/review.py attach   NAME=PATH ...    # a measurement made during the review
     python3 review/review.py task     <category>
     python3 review/review.py findings
     python3 review/review.py submit   [report.json]
@@ -41,6 +42,13 @@ def _out_dir(args) -> str:
         out = os.path.join(args.repo, "review", "out")
     os.makedirs(out, exist_ok=True)
     return out
+
+
+def _shown(path: str) -> str:
+    """`path` as printed to a reviewer: relative when it is under the current directory, else absolute, so
+    an instruction to write `<out>/fragments/...` is right wherever the reviewer happens to be."""
+    rel = os.path.relpath(path)
+    return os.path.abspath(path) if rel.startswith("..") else rel
 
 
 def _load(path: str):
@@ -113,6 +121,18 @@ def cmd_collect(args) -> int:
                              checks_json=args.checks_json, pr=args.pr, gh_repo=args.gh_repo)
     out = _out_dir(args)
     path = os.path.join(out, "evidence.json")
+    carried = []
+    if os.path.isfile(path):
+        # Measurements attached to the previous collection still describe this head if the diff is the
+        # same; keep them rather than make the reviewer repeat every --attach.
+        prev = _load(path)
+        if prev["repo"].get("diff_id") == ev["repo"]["diff_id"]:
+            for name, val in (prev.get("external") or {}).items():
+                if name not in ev["external"]:
+                    ev["external"][name] = val
+                    carried.append(name)
+            if carried:
+                ev["not_collected"] = [n for n in ev["not_collected"] if n["what"].removeprefix("external/") not in carried]
     _dump(path, ev)
     # Fragments were written against the previous evidence. Set them aside rather than
     # deleting them: after a small change most are still right and only need re-checking.
@@ -125,9 +145,34 @@ def cmd_collect(args) -> int:
     os.makedirs(frag_dir, exist_ok=True)
     print(render.evidence_overview(ev))
     print(f"\nevidence: {os.path.relpath(path)}  (id {ev['evidence_id']})")
+    if carried:
+        print(f"kept attachments from the previous collection (same diff): {', '.join(carried)}")
     if had:
         print(f"fragments from the previous collection were moved to {os.path.relpath(prev_dir)}; "
               "re-check each against the new evidence before copying it back")
+    return 0
+
+
+def cmd_attach(args) -> int:
+    """Add measurements to the current evidence without collecting again, so fragments already written stay
+    valid: a measurement made during the review is the usual case, not the exception."""
+    out = _out_dir(args)
+    path = os.path.join(out, "evidence.json")
+    if not os.path.isfile(path):
+        sys.exit(f"no evidence at {path}; run `review.py collect` first")
+    ev = _load(path)
+    for item in args.items:
+        if "=" not in item:
+            sys.exit(f"attach expects NAME=PATH, got {item!r}")
+        name, src = item.split("=", 1)
+        try:
+            data = _load(src)
+        except json.JSONDecodeError as err:
+            sys.exit(f"{src} is not valid JSON: {err}")
+        collect_mod._set_path(ev["external"], name, data)
+        ev["not_collected"] = [n for n in ev["not_collected"] if n["what"] != f"external/{name}"]
+        print(f"attached /external/{name}")
+    _dump(path, ev)
     return 0
 
 
@@ -137,7 +182,7 @@ def cmd_task(args) -> int:
     if args.category == "all":
         print("\n".join(c["id"] for c in config.categories()))
         return 0
-    print(tasks.task_prompt(args.category, ev, out_dir=os.path.relpath(out), repo=_maintainer_repo(args), out_path=out))
+    print(tasks.task_prompt(args.category, ev, out_dir=_shown(out), repo=_maintainer_repo(args), out_path=out))
     return 0
 
 
@@ -242,7 +287,7 @@ def cmd_promote(args) -> int:
 def cmd_findings(args) -> int:
     out = _out_dir(args)
     report = tasks.assemble(os.path.join(out, "fragments"), _load(os.path.join(out, "evidence.json")))
-    print(tasks.findings_prompt(report, out_dir=os.path.relpath(out)))
+    print(tasks.findings_prompt(report, out_dir=_shown(out)))
     return 0
 
 
@@ -275,6 +320,9 @@ def cmd_submit(args) -> int:
         print(f"REJECTED: {len(result.errors)} problem(s) in {os.path.relpath(path)}\n")
         for e in result.errors:
             print(f"  [{e.code}] {e.where}: {e.message}")
+        if result.held:
+            print(f"\nNot yet checked, because they have rejected claims: the verdicts of {', '.join(result.held)}. "
+                  "Fix the claims first; the verdict checks run once they are valid.")
         print("\nFix the report (not the verdicts: if a claim cannot be supported, the verdict is `unverified`), "
               "then submit again.")
         return 1
@@ -286,7 +334,7 @@ def cmd_submit(args) -> int:
     with open(os.path.join(out, "brief.md"), "w", encoding="utf-8") as fh:
         fh.write(render.brief(final, ev, fmt="md") + "\n")
     print(text)
-    print(f"\nACCEPTED. Written: {os.path.relpath(out)}/report.validated.json, brief.txt, brief.md")
+    print(f"\nACCEPTED. Written: {_shown(out)}/report.validated.json, brief.txt, brief.md")
     return 0
 
 
@@ -336,6 +384,11 @@ def main(argv=None) -> int:
     p.add_argument("--attach", action="append", metavar="NAME=PATH",
                    help="attach a JSON file under /external/NAME (repeatable), e.g. benchmarks=benchmark_results/summary.json")
     p.set_defaults(fn=cmd_collect)
+
+    p = sub.add_parser("attach", help="add JSON measurements under /external/NAME to the current evidence, "
+                                      "keeping the fragments already written")
+    p.add_argument("items", nargs="+", metavar="NAME=PATH")
+    p.set_defaults(fn=cmd_attach)
 
     p = sub.add_parser("task", help="print the instructions, rubric and evidence for one category")
     p.add_argument("category", help="category id, or `all` to list them")

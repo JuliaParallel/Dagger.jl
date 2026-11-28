@@ -57,6 +57,9 @@ R collect --base <base> --head <head>
 - Otherwise: omit `--base` to use the merge base with `origin/master`; use `--head WORKTREE` for
   uncommitted work; for a pull request, add `--pr <number>` to fetch its description and CI results.
 - Attach whatever measurements exist. Do not run long jobs unless asked; report them as not collected.
+  A measurement you make later, during the review, goes in with `R attach NAME=FILE`, which keeps the
+  fragments already written (re-running `collect` sets them aside; it does keep earlier attachments when
+  the diff is unchanged).
   - Benchmarks: `--attach benchmarks=benchmark_results/summary.json` (written by `benchmark/ci.jl`).
   - Coverage: `--lcov lcov.info` from a test run of head.
   - Anything else as JSON: `--attach <name>=<file>` appears under `/external/<name>`.
@@ -67,6 +70,15 @@ collect again; fragments already written are moved to `<out>/fragments.previous/
 re-checked against the new evidence before it is reused. Evidence is computed by scripts, not by a
 model. Cite it by JSON pointer (`/api/removed/0`, `/coverage/changed_line_coverage`).
 
+To run Julia against the PR (a probe, a timing, one test file): the worktree has no `Manifest.toml`, so
+make a scratch environment instead of instantiating in the worktree, e.g.
+`julia --project=<scratch>/env -e 'using Pkg; Pkg.develop([PackageSpec(path="<worktree>"),
+PackageSpec(path="<worktree>/lib/TimespanLogging")])'`. Every worktree is the same package to Julia, so
+concurrent reviews contend for one set of precompile caches; for timings, put a scratch depot first in
+`JULIA_DEPOT_PATH` (`JULIA_DEPOT_PATH=<scratch>/depot:` with the trailing colon) so the measurement is not
+disturbed and does not evict the maintainer's caches. Keep everything in your scratch directory, never in
+the worktree.
+
 ## 2. Read the change
 
 `git diff <base> <head>`, every file. Read enough surrounding code to know what each hunk does and what
@@ -76,9 +88,13 @@ calls it. Then write `<out>/fragments/_meta.json`:
 {
  "title": "Short name for the change",
  "intent": "One sentence: what this change is for.",
- "reviewer": {"harness": "claude-code", "model": "model-id", "authored_change": false}
+ "reviewer": {"harness": "claude-code", "model": "model-id", "authored_change": false, "independent": false}
 }
 ```
+
+Set `"independent": true` only if each category (or small group of related ones) is reviewed by a separate
+sub-agent with fresh context (step 3). The brief then calls agreement between categories independent;
+otherwise it says only how many categories raised a finding.
 
 ## 3. Review each category
 
@@ -93,7 +109,8 @@ For each category, follow what `R task <category>` prints and write
 If your harness can start sub-agents with fresh context, give each category (or a few related ones) to its
 own sub-agent: pass it the output of `R task <category>` as its instructions and nothing about what the
 other categories concluded. Independent reviewers disagree usefully; one reviewer talking to itself does
-not. Otherwise, do the categories one at a time, in the order listed, re-reading the rubric for each.
+not. For a small change (under about 200 changed lines) one reviewer may do every category: do them one at
+a time, in the order listed, re-reading the rubric for each, and leave `"independent": false`.
 
 Claims have a basis:
 
@@ -127,12 +144,13 @@ the maintainer does not have to ask the author a question the review already ans
 R findings
 ```
 
-The categories were reviewed independently, so one defect is often reported by several of them. This
+Each category is reviewed on its own, so one defect is often reported by several of them. This
 prints every problem claim (as `<category>.<index>`) with a skeleton; write
 `<out>/fragments/_findings.json`, grouping claims that one fix would resolve into one finding with a
 plain-words title. Every problem claim goes into exactly one finding. Do not drop claims or change
 severities here: a finding's severity is computed as the worst of its claims, and the brief says how many
-reviewers raised it (independent reviewers converging on a defect is evidence that it is real). Not needed
+categories raised it (when they were reviewed independently, their converging on a defect is evidence that
+it is real). Not needed
 when there is at most one problem claim.
 
 ## 5. Submit

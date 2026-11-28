@@ -551,9 +551,27 @@ def _ranges(nums: list[int]) -> list[list[int]]:
     return out
 
 
-def _checks_section(raw, reviewed: str | None = None) -> dict:
+def _checks_section(raw, reviewed: str | None = None, base_raw=None) -> dict:
     """Normalize CI results: a list of {name, bucket|conclusion|state} (the shape of
-    `gh pr checks <n> --json name,state,bucket,workflow`), or {"checks": [...], "commit": sha}."""
+    `gh pr checks <n> --json name,state,bucket,workflow`), or {"checks": [...], "commit": sha}.
+    With `base_raw` (the same for the base commit), say which failing configurations also fail there."""
+    out = _checks_core(raw, reviewed)
+    if base_raw is not None:
+        base = _checks_core(base_raw, None)
+        out["base_commit"] = base.get("commit")
+        out["configs_on_base"] = base["configs"]
+        out["new_failures"] = [c for c, r in out["configs"].items()
+                               if r in ("fail", "mixed") and base["configs"].get(c) == "pass"]
+        out["failing_on_base_too"] = [c for c, r in out["configs"].items()
+                                      if r in ("fail", "mixed") and base["configs"].get(c) in ("fail", "mixed")]
+        for c, n in out["failed_jobs"].items():
+            gone = sorted(set(n) & set(base["failed_jobs"].get(c, [])))
+            if gone:
+                out.setdefault("failed_jobs_on_base_too", {})[c] = gone
+    return out
+
+
+def _checks_core(raw, reviewed: str | None) -> dict:
     rows = raw if isinstance(raw, list) else raw.get("checks", [])
     commit = None if isinstance(raw, list) else raw.get("commit")
     norm = []
@@ -574,12 +592,24 @@ def _checks_section(raw, reviewed: str | None = None) -> dict:
     by_name: dict[str, set[str]] = {}
     for n in norm:
         by_name.setdefault(n["name"], set()).add(n["result"])
-    per_name = {name: ("mixed" if {"pass", "fail"} <= rs else rs.pop() if len(rs) == 1 else "/".join(sorted(rs)))
-                for name, rs in by_name.items()}
-    configs = {}
+    def one(rs: set[str]) -> str:
+        if len(rs) == 1:
+            return next(iter(rs))
+        for cond, res in (({"pass", "fail"} <= rs, "mixed"), ("pending" in rs, "pending"),  # a re-run in progress
+                          ("pass" in rs, "pass"), ("fail" in rs, "fail")):                  # beside a cancelled/skipped run
+            if cond:
+                return res
+        return "/".join(sorted(rs))
+    per_name = {name: one(rs) for name, rs in by_name.items()}
+    configs, jobs, failed_jobs = {}, {}, {}
     for c in config.backends().get("config", []):
         rx = re.compile(c["match"], re.I)
         res = [r for name, r in per_name.items() if rx.search(name)]
+        if res:
+            jobs[c["id"]] = dict(collections.Counter(res))
+            bad = sorted(name for name, r in per_name.items() if rx.search(name) and r in ("fail", "mixed"))
+            if bad:
+                failed_jobs[c["id"]] = bad
         if not res:
             configs[c["id"]] = "absent"
         elif all(r == "pass" for r in res):
@@ -588,15 +618,23 @@ def _checks_section(raw, reviewed: str | None = None) -> dict:
             configs[c["id"]] = "fail"
         elif any(r == "mixed" for r in res):
             configs[c["id"]] = "mixed"
+        elif any(r == "pending" for r in res):
+            configs[c["id"]] = "pending"         # `jobs` says how many have finished, and how
+        elif any(r == "cancelled" for r in res):
+            configs[c["id"]] = "cancelled"
         else:
             configs[c["id"]] = "/".join(sorted(set(res)))
     tally = collections.Counter(n["result"] for n in norm)
-    out = {"configs": configs, "tally": dict(tally), "checks": _cap(sorted(norm, key=lambda n: n["name"]), 120),
+    out = {"configs": configs, "jobs": jobs, "failed_jobs": failed_jobs, "tally": dict(tally),
+           "checks": _cap(sorted(norm, key=lambda n: n["name"]), 120),
            "note": "'absent' means no check name matched that configuration's pattern in review/backends.toml. "
                    "'mixed' means some job of that configuration both passed and failed (a re-run or a "
                    "flaky job): read its logs before attributing the failure to the change. "
-                   "`fail` means at least one job failed every time it ran, which can still be a failure "
-                   "that predates the change (compare with master before attributing it). "
+                   "`fail` means at least one job failed every time it ran; `jobs` says how many of the "
+                   "configuration's jobs did, and `failed_jobs` which (e.g. only a nightly). When the base "
+                   "commit's CI was fetched, `new_failures` lists configurations that fail here but pass on "
+                   "the base, and `failing_on_base_too` those that already failed there (not caused by the "
+                   "change unless the failure is different: compare the logs). "
                    "`buildkite-aggregate` is the AND of all Buildkite steps; the per-step results are "
                    "under the GPU and MPI configurations."}
     if commit:
@@ -637,24 +675,40 @@ def _gh_api(repo: str, path: str, gh_repo: str | None, jq: str | None = None):
         return None, f"unparseable gh output: {err}"
 
 
-def fetch_pr(repo: str, number: str, gh_repo: str | None):
-    """PR metadata and the CI results for its head commit. Returns (pr, checks, errors)."""
-    errors = []
-    pr, err = _gh_api(repo, f"repos/{{owner}}/{{repo}}/pulls/{number}", gh_repo)
-    if pr is None:
-        return None, None, [("pr", f"`gh api .../pulls/{number}` failed: {err}"),
-                            ("checks", "PR lookup failed, so its head commit is unknown")]
-    sha = (pr.get("head") or {}).get("sha")
+def fetch_checks(repo: str, sha: str, gh_repo: str | None):
+    """CI results for one commit, as ({"checks": rows, "commit": sha}, error)."""
     runs, err1 = _gh_api(repo, f"repos/{{owner}}/{{repo}}/commits/{sha}/check-runs?per_page=100", gh_repo,
                          jq=".check_runs[] | {name, status, conclusion}")
     stats, err2 = _gh_api(repo, f"repos/{{owner}}/{{repo}}/commits/{sha}/status?per_page=100", gh_repo,
                           jq=".statuses[] | {context, state}")
     if runs is None and stats is None:
-        errors.append(("checks", f"`gh api .../commits/{sha[:9]}/check-runs` failed: {err1 or err2}"))
-        return pr, None, errors
+        return None, f"`gh api .../commits/{sha[:9]}/check-runs` failed: {err1 or err2}"
     rows = [{"name": r.get("name"), "bucket": r.get("conclusion") or r.get("status")} for r in runs or []]
     rows += [{"name": s.get("context"), "bucket": s.get("state")} for s in stats or []]
-    return pr, {"checks": rows, "commit": sha}, errors
+    return {"checks": rows, "commit": sha}, None
+
+
+def fetch_pr(repo: str, number: str, gh_repo: str | None, base_sha: str | None = None):
+    """PR metadata, the CI results for its head commit, and those for `base_sha` (so a failure can be told
+    apart from one the base already had). Returns (pr, checks, base_checks, errors)."""
+    errors = []
+    pr, err = _gh_api(repo, f"repos/{{owner}}/{{repo}}/pulls/{number}", gh_repo)
+    if pr is None:
+        return None, None, None, [("pr", f"`gh api .../pulls/{number}` failed: {err}"),
+                                  ("checks", "PR lookup failed, so its head commit is unknown")]
+    sha = (pr.get("head") or {}).get("sha")
+    checks, err = fetch_checks(repo, sha, gh_repo)
+    if checks is None:
+        errors.append(("checks", err))
+        return pr, None, None, errors
+    base_checks = None
+    if base_sha and base_sha != "WORKTREE":
+        base_checks, err = fetch_checks(repo, base_sha, gh_repo)
+        if base_checks is None or not base_checks["checks"]:
+            errors.append(("checks/base", err or f"no CI results for the base commit {base_sha[:9]}; whether a "
+                                                 "failure is new is unknown"))
+            base_checks = None
+    return pr, checks, base_checks, errors
 
 
 def _set_path(root: dict, dotted: str, value) -> None:
@@ -710,14 +764,14 @@ def collect(repo: str, base: str, head: str, *, attach: dict[str, str] | None = 
 
     reviewed = ev["repo"]["head_commit"] if head_sha == WORKTREE else head_sha
     if pr and not (pr_json and checks_json):
-        pr_data, checks_data, errs = fetch_pr(repo, pr, gh_repo)
+        pr_data, checks_data, base_checks, errs = fetch_pr(repo, pr, gh_repo, base_sha)
         if pr_data is not None and not pr_json:
             ev["pr"] = _pr_section(pr_data)
         if checks_data is not None and not checks_json:
-            ev["checks"] = _checks_section(checks_data, reviewed)
-        digest.update(json.dumps([pr_data and pr_data.get("body"), checks_data], sort_keys=True).encode())
+            ev["checks"] = _checks_section(checks_data, reviewed, base_checks)
+        digest.update(json.dumps([pr_data and pr_data.get("body"), checks_data, base_checks], sort_keys=True).encode())
         not_collected += [{"what": what, "why": why} for what, why in errs
-                          if not (what == "pr" and pr_json) and not (what == "checks" and checks_json)]
+                          if not (what == "pr" and pr_json) and not (what.startswith("checks") and checks_json)]
     if pr_json:
         ev["pr"] = _pr_section(load_json(pr_json))
     if checks_json:
