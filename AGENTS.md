@@ -1172,3 +1172,19 @@ this section verbatim). Each entry is one bullet starting with `- `.
     and without it precompilation fails with "Task cannot be serialized". The
     precompile workload now waits for the interrupted tasks and empties the
     list itself.
+
+107. **A wrapper lives in the host memory space unless something says
+    otherwise, and may share its parent's aliasing.** `memory_space` has
+    methods for device arrays, not for `Transpose`, `Adjoint` or a `SubArray`
+    of one, so `transpose(X)` of a `CuArray` is a host-space argument whose
+    `aliasing` is exactly `X`'s. Datadeps' aliased-object cache keys slots by
+    aliasing and records a key's original in the space where it is *first*
+    seen, so a region using both `transpose(X)` and `X` registers `X`'s memory
+    as a host original, and the device slot for `X` -- `X` itself -- was
+    recorded as a Datadeps copy and freed at region end. The same key sharing
+    also hands one argument the other's slot, which is still open: a task
+    asking for `InOut(A)` on another worker, after one reading
+    `In(transpose(A))`, receives a `Transpose`, and its write lands
+    transposed in `A`. Never assume one object has one key in one space, and
+    never assume a slot `f` returns is not the user's own object; check
+    `slot_holds_value` before recording it for freeing.
