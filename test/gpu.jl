@@ -21,6 +21,59 @@ include(joinpath(@__DIR__, "gpu_distributed.jl"))
     end
 end
 
+@everywhere begin
+    wrapper_gpu_add!(x) = (x .+= 1f0; nothing)
+    wrapper_gpu_copy!(dst, src) = (dst .= src; nothing)
+end
+@testset "Datadeps wrapper and parent with a GPU task ($name)" for (name, scope) in GPU_SCOPES
+    # `transpose(A)` shares `A`'s aliasing. Each argument must still get a
+    # slot of its own type, around one shared copy of `A`'s memory per space.
+    # Before, a host read of `transpose(A)` followed by a device write of `A`
+    # handed one argument the other's slot, and the copy into the device slot
+    # failed with scalar indexing.
+    host = Dagger.scope(worker=1, thread=1)
+    A0 = reshape(Float32.(1:16), 4, 4)
+    Dagger.with_options(; scope=Dagger.UnionScope(host, scope)) do
+        # Host reads the transpose, then the device writes the parent
+        A = copy(A0)
+        local r
+        Dagger.spawn_datadeps() do
+            r = Dagger.@spawn scope=host collect(In(transpose(A)))
+            Dagger.@spawn scope=scope wrapper_gpu_add!(InOut(A))
+        end
+        @test fetch(r) == transpose(A0)
+        @test A == A0 .+ 1f0
+
+        # Device writes the parent, then the host reads the transpose
+        A = copy(A0)
+        Dagger.spawn_datadeps() do
+            Dagger.@spawn scope=scope wrapper_gpu_add!(InOut(A))
+            r = Dagger.@spawn scope=host collect(In(transpose(A)))
+        end
+        @test fetch(r) == transpose(A0 .+ 1f0)
+        @test A == A0 .+ 1f0
+
+        # Device writes the parent, then the device reads the transpose
+        A = copy(A0)
+        B = zeros(Float32, 4, 4)
+        Dagger.spawn_datadeps() do
+            Dagger.@spawn scope=scope wrapper_gpu_add!(InOut(A))
+            Dagger.@spawn scope=scope wrapper_gpu_copy!(Out(B), In(transpose(A)))
+        end
+        @test B == transpose(A0 .+ 1f0)
+        @test A == A0 .+ 1f0
+
+        # Device writes through the transpose, then the host reads the parent
+        A = copy(A0)
+        Dagger.spawn_datadeps() do
+            Dagger.@spawn scope=scope wrapper_gpu_add!(InOut(transpose(A)))
+            r = Dagger.@spawn scope=host copy(In(A))
+        end
+        @test fetch(r) == A0 .+ 1f0
+        @test A == A0 .+ 1f0
+    end
+end
+
 @testset "DArray reductions ($name)" for (name, scope) in GPU_SCOPES
     Dagger.with_options(; scope) do
         DA = rand(Blocks(4, 4), Float32, 16, 16)

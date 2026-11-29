@@ -1312,3 +1312,66 @@ end
         end
     end
 end
+
+@everywhere wrapper_bump!(x, idx...) = (x[idx...] += 10; nothing)
+@everywhere wrapper_snapshot(x) = (typeof(x), collect(x))
+@testset "Wrappers share their parent's slot" begin
+    # `transpose(A)` has exactly `A`'s aliasing, and a `PermutedDimsArray` or
+    # `ReshapedArray` is described by its parent's memory. Datadeps must give
+    # each such argument a slot of its own type, built around the *same* copy
+    # of the parent's memory as every other argument touching it, so a write
+    # through one is seen through the other. Each case runs a sequence of
+    # reads and writes, through the wrapper and its parent, and compares every
+    # read and the final array against running the same sequence serially.
+    # (On master, a remote `InOut(A)` after `In(transpose(A))` wrote `A[2,1]`.)
+    if nprocs() >= 2
+        w = workers()[1]
+        P = A -> A
+        Vs = A -> view(A, 1:2, 1:2)
+        wrappers = [
+            ("Transpose", A -> transpose(A), (2, 1), Float64),
+            ("Adjoint", A -> adjoint(A), (2, 1), Float64),
+            ("Adjoint (complex)", A -> adjoint(A), (2, 1), ComplexF64),
+            ("PermutedDimsArray", A -> PermutedDimsArray(A, (2, 1)), (2, 1), Float64),
+            ("ReshapedArray", A -> reshape(view(A, 1:3, 1:2), 6), (4,), Float64),
+            ("Transpose of a SubArray", A -> transpose(view(A, 1:3, 1:3)), (2, 1), Float64),
+            ("SubArray", A -> view(A, 1:2, 1:3), (1, 2), Float64),
+        ]
+        for hierarchical in (true, false)
+            @testset "$name (hierarchical=$hierarchical)" for (name, Wr, widx, T) in wrappers
+                sequences = [
+                    "read wrapper, write parent" => [(Wr, :R, (), w), (P, :W, (1, 2), w)],
+                    "write parent, read wrapper" => [(P, :W, (1, 2), w), (Wr, :R, (), w)],
+                    "write wrapper, read parent" => [(Wr, :W, widx, w), (P, :R, (), w)],
+                    "read parent, write wrapper" => [(P, :R, (), w), (Wr, :W, widx, w)],
+                    "write parent remotely, read wrapper locally" => [(P, :W, (1, 2), w), (Wr, :R, (), 1)],
+                    "write part remotely, read wrapper" => [(Vs, :W, (1, 2), w), (Wr, :R, (), w)],
+                ]
+                @testset "$seq_name" for (seq_name, ops) in sequences
+                    A = reshape(T <: Complex ? T.(1:9, 1:9) : T.(1:9), 3, 3)
+                    B = copy(A)
+                    expected = Any[]
+                    for (mk, mode, idx, _) in ops
+                        mode == :W ? wrapper_bump!(mk(B), idx...) : push!(expected, wrapper_snapshot(mk(B)))
+                    end
+                    reads = DTask[]
+                    Dagger.spawn_datadeps(; hierarchical) do
+                        for (mk, mode, idx, wid) in ops
+                            scope = Dagger.scope(worker=wid)
+                            if mode == :W
+                                Dagger.@spawn scope=scope wrapper_bump!(InOut(mk(A)), idx...)
+                            else
+                                push!(reads, Dagger.@spawn scope=scope wrapper_snapshot(In(mk(A))))
+                            end
+                        end
+                    end
+                    for (r, e) in zip(map(fetch, reads), expected)
+                        @test r[1] == e[1]
+                        @test r[2] == e[2]
+                    end
+                    @test A == B
+                end
+            end
+        end
+    end
+end
