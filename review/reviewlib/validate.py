@@ -593,12 +593,16 @@ def build_findings(report: dict) -> list[dict]:
     for f in findings:
         members = [(ref, *by_ref[ref]) for ref in f["claims"]]
         categories = sorted({cid for _, cid, _ in members}, key=order.get)
-        supported = [c for _, _, c in members if c["basis"] in ("measured", "traced")]
         worst = min((c["severity"] for _, _, c in members), key=rank.get)
+        # The finding is as severe as its worst claim, but verified only if a measured or traced claim is
+        # that severe: an inferred blocker grouped with a traced nit is an unverified blocker.
+        verified = min((c["severity"] for _, _, c in members if c["basis"] in ("measured", "traced")),
+                       key=rank.get, default=None)
         out.append({
             "id": f["id"], "title": f["title"], "detail": f.get("detail", ""),
             "severity": worst,
-            "basis": "supported" if supported else "inferred",
+            "basis": "supported" if verified == worst else "inferred",
+            "supported_severity": verified,
             "categories": categories,
             "claims": [{"ref": ref, "category": cid, "severity": c["severity"], "basis": c["basis"], "text": c["text"]}
                        for ref, cid, c in members],

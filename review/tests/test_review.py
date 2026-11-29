@@ -665,6 +665,26 @@ class TestRenderAndTasks(Fixture):
         final["reviewer"]["independent"] = True
         self.assertIn("raised independently by 2 reviewers: Necessity, Heterogeneity", render.brief(final, self.ev))
 
+    def test_an_inferred_blocker_is_not_verified_by_a_traced_nit(self):
+        r = self.good_report()
+        r["categories"]["semantics"] = {"verdict": "unverified", "summary": "x", "claims": [
+            {"text": "I think spawn deadlocks under MPI.", "basis": "inferred", "problem": True, "severity": "blocker"}]}
+        r["categories"]["necessity"]["claims"][0]["severity"] = "nit"
+        r["categories"]["necessity"]["verdict"] = "pass"
+        r["categories"]["necessity"]["flags"][0]["disposition"] = "benign"
+        r["findings"] = [f for f in r["findings"] if f["id"] != "F4"] + [
+            {"id": "F4", "title": "spawn deadlocks under MPI", "claims": ["semantics.0", "necessity.0"]}]
+        res = validate.validate(r, self.ev, self.repo)
+        self.assertEqual(res.errors, [])
+        f = next(f for f in validate.finalize(r, self.ev, res)["findings"] if f["id"] == "F4")
+        self.assertEqual((f["severity"], f["basis"], f["supported_severity"]), ("blocker", "inferred", "nit"))
+        text = render.brief(validate.finalize(r, self.ev, res), self.ev)
+        self.assertIn("spawn deadlocks under MPI  [blocker inferred only: not verified; the measured or traced "
+                      "claims are nit]", text)
+        # Its blocker is the unverified part, so it sorts after the verified blockers.
+        order = [f["id"] for f in validate.finalize(r, self.ev, res)["findings"]]
+        self.assertEqual(order[-2:], ["F4", "F3"])
+
     def test_unrecognized_benchmark_attachment_is_one_line(self):
         nested = {"suite-a": {"regressions": [], "improvements": [], "within_noise": [1]},
                   "timing": {"eos": {"1.13": {"precompile": {"before": 1, "after": 2}}}, "helios": {"x": 1}}}

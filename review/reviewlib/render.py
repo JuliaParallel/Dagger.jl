@@ -361,9 +361,18 @@ def _stale_holds(final: dict | None) -> list[str]:
     return [f"hold {h['id']} ({h['until']}): {h['stale']}" for h in (final or {}).get("holds") or [] if h.get("stale")]
 
 
+def _unverified(f: dict) -> str:
+    """Why a finding's severity is not verified, or "" if it is."""
+    if f["basis"] == "supported":
+        return ""
+    lower = f.get("supported_severity")
+    return (f"{f['severity']} inferred only: not verified; the measured or traced claims are {lower}" if lower
+            else "inferred only: not verified")
+
+
 def _finding_lines(n: int, f: dict, verbose: bool, final: dict | None = None) -> list[str]:
     titles = _titles()
-    tag = "" if f["basis"] == "supported" else "  [inferred only: not verified]"
+    tag = f"  [{_unverified(f)}]" if _unverified(f) else ""
     out = [f"  {n}. {SEV_LABEL[f['severity']]:<10} {f['title']}{tag}"]
     out += [f"     {_hold_text(h)}" for h in _holds_on(final, f)]
     if f["detail"]:
@@ -480,7 +489,7 @@ def _md_escape(text) -> str:
 def _finding_md(n: int, f: dict, final: dict | None = None) -> list[str]:
     titles = _titles()
     esc = _md_escape
-    tag = "" if f["basis"] == "supported" else " *(inferred only: not verified)*"
+    tag = f" *({_unverified(f)})*" if _unverified(f) else ""
     out = [f"{n}. **{SEV_LABEL[f['severity']]}** {esc(f['title'])}{tag}  "]
     out += [f"   **{esc(_hold_text(h))}**  " for h in _holds_on(final, f)]
     if f["detail"]:

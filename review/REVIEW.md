@@ -163,7 +163,8 @@ Each category is reviewed on its own, so one defect is often reported by several
 prints every problem claim (as `<category>.<index>`) with a skeleton; write
 `<out>/fragments/_findings.json`, grouping claims that one fix would resolve into one finding with a
 plain-words title. Every problem claim goes into exactly one finding. Do not drop claims or change
-severities here: a finding's severity is computed as the worst of its claims, and the brief says how many
+severities here: a finding's severity is computed as the worst of its claims (marked "not verified" unless a
+measured or traced claim is that severe), and the brief says how many
 categories raised it (when they were reviewed independently, their converging on a defect is evidence that
 it is real). Not needed
 when there is at most one problem claim.
