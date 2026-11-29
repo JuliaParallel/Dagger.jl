@@ -26,6 +26,7 @@ import argparse
 import datetime
 import json
 import os
+import re
 import shutil
 import sys
 
@@ -80,11 +81,25 @@ def _push_guidance(repo: str, pr: dict) -> list[str]:
     since = pr.get("base_ref") if follow_up else pr.get("head")
     out = []
     if since:
-        log = git(repo, "log", "--oneline", "--no-decorate", f"{since}..HEAD", check=False).splitlines()
+        # A commit made from this work list says which finding it fixes (the skeleton's "Review finding"
+        # line); anything else on the branch is someone's experiment until the maintainer says otherwise.
+        raw = git(repo, "log", "--reverse", "--no-decorate", "--format=%h%x1f%s%x1f%B%x1e", f"{since}..HEAD", check=False)
+        log = [r.strip("\n").split("\x1f") for r in raw.split("\x1e") if r.strip()]
+        fix = re.compile(rf"^Review finding \S+ on PR #{re.escape(str(number))}\b", re.M)
+        others = [sha for sha, _, body in log if not fix.search(body)]
         where = f"the tip of {since}" if follow_up else f"the PR head {since[:12]}"
         out.append(f"HEAD carries {len(log)} commit(s) beyond {where}; every one of them is pushed below, so check "
                    "that each is one of the commits above (the branch may also hold the maintainer's experiments):")
-        out += [f"  {line}" for line in log] or ["  (none yet: commit the fixes first)"]
+        out += [f"  {sha} {subj}" + ("" if sha not in others else "   <- NOT a requested fix (no \"Review finding ... "
+                                    f"on PR #{number}\" line)") for sha, subj, _ in log] \
+            or ["  (none yet: commit the fixes first)"]
+        if others and len(others) < len(log):
+            fixes = " ".join(sha for sha, _, _ in log if sha not in others)
+            out.append(f"Do not push HEAD as it is: {len(others)} commit(s) above are not requested fixes. Unless the "
+                       f"maintainer says they belong, put the fixes on a branch of their own and push that instead:\n"
+                       f"  git switch -c {pr.get('branch') or 'review'}-push {since} && git cherry-pick {fixes}")
+        elif others:
+            out.append("None of these commits names a requested finding: ask the maintainer before pushing any of them.")
         out.append("")
     if follow_up:
         remote, _, base = (pr.get("base_ref") or "origin/master").partition("/")

@@ -254,7 +254,10 @@ holds). Never re-point or `--rebind` on your own.
   to be addressed; then what was changed, and how it was verified (the test that fails without the change).
 - Follow AGENTS.md as for any change, and run the tests the change touches.
 - **Before pushing, check the commits `R changes` lists**: everything HEAD carries beyond the PR head is
-  pushed, and the branch may also hold the maintainer's experiments.
+  pushed, and the branch may also hold the maintainer's experiments. It marks every commit without the
+  skeleton's "Review finding ... on PR #N" line as not a requested fix; never push one of those unless
+  the maintainer says it belongs. Put the fixes on a branch of their own instead (`R changes` prints the
+  `git cherry-pick` for it) and push that.
 - **Push directly to the original author's branch** (`R changes` prints the command). Fast-forward only:
   if the author pushed meanwhile, fetch and rebase onto their branch first. Never force-push someone
   else's branch. Then run `R start <N>` so the review records the new head.

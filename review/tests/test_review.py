@@ -1550,6 +1550,23 @@ class TestWorktree(unittest.TestCase):
         code, text = self.changes_in(wt)
         self.assertIn("expect the push to be refused", text)
 
+    def test_changes_marks_commits_that_are_not_requested_fixes(self):
+        self.set_pr("OPEN", headRepository={"name": "Proj", "nameWithOwner": "me/Proj"}, isCrossRepository=False)
+        self.run_cli(self.main, "start", "7", "--prefix", "ab", "--pr-json", self.pr_json)
+        wt = os.path.join(self.tmp, "Proj-7")
+        for name, msg in (("try.jl", "experiment: try another scheduler"),
+                          ("fix.jl", "review: fix the defect\n\nReview finding 1 on PR #7 (should-fix): A defect\n")):
+            write(wt, f"src/{name}", "x = 1\n")
+            sh(wt, "add", "-A")
+            sh(wt, "commit", "-qm", msg)
+        code, text = self.changes_in(wt)
+        self.assertEqual(code, 0, text)
+        self.assertIn("experiment: try another scheduler   <- NOT a requested fix", text)
+        self.assertNotIn("fix the defect   <- NOT", text)
+        fix = self.git_out(wt, "rev-parse", "--short", "HEAD")
+        self.assertIn(f"Do not push HEAD as it is: 1 commit(s) above are not requested fixes", text)
+        self.assertIn(f"git switch -c ab/review/pr7-push {self.head} && git cherry-pick {fix}", text)
+
     def test_changes_for_a_merged_pr_are_a_follow_up(self):
         self.set_pr("MERGED", headRepository={"name": "Proj", "nameWithOwner": "me/Proj"}, isCrossRepository=False,
                     maintainerCanModify=False)
