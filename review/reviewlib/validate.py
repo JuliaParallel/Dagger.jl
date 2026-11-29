@@ -9,7 +9,7 @@ import re
 from dataclasses import dataclass, field
 
 from . import answers as answers_mod, config
-from .collect import resolve_pointer
+from .collect import measurements, resolve_pointer
 from .gitutil import WORKTREE, changes, show
 
 SUMMARY_MAX = 200
@@ -78,6 +78,20 @@ def _present(ev: dict, prefix: str) -> bool:
     except KeyError:
         return False
     return val not in (None, {}, [], "")
+
+
+def usable_evidence(ev: dict, prefix: str) -> list[str]:
+    """The pointers under `prefix` that can satisfy a `pass_requires_evidence` requirement. A computed
+    section counts when it is present. Under /external/, which the reviewer attached, only measurements
+    the tool recognizes count (collect.measurements): an empty benchmark suite or a JSON of any other
+    shape does not, however it is cited."""
+    if not prefix.startswith("/external/"):
+        return [prefix] if _present(ev, prefix) else []
+    try:
+        node = resolve_pointer(ev, prefix)
+    except KeyError:
+        return []
+    return measurements(node, prefix)
 
 
 def _check_claim(res: Result, where: str, claim, ev: dict, files: _Files) -> str | None:
@@ -422,15 +436,21 @@ def validate(report, ev: dict, repo: str, check_stale: bool = True) -> Result:
             res.err("E033", where, "a claim is marked as a problem but the verdict is `na`")
         if verdict == "pass" and cat["pass_requires_evidence"]:
             prefixes = cat["pass_requires_evidence"]
-            available = [p for p in prefixes if _present(ev, p)]
+            usable = [u for p in prefixes for u in usable_evidence(ev, p)]
             cited = [p for b, c in verified if b == "measured" for p in c.get("evidence", [])
-                     if any(p == a or p.startswith(a + "/") for a in available)]
-            if not available:
+                     if any(p == u or p.startswith(u + "/") or (p.startswith("/external/") and u.startswith(p + "/"))
+                            for u in usable)]
+            unusable = [p for p in prefixes if _present(ev, p) and not usable_evidence(ev, p)]
+            if not usable and unusable:
+                res.err("E031", where, f"`pass` here requires a measurement under {' or '.join(prefixes)}; "
+                                       f"{' and '.join(unusable)} was attached but is not one the tool recognizes "
+                                       "(a benchmark/ci.jl summary that compared at least one job, or "
+                                       "{\"base\": [...], \"head\": [...]} samples), so the verdict is `unverified`")
+            elif not usable:
                 res.err("E031", where, f"`pass` here requires evidence under {' or '.join(prefixes)}, and none was "
                                        "collected; the verdict is `unverified` until it is")
             elif not cited:
-                res.err("E031", where, f"`pass` here requires a `measured` claim citing evidence under "
-                                       f"{' or '.join(available)}")
+                res.err("E031", where, f"`pass` here requires a `measured` claim citing one of: {', '.join(usable)}")
 
         _check_explain(res, where, entry.get("explain"), claims, {id(c) for c in supported})
         _check_questions(res, where, entry, claims, got)

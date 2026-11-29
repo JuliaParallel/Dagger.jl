@@ -66,6 +66,10 @@ R collect --base <base> --head <head>
   - Benchmarks: `--attach benchmarks=benchmark_results/summary.json` (written by `benchmark/ci.jl`).
   - Coverage: `--lcov lcov.info` from a test run of head.
   - Anything else as JSON: `--attach <name>=<file>` appears under `/external/<name>`.
+  - Every attachment is recorded as yours (who, when, from which file) and the brief shows it under
+    "Attached by the reviewer", not as a tool fact. Where a category's `pass` needs a measurement, only a
+    `benchmark/ci.jl` summary that compared at least one job, or `{"base": [...], "head": [...]}` samples
+    of your own, can provide it.
 
 This writes `evidence.json` to the output directory (`.review/` in a review worktree, else `review/out/`;
 written `<out>/` below) and prints an overview. If the change is modified after this point,

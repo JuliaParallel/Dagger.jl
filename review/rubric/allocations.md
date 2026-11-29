@@ -20,6 +20,8 @@ Does the code minimize allocations wherever possible?
   If this PR edits those bounds, that is the headline: which bounds moved, by how much, and is the shift
   intentional and explained?
 - `/external/benchmarks`: entries whose `metric` is an allocation count or bytes.
+- `/external/allocations`, when attached: your own counts, as `{"base": [...], "head": [...]}` (one
+  such pair per quantity, nested by name if there are several); no other shape can support a `pass`.
 - Flags `hot-path-container`, `untyped-container`, `host-materialization`.
 
 ## Verdicts

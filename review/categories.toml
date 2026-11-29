@@ -15,7 +15,10 @@
 #   pass_requires_evidence
 #             JSON pointer prefixes; a `pass` verdict needs a *measured* claim
 #             citing a pointer under one of them. If none of them exists in
-#             evidence.json, the best available verdict is `unverified`.
+#             evidence.json, the best available verdict is `unverified`. Under
+#             /external/ (attached by the reviewer) only a measurement the
+#             tool recognizes counts: a benchmark/ci.jl summary that compared
+#             at least one job, or {"base": [...], "head": [...]} samples.
 #             Leave empty for categories that a careful trace can pass.
 
 [[category]]

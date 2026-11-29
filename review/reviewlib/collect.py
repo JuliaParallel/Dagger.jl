@@ -6,6 +6,7 @@ from __future__ import annotations
 import collections
 import datetime
 import fnmatch
+import getpass
 import hashlib
 import json
 import os
@@ -711,6 +712,61 @@ def fetch_pr(repo: str, number: str, gh_repo: str | None, base_sha: str | None =
     return pr, checks, base_checks, errors
 
 
+# ------------------------------------------------------------ attachments ---
+#
+# Everything under /external/ was supplied by the reviewer (`collect --attach`, `attach`), not computed
+# here, so the brief labels it as theirs and `attachments` records where each came from. Only two shapes
+# count as a measurement for a category whose `pass` requires one: a benchmark/ci.jl summary.json that
+# compared at least one job or metric (an empty suite is a failed run, AGENTS.md lesson 32), and a
+# reviewer's own {"base": [...], "head": [...]} samples of the same quantity, each non-empty.
+
+BENCH_LISTS = ("regressions", "improvements", "within_noise", "insufficient")
+
+
+def benchmark_summary_size(node) -> int | None:
+    """None if `node` is not a benchmark/ci.jl summary; else how many jobs and entries it reports."""
+    if not (isinstance(node, dict) and "regressions" in node and "improvements" in node):
+        return None
+    lists = [node.get(k) for k in ("jobs", *BENCH_LISTS)]
+    return sum(len(x) for x in lists if isinstance(x, list))
+
+
+def _samples(x) -> bool:
+    if isinstance(x, (int, float)) and not isinstance(x, bool):
+        return True
+    return isinstance(x, list) and bool(x) and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in x)
+
+
+def is_base_head(node) -> bool:
+    """Whether `node` is a {"base": samples, "head": samples} measurement (a number or a list of numbers)."""
+    return isinstance(node, dict) and _samples(node.get("base")) and _samples(node.get("head"))
+
+
+def measurements(node, pointer: str, depth: int = 4) -> list[str]:
+    """JSON pointers of the measurements the tool recognizes in `node` (found at `pointer`), at most
+    `depth` levels down: non-empty benchmark summaries and base/head samples."""
+    if benchmark_summary_size(node) or is_base_head(node):
+        return [pointer]
+    if not isinstance(node, dict) or depth <= 0:
+        return []
+    out = []
+    for k, v in node.items():
+        out += measurements(v, f"{pointer}/{str(k).replace('~', '~0').replace('/', '~1')}", depth - 1)
+    return out
+
+
+def provenance(command: str, source: str, data: bytes) -> dict:
+    """Who attached a measurement, when, and from where. The tool cannot tell a benchmark run from a
+    hand-written file; this at least lets the maintainer ask."""
+    try:
+        user = getpass.getuser()
+    except (KeyError, OSError):
+        user = None
+    return {"by": "reviewer", "user": user, "command": command, "source": os.path.abspath(source),
+            "sha256": hashlib.sha256(data).hexdigest()[:16],
+            "at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")}
+
+
 def _set_path(root: dict, dotted: str, value) -> None:
     parts = [p for p in dotted.split("/") if p]
     for p in parts[:-1]:
@@ -756,10 +812,13 @@ def collect(repo: str, base: str, head: str, *, attach: dict[str, str] | None = 
     not_collected = []
     digest = hashlib.sha256((base_sha + diff_id).encode())
 
+    raw: dict[str, bytes] = {}
+
     def load_json(path: str):
         with open(path, "rb") as fh:
             data = fh.read()
         digest.update(data)
+        raw[path] = data
         return json.loads(data)
 
     reviewed = ev["repo"]["head_commit"] if head_sha == WORKTREE else head_sha
@@ -783,6 +842,7 @@ def collect(repo: str, base: str, head: str, *, attach: dict[str, str] | None = 
         ev["coverage"] = _coverage_section(files, lcov, repo)
     for name, path in sorted(attach.items()):
         _set_path(ev["external"], name, load_json(path))
+        ev.setdefault("attachments", {})[name] = provenance("collect --attach", path, raw[path])
 
     missing = {
         "pr": "no PR metadata (pass --pr N or --pr-json FILE); the stated motivation is unknown",

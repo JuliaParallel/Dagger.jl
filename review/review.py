@@ -337,6 +337,9 @@ def cmd_collect(args) -> int:
                 if name not in ev["external"]:
                     ev["external"][name] = val
                     carried.append(name)
+                    for key, prov in (prev.get("attachments") or {}).items():
+                        if key == name or key.startswith(name + "/"):
+                            ev.setdefault("attachments", {})[key] = prov
             if carried:
                 ev["not_collected"] = [n for n in ev["not_collected"] if n["what"].removeprefix("external/") not in carried]
     _dump(path, ev)
@@ -371,13 +374,21 @@ def cmd_attach(args) -> int:
         if "=" not in item:
             sys.exit(f"attach expects NAME=PATH, got {item!r}")
         name, src = item.split("=", 1)
+        with open(src, "rb") as fh:
+            raw = fh.read()
         try:
-            data = _load(src)
+            data = json.loads(raw)
         except json.JSONDecodeError as err:
             sys.exit(f"{src} is not valid JSON: {err}")
         collect_mod._set_path(ev["external"], name, data)
+        ev.setdefault("attachments", {})[name] = collect_mod.provenance("attach", src, raw)
         ev["not_collected"] = [n for n in ev["not_collected"] if n["what"] != f"external/{name}"]
-        print(f"attached /external/{name}")
+        ptr = f"/external/{name}"
+        gated = any(ptr == p or ptr.startswith(p + "/") or p.startswith(ptr + "/")
+                    for c in config.categories() for p in c["pass_requires_evidence"] if p.startswith("/external/"))
+        print(f"attached {ptr}" + ("" if not gated or collect_mod.measurements(data, ptr) else
+              " (not a measurement the tool recognizes: it can be cited, but cannot be what a Performance or "
+              "Allocations `pass` rests on)"))
     _dump(path, ev)
     return 0
 

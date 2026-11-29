@@ -83,7 +83,8 @@ be shared, whether a semantic change is consistent. `submit` then enforces:
 - the diff has not changed since evidence was collected.
 
 The brief's "Tool facts" and "Files" sections are printed from the evidence directly, so those numbers
-never pass through a model.
+never pass through a model. Measurements the reviewer attached are listed apart from them, under
+"Attached by the reviewer", with the file each came from and when.
 
 ## Limits
 

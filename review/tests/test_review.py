@@ -372,7 +372,11 @@ class TestCollect(Fixture):
         self.assertEqual(ev["pr"]["linked_issues"], [12])
         self.assertEqual(ev["not_collected"], [])
         self.assertNotEqual(ev["evidence_id"], self.ev["evidence_id"])
-        self.assertIn("1 regressions", dict(render.tool_facts(ev))["Benchmarks"])
+        self.assertNotIn("Benchmarks", dict(render.tool_facts(ev)))       # the reviewer's, not the tool's
+        line = dict(render.attached_facts(ev))["Benchmarks"]
+        self.assertIn("1 regressions", line)
+        self.assertIn(f"collect --attach from {bench}", line)
+        self.assertEqual(ev["attachments"]["benchmarks"]["by"], "reviewer")
 
 
 class TestChecks(unittest.TestCase):
@@ -653,10 +657,42 @@ class TestRenderAndTasks(Fixture):
 
     def test_unrecognized_benchmark_attachment_is_one_line(self):
         nested = {"suite-a": {"regressions": [], "improvements": [], "within_noise": [1]},
-                  "timing": {"eos": {"1.13": {"precompile": {"base": 1, "head": 2}}}, "helios": {"x": 1}}}
+                  "timing": {"eos": {"1.13": {"precompile": {"before": 1, "after": 2}}}, "helios": {"x": 1}}}
         lines = render._bench_summaries(nested)
         self.assertEqual(len(lines), 2)
         self.assertIn("benchmarks/timing: attached", lines[1])
+
+    def test_attached_measurements_are_the_reviewers(self):
+        r = self.good_report()
+        r["categories"]["performance"] = {"verdict": "pass", "summary": "No regression.", "claims": [
+            {"text": "No benchmark regressed.", "basis": "measured", "evidence": ["/external/benchmarks/regressions"]}]}
+        empty = {"regressions": [], "improvements": [], "within_noise": [], "insufficient": []}
+        prov = {"by": "reviewer", "user": "u", "command": "attach", "source": "/tmp/fake.json", "sha256": "0",
+                "at": "2026-01-01T00:00:00+00:00"}
+        ev = copy.deepcopy(self.ev)
+        ev["external"]["benchmarks"] = empty
+        ev["attachments"] = {"benchmarks": prov}
+        errors = validate.validate(r, ev, self.repo).errors
+        self.assertEqual([e.code for e in errors], ["E031"])       # an empty suite is a failed run
+        self.assertIn("not one the tool recognizes", errors[0].message)
+        ev["external"]["benchmarks"] = {"timing": {"before_ms": 120, "after_ms": 20}}
+        r["categories"]["performance"]["claims"][0]["evidence"] = ["/external/benchmarks/timing"]
+        self.assertEqual([e.code for e in validate.validate(r, ev, self.repo).errors], ["E031"])
+        # A summary that compared something, or the reviewer's own base/head samples, can support a pass.
+        ev["external"]["benchmarks"] = {**empty, "jobs": [{"name": "array/dagger", "regressions": 0}]}
+        r["categories"]["performance"]["claims"][0]["evidence"] = ["/external/benchmarks/regressions"]
+        self.assertEqual(validate.validate(r, ev, self.repo).errors, [])
+        ev["external"]["benchmarks"] = {"precompile": {"base": [61.0, 60.2], "head": [60.8, 61.1]}}
+        r["categories"]["performance"]["claims"][0]["evidence"] = ["/external/benchmarks/precompile"]
+        final = validate.finalize(r, ev, validate.validate(r, ev, self.repo))
+        self.assertEqual(final["categories"]["performance"]["verdict"], "pass")
+        for fmt, heading in (("text", "ATTACHED BY THE REVIEWER"), ("md", "### Attached by the reviewer")):
+            brief = render.brief(final, ev, fmt=fmt)
+            facts = brief[brief.index("ool facts" if fmt == "md" else "TOOL FACTS"):brief.index(heading)]
+            self.assertNotIn("precompile", facts)
+            attached = brief[brief.index(heading):]
+            self.assertIn("precompile: base/head samples (2 base, 2 head)", attached)
+            self.assertIn("attach from /tmp/fake.json at 2026-01-01T00:00:00+00:00 by u", attached)
 
     def test_pr_title_and_summary_lead_the_brief(self):
         r = self.good_report()
@@ -891,6 +927,9 @@ class TestAnswerLoop(Fixture):
         self.assertEqual(code, 0, text)
         ev = json.load(open(os.path.join(self.out, "evidence.json")))
         self.assertEqual(ev["external"]["timing"]["after_ms"], 20)
+        self.assertEqual((ev["attachments"]["timing"]["command"], ev["attachments"]["timing"]["source"]), ("attach", m))
+        code, text = self.run_cli("attach", f"benchmarks={m}")
+        self.assertIn("not a measurement the tool recognizes", text)
         self.assertIn("necessity.json", os.listdir(os.path.join(self.out, "fragments")))
         _, prompt = self.run_cli("task", "semantics")
         self.assertIn("`/external/timing`", prompt)

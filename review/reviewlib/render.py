@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import textwrap
 
-from . import config
+from . import collect, config
 from .validate import SEVERITY
 
 LABEL = {"fail": "FAIL", "concern": "CONCERN", "unverified": "UNVERIFIED", "pass": "pass", "na": "n/a"}
@@ -24,19 +24,27 @@ def _areas(ev: dict) -> str:
 
 
 def _bench_summaries(node, prefix="benchmarks") -> list[str]:
-    """Understands the summary.json written by benchmark/ci.jl; anything else is just reported as attached."""
+    """Understands the summary.json written by benchmark/ci.jl and {base, head} samples; anything else is
+    just reported as attached."""
     if not isinstance(node, dict):
         return []
-    if "regressions" in node and "improvements" in node:
+    size = collect.benchmark_summary_size(node)
+    if size is not None:
+        if not size:
+            return [f"{prefix}: an empty suite (no job or metric was compared): a failed run, not a measurement"]
         parts = [f"{len(node.get(k, []))} {label}" for k, label in
                  (("regressions", "regressions"), ("improvements", "improvements"),
                   ("within_noise", "within noise"), ("insufficient", "inconclusive"))]
         worst = sorted(node.get("regressions", []), key=lambda e: -float(e.get("ratio", 0)))[:3]
         tail = "; worst: " + ", ".join(f"{e.get('name')} [{e.get('metric')}] ×{float(e.get('ratio', 0)):.2f}" for e in worst) if worst else ""
         return [f"{prefix}: " + ", ".join(parts) + tail]
+    if collect.is_base_head(node):
+        n = lambda x: len(x) if isinstance(x, list) else 1
+        return [f"{prefix}: base/head samples ({n(node['base'])} base, {n(node['head'])} head)"]
     if not _has_suite(node):
         # A measurement of some other shape (a reviewer's timing, say): one line, not one per key.
-        return [f"{prefix}: attached ({len(node)} top-level key(s); cite it by pointer)"]
+        return [f"{prefix}: attached ({len(node)} top-level key(s); not a measurement the tool recognizes, so a "
+                "`pass` cannot rest on it)"]
     out = []
     for k, v in node.items():
         out += _bench_summaries(v, f"{prefix}/{k}")
@@ -44,12 +52,31 @@ def _bench_summaries(node, prefix="benchmarks") -> list[str]:
 
 
 def _has_suite(node, depth: int = 4) -> bool:
-    """Whether `node` holds a benchmark/ci.jl summary somewhere within `depth` levels."""
+    """Whether `node` holds a benchmark/ci.jl summary or base/head samples somewhere within `depth` levels."""
     if not isinstance(node, dict) or depth < 0:
         return False
-    if "regressions" in node and "improvements" in node:
+    if collect.benchmark_summary_size(node) is not None or collect.is_base_head(node):
         return True
     return any(_has_suite(v, depth - 1) for v in node.values())
+
+
+def attached_facts(ev: dict) -> list[tuple[str, str]]:
+    """(label, text) for each measurement the reviewer attached under /external/, with where it came from.
+    These are the reviewer's, not computed by the tool, so the brief shows them apart from tool facts."""
+    out: list[tuple[str, str]] = []
+    prov = ev.get("attachments") or {}
+    for name, node in (ev.get("external") or {}).items():
+        if name in ("benchmarks", "allocations"):
+            lines = [line.split(": ", 1)[1] if line.startswith(f"{name}: ") else line
+                     for line in _bench_summaries(node, name)] or ["attached (not a JSON object)"]
+        else:
+            lines = ["attached" + (f" ({len(node)} top-level key(s))" if isinstance(node, dict) else "")]
+        srcs = [f"{k}: {p['command']} from {p['source']} at {p['at']}" + (f" by {p['user']}" if p.get("user") else "")
+                for k, p in prov.items() if k == name or k.startswith(name + "/")]
+        tail = "; " + "; ".join(srcs) if srcs else "; provenance not recorded"
+        out += [(name.capitalize() if name == "benchmarks" else name, line) for line in lines[:-1]]
+        out.append((name.capitalize() if name == "benchmarks" else name, lines[-1] + tail))
+    return out
 
 
 def tool_facts(ev: dict, final: dict | None = None) -> list[tuple[str, str]]:
@@ -122,12 +149,6 @@ def tool_facts(ev: dict, final: dict | None = None) -> list[tuple[str, str]]:
         if ev["checks"].get("commit_is_reviewed_head") is False:
             text += f"  [results are for {ev['checks']['commit'][:9]}, which is NOT the reviewed head]"
         facts.append(("CI", text))
-    if "benchmarks" in ev.get("external", {}):
-        for line in _bench_summaries(ev["external"]["benchmarks"]):
-            facts.append(("Benchmarks", line.split(": ", 1)[1] if line.startswith("benchmarks: ") else line))
-    others = [k for k in ev.get("external", {}) if k != "benchmarks"]
-    if others:
-        facts.append(("Attached", ", ".join(others)))
 
     fams = [f for f in ev["backends"]["families"] if f["untouched_siblings"]]
     if fams:
@@ -159,6 +180,10 @@ def evidence_overview(ev: dict) -> str:
     lines = [f"{_short(ev['repo']['base'])} → {_short(ev['repo']['head'])} · {t['files']} files · "
              f"+{t['added']} −{t['removed']} ({_areas(ev)})"]
     lines += [f"  {label:<14} {text}" for label, text in tool_facts(ev)]
+    att = attached_facts(ev)
+    if att:
+        lines.append("  attached by the reviewer (not computed):")
+        lines += [f"    {label:<12} {text}" for label, text in att]
     addr = [f for f in ev["flags"] if f["level"] == "address"]
     if addr:
         lines.append("  flags to address:")
@@ -261,12 +286,12 @@ def _decide_header(final: dict) -> str:
 def _unmeasured(final: dict, ev: dict) -> tuple[list[str], list[str]]:
     """Categories that are `unverified` only because their required measurement was not collected,
     and raised nothing: one line for all of them says as much as one line each."""
-    from .validate import _present
+    from .validate import usable_evidence
     ids, needs = [], []
     for cat in config.categories():
         e = final["categories"][cat["id"]]
         req = cat["pass_requires_evidence"]
-        if e["verdict"] != "unverified" or not req or any(_present(ev, p) for p in req):
+        if e["verdict"] != "unverified" or not req or any(usable_evidence(ev, p) for p in req):
             continue
         if any(c.get("problem") for c in e.get("claims", []) or []):
             continue
@@ -414,6 +439,9 @@ def _brief_text(final: dict, ev: dict, nits: bool = False, verbose: bool = False
             out += ["", f"NITS  {len(minor)} not shown (`review.py render --nits`)"]
     out += ["", "TOOL FACTS  (computed, not from the reviewer)"]
     out += [f"  {label:<14} {text}" for label, text in tool_facts(ev, final)]
+    if attached_facts(ev):
+        out += ["", "ATTACHED BY THE REVIEWER  (measurements supplied during the review, not computed by the tool)"]
+        out += [f"  {label:<14} {text}" for label, text in attached_facts(ev)]
     out += ["", "FILES"]
     rows_, more = _file_rows(ev)
     for f in rows_:
@@ -516,6 +544,9 @@ def _brief_md(final: dict, ev: dict) -> str:
         out += ["</details>"]
     out += ["", "### Tool facts (computed, not from the reviewer)", ""]
     out += [f"- **{label}:** {text}" for label, text in tool_facts(ev, final)]
+    if attached_facts(ev):
+        out += ["", "### Attached by the reviewer (not computed by the tool)", ""]
+        out += [f"- **{label}:** {text}" for label, text in attached_facts(ev)]
     rows_, more = _file_rows(ev)
     out += ["", f"<details><summary>Files ({t['files']})</summary>", "", "| + | − | File |", "|--:|--:|:--|"]
     for f in rows_:

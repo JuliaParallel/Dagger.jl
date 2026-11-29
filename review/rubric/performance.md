@@ -34,8 +34,9 @@ How fast do the affected algorithms run on the various processors, before and af
 - **na**: the change cannot affect run time: docs, comments or tests only, or code that runs only when
   Dagger precompiles, or only after a failure has already happened (say which, with a traced claim). A
   change to precompile workloads or load time is *not* `na`: its cost is precompile time and time to first
-  use, so measure those (base and head, several runs each) and attach them under `benchmarks/`
-  (`R attach benchmarks/precompile=times.json`), where a `pass` can cite them.
+  use, so measure those (base and head, several runs each) and attach them under `benchmarks/` as
+  `{"base": [seconds, ...], "head": [seconds, ...]}` (`R attach benchmarks/precompile=times.json`), where
+  a `pass` can cite them. A measurement of any other shape, or an empty suite, cannot support a `pass`.
 - **unverified**: no benchmark comparison was attached, or none of the attached benchmarks reaches the
   changed code. This is the expected verdict for most local reviews; say which suite would settle it.
 
