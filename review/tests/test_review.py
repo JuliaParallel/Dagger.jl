@@ -466,9 +466,11 @@ class TestCollect(Fixture):
         self.assertEqual(ev["not_collected"], [])
         self.assertNotEqual(ev["evidence_id"], self.ev["evidence_id"])
         self.assertNotIn("Benchmarks", dict(render.tool_facts(ev)))       # the reviewer's, not the tool's
-        line = dict(render.attached_facts(ev))["Benchmarks"]
+        (label, line, srcs), = render.attached_facts(ev)
+        self.assertEqual(label, "Benchmarks")
         self.assertIn("1 regressions", line)
-        self.assertIn(f"collect --attach from {bench}", line)
+        self.assertEqual([s[:2] for s in srcs], [("benchmarks", os.path.basename(bench))])
+        self.assertEqual(srcs[0][2], "sha " + ev["attachments"]["benchmarks"]["sha256"][:8])
         self.assertEqual(ev["attachments"]["benchmarks"]["by"], "reviewer")
 
 
@@ -913,7 +915,18 @@ class TestRenderAndTasks(Fixture):
             self.assertNotIn("precompile", facts)
             attached = brief[brief.index(heading):]
             self.assertIn("precompile: base/head samples (2 base, 2 head)", attached)
-            self.assertIn("attach from /tmp/fake.json at 2026-01-01T00:00:00+00:00 by u", attached)
+            row = ("  - `benchmarks`: `fake.json`, 2026-01-01 00:00 UTC, sha 0" if fmt == "md" else
+                   "                   benchmarks  fake.json  2026-01-01 00:00 UTC  sha 0")
+            self.assertIn(row + "\n", attached)
+        # One short row per attachment, however many there are, not all of them on one line.
+        many = {**ev, "external": {"probes": {f"p{i}": {} for i in range(30)}},
+                "attachments": {f"probes/p{i}": {**prov, "source": f"/a/very/long/scratch/path/p{i}.json"}
+                                for i in range(30)}}
+        for fmt in ("text", "md"):
+            brief = render.brief(final, many, fmt=fmt)
+            self.assertEqual(brief.count("p7.json"), 1)
+            self.assertNotIn("/a/very/long", brief)
+            self.assertLess(max(len(line) for line in brief[brief.lower().index("attached by the reviewer"):].splitlines()), 120)
 
     def test_raised_by_names_each_category_once(self):
         claim = lambda cat, sev: {"category": cat, "severity": sev}
@@ -1250,8 +1263,8 @@ class TestAnswerLoop(Fixture):
         self.assertEqual(prov["edited"]["removed"], ["benchmarks/linalg"])
         self.assertEqual(prov["source"], m)
         self.assertEqual(ev()["external"]["benchmarks"], {"array": clean})
-        line = " ".join(text for _, text in render.attached_facts(ev()))
-        self.assertIn("EDITED since: removed /external/benchmarks/linalg", line)
+        (_, _, srcs), = render.attached_facts(ev())
+        self.assertEqual([s[2] for s in srcs], ["EDITED since: removed /external/benchmarks/linalg"])
 
     def test_changes_work_list(self):
         code, text = self.run_cli("submit")

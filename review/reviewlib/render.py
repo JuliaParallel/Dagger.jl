@@ -1,6 +1,7 @@
 """Renders the brief: verdicts from the reviewer, facts from the tool."""
 from __future__ import annotations
 
+import os
 import re
 import textwrap
 
@@ -61,10 +62,23 @@ def _has_suite(node, depth: int = 4) -> bool:
     return any(_has_suite(v, depth - 1) for v in node.values())
 
 
-def attached_facts(ev: dict) -> list[tuple[str, str]]:
-    """(label, text) for each measurement the reviewer attached under /external/, with where it came from.
-    These are the reviewer's, not computed by the tool, so the brief shows them apart from tool facts."""
-    out: list[tuple[str, str]] = []
+def _source(p: dict) -> tuple[str, str, str]:
+    """An attachment's provenance in short: (source file name, short sha256 or what was removed since, time)."""
+    at = str(p.get("at") or "")
+    when = at[:16].replace("T", " ") + (" UTC" if at.endswith(("+00:00", "Z")) else at[19:])
+    if p.get("edited"):
+        what = "EDITED since: removed " + ", ".join("/external/" + r for r in p["edited"]["removed"])
+    else:
+        what = f"sha {str(p.get('sha256') or '?')[:8]}"
+    return os.path.basename(str(p.get("source") or "?")), what, when
+
+
+def attached_facts(ev: dict) -> list[tuple[str, str, list[tuple[str, str, str, str]]]]:
+    """(label, text, sources) for each measurement the reviewer attached under /external/; `sources` (on its
+    last line) has one (name, file, sha, time) row per attachment it came from (evidence.json's
+    `attachments` keeps the full provenance). These are the reviewer's, not computed by the tool, so the
+    brief shows them apart from tool facts."""
+    out: list[tuple[str, str, list[tuple[str, str, str, str]]]] = []
     prov = ev.get("attachments") or {}
     for name, node in (ev.get("external") or {}).items():
         if name in ("benchmarks", "allocations"):
@@ -72,14 +86,19 @@ def attached_facts(ev: dict) -> list[tuple[str, str]]:
                      for line in _bench_summaries(node, name)] or ["attached (not a JSON object)"]
         else:
             lines = ["attached" + (f" ({len(node)} top-level key(s))" if isinstance(node, dict) else "")]
-        srcs = [f"{k}: {p['command']} from {p['source']} at {p['at']}" + (f" by {p['user']}" if p.get("user") else "")
-                + (f" (EDITED since: removed {', '.join('/external/' + r for r in p['edited']['removed'])})"
-                   if p.get("edited") else "")
-                for k, p in prov.items() if k == name or k.startswith(name + "/")]
-        tail = "; " + "; ".join(srcs) if srcs else "; provenance not recorded"
-        out += [(name.capitalize() if name == "benchmarks" else name, line) for line in lines[:-1]]
-        out.append((name.capitalize() if name == "benchmarks" else name, lines[-1] + tail))
+        srcs = [(k, *_source(p)) for k, p in prov.items() if k == name or k.startswith(name + "/")]
+        label = name.capitalize() if name == "benchmarks" else name
+        out += [(label, line, []) for line in lines[:-1]]
+        out.append((label, lines[-1] + ("" if srcs else "; provenance not recorded"), srcs))
     return out
+
+
+def _source_lines(srcs: list[tuple[str, str, str, str]], indent: str) -> list[str]:
+    """One aligned text row per attachment: name, file, sha (or what was removed since), time."""
+    if not srcs:
+        return []
+    w = [min(max(len(s[i]) for s in srcs), 32) for i in range(2)]
+    return [f"{indent}{k:<{w[0]}}  {f:<{w[1]}}  {when}  {what}" for k, f, what, when in srcs]
 
 
 def tool_facts(ev: dict, final: dict | None = None) -> list[tuple[str, str]]:
@@ -216,7 +235,9 @@ def evidence_overview(ev: dict) -> str:
     att = attached_facts(ev)
     if att:
         lines.append("  attached by the reviewer (not computed):")
-        lines += [f"    {label:<12} {text}" for label, text in att]
+        for label, text, srcs in att:
+            lines.append(f"    {label:<12} {text}")
+            lines += _source_lines(srcs, " " * 19)
     addr = [f for f in ev["flags"] if f["level"] == "address"]
     if addr:
         lines.append("  flags to address:")
@@ -487,7 +508,9 @@ def _brief_text(final: dict, ev: dict, nits: bool = False, verbose: bool = False
     out += [f"  {label:<14} {text}" for label, text in tool_facts(ev, final)]
     if attached_facts(ev):
         out += ["", "ATTACHED BY THE REVIEWER  (measurements supplied during the review, not computed by the tool)"]
-        out += [f"  {label:<14} {text}" for label, text in attached_facts(ev)]
+        for label, text, srcs in attached_facts(ev):
+            out.append(f"  {label:<14} {text}")
+            out += _source_lines(srcs, " " * 19)
     out += ["", "FILES"]
     rows_, more = _file_rows(ev)
     for f in rows_:
@@ -605,7 +628,9 @@ def _brief_md(final: dict, ev: dict) -> str:
     out += [f"- **{label}:** {text}" for label, text in tool_facts(ev, final)]
     if attached_facts(ev):
         out += ["", "### Attached by the reviewer (not computed by the tool)", ""]
-        out += [f"- **{label}:** {text}" for label, text in attached_facts(ev)]
+        for label, text, srcs in attached_facts(ev):
+            out.append(f"- **{label}:** {text}")
+            out += [f"  - `{k}`: `{f}`, {when}, {what}" for k, f, what, when in srcs]
     rows_, more = _file_rows(ev)
     out += ["", f"<details><summary>Files ({t['files']})</summary>", "", "| + | − | File |", "|--:|--:|:--|"]
     for f in rows_:
