@@ -25,7 +25,8 @@ If the maintainer answers the reviewers' questions (`answers.toml` in the worktr
 `R rerun` and re-review only the categories it lists (REVIEW.md step 7).
 
 If the maintainer asks for findings to be fixed (`[[change]]` in `answers.toml`), `R changes` lists them:
-make one commit per finding on the review branch and push it to the PR author's branch, or post a PR
+make one commit per finding on the review branch, each ending with the disclosure line REVIEW.md step 8
+gives (`Written by an AI agent on <maintainer>'s review feedback.`), and push it to the PR author's branch, or post a PR
 review saying it was written by an agent if that is not possible (REVIEW.md step 8). This is the one case
 where the review agent edits code.
 

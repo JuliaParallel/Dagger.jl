@@ -72,6 +72,17 @@ AGENT_REVIEW_NOTE = ("*This review was written by an AI agent, acting on {who}'s
                      "pushed to this branch directly ({why}).*")
 
 
+# Every commit an agent pushes to a contributor's branch says so, whatever attribution its harness adds:
+# the author and later readers of the history must be able to tell who wrote it, and on whose say.
+DISCLOSURE = "Written by an AI agent on {who}'s review feedback."
+MAINTAINER_KEY = "dagger-review.maintainer"
+
+
+def _maintainer(repo: str) -> str | None:
+    """The GitHub login of the maintainer who asks for the changes (git config dagger-review.maintainer)."""
+    return git(repo, "config", "--get", MAINTAINER_KEY, check=False).strip() or None
+
+
 def _push_guidance(repo: str, pr: dict) -> list[str]:
     """Where the commits go, after listing them. An open PR's fixes go to the author's branch; a merged or
     closed PR's review branch started at its base branch's tip, so its commits are a follow-up for a new
@@ -126,7 +137,7 @@ def _push_guidance(repo: str, pr: dict) -> list[str]:
     out.append(f"\nIf the commits cannot be pushed (refused, or a fix needs the author's decision), post them as a "
                f"PR review instead (`gh pr review {number} --comment --body-file <file>`), one section per finding "
                "with the proposed change, opening with:\n\n  "
-               + AGENT_REVIEW_NOTE.format(who="<maintainer>", why="<reason>"))
+               + AGENT_REVIEW_NOTE.format(who=_maintainer(repo) or "<maintainer>", why="<reason>"))
     return out
 
 
@@ -156,7 +167,11 @@ def cmd_changes(args) -> int:
         held.setdefault("*" if r["state"] == "review" else r["finding"]["id"], []).append(r["entry"])
     titles = {c["id"]: c["title"] for c in config.categories()}
     num = f"PR #{pr['number']}" if pr.get("number") else "this change"
+    who = _maintainer(args.repo)
     print(f"Requested changes for {num}: one commit per finding, in this order.\n")
+    if who is None:
+        print(f"Each commit message ends with the disclosure line below. Replace <maintainer> in it with the GitHub "
+              f"login of the maintainer who asked (`git config {MAINTAINER_KEY} <login>` fills it in).\n")
     for k, (c, r) in enumerate(zip(requested, rows["change"]), 1):
         f, n = r["finding"], r["number"]
         on_hold = held.get(f["id"], []) + held.get("*", [])
@@ -181,6 +196,7 @@ def cmd_changes(args) -> int:
         print(f"     Requested: {how}" if c["solution"] else
               "     Requested: address as reported; the solution below is the agent's.")
         print("\n     <what was changed and why, and how it was verified>\n")
+        print(f"     {DISCLOSURE.format(who=who or '<maintainer>')}\n")
     print("\n".join(_push_guidance(args.repo, pr)))
     return 0
 

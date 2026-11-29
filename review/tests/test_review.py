@@ -1108,6 +1108,16 @@ class TestAnswerLoop(Fixture):
         self.assertIn("Requested: address as reported; the solution below is the agent's.", text)
         self.assertIn("Requested: Add a docstring with an example.", text)
         self.assertIn("written by an AI agent", text)
+        # Every commit carries the disclosure line, whatever the harness adds.
+        self.assertEqual(text.count("     Written by an AI agent on <maintainer>'s review feedback.\n"), 2)
+        self.assertIn("Replace <maintainer>", text)
+        sh(self.repo, "config", "dagger-review.maintainer", "jpsamaroo")
+        self.addCleanup(sh, self.repo, "config", "--unset", "dagger-review.maintainer")
+        code, text = self.run_cli("changes")
+        self.assertEqual(text.count("     Written by an AI agent on jpsamaroo's review feedback.\n"), 2)
+        self.assertNotIn("<maintainer>", text)
+        skeleton = text[text.index("Commit message:"):text.index("## 2.")]
+        self.assertLess(skeleton.index("how it was verified"), skeleton.index("Written by an AI agent"))
         with open(os.path.join(self.out, "answers.toml"), "w") as fh:
             fh.write('[[change]]\nfinding = 99\n')
         code, _ = self.run_cli("changes")

@@ -252,6 +252,11 @@ holds). Never re-point or `--rebind` on your own.
 - **One commit per finding.** The commit message states the finding (number, severity, title) and the
   requested solution, or says the solution is the agent's when the maintainer asked only for the finding
   to be addressed; then what was changed, and how it was verified (the test that fails without the change).
+- **Every commit message carries the disclosure line** `Written by an AI agent on <maintainer>'s review
+  feedback.`, with the maintainer's GitHub login (`R changes` fills it in from git config
+  `dagger-review.maintainer`), after the body and before any trailers. Write it whatever attribution your
+  harness adds on its own: it is what tells the author, and anyone reading the history later, that an agent
+  made the commit and on whose request.
 - Follow AGENTS.md as for any change, and run the tests the change touches.
 - **Before pushing, check the commits `R changes` lists**: everything HEAD carries beyond the PR head is
   pushed, and the branch may also hold the maintainer's experiments. It marks every commit without the
