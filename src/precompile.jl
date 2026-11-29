@@ -41,14 +41,21 @@
     # A `Task` cannot be serialized into the image, so the tracked list must be
     # empty when it is written. Let the interrupted tasks finish first, then
     # drop every entry (nothing sweeps the list in the background).
-    timedwait(10.0; pollint=0.01) do
+    waited = timedwait(10.0; pollint=0.01) do
         lock(Sch.ERRORMONITOR_TRACKED) do tracked
             all(o -> istaskdone(last(o)), tracked)
         end
     end
-    lock(Sch.ERRORMONITOR_TRACKED) do tracked
+    still_running = lock(Sch.ERRORMONITOR_TRACKED) do tracked
+        names = String[first(o) for o in tracked if !istaskdone(last(o))]
         empty!(tracked)
         Sch.ERRORMONITOR_SWEEP_AT[] = Sch.ERRORMONITOR_SWEEP_MIN
+        names
+    end
+    # Reached only when an interrupted task ignored its `InterruptException`
+    # for 10 s; say so rather than dropping it silently.
+    if waited !== :ok && !isempty(still_running)
+        @warn "Dagger precompile workload: $(length(still_running)) tracked task(s) still running after 10 s; dropping them" tasks=still_running
     end
     MemPool.exit_hook()
     GC.gc()
