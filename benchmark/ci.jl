@@ -17,6 +17,10 @@
 #   These are process-local minima across timed evaluations. Placement and
 #   incomplete warmup can affect them, so investigate flags with repeated,
 #   warmed runs rather than assuming they describe global allocation growth.
+#   Distributed CPU allocating LU counts and bytes and allocating X + X
+#   bytes are advisory when the fixed-placement peer measures that metric at
+#   the same size and block size with at least five actual samples per revision.
+#   Review those advisory changes for costs specific to the allocating path.
 # - BENCHMARK_NOISE_TOLERANCE: multiple of the reported timing spread that a
 #   change must clear before it is called a regression or an improvement
 #   (default "1.0"). See "Regression check" below; set to "0" to disable the
@@ -142,7 +146,8 @@ cur = combined[CUR_REV]
 # Require five actual samples in both revisions, then confirm timing flags in
 # fresh processes with revision order reversed to expose run-order effects.
 comparison_options = (; threshold=THRESHOLD, alloc_threshold=ALLOC_THRESHOLD,
-                        noise_tolerance=NOISE_TOLERANCE)
+                        noise_tolerance=NOISE_TOLERANCE,
+                        pair_distributed_allocations=is_distributed_benchmark(ENV))
 comparison = compare_benchmarks(base, cur; comparison_options...)
 confirmation = nothing
 if any(entry -> entry[2] == "time", comparison.regressions)
@@ -156,7 +161,7 @@ if any(entry -> entry[2] == "time", comparison.regressions)
     repeated = compare_benchmarks(confirmation[BASE_REV], confirmation[CUR_REV]; comparison_options...)
     comparison = confirm_timing_regressions(comparison, repeated)
 end
-(; regressions, improvements, within_noise, insufficient) = comparison
+(; regressions, improvements, within_noise, insufficient, advisory_allocations) = comparison
 
 pct(r) = string(round((r - 1) * 100; digits = 1), "%")
 
@@ -187,18 +192,21 @@ job_regression_counts = job_tally(regressions)
 job_improvement_counts = job_tally(improvements)
 job_noise_counts = job_tally(within_noise)
 job_insufficient_counts = job_tally(insufficient)
+job_advisory_counts = job_tally(advisory_allocations)
 
 # Worst jobs (most regressions, then fewest improvements) sort to the top.
 job_summary_rows = [(j, get(job_regression_counts, j, 0), get(job_improvement_counts, j, 0),
-                      get(job_noise_counts, j, 0), get(job_insufficient_counts, j, 0)) for j in job_names]
+                      get(job_noise_counts, j, 0), get(job_insufficient_counts, j, 0),
+                      get(job_advisory_counts, j, 0)) for j in job_names]
 sort!(job_summary_rows; by = r -> (-r[2], -r[3], r[1]))
 
 function job_summary_table(io, rows)
-    println(io, "| Job | Regressions | Improvements | Within noise | Inconclusive time |")
-    println(io, "|:---|---:|---:|---:|---:|")
-    for (job, nreg, nimp, nnoise, ninsufficient) in rows
+    println(io, "| Job | Regressions | Improvements | Within noise | Inconclusive time | Advisory allocations |")
+    println(io, "|:---|---:|---:|---:|---:|---:|")
+    for (job, nreg, nimp, nnoise, ninsufficient, nadvisory) in rows
         marker = nreg > 0 ? " ⚠️" : (nimp > 0 ? " ✅" : "")
-        println(io, "| `", job, "`", marker, " | ", nreg, " | ", nimp, " | ", nnoise, " | ", ninsufficient, " |")
+        println(io, "| `", job, "`", marker, " | ", nreg, " | ", nimp, " | ", nnoise, " | ",
+                ninsufficient, " | ", nadvisory, " |")
     end
 end
 
@@ -210,9 +218,11 @@ summary = (;
     thresholds=(; time=THRESHOLD, allocations=ALLOC_THRESHOLD, noise=NOISE_TOLERANCE, min_samples=5),
     timing_confirmation_run=confirmation !== nothing,
     jobs=[(; name, regressions=nreg, improvements=nimp, within_noise=nnoise,
-             insufficient=ninsufficient) for (name, nreg, nimp, nnoise, ninsufficient) in job_summary_rows],
+             insufficient=ninsufficient, advisory_allocations=nadvisory)
+          for (name, nreg, nimp, nnoise, ninsufficient, nadvisory) in job_summary_rows],
     regressions=entries_json(regressions), improvements=entries_json(improvements),
     within_noise=entries_json(within_noise), insufficient=entries_json(insufficient),
+    advisory_allocations=entries_json(advisory_allocations),
 )
 open(io -> JSON3.write(io, summary), joinpath(OUTPUT_DIR, "summary.json"), "w")
 
@@ -226,9 +236,7 @@ open(joinpath(OUTPUT_DIR, "report.md"), "w") do io
     job_summary_table(io, job_summary_rows)
     println(io)
     if isempty(regressions)
-        println(io, "No time regressions beyond ", pct(1 + THRESHOLD),
-                " or allocation regressions beyond ", pct(1 + ALLOC_THRESHOLD),
-                " (timing changes inside the reported ±spread don't count) 🎉")
+        println(io, "No benchmark changes exceeded the regression gates 🎉")
     else
         println(io, "#### ⚠️ Regressions (time > ", pct(1 + THRESHOLD),
                 " and outside the reported ±spread; allocs/memory > ",
@@ -243,6 +251,16 @@ open(joinpath(OUTPUT_DIR, "report.md"), "w") do io
         println(io, "#### Improvements")
         println(io)
         for (name, metric, r) in improvements
+            println(io, "- `", name, "` (", metric, "): ", pct(r))
+        end
+    end
+    if !isempty(advisory_allocations)
+        println(io)
+        println(io, "#### Advisory allocation changes")
+        println(io)
+        println(io, "Paired fixed-placement measurements gate allocating LU counts and bytes and allocating X + X bytes. Review the advisory changes for costs specific to the allocating path. The original X + X count gate still applies.")
+        println(io)
+        for (name, metric, r) in advisory_allocations
             println(io, "- `", name, "` (", metric, "): ", pct(r))
         end
     end
@@ -313,6 +331,13 @@ end
 
 if !isempty(insufficient)
     println("\n$(length(insufficient)) timing change(s) are inconclusive: fewer than five samples, missing spread, or no independent confirmation.")
+end
+
+if !isempty(advisory_allocations)
+    println("\n$(length(advisory_allocations)) advisory allocation change(s) with a paired fixed-placement measurement:")
+    for (name, metric, r) in advisory_allocations
+        println("  - $name ($metric): $(pct(r))")
+    end
 end
 
 if isempty(regressions)

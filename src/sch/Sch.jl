@@ -2012,6 +2012,10 @@ function (dts::DoTaskSpec)()
                     if haskey(istate.tasks, tid)
                         delete!(istate.tasks, tid)
                         delete!(istate.task_specs, tid)
+                        # Registered with `task_specs`, so dropped with it: a
+                        # token left behind looks like a not-yet-started task
+                        # to `cancel!`, which would "cancel" it again
+                        delete!(istate.cancel_tokens, tid)
                         if !(tid in istate.cancelled)
                             istate.proc_occupancy[] -= task.est_occupancy
                             istate.time_pressure[] -= task.est_time_util
@@ -2019,7 +2023,6 @@ function (dts::DoTaskSpec)()
                             # Task was cancelled, so occupancy and pressure are
                             # already reduced
                             pop!(istate.cancelled, tid)
-                            delete!(istate.cancel_tokens, tid)
                             was_cancelled = true
                         end
                         return true

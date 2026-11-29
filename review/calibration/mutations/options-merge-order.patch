@@ -1,0 +1,13 @@
+diff --git a/src/options.jl b/src/options.jl
+index 672b977..1365c8d 100644
+--- a/src/options.jl
++++ b/src/options.jl
+@@ -268,7 +268,7 @@ function with_options(f, options::NamedTuple)
+     # spawn with an empty propagated `NamedTuple` for nearly every task.
+     isempty(options) && return f()
+     prev_options = options_context[]
+-    with(options_context => merge(prev_options, options)) do
++    with(options_context => merge(options, prev_options)) do
+         f()
+     end
+ end

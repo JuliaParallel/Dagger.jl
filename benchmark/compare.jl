@@ -1,10 +1,54 @@
 # Shared by the CI driver and its tests; no package installation or benchmark run.
+function is_distributed_benchmark(env)
+    tryparse(Int, get(env, "BENCHMARK_MPI_RANKS", "0")) == 0 || return false
+    workers = tryparse(Int, first(split(get(env, "BENCHMARK_PROCS", "0:1"), ':'; limit=2)))
+    return something(workers, 0) > 0 || !isempty(get(env, "BENCHMARK_REMOTES", ""))
+end
+
+function fixed_allocation_peer(name, key)
+    parts = split(name, '/'; limit=4)
+    length(parts) == 4 || return nothing
+    suite, method, size, leaf = parts
+    method == "dagger" && startswith(size, "N=") || return nothing
+    if suite == "linalg" && leaf == "lu"
+        fixed = "lu! (fixed workspace)"
+    elseif suite == "array" && leaf == "add (X + X)" && key == "memory"
+        # The fixed destination uses broadcast submission. Keep the count
+        # gate on ordinary addition, whose placement noise showed up in bytes.
+        fixed = "add! (fixed destination)"
+    else
+        return nothing
+    end
+    return join((suite, method, size, fixed), '/')
+end
+
+is_allocation_value(value) = value isa Real && !(value isa Bool) && isfinite(value) && value >= 0
+
+function sampled_allocation(results, name, key, min_samples)
+    stats = get(results, name, nothing)
+    stats === nothing && return nothing
+    count = get(stats, "samples", 0)
+    count isa Integer && !(count isa Bool) && count > 0 && count >= min_samples || return nothing
+    value = get(stats, key, nothing)
+    return is_allocation_value(value) ? value : nothing
+end
+
+function has_sampled_allocation_pair(base, cur, name, key, min_samples)
+    peer = fixed_allocation_peer(name, key)
+    peer === nothing && return false
+    baseline = sampled_allocation(base, peer, key, min_samples)
+    baseline !== nothing && baseline > 0 || return false
+    return sampled_allocation(cur, peer, key, min_samples) !== nothing
+end
+
 function compare_benchmarks(base, cur; threshold=0.10, alloc_threshold=0.25,
-                            noise_tolerance=1.0, min_samples=5)
+                            noise_tolerance=1.0, min_samples=5,
+                            pair_distributed_allocations=false)
     regressions = Tuple{String,String,Float64}[]
     improvements = Tuple{String,String,Float64}[]
     within_noise = Tuple{String,String,Float64}[]
     insufficient = Tuple{String,String,Float64}[]
+    advisory_allocations = Tuple{String,String,Float64}[]
     metrics = (("time", "median", threshold), ("allocs", "allocs", alloc_threshold),
                ("memory", "memory", alloc_threshold))
     for (name, stats) in cur
@@ -14,10 +58,16 @@ function compare_benchmarks(base, cur; threshold=0.10, alloc_threshold=0.25,
             bm = get(base[name], key, nothing)
             cm = get(stats, key, nothing)
             (bm === nothing || cm === nothing || bm == 0) && continue
+            key != "median" && !(is_allocation_value(bm) && is_allocation_value(cm)) && continue
             ratio = cm / bm
             regression = ratio > 1 + limit
             improvement = ratio < 1 - limit
             (regression || improvement) || continue
+            if key != "median" && pair_distributed_allocations &&
+               has_sampled_allocation_pair(base, cur, name, key, min_samples)
+                push!(advisory_allocations, (name, label, ratio))
+                continue
+            end
             if key == "median" &&
                (get(base[name], "samples", 0) < min_samples || get(stats, "samples", 0) < min_samples)
                 push!(insufficient, (name, label, ratio))
@@ -46,7 +96,8 @@ function compare_benchmarks(base, cur; threshold=0.10, alloc_threshold=0.25,
     sort!(improvements; by=last)
     sort!(within_noise; by=last, rev=true)
     sort!(insufficient; by=last, rev=true)
-    return (; regressions, improvements, within_noise, insufficient)
+    sort!(advisory_allocations; by=last, rev=true)
+    return (; regressions, improvements, within_noise, insufficient, advisory_allocations)
 end
 
 # Airspeed's flattened statistics omit the number of measurements. Recover the

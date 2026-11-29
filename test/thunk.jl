@@ -64,6 +64,125 @@ end
     @test Dagger.Sch.EAGER_CONTEXT[] === nothing
     @test fetch(Dagger.@spawn 1+1) == 2
     @test Dagger.Sch.EAGER_CONTEXT[] !== nothing
+    @testset "halting the scheduler by cancellation warns, without a scheduler error" begin
+        # `cancel!(;halt_sch=true)` used to interrupt the eager scheduler's own
+        # task, which was printed as "Error in eager scheduler" with a backtrace;
+        # the halt itself is announced by a warning
+        path, io = mktemp()
+        try
+            elapsed = redirect_stderr(io) do
+                # Nothing was running, so only the halt is reported
+                @test_logs (:warn, r"^Halted Dagger's eager scheduler \(`cancel!` with `halt_sch=true`\)") @elapsed Dagger.cancel!(;halt_sch=true)
+            end
+            close(io)
+            @test !occursin("Error in eager scheduler", read(path, String))
+            # The halt drains running work for at most 5 s, and the root task it
+            # no longer interrupts must not count as running work: waiting for
+            # it ran out the whole timeout on every halt (it takes about 0.1 s)
+            @test elapsed < 3.0
+        finally
+            rm(path; force=true)
+        end
+        Dagger.Sch.EAGER_CONTEXT[] = nothing
+        @test fetch(Dagger.@spawn 1+1) == 2
+        # ...while a real task's cancellation is still drained before the halt:
+        # its result comes from the scheduler, not from the halt's teardown
+        t = Dagger.@spawn sleep(10)
+        sleep(0.5)
+        elapsed = @test_logs (:warn, r"halted Dagger's eager scheduler") @elapsed Dagger.cancel!(;halt_sch=true)
+        err = try fetch(t); nothing catch e; e end
+        @test err isa Dagger.DTaskFailedException
+        @test Dagger.Sch.unwrap_nested_exception(err) isa InterruptException
+        @test elapsed < 3.0
+        Dagger.Sch.EAGER_CONTEXT[] = nothing
+        @test fetch(Dagger.@spawn 1+1) == 2
+    end
+    @testset "cancelling every task leaves the scheduler running" begin
+        # Without `halt_sch`, `cancel!()` cancels the tasks, not the scheduler
+        @test fetch(Dagger.@spawn 1+1) == 2
+        state = Dagger.Sch.EAGER_STATE[]
+        t = Dagger.@spawn sleep(2)
+        sleep(0.5)
+        path, io = mktemp()
+        try
+            redirect_stderr(io) do
+                @test_logs (:warn, r"Cancelled every Dagger task \(`cancel!`\)") Dagger.cancel!()
+                err = try fetch(t); nothing catch e; e end
+                @test Dagger.Sch.unwrap_nested_exception(err) isa InterruptException
+                # The scheduler would stop shortly after its root task was interrupted
+                @test timedwait(() -> Dagger.Sch.EAGER_STATE[] !== state, 2.0) === :timed_out
+            end
+            close(io)
+            @test !occursin("Error in eager scheduler", read(path, String))
+        finally
+            rm(path; force=true)
+        end
+        @test Dagger.Sch.EAGER_STATE[] === state
+        @test fetch(Dagger.@spawn 1+1) == 2
+    end
+    @testset "cancelling one task warns, unless asked not to or already finished" begin
+        t = Dagger.@spawn sleep(2)
+        sleep(0.5)
+        @test_logs (:warn, Regex("Cancelled Dagger task $(Int(t.uid)) \\(`cancel!`\\)")) Dagger.cancel!(t)
+        @test_throws Exception fetch(t)
+        t = Dagger.@spawn sleep(2)
+        sleep(0.5)
+        @test_logs Dagger.cancel!(t; warn=false)
+        @test_throws Exception fetch(t)
+        t = Dagger.@spawn 1+1
+        @test fetch(t) == 2
+        @test_logs Dagger.cancel!(t)   # nothing left to cancel
+    end
+    @testset "cancel! warns only when it cancelled a task or halted the scheduler" begin
+        # The scheduler is live but has nothing to cancel
+        @test fetch(Dagger.@spawn 1+1) == 2
+        @test_logs Dagger.cancel!()
+        # By thunk id: a finished task is not reported, a running one is
+        t = Dagger.@spawn 1+1
+        @test fetch(t) == 2
+        @test_logs Dagger.cancel!(Int(t.uid))
+        t = Dagger.@spawn sleep(2)
+        sleep(0.5)
+        @test_logs (:warn, Regex("^Cancelled Dagger task $(Int(t.uid)) \\(`cancel!`\\)")) Dagger.cancel!(Int(t.uid))
+        @test_throws Exception fetch(t)
+        # Hold the scheduler lock across both requests so the first result
+        # remains pending when the second cancellation runs.
+        started = Base.Event()
+        release = Base.Event()
+        t = Dagger.spawn(Dagger.Options(; scope=Dagger.scope(worker=1))) do
+            notify(started)
+            wait(release)
+        end
+        wait(started)
+        try
+            state = Dagger.Sch.EAGER_STATE[]
+            lock(state.lock) do
+                @test Dagger._cancel!(state, Int(t.uid), false, true, false)
+                @test !Dagger._cancel!(state, Int(t.uid), false, true, false)
+            end
+            err = try fetch(t); nothing catch e; e end
+            @test Dagger.Sch.unwrap_nested_exception(err) isa InterruptException
+        finally
+            notify(release)
+        end
+        t = Dagger.@spawn sleep(2)
+        sleep(0.5)
+        @test_logs Dagger.cancel!(Int(t.uid); warn=false)
+        @test_throws Exception fetch(t)
+        # A halt is always reported, even when the task had already finished
+        t = Dagger.@spawn 1+1
+        @test fetch(t) == 2
+        @test_logs (:warn, r"^Halted Dagger's eager scheduler \(`cancel!` with `halt_sch=true`\)") Dagger.cancel!(t; halt_sch=true)
+        Dagger.Sch.EAGER_CONTEXT[] = nothing
+        @test fetch(Dagger.@spawn 1+1) == 2
+        # ...unless the caller asks for silence
+        t = Dagger.@spawn sleep(2)
+        sleep(0.5)
+        @test_logs Dagger.cancel!(; halt_sch=true, warn=false)
+        @test_throws Exception fetch(t)
+        Dagger.Sch.EAGER_CONTEXT[] = nothing
+        @test fetch(Dagger.@spawn 1+1) == 2
+    end
     @testset "per-call" begin
         x = 2
         a = @spawn x + x

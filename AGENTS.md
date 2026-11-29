@@ -4,6 +4,41 @@ Lessons learned the hard way while working on this codebase. Follow them, and
 when you learn a new hard-won truth of your own, record it here as a new
 lesson.
 
+## Reviewing changes
+
+When asked to review a change (a diff, a branch, a pull request), follow
+`review/REVIEW.md`. It produces a fixed-format brief whose claims are checked
+against the repository; do not improvise a different review format.
+
+## Invariants
+
+Rules about how Dagger is meant to be used that the code does not enforce or
+state, as given by the maintainer. Code may rely on them; reviewers must not
+report a change for relying on one (`review/review.py task` gives reviewers
+this section verbatim). Each entry is one bullet starting with `- `.
+`review/review.py promote` appends maintainer answers marked
+`scope = "project"` here.
+
+- **`execute!` is only ever called inside a Dagger task**, by the scheduler
+  (`Sch.do_task`). An `execute!` method may therefore rely on task-local
+  state (`get_tls()`, `sch_handle()`) without an `in_task()` guard, even
+  though `execute!` is listed in the manual as a processor extension point:
+  that listing is for *defining* methods, not for calling them directly.
+- **A Datadeps argument whose aliasing describes no memory of its own
+  (`NoAliasing`) is read-only and passed by value.** Only `In` is permitted
+  for it; writing to it (`Out`/`InOut`, or a `move!`/`copyto!` into it) is
+  not. A `NoAliasing` argument's slot in another memory space is therefore a
+  by-value copy made by `move` (or the original argument itself, in its own
+  space), never an uninitialized buffer filled by a later copy task, and
+  nothing is ever copied back to it. A field dependency on a mutable object
+  (`Deps(X, InOut(:value))`) is not such a value: the field is memory inside
+  `X`, its aliasing must say so, and writing it is supported, from any worker
+  or rank. Like any other written argument, a field written in another memory
+  space is copied back to `X`'s owner afterwards.
+- **Datadeps frees only slots it allocated itself.** User-provided data,
+  including an argument that serves as its own slot, is freed by the user or
+  by whatever originally allocated it, never by Datadeps' region-end frees.
+
 ## Lessons
 
 1. **Record hard-won truths here.** When you discover something non-obvious
@@ -1024,7 +1059,93 @@ lesson.
     task failure that left ranks on different operations. Compare the actual
     Julia versions behind rolling CI labels such as `pre`.
 
-102. **Never leave a timer running that Dagger cannot stop on its own.**
+99. **`NoAliasing` does not keep a value out of Datadeps' slot machinery.**
+    `type_may_alias` decides whether an argument goes through aliasing
+    analysis, and it looks only at the type's *fields*: a struct holding a
+    `Vector` answers `true` even when its `aliasing` method returns
+    `NoAliasing()`. Such values therefore reach `aliased_object!`, whose cache
+    is keyed by the aliasing value, and every `NoAliasing()` compares equal, so
+    before PR #792 a second distinct argument silently received the first
+    one's slot. A user declaring `NoAliasing` means "shares no memory with
+    anything", not "is interchangeable with every other such value". When
+    reasoning about which arguments Datadeps touches, check `type_may_alias`,
+    not `aliasing`. A single-process `spawn_datadeps` with two such values
+    reproduces it; it is not MPI-specific.
+    
+100. **An argument's write history must stay sorted by write number.**
+    `compute_remainder_for_arg!` walks `arg_history` backwards and treats each
+    entry as newer than the ones before it. It uses each entry both to choose
+    the space a region is copied from and to choose the task that copy waits
+    on. `merge_history!` used to append entries whose write number matched no
+    existing entry. That put an older write through an overlapping argument
+    after the argument's own newer write. For example, `InOut(A)`, then
+    `InOut(view(A, ...))`, then `Deps(A, InOut(UpperTriangular))` in a new
+    space: the view's write-back waited on the `A` writer instead of the view
+    writer. The wrong result is timing-dependent whether the two writers share
+    a space or not (with them on two workers, the history still misordered
+    but no trial of 10 gave a wrong value), so do not expect a reliable
+    end-to-end reproduction.
+    It appeared as an intermittent MPI x CUDA failure that seemed to depend on
+    unrelated precompile-workload changes, because those changes only moved
+    the timing. A Distributed reproduction of the same plan failed only 1 time
+    in 20. Instrumenting the history walk (entry task, space, write number)
+    and the copy tasks' start and end times found it in one run. Test
+    planner-ordering invariants directly on `DataDepsState`; end-to-end tests
+    catch them only at whatever rate the timing allows.
+
+101. **Make a value freeable where its payload lives, not on its handle.**
+    `libc_backed` passes anything but a CPU isbits `Array` through unchanged,
+    a `Chunk` included, so MPIExt's `libc_backed(mpi_endpoint_transfer(...))`
+    looked like the generic slot path and did nothing: no slot transferred
+    over MPI was Libc-backed, and Datadeps' region-end `unsafe_free!` released
+    none of them. Nothing failed, because the uninitialized-slot path
+    (`slot_may_be_uninit`) already allocates ordinary dense isbits slots with
+    `alloc_libc_array`, so only transferred slots were affected (types that
+    decline uninit allocation, and by-value `NoAliasing` arguments). Check a
+    slot with `is_libc_allocated` on the rank that holds it, and force the
+    transfer path in tests with a test-local type for which `can_alloc_uninit`
+    is `false`. Receive such a payload straight into Libc memory
+    (`mpi_slot_alloc`) rather than copying it afterwards; the copy leaves a
+    GC-managed buffer of the same size behind, which for 16 8 MB slots per
+    region was 989 MiB of GC allocation and 35 collections over 8 regions.
+
+102. **In eager mode, the scheduler's root thunk counts as running for the
+    scheduler's whole life.** `start_state` credits it to `running_count`, and
+    it gives the credit back only after `state.halt` is notified. So
+    `running_count == 0` never happens before a halt, and any wait for "all
+    running work has drained" must allow for the root (`<= 1` while it is
+    alive, as `cancel!`'s halt drain does via `_eager_root_thunk`). The old
+    halt only looked fast because `cancel!`'s fallback pass interrupted the
+    root, which released its credit; once the fallback skipped the root,
+    every `cancel!(; halt_sch=true)` waited out its full 5 s timeout (PR
+    #803). Note also that thunks waiting on dependencies hold no credit until
+    they become ready, so `running_count` covers running and ready work only.
+    Compare the root by identity and not-finished state, not by id alone:
+    Thunk pooling (lesson 8) hands a recycled thunk a fresh id.
+
+103. **Per-processor bookkeeping registered together must be dropped
+    together.** The processor runner records a task's `cancel_tokens` entry
+    in the same lock as its `task_specs` entry, but `DoTaskSpec` dropped the
+    token only for cancelled tasks. Every normally finished task's token
+    stayed behind for the processor's lifetime, and `cancel!`'s pre-running
+    pass (tokens with no `istate.tasks` entry) took each one for a task that
+    had not started yet: every `cancel!()` re-"cancelled" every task the
+    processor had ever run, posting a discarded `InterruptException` result
+    and leaving its id in `istate.cancelled` for good. Nothing visible broke,
+    so it went unnoticed until `cancel!` had to report whether it did
+    anything (PR #803). When code infers a state ("not started yet") from the
+    *absence* of one entry next to the *presence* of another, check that
+    every exit path removes them as a pair.
+
+104. **A queued cancellation result does not yet mark the thunk finished.**
+     A second cancel can acquire the scheduler lock before its result loop.
+     It must recognize a cancellation already queued for this thunk, or the
+     fallback posts another result and reports a cancellation it did not make.
+     Hold the scheduler lock across both requests in a regression test so the
+     result loop cannot make the race disappear. Reset the pending marker
+     when recycling a thunk or invalidating a completed result for replay.
+
+105. **Never leave a timer running that Dagger cannot stop on its own.**
     A background task that loops on `sleep` (or any repeating `Timer`) keeps
     libuv's event loop alive. Julia writes a package image only once that loop
     is idle (`jl_task_wait_empty`), printing a notice after 10 ms and every

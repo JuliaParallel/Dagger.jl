@@ -1,0 +1,26 @@
+diff --git a/src/sch/util.jl b/src/sch/util.jl
+index 3334c20..2263efc 100644
+--- a/src/sch/util.jl
++++ b/src/sch/util.jl
+@@ -720,12 +720,7 @@ const EMPTY_TRANSFER_RATES = Dict{Processor,UInt64}()
+     end
+ 
+     # Find all Chunks
+-    chunks = @reusable_vector :estimate_task_costs_chunks Union{Chunk,Nothing} nothing 32
+-    for input in task.inputs
+-        if Dagger.valuetype(input) <: Chunk
+-            push!(chunks, Dagger.value(input)::Chunk)
+-        end
+-    end
++    chunks = [Dagger.value(input) for input in task.inputs if Dagger.valuetype(input) <: Chunk]
+ 
+     # Estimate the cost of executing the task itself
+     if sig === nothing
+@@ -747,7 +742,6 @@ const EMPTY_TRANSFER_RATES = Dict{Processor,UInt64}()
+         chunks_filt = Iterators.filter(c->get_parent(processor(c)) != gproc, chunks)
+         tx_costs[gproc] = impute_sum(datasize(chunk) for chunk in chunks_filt)
+     end
+-    empty!(chunks)
+ 
+     # Look up each candidate processor's currently-reserved compute pressure
+     # (tasks already scheduled to it but not yet finished), so that busy
