@@ -959,13 +959,18 @@ function _populate_arg_deps!(state::DataDepsState, infos::Vector{TaskArgInfo},
     # Generate a Chunk for the argument if necessary
     arg_chunk = get_or_make_arg_chunk!(state, arg, task)
 
-    memo = get(state.dep_memo, arg_chunk, nothing)
+    # The origin and ArgumentWrapper hash checks are MPI rendezvous. Local
+    # object identity can differ across ranks even for the same chunk handle.
+    # Bypass the dependency memo while checking so every use runs both checks.
+    checking_uniformity = CHECK_UNIFORMITY[]
+    memo = checking_uniformity ? nothing : get(state.dep_memo, arg_chunk, nothing)
     if memo === nothing
-        # First sight of this argument in the region: track its origin space
         origin_space = memory_space(arg_chunk)
-        @check_uniform(origin_space)
+        checking_uniformity && check_uniform(origin_space)
         state.arg_origin[arg_chunk] = origin_space
-        memo = state.dep_memo[arg_chunk] = DepMemoEntry[]
+        if !checking_uniformity
+            memo = state.dep_memo[arg_chunk] = DepMemoEntry[]
+        end
     end
     # N.B. Recorded on every use, not only the first: slot generation also writes
     # this entry, and when another argument has identical aliasing, `aliased_object!`
@@ -976,10 +981,12 @@ function _populate_arg_deps!(state::DataDepsState, infos::Vector{TaskArgInfo},
     # Record and populate argument info for all aliasing dependencies
     for dep in raw_deps
         dep_full = nothing
-        for e in memo
-            if e.dep_mod === dep[1] && e.readdep == dep[2] && e.writedep == dep[3]
-                dep_full = e.full
-                break
+        if memo !== nothing
+            for e in memo
+                if e.dep_mod === dep[1] && e.readdep == dep[2] && e.writedep == dep[3]
+                    dep_full = e.full
+                    break
+                end
             end
         end
         # A hit skips `populate_argument_info!`. That is only valid because a repeat
@@ -989,7 +996,9 @@ function _populate_arg_deps!(state::DataDepsState, infos::Vector{TaskArgInfo},
         if dep_full === nothing
             dep_full = DataDepsTaskDependency(arg_chunk, dep)
             populate_argument_info!(state, dep_full.arg_w, memory_space(arg_chunk))
-            length(memo) < DEP_MEMO_MAX && push!(memo, DepMemoEntry(dep[1], dep[2], dep[3], dep_full))
+            if memo !== nothing && length(memo) < DEP_MEMO_MAX
+                push!(memo, DepMemoEntry(dep[1], dep[2], dep[3], dep_full))
+            end
         end
         push!(deps_vec, dep_full)
     end

@@ -197,6 +197,26 @@ end
     @test Dagger.check_uniform(7)
 end
 
+@testset "Dependency checks ignore local chunk wrapper identity" begin
+    if nranks > 1
+        chunk = Dagger.tochunk(zeros(4), proc_for_rank(0), space_for_rank(0))
+        # Both uses name the same handle. Only rank 0 reuses the wrapper.
+        second_chunk = if rank == 0
+            chunk
+        else
+            typeof(chunk)(chunk.chunktype, chunk.domain, chunk.handle,
+                          chunk.processor, chunk.scope, chunk.space)
+        end
+        state = Dagger.DataDepsState()
+        task = Dagger.DTask(UInt(0), Dagger.ThunkFuture(), Dagger.DTaskMetadata(Nothing))
+        for arg in (chunk, second_chunk)
+            Dagger._populate_arg_deps!(state, state.scratch_args, state.scratch_deps,
+                                       arg, Dagger.ArgPosition(), ((identity, true, false),), task)
+        end
+        @test Dagger.check_uniform(7)
+    end
+end
+
 @testset "Non-Chunk argument wrapping" begin
     # Non-Chunk mutable arguments wrap as rank-0-owned MPIRef chunks
     x = Ref(11)
