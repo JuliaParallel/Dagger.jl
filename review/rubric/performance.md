@@ -19,6 +19,11 @@ How fast do the affected algorithms run on the various processors, before and af
 - `/external/benchmarks` is `benchmark/ci.jl`'s `summary.json` when attached: `regressions`,
   `improvements`, `within_noise`, `insufficient`, each a list of `{name, metric, ratio}`, with the
   thresholds used. `insufficient` means too few samples; it is not "no change".
+- Your own measurements, when you make them, go under `benchmarks/` as base/head samples, exactly:
+  `{"base": [41.2, 40.8, 41.5], "head": [38.9, 39.3, 39.0]}` (each a number or a non-empty list of
+  numbers, same unit; other keys such as `"unit": "s"` are ignored), or several such objects under names
+  (`{"precompile": {...}, "first_spawn": {...}}`). `R attach benchmarks/<name>=file.json`; README's
+  "Measurements a pass can rest on" has the full rules. No other shape can support a `pass`.
 - `/tests/benchmark_files_changed`: a change to the benchmark harness in the same PR as a performance
   claim needs its own scrutiny.
 - Flags `yield-wait`, `serial-remote-call`, `dynamic-eval`, `allowscalar` mark constructs with known

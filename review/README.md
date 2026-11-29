@@ -73,6 +73,31 @@ and docstring scan (always available). That gating is the `pass_requires_evidenc
 | Benchmark comparison | `--attach benchmarks=benchmark_results/summary.json` from `benchmark/ci.jl` |
 | Anything else you can measure (a JET report, dispatch counts, a regression harness) | `--attach name=file.json` |
 
+### Measurements a `pass` can rest on
+
+Performance and Allocations cannot `pass` on reading alone, and of what is attached under `/external/`
+only two shapes count as a measurement (anything else can be cited, but not passed on):
+
+1. `benchmark/ci.jl`'s `summary.json`, provided it compared at least one job or metric. An empty suite is
+   a failed run.
+2. Your own samples of one quantity before and after the change, as an object with `base` and `head`:
+
+   ```json
+   {"unit": "s", "base": [41.2, 40.8, 41.5], "head": [38.9, 39.3, 39.0]}
+   ```
+
+   Each of `base` and `head` is a number or a non-empty list of numbers (not booleans), in the same unit;
+   other keys, such as `unit` or a note, are kept and ignored. Several quantities sit side by side under
+   names, at most four levels below `/external/benchmarks` (or `/external/allocations`):
+
+   ```json
+   {"precompile": {"base": [41.2, 40.8], "head": [38.9, 39.3]},
+    "first_spawn": {"base": [2.10, 2.05], "head": [2.30, 2.27]}}
+   ```
+
+   Attached with `R attach benchmarks/load=times.json`, the brief lists each pair as "base/head samples
+   (2 base, 2 head)", and a `pass` cites `/external/benchmarks/load/precompile` (or `/external/benchmarks/load`).
+
 The agent supplies the judgment: tracing code paths across processors, deciding whether duplication could
 be shared, whether a semantic change is consistent. `submit` then enforces:
 

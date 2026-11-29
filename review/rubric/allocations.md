@@ -21,7 +21,9 @@ Does the code minimize allocations wherever possible?
   intentional and explained?
 - `/external/benchmarks`: entries whose `metric` is an allocation count or bytes.
 - `/external/allocations`, when attached: your own counts, as `{"base": [...], "head": [...]}` (one
-  such pair per quantity, nested by name if there are several); no other shape can support a `pass`.
+  such pair per quantity, nested by name if there are several, e.g.
+  `{"spawn": {"base": [51, 51], "head": [173, 173]}}`; each side a number or a non-empty list of numbers);
+  no other shape can support a `pass`. README's "Measurements a pass can rest on" has the full rules.
 - Flags `hot-path-container`, `untyped-container`, `host-materialization`.
 
 ## Verdicts

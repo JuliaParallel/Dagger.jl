@@ -766,6 +766,24 @@ class TestValidate(Fixture):
         self.assertEqual(res.errors, [])
         self.assertTrue(any("authored" in w for w in res.warnings))
 
+    def test_documented_sample_shapes_are_recognized(self):
+        docs = [os.path.join(config.REVIEW_DIR, "README.md")] + \
+               [os.path.join(config.REVIEW_DIR, "rubric", f"{c}.md") for c in ("performance", "allocations")]
+        found = 0
+        for path in docs:
+            text = open(path, encoding="utf-8").read()
+            blocks = re.findall(r"```json\n(.*?)```", text, re.S) + re.findall(r"`(\{\"[^`]*\})`", text)
+            for b in blocks:
+                try:
+                    node = json.loads(b)
+                except json.JSONDecodeError:
+                    continue                      # an elided example ({...})
+                if "base" in json.dumps(node):
+                    found += 1
+                    self.assertTrue(collect.measurements(node, "/external/benchmarks/x"), (path, b))
+                    self.assertIn("base/head samples", " ".join(render._bench_summaries(node)), (path, b))
+        self.assertGreaterEqual(found, 4)
+
     def test_review_md_states_the_meta_limits_submit_enforces(self):
         with open(os.path.join(config.REVIEW_DIR, "REVIEW.md"), encoding="utf-8") as fh:
             text = re.sub(r"\s+", " ", fh.read())
