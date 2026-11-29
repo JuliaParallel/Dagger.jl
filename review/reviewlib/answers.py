@@ -10,6 +10,7 @@ review is given.
 from __future__ import annotations
 
 import datetime
+import hashlib
 import json
 import os
 import re
@@ -19,6 +20,7 @@ from . import config
 
 ANSWERS_FILE = "answers.toml"
 RERUN_FILE = "rerun.json"
+ANSWER_IDS_FILE = "answer_ids.json"
 BEFORE_FILE = "report.before.json"
 INVARIANTS_HEADING = "## Invariants"
 SCOPES = ("change", "project")
@@ -35,6 +37,13 @@ ANSWERS_HEADER = """\
 #   scope      = "change"  : true of this change only
 #                "project" : a rule about Dagger in general; `review.py promote` adds it to AGENTS.md
 #   categories = [...]     : optional, for general feedback: the categories it bears on (default: all)
+#   id         = optional, a name of your own for the answer ("A7"); otherwise the tool assigns one
+#
+# An answer is identified by what it says, not by where it is in this file: the id the tool assigns
+# (A1, A2, ...) is recorded with the answer's content in answer_ids.json. So you may add an answer
+# anywhere in the file, and it never takes another answer's id; if you edit an answer that `rerun`
+# already sent (its text, question or categories), `rerun` sends it again under the same id; and if
+# you delete one, `rerun` withdraws it from the reviewers it went to.
 #
 # To have findings fixed rather than answered, add one [[change]] per finding, then run `review.py changes`:
 #
@@ -99,8 +108,59 @@ def promote(repo: str, answers: list[dict], title: str | None) -> list[str]:
 
 # ---------------------------------------------------------------- answers
 
+def answer_digest(a: dict) -> str:
+    """What identifies an answer's content: its question, its text (whitespace aside) and its categories."""
+    cats = a.get("categories")
+    key = [a.get("question"), re.sub(r"\s+", " ", a.get("text") or "").strip(),
+           None if cats is None else sorted(cats)]
+    return hashlib.sha256(json.dumps(key, ensure_ascii=False).encode()).hexdigest()[:16]
+
+
+def _id_number(aid: str) -> int:
+    m = re.fullmatch(r"A([0-9]+)", aid)
+    return int(m.group(1)) if m else 0
+
+
+def _assign_ids(out_dir: str, entries: list[dict]) -> None:
+    """Give every entry without an explicit `id` a stable one, recorded in answer_ids.json with its content.
+    An entry keeps the id recorded for the same content; an edited answer to a question keeps the id of
+    the one answer to that question whose content is gone; anything else gets a new id, never one that
+    was ever assigned before. Answers that `rerun` already sent count as recorded, so a review begun
+    before answer_ids.json existed keeps its ids."""
+    path = os.path.join(out_dir, ANSWER_IDS_FILE)
+    known: dict[str, dict] = {}
+    if os.path.isfile(path):
+        with open(path, encoding="utf-8") as fh:
+            known = {r["id"]: r for r in json.load(fh)}
+    before = json.dumps(known, sort_keys=True)
+    for aid, a in load_state(out_dir)["applied"].items():
+        known.setdefault(aid, {"id": aid, "digest": a.get("digest") or answer_digest(a), "question": a.get("question")})
+    used = {e["id"] for e in entries if e["id"] is not None}
+    present = {e["digest"] for e in entries}
+    for e in entries:
+        if e["id"] is not None:
+            continue
+        same = next((r["id"] for r in known.values() if r["digest"] == e["digest"] and r["id"] not in used), None)
+        if same is None and e["question"] is not None:
+            edits = [r["id"] for r in known.values() if r.get("question") == e["question"]
+                     and r["digest"] not in present and r["id"] not in used]
+            same = edits[0] if len(edits) == 1 else None
+        if same is None:
+            n = max([_id_number(i) for i in list(known) + list(used)] + [0]) + 1
+            same = f"A{n}"
+        e["id"] = same
+        used.add(same)
+        known[same] = {"id": same, "digest": e["digest"], "question": e["question"]}
+    if json.dumps(known, sort_keys=True) != before:
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(sorted(known.values(), key=lambda r: (_id_number(r["id"]), r["id"])), fh, indent=1,
+                      ensure_ascii=False)
+            fh.write("\n")
+
+
 def load_answers(out_dir: str) -> list[dict]:
-    """answers.toml, normalized: every answer gets an `id` (A1, A2, ... unless given)."""
+    """answers.toml, normalized: every answer gets an `id` (its own, or a stable one the tool assigns: see
+    ANSWERS_HEADER) and a `digest` of its content."""
     path = os.path.join(out_dir, ANSWERS_FILE)
     if not os.path.isfile(path):
         return []
@@ -113,13 +173,16 @@ def load_answers(out_dir: str) -> list[dict]:
     out, ids = [], set()
     for n, a in enumerate(data.get("answer", []), 1):
         where = f"{ANSWERS_FILE} answer {n}"
-        aid = a.get("id", f"A{n}")
+        aid = a.get("id")
         text = a.get("text")
         if not isinstance(text, str) or not text.strip():
             raise ValueError(f"{where}: needs `text`")
+        if aid is not None and (not isinstance(aid, str) or not aid.strip()):
+            raise ValueError(f"{where}: `id` must be text")
         if aid in ids:
             raise ValueError(f"{where}: duplicate id {aid!r}")
-        ids.add(aid)
+        if aid is not None:
+            ids.add(aid)
         scope = a.get("scope", "change")
         if scope not in SCOPES:
             raise ValueError(f"{where}: `scope` must be one of {', '.join(SCOPES)}")
@@ -129,8 +192,22 @@ def load_answers(out_dir: str) -> list[dict]:
         cats = a.get("categories")
         if cats is not None and (not isinstance(cats, list) or set(cats) - known):
             raise ValueError(f"{where}: `categories` must list known category ids")
-        out.append({"id": aid, "question": q, "text": text.strip(), "scope": scope, "categories": cats})
+        entry = {"id": aid, "question": q, "text": text.strip(), "scope": scope, "categories": cats}
+        entry["digest"] = answer_digest(entry)
+        out.append(entry)
+    _assign_ids(out_dir, out)
     return out
+
+
+def pending(out_dir: str, given: list[dict] | None = None) -> tuple[list[dict], list[str]]:
+    """What `rerun` has yet to send: (answers that are new or were edited since they were sent, ids of sent
+    answers that are no longer in answers.toml)."""
+    applied = load_state(out_dir)["applied"]
+    given = load_answers(out_dir) if given is None else given
+    new = [a for a in given if a["id"] not in applied
+           or (applied[a["id"]].get("digest") or answer_digest(applied[a["id"]])) != a["digest"]]
+    present = {a["id"] for a in given}
+    return new, [aid for aid in applied if aid not in present]
 
 
 def load_changes(out_dir: str) -> list[dict]:

@@ -447,8 +447,8 @@ def cmd_rerun(args) -> int:
     out = _out_dir(args)
     report = _current_report(out)
     state = answers.load_state(out)
-    new = [a for a in answers.load_answers(out) if a["id"] not in state["applied"]]
-    if not new:
+    new, withdrawn = answers.pending(out)
+    if not new and not withdrawn:
         print(f"No new answers in {os.path.relpath(os.path.join(out, answers.ANSWERS_FILE))}; nothing to re-run.")
         return 0
     qs = {q["ref"]: q for q in answers.questions(report["categories"])}
@@ -460,6 +460,10 @@ def cmd_rerun(args) -> int:
         a["question_text"] = (qs.get(a["question"]) or {}).get("text") or asked_before.get(a["question"])
         a["applies_to"] = answers.applies_to(a, report)
         affected += [c for c in a["applies_to"] if c not in affected]
+    # An answer the maintainer deleted (or replaced) must stop reaching reviewers, and the categories
+    # that considered it are redone without it.
+    for aid in withdrawn:
+        affected += [c for c in state["applied"][aid]["applies_to"] if c not in affected]
     validated = os.path.join(out, "report.validated.json")
     if os.path.isfile(validated):
         shutil.copyfile(validated, os.path.join(out, answers.BEFORE_FILE))
@@ -472,14 +476,21 @@ def cmd_rerun(args) -> int:
             os.replace(src, os.path.join(prev_dir, name))
             moved.append(name)
     state["rounds"] += 1
+    edited = {a["id"] for a in new if a["id"] in state["applied"]}
+    gone = {aid: state["applied"].pop(aid) for aid in withdrawn}
     for a in new:
         state["applied"][a["id"]] = a
     answers.save_state(out, state)
     order = [c["id"] for c in config.categories()]
-    print(f"Round {state['rounds']}: {len(new)} answer(s) sent to {len(affected)} categor"
+    print(f"Round {state['rounds']}: {len(new)} answer(s) sent"
+          + (f", {len(gone)} withdrawn," if gone else "") + f" to {len(affected)} categor"
           f"{'y' if len(affected) == 1 else 'ies'}.")
     for a in new:
-        print(f"  {a['id']:<4} {a['question'] or 'general feedback':<18} → {', '.join(a['applies_to'])}")
+        print(f"  {a['id']:<4} {a['question'] or 'general feedback':<18} → {', '.join(a['applies_to'])}"
+              + ("  (edited since it was sent: sent again)" if a["id"] in edited else ""))
+    for aid, a in gone.items():
+        print(f"  {aid:<4} {a['question'] or 'general feedback':<18} withdrawn (no longer in answers.toml) from "
+              f"{', '.join(a['applies_to'])}")
     print(f"\nSet aside in {os.path.relpath(prev_dir)}: {', '.join(moved) or 'nothing'}.")
     print("Next, for each category below, give a reviewer `review.py task <category>`: it now shows the answers "
           "and the category's previous fragment to revise. Then `review.py findings` (the old grouping is in "

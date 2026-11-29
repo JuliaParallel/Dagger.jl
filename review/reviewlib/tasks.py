@@ -250,8 +250,9 @@ def assemble(frag_dir: str, ev: dict) -> dict:
     applied = answers_mod.applied_answers(out_dir)
     if applied:
         report["answers"] = applied
-    pending = [{"id": a["id"], "question": a["question"]} for a in answers_mod.load_answers(out_dir)
-               if a["id"] not in {x["id"] for x in applied}]
+    new, withdrawn = answers_mod.pending(out_dir)
+    pending = [{"id": a["id"], "question": a["question"]} for a in new] + \
+              [{"id": aid, "question": None, "withdrawn": True} for aid in withdrawn]
     if pending:
         report["answers_pending"] = pending
     holds = answers_mod.load_holds(out_dir)

@@ -1110,6 +1110,67 @@ class TestAnswerLoop(Fixture):
         self.assertIn("## 1. Finding 2 (F2, blocker): No runner includes test/extra.jl", text)
         self.assertIn("## 2. Finding 1 (F1", text)
 
+    def test_answers_keep_their_ids_when_edited_inserted_or_removed(self):
+        path = os.path.join(self.out, "answers.toml")
+        state = lambda: json.load(open(os.path.join(self.out, "rerun.json")))
+        with open(path, "w") as fh:
+            fh.write('[[answer]]\nquestion = "necessity.q1"\ntext = """Yes, it stays."""\n')
+        self.assertEqual(self.run_cli("rerun")[0], 0)
+        self.assertEqual(state()["applied"]["A1"]["text"], "Yes, it stays.")
+        # Editing the applied answer in place sends it again, under the same id.
+        with open(path, "w") as fh:
+            fh.write('[[answer]]\nquestion = "necessity.q1"\ntext = """No: it is a leftover."""\n')
+        code, text = self.run_cli("rerun")
+        self.assertEqual(code, 0, text)
+        self.assertIn("A1   necessity.q1", text)
+        self.assertIn("edited since it was sent", text)
+        self.assertEqual(state()["applied"]["A1"]["text"], "No: it is a leftover.")
+        self.assertIn("No: it is a leftover.", self.run_cli("task", "necessity")[1])
+        # An answer added above it takes a new id, and is the only one sent.
+        with open(path, "w") as fh:
+            fh.write('[[answer]]\ncategories = ["compatible"]\ntext = """The removal was announced."""\n\n'
+                     '[[answer]]\nquestion = "necessity.q1"\ntext = """No: it is a leftover."""\n\n'
+                     '[[answer]]\nid = "mine"\ncategories = ["tested"]\ntext = """extra.jl is run by CI."""\n')
+        code, text = self.run_cli("rerun")
+        self.assertEqual(code, 0, text)
+        self.assertIn("2 answer(s) sent", text)
+        self.assertIn("A2   general feedback   → compatible", text)
+        self.assertIn("mine", text)
+        self.assertNotIn("A1 ", text)
+        self.assertEqual(sorted(state()["applied"]), ["A1", "A2", "mine"])
+        self.assertIn("The removal was announced.", self.run_cli("task", "compatible")[1])
+        # Deleting one withdraws it from the reviewers it went to; its id is never handed out again.
+        with open(path, "w") as fh:
+            fh.write('[[answer]]\nquestion = "necessity.q1"\ntext = """No: it is a leftover."""\n\n'
+                     '[[answer]]\nid = "mine"\ncategories = ["tested"]\ntext = """extra.jl is run by CI."""\n')
+        report = tasks.assemble(os.path.join(self.out, "fragments"), self.ev)
+        warnings = " ".join(validate.validate(report, self.ev, self.repo).warnings)
+        self.assertIn("A2 were sent to reviewers but are no longer in answers.toml", warnings)
+        code, text = self.run_cli("rerun")
+        self.assertEqual(code, 0, text)
+        self.assertIn("A2   general feedback   withdrawn", text)
+        self.assertNotIn("A2", state()["applied"])
+        self.assertNotIn("The removal was announced.", self.run_cli("task", "compatible")[1])
+        with open(path, "a") as fh:
+            fh.write('\n[[answer]]\ncategories = ["semantics"]\ntext = """Another note."""\n')
+        self.assertEqual(self.run_cli("rerun")[0], 0)
+        self.assertIn("A3", state()["applied"])
+        self.assertEqual(self.run_cli("rerun")[1].splitlines()[0][:14], "No new answers")
+
+    def test_answer_ids_survive_a_review_begun_before_they_were_recorded(self):
+        # rerun.json from an earlier version of the tool: positional ids, no answer_ids.json.
+        with open(os.path.join(self.out, "answers.toml"), "w") as fh:
+            fh.write('[[answer]]\ncategories = ["semantics"]\ntext = """New."""\n\n'
+                     '[[answer]]\nquestion = "necessity.q1"\ntext = """Yes."""\n')
+        old = {"question": "necessity.q1", "text": "Yes.", "scope": "change", "categories": None,
+               "question_text": "?", "applies_to": ["necessity"]}
+        with open(os.path.join(self.out, "rerun.json"), "w") as fh:
+            json.dump({"rounds": 1, "applied": {"A1": old}}, fh)
+        from reviewlib import answers
+        self.assertEqual([(a["id"], a["text"]) for a in answers.load_answers(self.out)], [("A2", "New."), ("A1", "Yes.")])
+        new, gone = answers.pending(self.out)
+        self.assertEqual(([a["id"] for a in new], gone), (["A2"], []))
+
     def test_question_must_exist_and_be_well_formed(self):
         r = self.good_report()
         r["categories"]["necessity"]["claims"][0]["question"] = "q9"

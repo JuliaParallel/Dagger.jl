@@ -498,9 +498,14 @@ def validate(report, ev: dict, repo: str, check_stale: bool = True) -> Result:
             res.warnings.append(f"flag {fid} ({f['pattern']}) is `real` in one category and `benign` in another")
     _check_findings(res, report)
     pending = report.get("answers_pending") or []
-    if pending:
-        res.warnings.append(f"answer(s) {', '.join(a['id'] for a in pending)} in answers.toml have not been applied; "
-                            "run `review.py rerun` so the reviewers see them")
+    waiting = [a["id"] for a in pending if not a.get("withdrawn")]
+    removed = [a["id"] for a in pending if a.get("withdrawn")]
+    if waiting:
+        res.warnings.append(f"answer(s) {', '.join(waiting)} in answers.toml are new or edited and have not been "
+                            "applied; run `review.py rerun` so the reviewers see them")
+    if removed:
+        res.warnings.append(f"answer(s) {', '.join(removed)} were sent to reviewers but are no longer in "
+                            "answers.toml; run `review.py rerun` to withdraw them")
     return res
 
 
@@ -538,7 +543,7 @@ def finalize(report: dict, ev: dict, result: Result) -> dict:
 def _question_status(report: dict, findings: list[dict]) -> list[dict]:
     """Every reviewer question, whether the maintainer has answered it, and the findings that hang on it."""
     answered = {a["question"] for a in (report.get("answers") or []) + (report.get("answers_pending") or [])
-                if a.get("question")}
+                if a.get("question") and not a.get("withdrawn")}
     out = []
     for q in answers_mod.questions(report["categories"]):
         deps = set(q["claims"])

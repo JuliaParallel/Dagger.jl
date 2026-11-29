@@ -214,6 +214,11 @@ them as in step 3: `R task <category>` now shows the answers and that category's
 revise, and the fragment must list the answer ids in `answers_considered` (`submit` checks). Then
 consolidate and submit again; the brief shows which verdicts the answers changed.
 
+An answer is identified by its content, not its place in the file (the tool records the id it gives each
+answer in `<out>/answer_ids.json`): an answer the maintainer edits after `R rerun` sent it is sent again
+under the same id, one they add anywhere in the file gets a new id, and one they delete is withdrawn from
+the categories it went to, which are redone.
+
 Treat an answer as a fact about intent. If the code contradicts it, that contradiction is the finding. An
 answer with `scope = "project"` is a rule about Dagger in general, not about this change: `R promote` adds
 it to the Invariants section of `AGENTS.md` in the main checkout (not the worktree), which `R task` gives every reviewer of every later change.
