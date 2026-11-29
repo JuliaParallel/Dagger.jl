@@ -398,11 +398,21 @@ _ANY_HEADER = re.compile(r"^[ \t]*\[")
 _BINDING_LINE = re.compile(r"^[ \t]*binding[ \t]*=")
 
 
+def _at_toml_boundary(lines: list[str], index: int) -> bool:
+    # A real header or assignment follows a complete prefix. The same text inside a multiline
+    # string or array follows an unterminated value. Let tomllib distinguish those cases.
+    try:
+        tomllib.loads("".join(lines[:index]))
+    except tomllib.TOMLDecodeError:
+        return False
+    return True
+
+
 def _write_tags(out_dir: str, planned: dict[tuple[str, int], str]) -> bool:
     """Write `binding = "<tag>"` into the entries `planned` names ((kind, index) -> tag), editing
     answers.toml as text so the maintainer's comments and layout survive. The result is parsed again and
-    must be the same entries with only those tags set; if it is not (an entry written as an inline table,
-    a header inside a multi-line string), nothing is written and False is returned."""
+    must be the same entries with only those tags set; if it is not (e.g. an entry is written as an
+    inline table), nothing is written and False is returned."""
     path = os.path.join(out_dir, ANSWERS_FILE)
     with open(path, encoding="utf-8") as fh:
         text = fh.read()
@@ -415,7 +425,7 @@ def _write_tags(out_dir: str, planned: dict[tuple[str, int], str]) -> bool:
         out.append(line)
         k += 1
         m = _ENTRY_HEADER.match(line.rstrip("\r\n"))
-        if not m:
+        if not m or not _at_toml_boundary(lines, k - 1):
             continue
         kind = m.group(1)
         seen[kind] += 1
@@ -427,7 +437,9 @@ def _write_tags(out_dir: str, planned: dict[tuple[str, int], str]) -> bool:
         tag_line = f"binding = {json.dumps(tag)}\n"
         # An entry that already has a `binding` line (one copied from another entry) has it replaced.
         j = k
-        while j < len(lines) and not _ANY_HEADER.match(lines[j]) and not _BINDING_LINE.match(lines[j]):
+        while j < len(lines):
+            if (_ANY_HEADER.match(lines[j]) or _BINDING_LINE.match(lines[j])) and _at_toml_boundary(lines, j):
+                break
             j += 1
         if j < len(lines) and _BINDING_LINE.match(lines[j]):
             out += lines[k:j] + [tag_line]

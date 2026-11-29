@@ -1108,3 +1108,10 @@ this section verbatim). Each entry is one bullet starting with `- `.
     (`mpi_slot_alloc`) rather than copying it afterwards; the copy leaves a
     GC-managed buffer of the same size behind, which for 16 8 MB slots per
     region was 989 MiB of GC allocation and 35 collections over 8 regions.
+
+102. **Check TOML edit locations with the parser before inserting bindings.**
+    A maintainer's multiline answer can contain a literal `[[hold]]` or
+    `binding = ...`. Counting it as syntax can make the tag rewrite fail its
+    round-trip check and fall back to ordinal keys, so deleting one real hold
+    moves another onto the wrong finding. Parse the prefix at each candidate
+    location to distinguish complete TOML from an open multiline value.

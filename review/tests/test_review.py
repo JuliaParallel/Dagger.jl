@@ -12,7 +12,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
-from reviewlib import calibrate, collect, config, julia_static as js, render, tasks, validate  # noqa: E402
+from reviewlib import answers, calibrate, collect, config, julia_static as js, render, tasks, validate  # noqa: E402
 from reviewlib.gitutil import WORKTREE, changes  # noqa: E402
 
 
@@ -1516,6 +1516,41 @@ class TestAnswerLoop(Fixture):
         code, text = self.run_cli("holds")
         self.assertEqual(code, 0, text)
         self.assertNotIn("STALE", text)
+
+    def test_multiline_answer_cannot_retarget_a_hold(self):
+        path = os.path.join(self.out, answers.ANSWERS_FILE)
+        feedback = '[[answer]]\ntext = """An example header:\n[[hold]]\n"""\n'
+        previous_hold = '\n[[hold]] # original\nfinding = 1\nuntil = "Alice confirms it"\n'
+        current_hold = '\n[[hold]] # remaining\nfinding = 1\nuntil = "Bob confirms it"\n'
+        previous = {"id": "F1", "title": "Original finding", "severity": "should-fix"}
+        current = {"id": "F2", "title": "New finding", "severity": "blocker"}
+        write(self.out, answers.ANSWERS_FILE, feedback + previous_hold)
+        before = {"findings": [previous]}
+        self.assertEqual(answers.bind(self.out, before)["hold"][0]["finding"], previous)
+
+        with open(path, "a") as fh:
+            fh.write(current_hold)
+        after = {"findings": [current, previous]}
+        holds = answers.bind(self.out, after)["hold"]
+        self.assertEqual([hold["finding"] for hold in holds], [previous, current])
+
+        with open(path) as fh:
+            body = fh.read()
+        start = body.index("\n[[hold]] # original")
+        end = body.index("\n[[hold]] # remaining")
+        with open(path, "w") as fh:
+            fh.write(body[:start] + body[end:])
+        holds = answers.bind(self.out, after)["hold"]
+        self.assertEqual([hold["finding"] for hold in holds], [current])
+        self.assertEqual(body[:start], feedback)
+
+    def test_binding_example_after_a_hold_header_is_preserved(self):
+        text = '[[hold]]\nfinding = 1\nuntil = """An example field:\nbinding = "placeholder"\n"""\n'
+        write(self.out, answers.ANSWERS_FILE, text)
+        finding = {"id": "F1", "title": "Original finding", "severity": "should-fix"}
+        holds = answers.bind(self.out, {"findings": [finding]})["hold"]
+        self.assertIsNotNone(holds[0]["entry"]["binding"])
+        self.assertEqual(answers.load_holds(self.out)[0]["until"], 'An example field:\nbinding = "placeholder"')
 
     def test_rebind_confirms_only_its_own_kind(self):
         self.assertEqual(self.run_cli("submit")[0], 0)
