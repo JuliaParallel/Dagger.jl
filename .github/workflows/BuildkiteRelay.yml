@@ -1,0 +1,149 @@
+name: Buildkite GPU relay
+
+on:
+  workflow_run:
+    workflows: ["Buildkite GPU approval"]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  authorize:
+    if: >-
+      vars.BUILDKITE_PR_RELAY_ENABLED == 'true' &&
+      github.repository == 'JuliaParallel/Dagger.jl' &&
+      github.event.workflow_run.path == '.github/workflows/BuildkiteApproval.yml' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+    outputs:
+      allowed: ${{ steps.check.outputs.allowed }}
+      pr: ${{ steps.check.outputs.pr }}
+      same_repo: ${{ steps.check.outputs.same_repo }}
+    steps:
+      - name: Verify the approver and current PR head
+        id: check
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APPROVER_ID: ${{ github.event.workflow_run.triggering_actor.id }}
+          APPROVER_TYPE: ${{ github.event.workflow_run.triggering_actor.type }}
+          ORIGINAL_ACTOR_ID: ${{ github.event.workflow_run.actor.id }}
+          IS_FORK: ${{ github.event.workflow_run.head_repository.fork }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          HEAD_OWNER: ${{ github.event.workflow_run.head_repository.owner.login }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ && -n "$HEAD_OWNER" && -n "$HEAD_BRANCH" ]]
+          prs=$(gh api --method GET --paginate --slurp "repos/$GITHUB_REPOSITORY/pulls" \
+            -f state=open -f head="$HEAD_OWNER:$HEAD_BRANCH" -f base=master)
+          pr=$(jq -r --arg sha "$HEAD_SHA" --arg repo "$HEAD_REPO" '
+            [.[][] | select(.head.sha == $sha and .head.repo.full_name == $repo)] |
+            if length == 1 then .[0] | [.number, .user.id] | @tsv else empty end
+          ' <<< "$prs")
+          [[ -n "$pr" ]] || exit 0
+          IFS=$'\t' read -r number author_id <<< "$pr"
+          [[ "$number" =~ ^[1-9][0-9]*$ && "$author_id" =~ ^[1-9][0-9]*$ ]]
+          printf 'pr=%s\n' "$number" >> "$GITHUB_OUTPUT"
+
+          if [[ "$HEAD_REPO" == "$GITHUB_REPOSITORY" ]]; then
+            echo "same_repo=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          [[ "$IS_FORK" == true && "$APPROVER_TYPE" == User ]] || exit 0
+          [[ "$APPROVER_ID" =~ ^[1-9][0-9]*$ && "$ORIGINAL_ACTOR_ID" =~ ^[1-9][0-9]*$ ]]
+          [[ "$APPROVER_ID" != "$ORIGINAL_ACTOR_ID" && "$APPROVER_ID" != "$author_id" ]] || exit 0
+
+          # GitHub IDs for jpsamaroo and fda-tome. Changes require a review on master.
+          case "$APPROVER_ID" in
+            17912843|62853093) echo "allowed=true" >> "$GITHUB_OUTPUT" ;;
+            *) echo "The triggering account is outside the GPU approver list." ;;
+          esac
+
+  relay:
+    needs: authorize
+    if: needs.authorize.outputs.allowed == 'true'
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: write
+    uses: maleadt/buildkite-pr-relay/.github/workflows/relay.yml@2c7d7b8465ef6a212be34e067268a1484e25168e # v1
+    with:
+      organization: julialang
+      pipeline: ${{ vars.BUILDKITE_PR_RELAY_PIPELINE || 'dagger-dot-jl' }}
+      base-branches: master
+      protected-paths: .github .buildkite
+    secrets:
+      buildkite-token: ${{ secrets.BUILDKITE_PR_RELAY_TOKEN }}
+
+  manual-instructions:
+    needs: [authorize, relay]
+    if: >-
+      !cancelled() &&
+      needs.authorize.result == 'success' &&
+      needs.authorize.outputs.pr != '' &&
+      (needs.authorize.outputs.same_repo == 'true' || needs.relay.result == 'failure')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: buildkite-manual-instructions-${{ needs.authorize.outputs.pr }}
+    permissions:
+      pull-requests: write
+      statuses: read
+    steps:
+      - name: Post instructions for the current PR revision
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        env:
+          PR_NUMBER: ${{ needs.authorize.outputs.pr }}
+          SAME_REPO: ${{ needs.authorize.outputs.same_repo }}
+          PIPELINE: ${{ vars.BUILDKITE_PR_RELAY_PIPELINE || 'dagger-dot-jl' }}
+        with:
+          script: |
+            const prNumber = Number(process.env.PR_NUMBER);
+            const pipeline = process.env.PIPELINE;
+            const { head_sha: sha, head_repository: headRepo } = context.payload.workflow_run;
+            if (!Number.isSafeInteger(prNumber) || prNumber < 1 ||
+                !/^[0-9a-f]{40}$/.test(sha) || !/^[a-z0-9][a-z0-9-]*$/.test(pipeline)) return;
+
+            const { owner, repo } = context.repo;
+            const sameRepo = process.env.SAME_REPO === 'true';
+            if (!sameRepo) {
+              const runURL = `${process.env.GITHUB_SERVER_URL}/${owner}/${repo}/actions/runs/${context.runId}`;
+              const { data } = await github.rest.repos.getCombinedStatusForRef({ owner, repo, ref: sha });
+              // The pinned relay reports a protected-path refusal with this status.
+              if (!data.statuses.some(s => s.context === 'Buildkite PR relay' &&
+                  s.target_url === runURL && s.state === 'failure' && s.description?.startsWith('Changes '))) return;
+            }
+
+            const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
+            if (pr.state !== 'open' || pr.base.ref !== 'master' || pr.head.sha !== sha ||
+                pr.head.repo?.full_name !== headRepo?.full_name) return;
+
+            const marker = '<!-- dagger-manual-buildkite -->';
+            const runbook = `${process.env.GITHUB_SERVER_URL}/${owner}/${repo}/blob/master/.buildkite/security.md#reviewed-manual-builds`;
+            const pipelineURL = `https://buildkite.com/julialang/${pipeline}`;
+            const steps = sameRepo
+              ? `Open the [Buildkite pipeline](${pipelineURL}), choose **New Build**, enter the PR's source branch in **Branch**, paste the full SHA above in **Commit**, and choose **Create Build**.`
+              : `This revision changes protected CI paths. Follow the [fork build steps](${runbook}) with PR #${prNumber}, the full SHA above, and pipeline \`${pipeline}\` to preserve the fork metadata.`;
+            const body = [
+              marker,
+              '',
+              '### Manual GPU build',
+              '',
+              `Review commit \`${sha}\` and confirm it is still the PR head before starting a build.`,
+              '',
+              steps,
+            ].join('\n');
+
+            const issue_number = prNumber;
+            const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number });
+            const existing = comments.find(c => c.user?.login === 'github-actions[bot]' && c.body?.startsWith(marker));
+            if (!existing) {
+              await github.rest.issues.createComment({ owner, repo, issue_number, body });
+            } else if (existing.body !== body) {
+              await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
+            }
