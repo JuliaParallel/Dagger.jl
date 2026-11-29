@@ -390,6 +390,22 @@ class TestCollect(Fixture):
         self.assertEqual(churn["net_new_code_lines"], 1)
         self.assertEqual(churn["comment_lines_added"], 1)
 
+    def test_reindented_assertions_are_moved_not_removed(self):
+        from reviewlib.gitutil import FileChange
+        f = FileChange("test/a.jl", "M",
+                       removed_lines=[(2, "@test 1 + 1 == 2"), (3, "@test_throws ErrorException error(\"x\")"),
+                                      (4, "@test isempty([])")],
+                       added_lines=[(2, '@testset "group" begin'), (3, "    @test 1 + 1 == 2"),
+                                    (4, "    @test_throws ErrorException error(\"x\")"), (5, "    @test isempty([1])"),
+                                    (6, "end")])
+        tree = collect.Tree(self.repo, self.base, ("test",))
+        self.addCleanup(tree.close)
+        a = collect._tests_section([f], tree)["assertions"]
+        self.assertEqual((a["added"], a["removed"], a["moved"]), (1, 1, 2))
+        self.assertEqual([r["text"] for r in a["removed_lines"]], ["@test isempty([])"])
+        self.assertIn("assertions +1 −1 (2 moved or re-indented)",
+                      dict(render.tool_facts({**EV_STUB, "tests": {**EV_STUB["tests"], "assertions": a}}))["Tests"])
+
     def test_churn_does_not_count_docs_and_docstrings_as_code(self):
         from reviewlib.gitutil import FileChange
         md = FileChange("docs/src/guide.md", "M", added=2, added_nonws=2,

@@ -348,16 +348,26 @@ def _docs_section(files, api, head_scans, head_pub, head_tree: Tree) -> dict:
 def _tests_section(files, head_tree: Tree) -> dict:
     test_files = [f for f in files if area(f.path) == "test"]
     code_files = [f for f in files if is_code_file(f.path)]
-    added_n = removed_n = 0
-    removed_list = []
+    # An assertion removed in one place and added unchanged in another (re-indented into a @testset, or
+    # moved between files) was neither removed nor added: count it as moved, not as a weakened test.
+    added_asserts: collections.Counter = collections.Counter()
+    removed_rows = []
     for f in test_files:
         for _, text in f.added_lines:
             if _ASSERT.search(text) and not _is_comment(text):
-                added_n += 1
+                added_asserts[text.strip()] += 1
         for ln, text in f.removed_lines:
             if _ASSERT.search(text) and not _is_comment(text):
-                removed_n += 1
-                removed_list.append({"file": f.old_path or f.path, "base_line": ln, "text": text.strip()[:200]})
+                removed_rows.append((f.old_path or f.path, ln, text.strip()))
+    unmatched = collections.Counter(added_asserts)
+    removed_list, moved_n = [], 0
+    for path, ln, text in removed_rows:
+        if unmatched[text] > 0:
+            unmatched[text] -= 1
+            moved_n += 1
+        else:
+            removed_list.append({"file": path, "base_line": ln, "text": text[:200]})
+    added_n, removed_n = sum(added_asserts.values()) - moved_n, len(removed_list)
 
     alloc = next((f for f in files if f.path == "test/allocations.jl"), None)
     entry = collections.defaultdict(list)
@@ -385,8 +395,11 @@ def _tests_section(files, head_tree: Tree) -> dict:
         "test_files_changed": _cap([{"path": f.path, "status": f.status, "added": f.added, "removed": f.removed}
                                     for f in test_files]),
         "code_changed_without_test_change": bool(code_files) and not test_files,
-        "assertions": {"added": added_n, "removed": removed_n, "removed_lines": _cap(removed_list, 40),
-                       "note": "a removed or rewritten assertion is the strongest static signal of a semantic change"},
+        "assertions": {"added": added_n, "removed": removed_n, "moved": moved_n, "removed_lines": _cap(removed_list, 40),
+                       "note": "a removed or rewritten assertion is the strongest static signal of a semantic change; "
+                               "`moved` counts assertions removed in one place and added with the same text "
+                               "(whitespace aside) in another, e.g. re-indented into a @testset, which are "
+                               "in neither `added` nor `removed`"},
         "allocation_bounds_changed": None if alloc is None else {
             "added": alloc.added, "removed": alloc.removed,
             "lines": [{"line": ln, "text": t.strip()[:160]} for ln, t in alloc.added_lines[:30]]},

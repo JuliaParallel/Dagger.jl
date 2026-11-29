@@ -109,7 +109,8 @@ def tool_facts(ev: dict, final: dict | None = None) -> list[tuple[str, str]]:
                   f"{len(docs['manual_pages_changed'])} manual page(s) changed"))
 
     a = tests["assertions"]
-    bits = [f"assertions +{a['added']} −{a['removed']}", f"{len(tests['test_files_changed'])} test file(s) changed"]
+    bits = [f"assertions +{a['added']} −{a['removed']}" + (f" ({a['moved']} moved or re-indented)" if a.get("moved") else ""),
+            f"{len(tests['test_files_changed'])} test file(s) changed"]
     if tests["code_changed_without_test_change"]:
         bits.append("code changed with no test change")
     if tests["new_test_files_not_referenced"]:
