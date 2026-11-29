@@ -625,10 +625,14 @@ def _checks_core(raw, reviewed: str | None) -> dict:
             configs[c["id"]] = "cancelled"
         else:
             configs[c["id"]] = "/".join(sorted(set(res)))
+    # Checks that belong to no configuration (a docs build, a bot workflow) still fail or wait: keep them.
+    rxs = [re.compile(c["match"], re.I) for c in config.backends().get("config", [])]
+    other = {name: r for name, r in sorted(per_name.items()) if not any(rx.search(name) for rx in rxs)}
     tally = collections.Counter(n["result"] for n in norm)
-    out = {"configs": configs, "jobs": jobs, "failed_jobs": failed_jobs, "tally": dict(tally),
+    out = {"configs": configs, "jobs": jobs, "failed_jobs": failed_jobs, "other": other, "tally": dict(tally),
            "checks": _cap(sorted(norm, key=lambda n: n["name"]), 120),
-           "note": "'absent' means no check name matched that configuration's pattern in review/backends.toml. "
+           "note": "'absent' means no check name matched that configuration's pattern in review/backends.toml; "
+                   "`other` lists the checks that matched no configuration, with their results. "
                    "'mixed' means some job of that configuration both passed and failed (a re-run or a "
                    "flaky job): read its logs before attributing the failure to the change. "
                    "`fail` means at least one job failed every time it ran; `jobs` says how many of the "

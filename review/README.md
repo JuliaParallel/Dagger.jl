@@ -64,7 +64,7 @@ and docstring scan (always available). That gating is the `pass_requires_evidenc
 | Added blocks that duplicate existing code, including "same code, vendor name swapped" | 4-line shingles over `src/`, `ext/`, `lib/` |
 | Red-flag constructs on added lines | [`patterns.toml`](patterns.toml) |
 | `Project.toml` compat, dependency and version changes | TOML diff |
-| PR description, linked issues; CI result per configuration, with absent configurations named | `gh`, with `--pr` (the description, like the commit messages, is the author's own text: reviewers are shown it as the author's claims, not as evidence) |
+| PR description, linked issues; CI result per configuration, with absent configurations named, and checks in no configuration | `gh`, with `--pr` (the description, like the commit messages, is the author's own text: reviewers are shown it as the author's claims, not as evidence) |
 | Coverage of the lines the change added | `--lcov` |
 | Benchmark comparison | `--attach benchmarks=benchmark_results/summary.json` from `benchmark/ci.jl` |
 | Anything else you can measure (a JET report, dispatch counts, a regression harness) | `--attach name=file.json` |

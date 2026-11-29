@@ -23,6 +23,8 @@ configurations?
   uncovered changed line is untested by definition; a covered one is merely executed.
 - `/checks/configs`: which configurations ran and their results. `absent` means it did not run. GPU jobs
   run only `test/gpu.jl` and `test/array/stencil.jl`.
+- `/checks/other`: checks in no configuration (the documentation build, bot workflows). A failing docs
+  build is a Documented problem too.
 - `/tests/assertions`: assertions added and removed. Removed assertions need a reason.
 - `/tests/code_changed_without_test_change`: true means the change relies entirely on existing tests;
   then you must name the existing tests that cover it.

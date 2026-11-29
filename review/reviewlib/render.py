@@ -146,6 +146,13 @@ def tool_facts(ev: dict, final: dict | None = None) -> list[tuple[str, str]]:
         for k, v in cfg.items():
             groups.setdefault(v, []).append(label(k, v))
         text = "; ".join(f"{v}: {', '.join(ks)}" for v, ks in sorted(groups.items(), key=lambda kv: kv[0] != "fail"))
+        other: dict[str, list[str]] = {}
+        for name, r in (chk.get("other") or {}).items():
+            if r in ("fail", "mixed", "pending"):
+                other.setdefault(r, []).append(name)
+        if other:
+            text += "; other checks (in no configuration): " + "; ".join(
+                f"{r}: {', '.join(other[r])}" for r in ("fail", "mixed", "pending") if r in other)
         if ev["checks"].get("commit_is_reviewed_head") is False:
             text += f"  [results are for {ev['checks']['commit'][:9]}, which is NOT the reviewed head]"
         facts.append(("CI", text))

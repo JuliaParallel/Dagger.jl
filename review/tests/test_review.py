@@ -662,6 +662,17 @@ class TestRenderAndTasks(Fixture):
         self.assertEqual(len(lines), 2)
         self.assertIn("benchmarks/timing: attached", lines[1])
 
+    def test_checks_in_no_configuration_still_show(self):
+        rows = [{"name": "Julia 1 - ubuntu-latest (x64)", "bucket": "pass"},
+                {"name": "build", "workflow": "Documentation", "bucket": "fail"},
+                {"name": "custom_actions", "bucket": "pending"}, {"name": "CompatHelper", "bucket": "pass"}]
+        chk = collect._checks_section(rows)
+        self.assertEqual(chk["other"], {"CompatHelper": "pass", "Documentation / build": "fail", "custom_actions": "pending"})
+        ci = dict(render.tool_facts({**self.ev, "checks": chk}))["CI"]
+        self.assertIn("pass: cpu-distributed", ci)
+        self.assertIn("other checks (in no configuration): fail: Documentation / build; pending: custom_actions", ci)
+        self.assertNotIn("CompatHelper", ci)
+
     def test_attached_measurements_are_the_reviewers(self):
         r = self.good_report()
         r["categories"]["performance"] = {"verdict": "pass", "summary": "No regression.", "claims": [
