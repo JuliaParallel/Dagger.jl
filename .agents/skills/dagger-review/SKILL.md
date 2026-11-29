@@ -37,4 +37,6 @@ Three things that are easy to get wrong:
 
 - Do not review a change this session wrote without saying so (`"authored_change": true`).
 - Do not edit code while reviewing.
-- When `submit` rejects a claim, fix the citation or lower the verdict to `unverified`. Never the reverse.
+- When `submit` rejects a claim, fix the citation, or downgrade the claim to `inferred` and the verdict to
+  `unverified`. Never the reverse, and never `unverified` over a measured or traced blocker or
+  should-fix: that problem is the verdict, and `submit` rejects it.
