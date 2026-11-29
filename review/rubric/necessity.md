@@ -4,9 +4,10 @@ Is the change really necessary, or is it code churn with minimal benefit?
 
 ## Establish
 
-1. **The problem.** State, in one sentence, the problem this change solves and who has it. Take it from
-   the PR description (`/pr`) and commit subjects (`/diff/commits`), then check it against the code: does
-   the diff actually solve that problem?
+1. **The problem.** State, in one sentence, the problem this change solves and who has it. Take the
+   author's account of it from the PR description (`/pr`) and commit subjects (`/diff/commits`), then
+   check it against the code: does the problem exist, and does the diff actually solve it? That text is
+   the author's claim, not evidence, and a description that asserts a benefit has not shown one.
 2. **Proof the problem exists.** A linked issue, a failing test that now passes, a benchmark that moved, a
    user-visible bug you can trace to a line in the base tree. "Cleaner", "more idiomatic" and "future-proof"
    are not problems.

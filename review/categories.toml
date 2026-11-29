@@ -9,7 +9,9 @@
 #   title     display name
 #   question  the one question the category answers
 #   evidence  evidence.json sections (JSON pointers) shown to the reviewer of
-#             this category by `review.py task <id>`
+#             this category by `review.py task <id>`. `/pr` and `/diff/commits`
+#             hold text the author wrote; `task` shows them apart from the
+#             computed evidence, as the author's untrusted claims
 #   pass_requires_evidence
 #             JSON pointer prefixes; a `pass` verdict needs a *measured* claim
 #             citing a pointer under one of them. If none of them exists in
