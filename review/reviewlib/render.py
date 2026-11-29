@@ -252,11 +252,15 @@ def _raised_by(f: dict, independent: bool = False) -> str:
     called independent: one reviewer writing every fragment agrees with itself."""
     titles = _titles()
     order = {c["id"]: i for i, c in enumerate(config.categories())}
+    # A category is named once, at the worst severity among its claims in this finding.
+    worst: dict[str, str] = {}
+    for c in f["claims"]:
+        have = worst.get(c["category"])
+        if have is None or config.SEVERITIES.index(c["severity"]) < config.SEVERITIES.index(have):
+            worst[c["category"]] = c["severity"]
     by_sev: dict[str, list[str]] = {}
-    for c in sorted(f["claims"], key=lambda c: order[c["category"]]):
-        names = by_sev.setdefault(c["severity"], [])
-        if titles[c["category"]] not in names:
-            names.append(titles[c["category"]])
+    for cid in sorted(worst, key=order.get):
+        by_sev.setdefault(worst[cid], []).append(titles[cid])
     if len(by_sev) == 1:
         names = next(iter(by_sev.values()))
         lead = ("raised by " if len(names) == 1 else f"raised independently by {len(names)} reviewers: "

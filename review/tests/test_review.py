@@ -715,6 +715,15 @@ class TestRenderAndTasks(Fixture):
             self.assertIn("precompile: base/head samples (2 base, 2 head)", attached)
             self.assertIn("attach from /tmp/fake.json at 2026-01-01T00:00:00+00:00 by u", attached)
 
+    def test_raised_by_names_each_category_once(self):
+        claim = lambda cat, sev: {"category": cat, "severity": sev}
+        f = {"claims": [claim("semantics", "blocker"), claim("semantics", "should-fix"), claim("tested", "nit")]}
+        self.assertEqual(render._raised_by(f), "raised by Semantics (blocker); Tested (nit)")
+        f = {"claims": [claim("semantics", "should-fix"), claim("semantics", "blocker")]}
+        self.assertEqual(render._raised_by(f), "raised by Semantics")
+        f = {"claims": [claim("tested", "nit"), claim("semantics", "nit"), claim("semantics", "should-fix")]}
+        self.assertEqual(render._raised_by(f), "raised by Semantics (should-fix); Tested (nit)")
+
     def test_markdown_escapes_html_outside_code_spans_only(self):
         self.assertEqual(render._md_escape("`start --branch <b>` adopts <main> ``a<b`` <x"),
                          "`start --branch <b>` adopts &lt;main> ``a<b`` &lt;x")
