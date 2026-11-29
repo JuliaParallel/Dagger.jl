@@ -583,6 +583,18 @@ def _report_path(args, out: str) -> str:
     return path
 
 
+def _with_holds(out: str, final: dict) -> dict:
+    """`final` with the holds answers.toml has now, each bound to the finding it was placed on. The brief
+    shows holds as they stand when it is printed, so one placed after `submit` shows on the next `render`."""
+    hs = answers.load_holds(out)
+    for h, r in zip(hs, answers.bind(out, final)["hold"]):
+        if r["state"] != "review":
+            h["finding_id"] = r["finding"]["id"] if r["finding"] else None
+            if r["state"] in ("stale", "missing"):
+                h["stale"] = r["message"]
+    return {**final, "holds": hs}
+
+
 def cmd_submit(args) -> int:
     out = _out_dir(args)
     ev_path = args.evidence or os.path.join(out, "evidence.json")
@@ -613,12 +625,7 @@ def cmd_submit(args) -> int:
     if os.path.isfile(validated):
         # Entries written while the maintainer read the brief being replaced mean findings of *that* brief.
         answers.bind(out, _load(validated))
-    final = validate.finalize(report, ev, result)
-    for h, r in zip(final["holds"], answers.bind(out, final)["hold"]):
-        if r["state"] != "review":
-            h["finding_id"] = r["finding"]["id"] if r["finding"] else None
-            if r["state"] in ("stale", "missing"):
-                h["stale"] = r["message"]
+    final = _with_holds(out, validate.finalize(report, ev, result))
     _dump(validated, final)
     text = render.brief(final, ev, fmt="text")
     with open(os.path.join(out, "brief.txt"), "w", encoding="utf-8") as fh:
@@ -633,6 +640,8 @@ def cmd_submit(args) -> int:
 def cmd_render(args) -> int:
     out = _out_dir(args)
     report = _load(args.report or os.path.join(out, "report.validated.json"))
+    if not args.report:
+        report = _with_holds(out, report)
     ev = _load(args.evidence or os.path.join(out, "evidence.json"))
     print(render.brief(report, ev, fmt=args.format, nits=args.nits, verbose=args.verbose))
     return 0

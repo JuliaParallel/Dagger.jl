@@ -1149,6 +1149,11 @@ class TestAnswerLoop(Fixture):
         self.assertEqual(code, 0, text)
         code, text = self.run_cli("hold", "all", "--until", "the release is out")
         self.assertEqual(code, 0, text)
+        # `render` shows holds placed since the brief was written, without a new submit.
+        code, text = self.run_cli("render")
+        self.assertIn("ON HOLD until the co-author replies [watch: comment:someone]", text)
+        self.assertIn("review ON HOLD until the release is out", text)
+        self.assertIn("ON HOLD until the co-author replies", self.run_cli("render", "--format", "md")[1])
         self.assertNotEqual(self.run_cli("hold", "2", "--until", "x", "--watch", "sometime")[0], 0)
         with open(os.path.join(self.out, "answers.toml"), "a") as fh:
             fh.write('\n[[change]]\nfinding = 1\n\n[[change]]\nfinding = 2\n')
