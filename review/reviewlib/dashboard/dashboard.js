@@ -5,6 +5,7 @@ const empty = document.querySelector("#empty");
 const connection = document.querySelector("#connection");
 const search = document.querySelector("#search");
 const includeClosed = document.querySelector("#include-closed");
+const scoreOrder = document.querySelector("#score-order");
 const queues = Array.from(document.querySelectorAll("[data-queue]"));
 let selectedQueue = "active";
 let reviews = [];
@@ -59,12 +60,21 @@ function reviewRow(review) {
   const stage = element("td");
   const stages = {started: "Started", collected: "Evidence collected", reviewing: "Reviewing", briefed: "Brief ready"};
   stage.append(element("span", review.stale ? "Review out of date" : stages[review.stage], review.stale ? "attention" : ""));
-  const findings = [
-    count(review.findings.blocker, "blocker"),
-    count(review.findings["should-fix"], "should-fix"),
-    review.verdicts?.unverified ? `${review.verdicts.unverified} unverified` : "",
-  ].filter(Boolean);
-  if (findings.length && !review.stale) stage.append(element("div", findings.join(" · "), "minor"));
+  if (review.finding_score != null) {
+    stage.append(element("span", ` · Score ${review.finding_score}`, "review-score"));
+    const findings = element("div", "", "finding-counts");
+    for (const severity of ["blocker", "should-fix", "nit"]) {
+      const label = count(review.findings[severity], severity);
+      if (label) findings.append(element("span", label, `finding-count finding-count--${severity}`));
+    }
+    if (!findings.children.length) {
+      findings.append(element("span", "No active findings", "finding-count finding-count--clear"));
+    }
+    stage.append(findings);
+  }
+  if (!review.stale && review.verdicts?.unverified) {
+    stage.append(element("div", `${review.verdicts.unverified} unverified`, "minor"));
+  }
 
   const checks = element("td");
   const [label, tone] = checksLabel(review);
@@ -116,8 +126,6 @@ function displayReviews() {
     return [number, review.title, review.author, review.branch, review.repository, review.action]
       .join(" ").toLowerCase().includes(query);
   });
-  const order = {maintainer: 0, review: 1, waiting: 2, archived: 3};
-  shown.sort((a, b) => order[a.queue] - order[b.queue] || b.number - a.number);
   const rendered = shown.map(review => {
     const row = reviewRow(review);
     const detail = row.querySelector("details");
@@ -134,6 +142,8 @@ async function refresh() {
     const response = await fetch("/api/reviews", {cache: "no-store"});
     if (!response.ok) throw new Error(response.status);
     const data = await response.json();
+    const weights = data.finding_weights;
+    scoreOrder.textContent = `Merge candidates first · Lowest score first within each group · Blocker ${weights.blocker} · Should-fix ${weights["should-fix"]} · Nit ${weights.nit}`;
     loaded = true;
     const state = JSON.stringify(data.reviews);
     if (state !== snapshot) {

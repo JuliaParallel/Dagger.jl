@@ -16,6 +16,8 @@ from threading import Event, Thread
 from .. import answers, validate, worktree
 
 ASSETS = Path(__file__).parent
+FINDING_WEIGHTS = {"blocker": 100, "should-fix": 10, "nit": 1}
+READ_BRIEF = "Read the brief and decide"
 REPOSITORY = r"[\w.-]+/[\w.-]+"
 PR_URL = re.compile(rf"https://github\.com/({REPOSITORY})/pull/(\d+)")
 ASSET_TYPES = {"/": ("index.html", "text/html"), "/dashboard.css": ("dashboard.css", "text/css"),
@@ -150,12 +152,12 @@ def action_for(row):
     if (row["verdicts"] or {}).get("unverified"):
         return "maintainer", "Assess the evidence gaps"
     if row["number"] is None:
-        return "maintainer", "Read the brief and decide"
+        return "maintainer", READ_BRIEF
     if not row["live"] or row["ci"] != "SUCCESS":
         return "maintainer", "Verify GitHub checks"
     if row["mergeable"] != "MERGEABLE":
         return "maintainer", "Verify mergeability"
-    return "maintainer", "Read the brief and decide"
+    return "maintainer", READ_BRIEF
 
 
 def brief_path(folder):
@@ -210,11 +212,31 @@ def status_row(output, remote, fresh):
         changes=sum(r["finding"] is not None and r["finding"]["id"] not in held
                     for r in bindings.get("change", [])),
         findings={s: sum(f.get("severity") == s and f.get("id") not in held for f in found)
-                  for s in ("blocker", "should-fix", "nit")},
+                  for s in FINDING_WEIGHTS},
         brief=f"/brief/{output.token}" if brief_path(folder) else None,
     )
     row["queue"], row["action"] = action_for(row)
+    row["finding_score"] = (sum(row["findings"][severity] * weight for severity, weight in FINDING_WEIGHTS.items())
+                            if report is not None and not stale and not local_error else None)
     return row
+
+
+def merge_order(row):
+    """Prioritize merge candidates, then sort current PR reviews by finding score."""
+    score = row["finding_score"]
+    passing = (row["live"] and row["ci"] == "SUCCESS" and row["mergeable"] == "MERGEABLE"
+               and not row["draft"])
+    if row["queue"] == "archived":
+        group = 4
+    elif row["number"] is None:
+        group = 3
+    elif score is None or row["brief"] is None:
+        group = 2
+    elif row["state"] == "OPEN" and passing and row["action"] == READ_BRIEF:
+        group = 0
+    else:
+        group = 1
+    return group, score if score is not None else float("inf"), not passing, -(row["number"] or 0), row["title"]
 
 
 def render_brief(markdown, pandoc):
@@ -252,8 +274,9 @@ def serve(repo, port, offline=False):
                 statuses, checked_at, connection = remote
                 rows = [status_row(output, statuses.get(output.key), connection == "live")
                         for output in reviews(repo)]
+                rows.sort(key=merge_order)
                 self.send_body("application/json", json.dumps({
-                    "reviews": rows, "github": connection, "checked_at": checked_at,
+                    "reviews": rows, "github": connection, "checked_at": checked_at, "finding_weights": FINDING_WEIGHTS,
                 }).encode())
             else:
                 match = re.fullmatch(r"/brief/([a-f0-9]{16})(\.md)?", route)

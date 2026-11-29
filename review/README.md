@@ -44,7 +44,10 @@ for days side by side; `$R status` lists them. Agents follow [`REVIEW.md`](REVIE
 ## Live dashboard
 
 Run `$R serve` and open [the local dashboard](http://127.0.0.1:8787/). It groups active
-reviews by next action and links to GitHub checks and local Markdown briefs. It lists both PR
+reviews by next action and links to GitHub checks and local Markdown briefs. Merge candidates
+with current briefs, passing checks and findings limited to nits come first. Each group sorts
+by increasing score using 100 points per active blocker, 10 per active should-fix and 1 per
+active nit. Stale and unfinished reviews follow the current PR reviews. The dashboard lists both PR
 reviews and local branch, commit-range, and worktree reviews. It discovers `.review/` and
 `review/out/` in each Git worktree. Running `collect` or `submit` with a custom `--out`
 also makes that directory discoverable.

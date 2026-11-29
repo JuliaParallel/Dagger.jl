@@ -35,6 +35,35 @@ class DashboardTest(unittest.TestCase):
         self.remote["state"] = "MERGED"
         self.assertEqual(self.row()["queue"], "archived")
 
+    def test_merge_order_uses_weighted_findings_after_ready_candidates(self):
+        (self.folder / "brief.md").write_text("# Branch brief")
+
+        def ranked(number, severities, **remote):
+            report = {
+                "repo": {"head": self.metadata["head"]},
+                "categories": {"tested": {"verdict": "pass"}},
+                "findings": [{"id": f"F{i}", "severity": severity}
+                             for i, severity in enumerate(severities, start=1)],
+            }
+            (self.folder / "report.validated.json").write_text(json.dumps(report))
+            output = dashboard.ReviewOutput(self.tree, self.folder, {**self.metadata, "number": number}, {})
+            return dashboard.status_row(output, {**self.remote, **remote}, fresh=True)
+
+        blocker = ranked(5, ["blocker", "should-fix", "nit"])
+        should_fix = ranked(4, ["should-fix", "nit"])
+        failing = ranked(3, [], ci="FAILURE")
+        ready = ranked(2, ["nit", "nit"])
+        stale = ranked(6, [], headRefOid="b" * 40)
+        archived = ranked(7, [], state="MERGED")
+
+        self.assertEqual(blocker["finding_score"], 111)
+        self.assertEqual(should_fix["finding_score"], 11)
+        self.assertEqual(ready["finding_score"], 2)
+        self.assertEqual(failing["finding_score"], 0)
+        self.assertIsNone(stale["finding_score"])
+        sorted_rows = sorted([stale, archived, blocker, should_fix, failing, ready], key=dashboard.merge_order)
+        self.assertEqual([row["number"] for row in sorted_rows], [2, 3, 4, 5, 6, 7])
+
     def test_dashboard_does_not_bind_a_maintainer_request(self):
         report = {"repo": {"head": self.metadata["head"]}, "categories": {}, "findings": [
             {"id": "F1", "title": "A finding", "severity": "blocker", "claims": []}
