@@ -1,5 +1,5 @@
 using Random
-import Dagger: IntervalTree, LocalMemorySpan, span_start, span_end, span_len, find_overlapping, subtract_spans!
+import Dagger: IntervalTree, LocalMemorySpan, ManyMemorySpan, span_start, span_end, span_len, find_overlapping, subtract_spans!
 
 const IT = Dagger
 mkspan(s, l) = LocalMemorySpan(UInt(s), UInt(l))
@@ -37,6 +37,17 @@ depth(node) = node === nothing ? 0 : 1 + max(depth(node.left), depth(node.right)
     @testset "same operations, same shape" begin
         build() = (t = IntervalTree{LocalMemorySpan}(); for i in 1:500; insert!(t, mkspan(1 + 37 * ((i * 7919) % 500), 8)); end; t)
         @test collect(build()) == collect(build())
+    end
+
+    @testset "exact delete of multi-space ordering ties" begin
+        # All starts tie under the tree's ordering. Rotations can place them on either side.
+        spans = [ManyMemorySpan((mkspan(10, 2), mkspan(100i, 2))) for i in 1:32]
+        tree = IntervalTree(spans)
+        for (i, span) in enumerate(spans)
+            delete!(tree, span)
+            @test length(tree) == length(spans) - i
+            @test span ∉ tree
+        end
     end
 
     @testset "random inserts and exact deletes against a list" begin

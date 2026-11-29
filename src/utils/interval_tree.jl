@@ -148,7 +148,7 @@ end
 # Insert `new` below `node` and return the root of that subtree; expected depth is O(log n)
 function _treap_insert!(node::Union{IntervalNode{M,E},Nothing}, new::IntervalNode{M,E}) where {M,E}
     node === nothing && return new
-    if span_start(new.span) <= span_start(node.span)
+    if !isless(span_start(node.span), span_start(new.span))
         node.left = _treap_insert!(node.left, new)
         if (node.left::IntervalNode{M,E}).prio > node.prio
             return _rotate_right!(node)
@@ -176,7 +176,8 @@ function Base.insert!(tree::IntervalTree{M,E}, span::M) where {M,E}
 end
 
 # The node holding exactly `span`, with its ancestors pushed on `path` (left empty when there is none).
-# Equal starts can be on either side of a node (rotations), so a tie is searched on both.
+# Rotation can put ordering ties on either side of a node. Use the same ordering as
+# insertion: ManyPair compares only its first coordinate in isless, but all of them in ==.
 function _find_exact!(path::Vector{IntervalNode{M,E}}, node::Union{IntervalNode{M,E},Nothing}, span::M) where {M,E}
     node === nothing && return nothing
     push!(path, node)
@@ -186,10 +187,10 @@ function _find_exact!(path::Vector{IntervalNode{M,E}}, node::Union{IntervalNode{
         return node
     end
     found = nothing
-    if s <= ns
+    if !isless(ns, s)
         found = _find_exact!(path, node.left, span)
     end
-    if found === nothing && s >= ns
+    if found === nothing && !isless(s, ns)
         found = _find_exact!(path, node.right, span)
     end
     found === nothing && pop!(path)
