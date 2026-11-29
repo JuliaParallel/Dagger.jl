@@ -4,6 +4,41 @@ Lessons learned the hard way while working on this codebase. Follow them, and
 when you learn a new hard-won truth of your own, record it here as a new
 lesson.
 
+## Reviewing changes
+
+When asked to review a change (a diff, a branch, a pull request), follow
+`review/REVIEW.md`. It produces a fixed-format brief whose claims are checked
+against the repository; do not improvise a different review format.
+
+## Invariants
+
+Rules about how Dagger is meant to be used that the code does not enforce or
+state, as given by the maintainer. Code may rely on them; reviewers must not
+report a change for relying on one (`review/review.py task` gives reviewers
+this section verbatim). Each entry is one bullet starting with `- `.
+`review/review.py promote` appends maintainer answers marked
+`scope = "project"` here.
+
+- **`execute!` is only ever called inside a Dagger task**, by the scheduler
+  (`Sch.do_task`). An `execute!` method may therefore rely on task-local
+  state (`get_tls()`, `sch_handle()`) without an `in_task()` guard, even
+  though `execute!` is listed in the manual as a processor extension point:
+  that listing is for *defining* methods, not for calling them directly.
+- **A Datadeps argument whose aliasing describes no memory of its own
+  (`NoAliasing`) is read-only and passed by value.** Only `In` is permitted
+  for it; writing to it (`Out`/`InOut`, or a `move!`/`copyto!` into it) is
+  not. A `NoAliasing` argument's slot in another memory space is therefore a
+  by-value copy made by `move` (or the original argument itself, in its own
+  space), never an uninitialized buffer filled by a later copy task, and
+  nothing is ever copied back to it. A field dependency on a mutable object
+  (`Deps(X, InOut(:value))`) is not such a value: the field is memory inside
+  `X`, its aliasing must say so, and writing it is supported, from any worker
+  or rank. Like any other written argument, a field written in another memory
+  space is copied back to `X`'s owner afterwards.
+- **Datadeps frees only slots it allocated itself.** User-provided data,
+  including an argument that serves as its own slot, is freed by the user or
+  by whatever originally allocated it, never by Datadeps' region-end frees.
+
 ## Lessons
 
 1. **Record hard-won truths here.** When you discover something non-obvious
@@ -1023,6 +1058,40 @@ lesson.
     and MPI paths. When diagnosing MPI uniformity errors, check for an earlier
     task failure that left ranks on different operations. Compare the actual
     Julia versions behind rolling CI labels such as `pre`.
+
+99. **`NoAliasing` does not keep a value out of Datadeps' slot machinery.**
+    `type_may_alias` decides whether an argument goes through aliasing
+    analysis, and it looks only at the type's *fields*: a struct holding a
+    `Vector` answers `true` even when its `aliasing` method returns
+    `NoAliasing()`. Such values therefore reach `aliased_object!`, whose cache
+    is keyed by the aliasing value, and every `NoAliasing()` compares equal, so
+    before PR #792 a second distinct argument silently received the first
+    one's slot. A user declaring `NoAliasing` means "shares no memory with
+    anything", not "is interchangeable with every other such value". When
+    reasoning about which arguments Datadeps touches, check `type_may_alias`,
+    not `aliasing`. A single-process `spawn_datadeps` with two such values
+    reproduces it; it is not MPI-specific.
+    
+100. **An argument's write history must stay sorted by write number.**
+    `compute_remainder_for_arg!` walks `arg_history` backwards and treats each
+    entry as newer than the ones before it. It uses each entry both to choose
+    the space a region is copied from and to choose the task that copy waits
+    on. `merge_history!` used to append entries whose write number matched no
+    existing entry. That put an older write through an overlapping argument
+    after the argument's own newer write. For example, `InOut(A)`, then
+    `InOut(view(A, ...))`, then `Deps(A, InOut(UpperTriangular))` in a new
+    space: the view's write-back waited on the `A` writer instead of the view
+    writer. The wrong result is timing-dependent whether the two writers share
+    a space or not (with them on two workers, the history still misordered
+    but no trial of 10 gave a wrong value), so do not expect a reliable
+    end-to-end reproduction.
+    It appeared as an intermittent MPI x CUDA failure that seemed to depend on
+    unrelated precompile-workload changes, because those changes only moved
+    the timing. A Distributed reproduction of the same plan failed only 1 time
+    in 20. Instrumenting the history walk (entry task, space, write number)
+    and the copy tasks' start and end times found it in one run. Test
+    planner-ordering invariants directly on `DataDepsState`; end-to-end tests
+    catch them only at whatever rate the timing allows.
 
 101. **Make a value freeable where its payload lives, not on its handle.**
     `libc_backed` passes anything but a CPU isbits `Array` through unchanged,

@@ -1,0 +1,45 @@
+diff --git a/src/utils/clock.jl b/src/utils/clock.jl
+index 6a8ef9e..32a7ddc 100644
+--- a/src/utils/clock.jl
++++ b/src/utils/clock.jl
+@@ -13,7 +13,7 @@ struct TimeSpec
+     tv_nsec :: UInt64
+ end
+ 
+-maketime(ts) = ts.tv_sec * UInt(1e9) + ts.tv_nsec
++to_nanoseconds(ts) = ts.tv_sec * UInt(1e9) + ts.tv_nsec
+ 
+ # From bits/times.h on a Linux system
+ # Check if those are the same on BSD
+@@ -31,23 +31,23 @@ end
+ 
+ @static if Sys.isunix()
+ @inline function clock_gettime(cid)
+-    ts = Ref{TimeSpec}()
+-    ccall(:clock_gettime, Cint, (Cint, Ref{TimeSpec}), cid, ts)
+-    return ts[]
++    timespec = Ref{TimeSpec}()
++    ccall(:clock_gettime, Cint, (Cint, Ref{TimeSpec}), cid, timespec)
++    return timespec[]
+ end
+ 
+-@inline function realtime()
+-    maketime(clock_gettime(CLOCK_MONOTONIC))
++@inline function cputime()
++    to_nanoseconds(clock_gettime(CLOCK_PROCESS_CPUTIME_ID))
+ end
+ 
+-@inline function cputime()
+-    maketime(clock_gettime(CLOCK_PROCESS_CPUTIME_ID))
++@inline function realtime()
++    to_nanoseconds(clock_gettime(CLOCK_MONOTONIC))
+ end
+ end
+ 
+ @static if Sys.islinux()
+ @inline function cputhreadtime()
+-    maketime(clock_gettime(CLOCK_THREAD_CPUTIME_ID))
++    to_nanoseconds(clock_gettime(CLOCK_THREAD_CPUTIME_ID))
+ end
+ else
+ @inline cputhreadtime() = time_ns() # HACK
