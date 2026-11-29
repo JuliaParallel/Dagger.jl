@@ -32,15 +32,23 @@
     Sch.EAGER_CONTEXT[] = nothing
     GC.gc(); sleep(0.5)
     lock(Sch.ERRORMONITOR_TRACKED) do tracked
-        if all(t->istaskdone(t) || istaskfailed(t), map(last, tracked))
-            empty!(tracked)
-            return
-        end
         for (name, t) in tracked
             if t.state == :runnable
                 Threads.@spawn Base.throwto(t, InterruptException())
             end
         end
+    end
+    # A `Task` cannot be serialized into the image, so the tracked list must be
+    # empty when it is written. Let the interrupted tasks finish first, then
+    # drop every entry (nothing sweeps the list in the background).
+    timedwait(10.0; pollint=0.01) do
+        lock(Sch.ERRORMONITOR_TRACKED) do tracked
+            all(o -> istaskdone(last(o)), tracked)
+        end
+    end
+    lock(Sch.ERRORMONITOR_TRACKED) do tracked
+        empty!(tracked)
+        Sch.ERRORMONITOR_SWEEP_AT[] = Sch.ERRORMONITOR_SWEEP_MIN
     end
     MemPool.exit_hook()
     GC.gc()
