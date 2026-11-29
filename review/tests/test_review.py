@@ -1799,6 +1799,17 @@ class TestWorktree(unittest.TestCase):
         code, text = self.run_cli(wt, "submit")
         self.assertEqual(code, 1, text)
         self.assertIn(f"[E004] evidence: the evidence is for {old_head[:12]}, but the PR head is now {new_head[:12]}", text)
+        # `changes` refuses the old brief's work list for the same reason, with the same check.
+        import contextlib, io
+        with open(os.path.join(wt, ".review", "answers.toml"), "w") as fh:
+            fh.write('[[change]]\nfinding = 1\n')
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            code, text = self.run_cli(wt, "changes")
+        self.assertEqual(code, 2, text)
+        self.assertEqual(text, "")
+        self.assertIn(f"refusing to list the work: the brief is out of date (the evidence is for {old_head[:12]}, "
+                      f"but the PR head is now {new_head[:12]}", err.getvalue())
+        os.remove(os.path.join(wt, ".review", "answers.toml"))
         with mock.patch.object(collect, "fetch_pr", return_value=(None, None, None, [])):
             self.assertEqual(self.run_cli(wt, "collect")[0], 0)
         subprocess.run(["sh", "-c", f"mv {frags}.previous/*.json {frags}/"], check=True)

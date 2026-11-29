@@ -150,6 +150,14 @@ def cmd_changes(args) -> int:
         sys.exit(f"no brief yet ({validated}); submit the review first")
     final = _load(validated)
     pr = worktree.load_pr(args.repo) or {}
+    moved = validate.superseded((final.get("repo") or {}).get("head"), pr.get("head"))
+    if moved:
+        # The findings, and the [[change]] entries made from them, may describe code no longer proposed: the
+        # author may have fixed a finding already, or the agent's own fixes are now part of the PR.
+        raise ValueError(f"refusing to list the work: the brief is out of date ({moved}), so `submit` would "
+                         "reject its evidence (E004). Bring the review up to date first: `review.py collect`, "
+                         "re-check the fragments against the new evidence, and `review.py submit`; then ask the "
+                         "maintainer whether the [[change]] entries still stand.")
     requested = answers.load_changes(out)
     if not requested:
         print(f"No [[change]] entries in {_shown(os.path.join(out, answers.ANSWERS_FILE))}: the maintainer has not "
