@@ -1023,3 +1023,28 @@ lesson.
     and MPI paths. When diagnosing MPI uniformity errors, check for an earlier
     task failure that left ranks on different operations. Compare the actual
     Julia versions behind rolling CI labels such as `pre`.
+
+103. **A wrapper reaches the aliased-object cache only through its leaf, and
+    two arguments can share one aliasing exactly.** `transpose(A)`'s
+    `aliasing` *is* `A`'s, and three places assumed one argument per aliasing
+    key. `move_rewrap` cached unregistered wrappers as leaves, so `Transpose`
+    and `A` shared a cache entry and one received the other's slot: a remote
+    `InOut(A)` after `In(transpose(A))` got a `Transpose`, and its
+    `x[1,2] += 10` landed in `A[2,1]`. `generate_slot!`'s in-place path
+    returned the cache's value rather than the argument, so a copy's
+    origin-space source could be the *other* argument, and the data arrived
+    transposed. And `populate_ainfo!` links arguments only when an ainfo is
+    new, so a second argument with an *equal* ainfo had no history and was
+    "refreshed" from its stale origin over a write. Wrappers that use the
+    generic struct `aliasing` (`PermutedDimsArray`, `ReshapedArray`) fail the
+    opposite way: their key differs from the parent's, so as leaves each got
+    a private copy of the parent's memory in a space that must hold only one.
+    Any wrapper whose memory is its parent's needs the `move_rewrap` protocol
+    and remainder forwarding; the cache holds only leaves. Two gaps remain:
+    `reshape(A::Array, n)` is a second *leaf* over `A`'s memory with a
+    different shape, which the cache cannot tell apart without per-hit shape
+    information (a collective under MPI); and `Symmetric`/`Hermitian` claim
+    the whole parent while `copyto!` between them copies one triangle, so
+    the protocol alone is not enough for them. Test with a remote reader
+    *and* a remote writer, in both orders: in one process every slot is the
+    argument itself, so none of this is visible.
