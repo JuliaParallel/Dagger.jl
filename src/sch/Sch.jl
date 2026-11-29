@@ -916,22 +916,6 @@ function schedule_one_guarded!(state, task::Thunk, procs)
     return
 end
 
-"""
-    schedule_one!(state, task[, procs])
-
-Schedule a single `task` onto the best available processor. This is the
-per-thunk equivalent of the former central `schedule!` loop: it computes
-scope, estimates costs, performs an optimistic pressure reservation
-(`atomic_add!` + recheck), and calls `fire_tasks!` to push the `TaskSpec`
-into the chosen processor's queue.
-
-Called from `schedule_ready!` (which drains the ready buffers collected by
-`schedule_dependents!` / `reschedule_syncdeps!`) and from `scheduler_init` for
-the bootstrap-ready set. It acquires `state.lock` internally for its brief
-Phase 1 / Phase 3 critical sections; **callers must not already hold
-`state.lock`**, so that Phase 2 runs genuinely lock-free and
-concurrently across threads.
-"""
 # Build the failure diagnostic from metadata. Rendering a callable or a scope can
 # execute user code before set_failed! has signaled the waiting task.
 function scheduling_name(name::Symbol)
@@ -973,6 +957,22 @@ function scheduling_scope_name(@nospecialize(scope))
     return name
 end
 
+"""
+    schedule_one!(state, task[, procs])
+
+Schedule a single `task` onto the best available processor. This is the
+per-thunk equivalent of the former central `schedule!` loop: it computes
+scope, estimates costs, performs an optimistic pressure reservation
+(`atomic_add!` + recheck), and calls `fire_tasks!` to push the `TaskSpec`
+into the chosen processor's queue.
+
+Called from `schedule_ready!` (which drains the ready buffers collected by
+`schedule_dependents!` / `reschedule_syncdeps!`) and from `scheduler_init` for
+the bootstrap-ready set. It acquires `state.lock` internally for its brief
+Phase 1 / Phase 3 critical sections; **callers must not already hold
+`state.lock`**, so that Phase 2 runs genuinely lock-free and
+concurrently across threads.
+"""
 @reuse_scope function schedule_one!(state, task, procs=procs_to_use(state.ctx, state.sch_options))
     # Phase 1 — brief state.lock hold: resolve inputs and bail early if already done.
     # The expensive work (cost estimation, processor selection, pressure reservation)
