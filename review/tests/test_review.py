@@ -795,7 +795,7 @@ class TestAnswerLoop(Fixture):
     def run_cli(self, *argv):
         import contextlib, io
         buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
             code = self.cli.main(["--repo", self.repo, "--out", self.out, *argv])
         return code, buf.getvalue()
 
@@ -925,6 +925,80 @@ class TestAnswerLoop(Fixture):
             state, detail = holds.check({"until": "x", "watch": "comment:someone", "since": "2026-01-01"},
                                         {"number": 7}, self.repo, None)
         self.assertEqual(state, "met")
+
+    def test_changes_and_holds_follow_their_finding_through_a_rerun(self):
+        code, text = self.run_cli("submit")
+        self.assertEqual(code, 0, text)
+        # Brief numbers: 1 removed method (F1), 2 docstring (F2), 3 extra.jl (F5), 4 spawn's local path (F3).
+        code, text = self.run_cli("hold", "3", "--until", "the co-author replies")
+        self.assertEqual(code, 0, text)
+        self.assertIn("finding 3 (F5: test/extra.jl is never run)", text)
+        with open(os.path.join(self.out, "answers.toml"), "a") as fh:
+            fh.write('\n[[change]]\nfinding = 4\nsolution = "Gate on the worker list, not nworkers()."\n'
+                     '\n[[change]]\nfinding = "F2"\n'
+                     '\n[[answer]]\nquestion = "necessity.q1"\ntext = """No: it must go."""\n'
+                     '\n[[answer]]\ncategories = ["compatible"]\ntext = """The removal was announced."""\n')
+        code, text = self.run_cli("rerun")
+        self.assertEqual(code, 0, text)
+        # The re-run withdraws the removed-method finding, and consolidation numbers the findings F1.. again,
+        # so every number and id written above now names a different finding.
+        r = self.good_report()
+        r["categories"]["compatible"] = {"verdict": "pass", "summary": "The removal was announced (A2).",
+                                         "answers_considered": ["A2"], "claims": [r["categories"]["compatible"]["claims"][0]]}
+        r["categories"]["necessity"]["answers_considered"] = ["A1"]
+        r["categories"]["heterogeneity"]["answers_considered"] = ["A1"]
+        r["findings"] = [{"id": "F1", "title": "tilecount is exported without a docstring", "claims": ["documented.0"]},
+                         {"id": "F2", "title": "test/extra.jl is never run", "claims": ["tested.0"]},
+                         {"id": "F3", "title": "spawn's local path", "claims": ["heterogeneity.0", "necessity.0"]}]
+        self.write_fragments(r)
+        code, text = self.run_cli("submit")
+        self.assertEqual(code, 0, text)
+        hold_line = text.index("ON HOLD until the co-author replies")
+        self.assertLess(text.index("test/extra.jl is never run"), hold_line)   # still on the finding it was put on
+        self.assertLess(hold_line, text.index("spawn's local path"))
+        code, text = self.run_cli("changes")
+        self.assertEqual(code, 0, text)
+        self.assertIn("## 1. Finding 3 (F3, should-fix): spawn's local path", text)
+        self.assertIn("recorded as finding 4 (F3); the brief now shows it as finding 3 (F3)", text)
+        self.assertIn("Requested: Gate on the worker list", text)
+        self.assertIn("## 2. Finding 1 (F1, blocker): tilecount is exported without a docstring", text)
+        self.assertNotIn("extra.jl", text)
+        self.assertNotIn("ON HOLD", text)
+        code, text = self.run_cli("holds")
+        self.assertEqual(code, 0, text)
+        self.assertIn("finding 2 (F2: test/extra.jl is never run)", text)
+
+        # Revising a finding's claims makes it a different finding: nothing acts on the entry until the
+        # maintainer re-points it.
+        r["categories"]["necessity"]["claims"][0]["text"] = "Debug output on every spawn."
+        r["findings"][1]["title"] = "No runner includes test/extra.jl"
+        self.write_fragments(r)
+        code, text = self.run_cli("submit")
+        self.assertEqual(code, 0, text)
+        self.assertIn("WARNING: hold H1 (the co-author replies): `finding = 3` was recorded for finding 3 (F5)", text)
+        self.assertNotIn("ON HOLD", text)
+        code, text = self.run_cli("changes")
+        self.assertEqual(code, 2, text)
+        self.assertIn("refusing to list the work", text)
+        self.assertIn("[[change]] 1: `finding = 4` was recorded for finding 4 (F3) \"spawn's local path\"", text)
+        self.assertIn("[[hold]] 1: `finding = 3`", text)
+        self.assertNotIn("## 1.", text)
+        code, text = self.run_cli("holds")
+        self.assertEqual(code, 1, text)
+        self.assertIn("[STALE]", text)
+        # The maintainer re-points the hold (finding 3 is not what it meant) and the change (by editing it).
+        code, text = self.run_cli("holds", "--rebind")
+        self.assertEqual(code, 0, text)
+        self.assertIn("finding 3 (F3: spawn's local path)", text)
+        path = os.path.join(self.out, "answers.toml")
+        with open(path) as fh:
+            body = fh.read()
+        with open(path, "w") as fh:
+            fh.write(body.replace("finding = 4\n", "finding = 2\n"))
+        code, text = self.run_cli("changes")
+        self.assertEqual(code, 0, text)
+        self.assertIn("## 1. Finding 2 (F2, blocker): No runner includes test/extra.jl", text)
+        self.assertIn("## 2. Finding 1 (F1", text)
 
     def test_question_must_exist_and_be_well_formed(self):
         r = self.good_report()

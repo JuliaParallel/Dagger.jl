@@ -277,8 +277,8 @@ def _unmeasured(final: dict, ev: dict) -> tuple[list[str], list[str]]:
 
 def _numbers(final: dict) -> dict[str, int]:
     """Finding id -> the number the brief shows it under."""
-    major, minor = _major_minor(final)
-    return {f["id"]: n for n, f in enumerate(major + minor, 1)}
+    from .answers import finding_numbers
+    return finding_numbers(final)
 
 
 def _open_questions(final: dict) -> list[dict]:
@@ -316,6 +316,12 @@ def _holds_on(final: dict | None, f: dict | None) -> list[dict]:
 
 def _hold_text(h: dict) -> str:
     return f"ON HOLD until {h['until']}" + (f" [watch: {h['watch']}]" if h.get("watch") else "")
+
+
+def _stale_holds(final: dict | None) -> list[str]:
+    """Holds whose finding is no longer in the brief (`submit` found no finding matching the one each was
+    placed on): the maintainer must say which finding they now mean."""
+    return [f"hold {h['id']} ({h['until']}): {h['stale']}" for h in (final or {}).get("holds") or [] if h.get("stale")]
 
 
 def _finding_lines(n: int, f: dict, verbose: bool, final: dict | None = None) -> list[str]:
@@ -362,7 +368,7 @@ def _brief_text(final: dict, ev: dict, nits: bool = False, verbose: bool = False
     if _answers_line(final):
         out.append(f"  answers: {_answers_line(final)}")
     out += [f"  review {_hold_text(h)}" for h in _holds_on(final, None)]
-    out += [f"  WARNING: {w}" for w in final["warnings"]]
+    out += [f"  WARNING: {w}" for w in final["warnings"] + _stale_holds(final)]
     major, minor = _major_minor(final)
     out += ["", f"DECIDE  {_decide_header(final)}"]
     if not major:
@@ -461,7 +467,7 @@ def _brief_md(final: dict, ev: dict) -> str:
     if _answers_line(final):
         out[-1] += "  "
         out.append(f"**Answers:** {_answers_line(final)}")
-    out += [f"\n> **Warning:** {w}" for w in final["warnings"]]
+    out += [f"\n> **Warning:** {w}" for w in final["warnings"] + _stale_holds(final)]
     out += [f"\n> **Review {esc(_hold_text(h))}**" for h in _holds_on(final, None)]
     major, minor = _major_minor(final)
     out += ["", f"### Decide ({_decide_header(final)})", ""]

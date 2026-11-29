@@ -41,6 +41,10 @@ ANSWERS_HEADER = """\
 #   finding  = 4 (the number the brief shows it under) or "F4" (its id)
 #   solution = how you want it fixed (omit to have it fixed as the reviewers reported it)
 #
+# The tool remembers which finding a number or id meant in the brief you were reading (bindings.json), so
+# a re-run that renumbers the findings does not retarget a [[change]] or [[hold]]; if the finding itself
+# was withdrawn or revised, `changes` refuses to act until you edit `finding` to the one you mean now.
+#
 # To park findings until something happens, add a [[hold]] (or run `review.py hold`):
 #
 #   finding = 1 or "F1" (omit to hold the whole review)
@@ -199,15 +203,151 @@ def load_holds(out_dir: str) -> list[dict]:
 
 def held_findings(holds: list[dict], numbers: dict[str, int]) -> dict[str, list[dict]]:
     """Finding id -> the holds on it (`numbers`: finding id -> the number the brief shows it under).
-    Holds without a finding are under the key "*"."""
+    Holds without a finding are under the key "*". A hold that `bind` resolved carries `finding_id`
+    (None when its finding is gone), which is used instead of its number."""
     by_num = {n: fid for fid, n in numbers.items()}
     out: dict[str, list[dict]] = {}
     for h in holds:
         f = h["finding"]
-        key = "*" if f is None else by_num.get(f) if isinstance(f, int) else f
+        if f is None:
+            key = "*"
+        elif "finding_id" in h:
+            key = h["finding_id"]
+        else:
+            key = by_num.get(f) if isinstance(f, int) else f
         if key is not None:
             out.setdefault(key, []).append(h)
     return out
+
+
+# ---------------------------------------------------------------- bindings
+#
+# A [[change]] or [[hold]] names a finding by the number the brief shows it under, or by its id. Neither
+# survives a rerun: numbers are positions in the sorted findings, and ids are rewritten whenever findings
+# are consolidated again. So the first time an entry is used, the finding it names is recorded in
+# bindings.json (its title and member claims); from then on the entry means *that* finding, wherever it
+# now sits, and if no finding in the brief matches it any more, nothing acts on the entry until the
+# maintainer re-points it. An entry is first used by `hold` (when it is recorded), by `changes`, `holds`
+# or `status`, or at the latest by `submit`, which binds every entry still unbound to the brief it is
+# about to replace: the one the maintainer was reading when they wrote it.
+
+BINDINGS_FILE = "bindings.json"
+
+
+def finding_numbers(final: dict) -> dict[str, int]:
+    """Finding id -> the number the brief shows it under: blockers and should-fix first, then nits."""
+    fs = final.get("findings") or []
+    return {f["id"]: n for n, f in enumerate([f for f in fs if f["severity"] != "nit"]
+                                             + [f for f in fs if f["severity"] == "nit"], 1)}
+
+
+def _members(f: dict) -> list[str]:
+    return sorted(f"{c['category']}: {c['text']}" for c in f.get("claims") or [])
+
+
+def _snapshot(f: dict, number: int) -> dict:
+    now = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+    return {"id": f["id"], "number": number, "title": f["title"], "claims": _members(f), "bound_at": now}
+
+
+def _keys(entries: list[dict], kind: str) -> list[str | None]:
+    """A stable key per entry: its kind, the reference as written, and which of the entries with that
+    same reference it is. Editing an entry's `solution` or `until` keeps its binding; changing the
+    reference (re-pointing it) starts a new one."""
+    seen: dict[str, int] = {}
+    out: list[str | None] = []
+    for e in entries:
+        if e["finding"] is None:
+            out.append(None)
+            continue
+        ref = json.dumps(e["finding"])
+        seen[ref] = seen.get(ref, 0) + 1
+        out.append(f"{kind}:{ref}#{seen[ref]}")
+    return out
+
+
+def lookup(final: dict, ref) -> dict | None:
+    """The finding the brief `final` shows under number `ref` (an int) or with id `ref`."""
+    by_id = {f["id"]: f for f in final.get("findings") or []}
+    if isinstance(ref, int):
+        return {n: by_id[i] for i, n in finding_numbers(final).items()}.get(ref)
+    return by_id.get(ref)
+
+
+def bind(out_dir: str, final: dict, rebind: bool = False) -> dict[str, list[dict]]:
+    """Resolve every [[change]] and [[hold]] in answers.toml against the brief `final`, binding each entry
+    used for the first time to the finding its reference names now. Returns {"change": [...], "hold": [...]}
+    with, per entry, {entry, state, finding, number, message}; `state` is:
+
+      "review"  a hold on the whole review (it names no finding)
+      "ok"      the entry's finding is in the brief, under the number or id it was written with
+      "moved"   its finding is in the brief under another number or id; `finding` is where it is now
+      "stale"   no finding in the brief matches the one it was bound to (withdrawn, regrouped, retitled)
+      "missing" never bound, and the brief has no finding by that number or id
+
+    With `rebind`, a stale entry is bound afresh to what its reference names now: the maintainer's way
+    of saying "the finding under this number is still the one I meant"."""
+    path = os.path.join(out_dir, BINDINGS_FILE)
+    old: dict[str, dict] = {}
+    if os.path.isfile(path):
+        with open(path, encoding="utf-8") as fh:
+            old = json.load(fh)
+    numbers = finding_numbers(final)
+    findings = final.get("findings") or []
+    new: dict[str, dict] = {}
+    out: dict[str, list[dict]] = {}
+    for kind, entries in (("change", load_changes(out_dir)), ("hold", load_holds(out_dir))):
+        rows = out.setdefault(kind, [])
+        for e, key in zip(entries, _keys(entries, kind)):
+            row = {"entry": e, "state": "review", "finding": None, "number": None, "message": ""}
+            rows.append(row)
+            if key is None:
+                continue
+            ref, snap = e["finding"], old.get(key)
+            if snap is not None:
+                match = next((f for f in findings if f["title"] == snap["title"] and _members(f) == snap["claims"]),
+                             None)
+                if match is not None:
+                    new[key] = snap
+                    n = numbers[match["id"]]
+                    same = n == ref if isinstance(ref, int) else match["id"] == ref
+                    row.update(state="ok" if same else "moved", finding=match, number=n, message="" if same else
+                               f"recorded as finding {snap['number']} ({snap['id']}); the brief now shows it as "
+                               f"finding {n} ({match['id']})")
+                    continue
+                if not (rebind and lookup(final, ref) is not None):
+                    new[key] = snap
+                    now = lookup(final, ref)
+                    row.update(state="stale", message=(
+                        f"`finding = {json.dumps(ref)}` was recorded for finding {snap['number']} ({snap['id']}) "
+                        f"\"{snap['title']}\", which is no longer in the brief: the review was re-run and that "
+                        "finding was withdrawn, regrouped or retitled. "
+                        + (f"Finding {json.dumps(ref)} is now \"{now['title']}\"." if now else
+                           f"There is no finding {json.dumps(ref)} now.")
+                        + " Ask the maintainer which finding the entry means now: they re-point it by editing its "
+                          "`finding` in answers.toml or, if the finding now under that reference is the one they "
+                          "meant, by running `changes --rebind` (or `holds --rebind`)."))
+                    continue
+            f = lookup(final, ref)
+            if f is None:
+                row.update(state="missing", message=(
+                    f"`finding = {json.dumps(ref)}`: the brief has no such finding (numbers 1-{len(numbers)}, "
+                    f"ids {', '.join(numbers) or 'none'})"))
+                continue
+            new[key] = _snapshot(f, numbers[f["id"]])
+            row.update(state="ok", finding=f, number=numbers[f["id"]],
+                       message="re-bound at the maintainer's request" if snap is not None else "")
+    if new != old:
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(new, fh, indent=1, ensure_ascii=False)
+            fh.write("\n")
+    return out
+
+
+def unresolved(rows: dict[str, list[dict]]) -> list[str]:
+    """One line per [[change]] or [[hold]] that names no finding in the brief: reasons to refuse to act."""
+    return [f"[[{kind}]] {k}: {r['message']}" for kind in ("change", "hold")
+            for k, r in enumerate(rows.get(kind, []), 1) if r["state"] in ("stale", "missing")]
 
 
 def load_state(out_dir: str) -> dict:

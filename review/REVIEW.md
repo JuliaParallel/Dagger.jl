@@ -224,6 +224,14 @@ R changes
 prints the work list: each finding with what the reviewers said, the maintainer's request, a commit
 message skeleton, and the author's branch to push to.
 
+A `[[change]]` or `[[hold]]` means the finding it named in the brief the maintainer was reading when they
+wrote it, not whatever that number names after a re-run: the tool records the finding (its title and
+claims) the first time the entry is used, and follows it to its new number. If that finding was
+withdrawn, regrouped or revised, `R changes` refuses to list any work and says which entries no longer
+match. Tell the maintainer; they re-point an entry by editing its `finding`, or confirm that the finding
+now under the same number is the one they meant with `R changes --rebind` (`R holds --rebind` for
+holds). Never re-point or `--rebind` on your own.
+
 - Work in the PR's review worktree, on its review branch, which starts at the PR head.
 - **One commit per finding.** The commit message states the finding (number, severity, title) and the
   requested solution, or says the solution is the agent's when the maintainer asked only for the finding
@@ -251,7 +259,8 @@ R holds [--check]
 `until` is the condition in the maintainer's words. `watch`, if given, is a version of it the tool can
 check with `gh`: `comment:<login>` (a comment or review on the PR by that person after the hold began),
 `push` (the PR head moves), `pr:<N>:merged`, `pr:<N>:closed` or `issue:<N>:closed`. The brief marks held
-findings "ON HOLD until ...", `R changes` skips them, and `R status` lists them for every review;
+findings "ON HOLD until ...", `R changes` skips them (and refuses to run while a hold names a finding
+that is no longer in the brief: see step 8), and `R status` lists them for every review;
 `R status --check-holds` checks every watched condition at once, which is what an agent looking in
 periodically should run.
 

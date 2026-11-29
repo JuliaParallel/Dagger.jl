@@ -85,19 +85,21 @@ def cmd_changes(args) -> int:
         print(f"No [[change]] entries in {_shown(os.path.join(out, answers.ANSWERS_FILE))}: the maintainer has not "
               "asked for any finding to be fixed.")
         return 0
-    numbers = render._numbers(final)
-    held = answers.held_findings(answers.load_holds(out), numbers)
-    by_id = {f["id"]: f for f in final.get("findings", [])}
-    by_num = {n: by_id[i] for i, n in numbers.items()}
+    rows = answers.bind(out, final, rebind=args.rebind)
+    bad = answers.unresolved(rows)
+    if bad:
+        # Acting on a guess here pushes a fix for the wrong finding, or for one the maintainer put on hold.
+        raise ValueError("refusing to list the work: these entries in answers.toml no longer name the finding "
+                         "they were written for, so no change may be made for any of them until the "
+                         "maintainer says which finding each means:\n  " + "\n  ".join(bad))
+    held: dict[str, list[dict]] = {}
+    for r in rows["hold"]:
+        held.setdefault("*" if r["state"] == "review" else r["finding"]["id"], []).append(r["entry"])
     titles = {c["id"]: c["title"] for c in config.categories()}
     num = f"PR #{pr['number']}" if pr.get("number") else "this change"
     print(f"Requested changes for {num}: one commit per finding, in this order.\n")
-    for k, c in enumerate(requested, 1):
-        f = by_num.get(c["finding"]) if isinstance(c["finding"], int) else by_id.get(c["finding"])
-        if f is None:
-            raise ValueError(f"change {k}: no finding {c['finding']!r} in the brief "
-                             f"(numbers 1-{len(numbers)}, ids {', '.join(by_id)})")
-        n = numbers[f["id"]]
+    for k, (c, r) in enumerate(zip(requested, rows["change"]), 1):
+        f, n = r["finding"], r["number"]
         on_hold = held.get(f["id"], []) + held.get("*", [])
         if on_hold:
             print(f"## {k}. Finding {n} ({f['id']}): ON HOLD until {on_hold[0]['until']}; skip it until the "
@@ -105,6 +107,8 @@ def cmd_changes(args) -> int:
             continue
         how = c["solution"] or "Address it as the review reported it."
         print(f"## {k}. Finding {n} ({f['id']}, {f['severity']}): {f['title']}")
+        if r["message"]:
+            print(f"   ({r['message']})")
         if f.get("detail"):
             print(f"   {f['detail']}")
         for cl in f["claims"]:
@@ -133,15 +137,26 @@ def cmd_changes(args) -> int:
 
 
 def cmd_hold(args) -> int:
-    """Append a [[hold]] to answers.toml, stamped with the time and the PR head it was placed at."""
+    """Append a [[hold]] to answers.toml, stamped with the time and the PR head it was placed at, and bind it
+    to the finding it names in the current brief."""
     out = _out_dir(args)
     if args.watch:
         answers.parse_watch(args.watch)
+    ref = None if args.finding == "all" else int(args.finding) if args.finding.isdigit() else args.finding
+    validated = os.path.join(out, "report.validated.json")
+    final = _load(validated) if os.path.isfile(validated) else {}
+    if ref is not None:
+        if not final:
+            raise ValueError(f"no brief yet ({_shown(validated)}): a finding is named by the number or id the brief "
+                             "shows it under, so submit the review first (or hold `all`)")
+        if answers.lookup(final, ref) is None:
+            raise ValueError(f"the brief has no finding {args.finding} (numbers 1-{len(answers.finding_numbers(final))}, "
+                             f"ids {', '.join(answers.finding_numbers(final))})")
     pr = worktree.load_pr(args.repo) or {}
     now = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
     lines = ["", "[[hold]]"]
-    if args.finding != "all":
-        lines.append(f"finding = {args.finding}" if args.finding.isdigit() else f"finding = {json.dumps(args.finding)}")
+    if ref is not None:
+        lines.append(f"finding = {json.dumps(ref)}")
     lines.append(f"until = {json.dumps(args.until)}")
     if args.watch:
         lines.append(f"watch = {json.dumps(args.watch)}")
@@ -153,30 +168,40 @@ def cmd_hold(args) -> int:
     with open(path, "a", encoding="utf-8") as fh:
         fh.write((answers.ANSWERS_HEADER if new else "") + "\n".join(lines) + "\n")
     answers.load_holds(out)              # fail now, not later, if the file no longer parses
-    print(f"held {'the review' if args.finding == 'all' else 'finding ' + args.finding} until {args.until}"
+    what = "the review"
+    if ref is not None:
+        r = answers.bind(out, final)["hold"][-1]
+        what = f"finding {r['number']} ({r['finding']['id']}: {r['finding']['title'][:70]})"
+    print(f"held {what} until {args.until}"
           + (f" (watch: {args.watch})" if args.watch else "") + f"; recorded in {_shown(path)}. "
           "`review.py submit` (or `render`) shows it in the brief; delete the entry to release it.")
     return 0
 
 
-def _hold_rows(out: str, pr: dict, repo: str, check: bool) -> list[tuple[dict, str, str, str]]:
-    """(hold, label, state, detail) for each hold in `out`."""
+def _hold_rows(out: str, pr: dict, repo: str, check: bool, rebind: bool = False) -> list[tuple[dict, str, str, str]]:
+    """(hold, label, state, detail) for each hold in `out`. A hold whose finding is no longer in the brief
+    has state "stale", whatever its `watch` says."""
     hs = answers.load_holds(out)
     if not hs:
         return []
     validated = os.path.join(out, "report.validated.json")
     final = _load(validated) if os.path.isfile(validated) else {}
-    numbers = render._numbers(final) if final.get("findings") else {}
-    titles = {f["id"]: f["title"] for f in final.get("findings", [])}
-    by_num = {n: i for i, n in numbers.items()}
     rows = []
-    for h in hs:
-        f = h["finding"]
-        fid = None if f is None else by_num.get(f) if isinstance(f, int) else f
-        label = "whole review" if f is None else f"finding {numbers.get(fid, f)}" + (f" ({fid}: {titles[fid][:70]})"
-                                                                                 if fid in titles else "")
-        state, detail = holds_mod.check(h, pr, repo, pr.get("started")) if check else \
-            ("unchecked", "") if h.get("watch") else ("manual", "")
+    for r in answers.bind(out, final, rebind=rebind)["hold"]:
+        h, f = r["entry"], r["finding"]
+        if r["state"] == "review":
+            label = "whole review"
+        elif f is not None:
+            label = f"finding {r['number']} ({f['id']}: {f['title'][:70]})"
+        else:
+            label = f"finding {h['finding']}"
+        if r["state"] in ("stale", "missing"):
+            state, detail = "stale", r["message"]
+        else:
+            state, detail = holds_mod.check(h, pr, repo, pr.get("started")) if check else \
+                ("unchecked", "") if h.get("watch") else ("manual", "")
+            if r["message"]:
+                detail = f"{r['message']}. {detail}".rstrip(". ") if detail else r["message"]
         rows.append((h, label, state, detail))
     return rows
 
@@ -184,16 +209,20 @@ def _hold_rows(out: str, pr: dict, repo: str, check: bool) -> list[tuple[dict, s
 def cmd_holds(args) -> int:
     out = _out_dir(args)
     pr = worktree.load_pr(args.repo) or {}
-    rows = _hold_rows(out, pr, args.repo, args.check)
+    rows = _hold_rows(out, pr, args.repo, args.check, rebind=args.rebind)
     if not rows:
         print("Nothing on hold.")
         return 0
     for h, label, state, detail in rows:
         print(f"{h['id']:<4} {label}\n     until: {h['until']}" + (f"\n     watch: {h['watch']}" if h.get("watch") else "")
-              + (f"\n     [{state.upper()}] {detail}" if args.check else ""))
+              + (f"\n     [{state.upper()}] {detail}" if args.check or state == "stale" else ""))
     if args.check and any(r[2] == "met" for r in rows):
         print("\nA watched condition has been met: tell the maintainer, with the detail above. Do not act on the "
               "finding or release the hold yourself; that is their decision.")
+    if any(r[2] == "stale" for r in rows):
+        print("\nA hold no longer names a finding in the brief (STALE above): tell the maintainer. Until they "
+              "re-point it, `review.py changes` refuses to list any work.")
+        return 1
     return 0
 
 
@@ -240,7 +269,8 @@ def cmd_status(args) -> int:
               + (f"; {'; '.join(extra)}" if extra else ""))
         for label, state, until, detail in r["holds"]:
             print(f"       on hold: {label}, until {until}"
-                  + (f"  [{state.upper()}: {detail}]" if args.check_holds and state != "manual" else ""))
+                  + (f"  [{state.upper()}: {detail}]" if (args.check_holds and state != "manual") or state == "stale"
+                     else ""))
     return 0
 
 
@@ -468,8 +498,17 @@ def cmd_submit(args) -> int:
         print("\nFix the report (not the verdicts: if a claim cannot be supported, the verdict is `unverified`), "
               "then submit again.")
         return 1
+    validated = os.path.join(out, "report.validated.json")
+    if os.path.isfile(validated):
+        # Entries written while the maintainer read the brief being replaced mean findings of *that* brief.
+        answers.bind(out, _load(validated))
     final = validate.finalize(report, ev, result)
-    _dump(os.path.join(out, "report.validated.json"), final)
+    for h, r in zip(final["holds"], answers.bind(out, final)["hold"]):
+        if r["state"] != "review":
+            h["finding_id"] = r["finding"]["id"] if r["finding"] else None
+            if r["state"] in ("stale", "missing"):
+                h["stale"] = r["message"]
+    _dump(validated, final)
     text = render.brief(final, ev, fmt="text")
     with open(os.path.join(out, "brief.txt"), "w", encoding="utf-8") as fh:
         fh.write(text + "\n")
@@ -550,6 +589,8 @@ def main(argv=None) -> int:
 
     p = sub.add_parser("changes", help="the work list for findings the maintainer wants fixed ([[change]] in "
                                        "answers.toml): commit messages, and where to push")
+    p.add_argument("--rebind", action="store_true", help="the maintainer's confirmation: bind entries whose finding "
+                   "changed in a re-run to the finding their number or id names now")
     p.set_defaults(fn=cmd_changes)
 
     p = sub.add_parser("hold", help="put a finding (or `all`: the whole review) on hold until a condition holds")
@@ -560,6 +601,8 @@ def main(argv=None) -> int:
 
     p = sub.add_parser("holds", help="list this review's holds")
     p.add_argument("--check", action="store_true", help="check each hold's `watch` condition with gh")
+    p.add_argument("--rebind", action="store_true", help="the maintainer's confirmation: bind holds whose finding "
+                   "changed in a re-run to the finding their number or id names now")
     p.set_defaults(fn=cmd_holds)
 
     p = sub.add_parser("promote", help="add answers marked scope = \"project\" to AGENTS.md's Invariants section")
