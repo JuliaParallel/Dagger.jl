@@ -41,6 +41,18 @@ Findings can also wait on someone or something; an agent can check the `--watch`
 Each PR's review lives in its own worktree, with its state in `.review/` there, so several reviews can run
 for days side by side; `$R status` lists them. Agents follow [`REVIEW.md`](REVIEW.md). Requires Python 3.11+ and git; `gh` only for `--pr`.
 
+## Live dashboard
+
+Run `$R serve` and open [the local dashboard](http://127.0.0.1:8787/). It groups active
+reviews by next action and links to GitHub checks and local Markdown briefs.
+The page rereads the worktrees every three seconds. When authenticated `gh` is available, one
+GitHub query every 45 seconds refreshes PR state, head, mergeability and the check rollup.
+`$R serve --offline` uses local review state only. The server binds to loopback and reads
+review files without changing them.
+
+Install [Pandoc](https://pandoc.org/installing.html) to render the briefs in the browser. The
+Markdown source and download remain available without Pandoc. Use `--port` to pick another port.
+
 ## The categories
 
 Defined in [`categories.toml`](categories.toml), one rubric each in [`rubric/`](rubric/):

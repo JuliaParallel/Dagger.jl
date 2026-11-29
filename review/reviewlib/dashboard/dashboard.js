@@ -1,0 +1,169 @@
+"use strict";
+
+const rows = document.querySelector("#rows");
+const empty = document.querySelector("#empty");
+const connection = document.querySelector("#connection");
+const search = document.querySelector("#search");
+const includeClosed = document.querySelector("#include-closed");
+const queues = Array.from(document.querySelectorAll("[data-queue]"));
+let selectedQueue = "active";
+let reviews = [];
+let snapshot = null;
+let loaded = false;
+
+function element(tag, text, className) {
+  const el = document.createElement(tag);
+  if (text) el.textContent = text;
+  if (className) el.className = className;
+  return el;
+}
+
+function link(href, text) {
+  const el = element("a", text);
+  el.href = href;
+  return el;
+}
+
+function count(number, label) {
+  return number ? `${number} ${label}${number === 1 ? "" : "s"}` : "";
+}
+
+function checksLabel(review) {
+  if (!review.live) return ["Unavailable", "muted"];
+  switch (review.ci) {
+    case "SUCCESS": return ["Passing", "positive"];
+    case "ERROR":
+    case "FAILURE": return ["Failing", "attention"];
+    case "EXPECTED":
+    case "PENDING": return ["Pending", "waiting"];
+    default: return ["No result", "muted"];
+  }
+}
+
+function reviewRow(review) {
+  const tr = element("tr");
+  tr.dataset.id = review.id;
+
+  const pr = element("td", "", "pr");
+  const heading = review.url ? link(review.url, `#${review.number} ${review.title}`)
+                             : element("span", `#${review.number} ${review.title}`);
+  heading.className = "pr-title";
+  pr.append(heading);
+  const info = [review.author, review.head?.slice(0, 8)];
+  if (review.draft) info.push("Draft");
+  if (review.queue === "archived") info.push(review.state.toLowerCase());
+  pr.append(element("div", info.filter(Boolean).join(" · "), "minor"));
+
+  const stage = element("td");
+  const stages = {started: "Started", collected: "Evidence collected", reviewing: "Reviewing", briefed: "Brief ready"};
+  stage.append(element("span", review.stale ? "Head changed" : stages[review.stage], review.stale ? "attention" : ""));
+  const findings = [
+    count(review.findings.blocker, "blocker"),
+    count(review.findings["should-fix"], "should-fix"),
+    review.verdicts?.unverified ? `${review.verdicts.unverified} unverified` : "",
+  ].filter(Boolean);
+  if (findings.length && !review.stale) stage.append(element("div", findings.join(" · "), "minor"));
+
+  const checks = element("td");
+  const [label, tone] = checksLabel(review);
+  const check = review.url && review.live ? link(`${review.url}/checks`, label) : element("span", label);
+  check.className = `checks ${tone}`;
+  checks.append(check);
+
+  const next = element("td", "", "next");
+  next.append(element("span", review.action, review.queue === "maintainer" ? "attention" : ""));
+  const details = [
+    review.local_error, review.answers_error,
+    ...review.unresolved, count(review.open_questions, "open question"),
+    review.unapplied_answers ? `${count(review.unapplied_answers, "answer")} to rerun` : "", count(review.changes, "requested fix"),
+    ...review.holds.map(until => `On hold until ${until}`),
+  ].filter(Boolean);
+  if (review.stale) details.unshift(`Brief head ${review.report_head?.slice(0, 8) || "unrecorded"}`);
+  if (review.mergeable === "CONFLICTING") details.push("GitHub reports merge conflicts");
+  if (details.length) {
+    const more = element("details");
+    const list = element("ul");
+    for (const line of details) list.append(element("li", line));
+    more.append(element("summary", "Review details"), list);
+    next.append(more);
+  }
+
+  const brief = element("td", "", "brief-links");
+  if (review.brief) {
+    brief.append(link(review.brief, "Read brief"), link(`${review.brief}.md`, "Markdown"));
+  } else {
+    brief.append(element("span", "—", "minor"));
+  }
+  tr.append(pr, stage, checks, next, brief);
+  return tr;
+}
+
+function displayReviews() {
+  const expanded = new Set(Array.from(rows.querySelectorAll("details[open]"), el => el.closest("tr").dataset.id));
+  const active = reviews.filter(review => review.queue !== "archived");
+  for (const btn of queues) {
+    const queue = btn.dataset.queue;
+    const subset = queue === "active" ? active : active.filter(review => review.queue === queue);
+    btn.querySelector("strong").textContent = loaded ? subset.length : "–";
+    btn.setAttribute("aria-pressed", queue === selectedQueue);
+  }
+  const query = search.value.trim().toLowerCase();
+  const shown = (includeClosed.checked ? reviews : active).filter(review => {
+    if (selectedQueue !== "active" && review.queue !== selectedQueue) return false;
+    return `#${review.number} ${review.title} ${review.author || ""} ${review.repository} ${review.action}`
+      .toLowerCase().includes(query);
+  });
+  const order = {maintainer: 0, review: 1, waiting: 2, archived: 3};
+  shown.sort((a, b) => order[a.queue] - order[b.queue] || b.number - a.number);
+  const rendered = shown.map(review => {
+    const row = reviewRow(review);
+    const detail = row.querySelector("details");
+    if (detail && expanded.has(review.id)) detail.open = true;
+    return row;
+  });
+  rows.replaceChildren(...rendered);
+  empty.hidden = shown.length > 0;
+  if (loaded) empty.textContent = reviews.length ? "No reviews match this view." : "Start a review worktree to see it here.";
+}
+
+async function refresh() {
+  try {
+    const response = await fetch("/api/reviews", {cache: "no-store"});
+    if (!response.ok) throw new Error(response.status);
+    const data = await response.json();
+    loaded = true;
+    const state = JSON.stringify(data.reviews);
+    if (state !== snapshot) {
+      snapshot = state;
+      reviews = data.reviews;
+      displayReviews();
+    }
+    const time = data.checked_at ? new Date(data.checked_at).toLocaleTimeString([], {hour: "numeric", minute: "2-digit"}) : "";
+    const labels = {
+      live: `GitHub checked at ${time}`,
+      unavailable: time ? `GitHub unavailable · last checked at ${time}` : "GitHub unavailable · showing local review state",
+      offline: "Local review state · GitHub polling off",
+      connecting: "Checking GitHub…",
+    };
+    connection.textContent = labels[data.github];
+    connection.dataset.live = data.github === "live" ? "true" : "false";
+  } catch {
+    connection.textContent = "Dashboard connection lost · retrying";
+    connection.dataset.live = "false";
+  } finally {
+    window.setTimeout(refresh, 3000);
+  }
+}
+
+for (const btn of queues) {
+  btn.addEventListener("click", () => {
+    selectedQueue = btn.dataset.queue;
+    displayReviews();
+  });
+}
+search.addEventListener("input", displayReviews);
+includeClosed.addEventListener("change", () => {
+  if (includeClosed.checked) selectedQueue = "active";
+  displayReviews();
+});
+refresh();

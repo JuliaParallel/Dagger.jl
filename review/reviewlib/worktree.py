@@ -228,43 +228,52 @@ def start(repo: str, number: int, *, prefix: str | None = None, branch: str | No
     return record, notes
 
 
+def load_report(path: str) -> dict | None:
+    try:
+        with open(os.path.join(state_dir(path), "report.validated.json"), encoding="utf-8") as fh:
+            return json.load(fh)
+    except FileNotFoundError:
+        return None
+
+
+def status_row(w: dict, pr: dict, rep: dict | None) -> dict:
+    """The local review stage and maintainer questions for one worktree."""
+    sdir = state_dir(w["path"])
+    row = {"number": pr["number"], "title": pr.get("title") or "", "path": w["path"], "branch": w["branch"],
+           "state": pr.get("state", "?"), "stage": "started", "verdicts": None, "open_questions": None,
+           "unapplied_answers": None}
+    if os.path.isfile(os.path.join(sdir, "evidence.json")):
+        row["stage"] = "collected"
+    frag_dir = os.path.join(sdir, "fragments")
+    if os.path.isdir(frag_dir) and any(f.endswith(".json") and not f.startswith("_") for f in os.listdir(frag_dir)):
+        row["stage"] = "reviewing"
+    if rep is not None:
+        row["stage"] = "briefed"
+        counts: dict[str, int] = {}
+        for entry in (rep.get("categories") or {}).values():
+            counts[entry.get("verdict", "?")] = counts.get(entry.get("verdict", "?"), 0) + 1
+        row["verdicts"] = counts
+    # Questions and answers as they stand now, not as the brief recorded them: the maintainer answers
+    # after reading the brief, and `status` is how they see that `rerun` is still to do.
+    try:
+        given = answers_mod.load_answers(sdir, record=False)
+        new, withdrawn = answers_mod.pending(sdir, given)
+    except ValueError as err:
+        row["answers_error"] = str(err)
+        given, new, withdrawn = [], [], []
+    if rep is not None:
+        answered = {a["question"] for a in given if a["question"]}
+        row["open_questions"] = sum(1 for q in rep.get("questions") or []
+                                    if not q.get("answered") and q.get("ref") not in answered)
+    row["unapplied_answers"] = len(new) + len(withdrawn)
+    return row
+
+
 def status(repo: str) -> list[dict]:
     """Every review worktree of this repository, with where its review stands."""
     out = []
     for w in worktrees(repo):
         pr = load_pr(w["path"])
-        if not pr:
-            continue
-        sdir = state_dir(w["path"])
-        row = {"number": pr["number"], "title": pr.get("title") or "", "path": w["path"], "branch": w["branch"],
-               "state": pr.get("state", "?"), "stage": "started", "verdicts": None, "open_questions": None,
-               "unapplied_answers": None}
-        if os.path.isfile(os.path.join(sdir, "evidence.json")):
-            row["stage"] = "collected"
-        frag_dir = os.path.join(sdir, "fragments")
-        if os.path.isdir(frag_dir) and any(f.endswith(".json") and not f.startswith("_") for f in os.listdir(frag_dir)):
-            row["stage"] = "reviewing"
-        validated = os.path.join(sdir, "report.validated.json")
-        if os.path.isfile(validated):
-            with open(validated, encoding="utf-8") as fh:
-                rep = json.load(fh)
-            row["stage"] = "briefed"
-            counts: dict[str, int] = {}
-            for entry in (rep.get("categories") or {}).values():
-                counts[entry.get("verdict", "?")] = counts.get(entry.get("verdict", "?"), 0) + 1
-            row["verdicts"] = counts
-        # Questions and answers as they stand now, not as the brief recorded them: the maintainer answers
-        # after reading the brief, and `status` is how they see that `rerun` is still to do.
-        try:
-            given = answers_mod.load_answers(sdir, record=False)
-            new, withdrawn = answers_mod.pending(sdir, given)
-        except ValueError as err:
-            row["answers_error"] = str(err)
-            given, new, withdrawn = [], [], []
-        if os.path.isfile(validated):
-            answered = {a["question"] for a in given if a["question"]}
-            row["open_questions"] = sum(1 for q in rep.get("questions") or []
-                                        if not q.get("answered") and q.get("ref") not in answered)
-        row["unapplied_answers"] = len(new) + len(withdrawn)
-        out.append(row)
+        if pr:
+            out.append(status_row(w, pr, load_report(w["path"])))
     return sorted(out, key=lambda r: r["number"])

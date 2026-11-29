@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Dagger reviews</title>
+  <link rel="stylesheet" href="/dashboard.css">
+  <script src="/dashboard.js" defer></script>
+</head>
+<body>
+  <main class="dashboard">
+    <header class="page-header">
+      <h1>Dagger reviews</h1>
+      <p id="connection" class="connection" role="status">Loading review worktrees…</p>
+    </header>
+
+    <nav class="queues" aria-label="Review queue">
+      <button type="button" data-queue="active" aria-pressed="true"><strong>–</strong>Open reviews</button>
+      <button type="button" data-queue="maintainer" aria-pressed="false"><strong>–</strong>Needs your input</button>
+      <button type="button" data-queue="review" aria-pressed="false"><strong>–</strong>Reviewer work</button>
+      <button type="button" data-queue="waiting" aria-pressed="false"><strong>–</strong>Waiting</button>
+    </nav>
+
+    <section class="reviews" aria-label="Pull requests">
+      <div class="controls">
+        <label class="search">Search reviews <input id="search" type="search" placeholder="PR number, title, or author"></label>
+        <label class="archive"><input id="include-closed" type="checkbox"> Include closed PRs</label>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th scope="col">Pull request</th><th scope="col">Review</th><th scope="col">GitHub checks</th><th scope="col">Next action</th><th scope="col">Brief</th></tr>
+          </thead>
+          <tbody id="rows"></tbody>
+        </table>
+        <p id="empty" class="empty">Loading reviews…</p>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

@@ -1,0 +1,99 @@
+:root {
+  color-scheme: light;
+  --page: #f3f1ec;
+  --surface: #fffefa;
+  --ink: #222723;
+  --subtle: #59615d;
+  --line: #dbded5;
+  --link: #235a4b;
+  --active: #e4eee6;
+  --attention: #933b20;
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+  background: var(--page);
+  color: var(--ink);
+}
+
+* { box-sizing: border-box; }
+body { margin: 0; }
+a { color: var(--link); text-underline-offset: 3px; }
+a:hover { color: #193f36; }
+button, input { font: inherit; color: inherit; }
+:focus-visible { outline: 2px solid var(--link); outline-offset: 3px; }
+
+.dashboard { max-width: 1520px; margin: 0 auto; padding: 52px clamp(18px, 4vw, 64px); }
+.page-header { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 4px 24px; }
+h1 { margin: 0; font-size: clamp(2rem, 4vw, 3.25rem); letter-spacing: -.065em; line-height: 1.2; }
+.connection { color: var(--subtle); font-size: .875rem; margin: 0; }
+.connection[data-live="true"]::before {
+  background: #427e63;
+  content: "";
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  margin: 0 .55em .08em 0;
+}
+
+.queues { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin: 24px 0 28px; }
+.queues button {
+  cursor: pointer;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  border-radius: 8px;
+  text-align: left;
+  padding: 12px 16px 14px;
+  color: var(--subtle);
+  font-size: .9rem;
+}
+.queues button[aria-pressed="true"] { background: var(--active); border-color: #91af9a; color: #255743; }
+.queues strong { display: block; font-size: 1.75rem; font-variant-numeric: tabular-nums; color: var(--ink); }
+
+.reviews { border: 1px solid var(--line); border-radius: 10px; background: var(--surface); }
+.controls { padding: 14px 18px; display: flex; align-items: end; flex-wrap: wrap; gap: 12px 20px; justify-content: space-between; }
+.search, .archive { font-size: .85rem; }
+.search { display: grid; gap: 5px; width: min(340px, 100%); font-weight: 600; }
+.search input { border: 1px solid #c5ccc3; background: var(--surface); border-radius: 5px; padding: 8px 10px; font-weight: normal; }
+.archive { display: flex; gap: 5px; align-items: center; min-height: 37px; }
+.archive input { accent-color: var(--link); }
+.table-wrap { overflow: auto; }
+table { border-collapse: collapse; text-align: left; width: 100%; font-size: .875rem; }
+.dashboard table { min-width: 720px; }
+th { font-size: .78rem; font-weight: 650; color: var(--subtle); background: #f6f7f3; }
+td, th { padding: 12px 16px; border-top: 1px solid var(--line); vertical-align: top; }
+tbody tr:hover { background: #f9faf5; }
+.pr { width: 34%; }
+.pr-title { font-weight: 650; color: var(--ink); }
+.next { width: 25%; }
+.minor { font-size: .78rem; color: var(--subtle); margin-top: 5px; }
+.checks { white-space: nowrap; font-weight: 630; }
+.attention { color: var(--attention); font-weight: 650; }
+.positive { color: var(--link); }
+.waiting { color: #75570d; }
+.muted { color: var(--subtle); }
+.brief-links a { display: block; white-space: nowrap; }
+.brief-links a + a { font-size: .78rem; margin-top: 4px; }
+.next details { margin-top: 5px; color: var(--subtle); font-size: .78rem; }
+summary { cursor: pointer; }
+.next ul { padding-left: 16px; margin-bottom: 0; }
+.empty { padding: 16px; margin: 0; color: var(--subtle); border-top: 1px solid var(--line); }
+
+.report { max-width: 990px; margin: 0 auto; padding: 28px clamp(16px, 4vw, 44px); }
+.report nav { display: flex; gap: 20px; font-size: .875rem; margin-bottom: 22px; }
+.report article { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: clamp(14px, 4vw, 36px); line-height: 1.55; overflow: auto; }
+.report article h1 { font-size: clamp(1.7rem, 4vw, 2.45rem); letter-spacing: -.045em; }
+.report article table { margin: 1rem 0; }
+.report pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+.report code { background: var(--page); border-radius: 3px; padding: 1px 3px; }
+.report details { margin: 14px 0; }
+
+@media (max-width: 720px) {
+  .dashboard { padding-top: 22px; }
+  .queues { grid-template-columns: repeat(2, 1fr); }
+  .controls { padding-inline: 12px; }
+  .table-wrap { overflow: visible; }
+  .dashboard table, .dashboard tbody { display: block; min-width: 0; }
+  .dashboard thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .dashboard tr { display: grid; grid-template-columns: 1fr 1fr; border-top: 1px solid var(--line); padding: 12px; gap: 10px; }
+  .dashboard td { padding: 0; border: 0; width: auto; }
+  .dashboard .pr { grid-column: 1 / -1; }
+}

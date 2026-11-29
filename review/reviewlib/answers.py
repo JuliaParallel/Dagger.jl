@@ -460,7 +460,7 @@ def lookup(final: dict, ref) -> dict | None:
     return by_id.get(ref)
 
 
-def bind(out_dir: str, final: dict, rebind: tuple[str, ...] = ()) -> dict[str, list[dict]]:
+def bind(out_dir: str, final: dict, rebind: tuple[str, ...] = (), *, record: bool = True) -> dict[str, list[dict]]:
     """Resolve every [[change]] and [[hold]] in answers.toml against the brief `final`, binding each entry
     used for the first time to the finding its reference names now. Returns {"change": [...], "hold": [...]}
     with, per entry, {entry, state, finding, number, message}; `state` is:
@@ -473,7 +473,8 @@ def bind(out_dir: str, final: dict, rebind: tuple[str, ...] = ()) -> dict[str, l
 
     `rebind` names the kinds ("change", "hold") whose stale entries are bound afresh to what their reference
     names now: the maintainer's way of saying "the finding under this number is still the one I meant".
-    `changes --rebind` confirms stale changes and `holds --rebind` stale holds; neither touches the other."""
+    `changes --rebind` confirms stale changes and `holds --rebind` stale holds; neither touches the other.
+    `record=False` resolves bindings without writing tags or snapshots."""
     path = os.path.join(out_dir, BINDINGS_FILE)
     old: dict[str, dict] = {}
     if os.path.isfile(path):
@@ -511,7 +512,7 @@ def bind(out_dir: str, final: dict, rebind: tuple[str, ...] = ()) -> dict[str, l
                 ks.append(f"{kind}@{fresh}")
                 inh.append(prior)
         keys[kind], inherited[kind] = ks, inh
-    if planned and not _write_tags(out_dir, planned):
+    if planned and (not record or not _write_tags(out_dir, planned)):
         for (kind, i) in planned:                     # untaggable: the entry keeps the ordinal key
             keys[kind][i] = _legacy_keys(loaded[kind], kind)[i]
         planned = {}
@@ -564,7 +565,7 @@ def bind(out_dir: str, final: dict, rebind: tuple[str, ...] = ()) -> dict[str, l
             new[key] = _snapshot(f, numbers[f["id"]], ref)
             row.update(state="ok", finding=f, number=numbers[f["id"]],
                        message="re-bound at the maintainer's request" if snap is not None else "")
-    if new != old:
+    if record and new != old:
         with open(path, "w", encoding="utf-8") as fh:
             json.dump(new, fh, indent=1, ensure_ascii=False)
             fh.write("\n")

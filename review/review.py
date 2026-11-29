@@ -3,6 +3,7 @@
 
     python3 review/review.py start    <PR> [--prefix P]  # worktree ../Dagger-<PR>, branch <P>/review/pr<PR>
     python3 review/review.py status                   # every review worktree, and where its review stands
+    python3 review/review.py serve                    # live review dashboard on localhost
     python3 review/review.py collect  [--base REF] [--head REF|WORKTREE] [--pr N] ...
     python3 review/review.py attach   NAME=PATH ... [--remove NAME]   # a measurement made during the review
     python3 review/review.py task     <category>
@@ -353,6 +354,12 @@ def cmd_status(args) -> int:
                   + (f"  [{state.upper()}: {detail}]" if (args.check_holds and state != "manual") or state == "stale"
                      else ""))
     return 0
+
+
+def cmd_serve(args) -> int:
+    from reviewlib import dashboard
+
+    return dashboard.serve(args.repo, args.port, offline=args.offline)
 
 
 def cmd_collect(args) -> int:
@@ -747,6 +754,11 @@ def main(argv=None) -> int:
     p = sub.add_parser("status", help="list review worktrees and where each review stands")
     p.add_argument("--check-holds", action="store_true", help="also check each hold's `watch` condition with gh")
     p.set_defaults(fn=cmd_status)
+
+    p = sub.add_parser("serve", help="serve the read-only review dashboard on localhost")
+    p.add_argument("--port", type=int, default=8787, help="loopback port (default: 8787)")
+    p.add_argument("--offline", action="store_true", help="use local review state without polling GitHub")
+    p.set_defaults(fn=cmd_serve)
 
     p = sub.add_parser("collect", help="gather evidence about a change into evidence.json")
     p.add_argument("--base", help="base revision (default: where the PR head forked from its base branch, even once merged; "
