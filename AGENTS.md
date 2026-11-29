@@ -1115,3 +1115,60 @@ this section verbatim). Each entry is one bullet starting with `- `.
     round-trip check and fall back to ordinal keys, so deleting one real hold
     moves another onto the wrong finding. Parse the prefix at each candidate
     location to distinguish complete TOML from an open multiline value.
+
+103. **In eager mode, the scheduler's root thunk counts as running for the
+    scheduler's whole life.** `start_state` credits it to `running_count`, and
+    it gives the credit back only after `state.halt` is notified. So
+    `running_count == 0` never happens before a halt, and any wait for "all
+    running work has drained" must allow for the root (`<= 1` while it is
+    alive, as `cancel!`'s halt drain does via `_eager_root_thunk`). The old
+    halt only looked fast because `cancel!`'s fallback pass interrupted the
+    root, which released its credit; once the fallback skipped the root,
+    every `cancel!(; halt_sch=true)` waited out its full 5 s timeout (PR
+    #803). Note also that thunks waiting on dependencies hold no credit until
+    they become ready, so `running_count` covers running and ready work only.
+    Compare the root by identity and not-finished state, not by id alone:
+    Thunk pooling (lesson 8) hands a recycled thunk a fresh id.
+
+104. **Per-processor bookkeeping registered together must be dropped
+    together.** The processor runner records a task's `cancel_tokens` entry
+    in the same lock as its `task_specs` entry, but `DoTaskSpec` dropped the
+    token only for cancelled tasks. Every normally finished task's token
+    stayed behind for the processor's lifetime, and `cancel!`'s pre-running
+    pass (tokens with no `istate.tasks` entry) took each one for a task that
+    had not started yet: every `cancel!()` re-"cancelled" every task the
+    processor had ever run, posting a discarded `InterruptException` result
+    and leaving its id in `istate.cancelled` for good. Nothing visible broke,
+    so it went unnoticed until `cancel!` had to report whether it did
+    anything (PR #803). When code infers a state ("not started yet") from the
+    *absence* of one entry next to the *presence* of another, check that
+    every exit path removes them as a pair.
+
+105. **A queued cancellation result does not yet mark the thunk finished.**
+     A second cancel can acquire the scheduler lock before its result loop.
+     It must recognize a cancellation already queued for this thunk, or the
+     fallback posts another result and reports a cancellation it did not make.
+     Hold the scheduler lock across both requests in a regression test so the
+     result loop cannot make the race disappear. Reset the pending marker
+     when recycling a thunk or invalidating a completed result for replay.
+
+106. **Never leave a timer running that Dagger cannot stop on its own.**
+    A background task that loops on `sleep` (or any repeating `Timer`) keeps
+    libuv's event loop alive. Julia writes a package image only once that loop
+    is idle (`jl_task_wait_empty`), printing a notice after 10 ms and every
+    15 s after that: "waiting for IO to finish" on Julia 1.10-1.12, "Waiting
+    for background task / IO / timer to finish" on 1.13 and later (match
+    both when testing for it). The `errormonitor_tracked` reaper slept
+    once a second until the tracked list was empty, but a downstream package
+    whose precompile workload ran one `Dagger.@spawn` left the eager
+    scheduler's tasks tracked forever, so its precompilation never finished
+    (killed after 300 s); PackageCompiler builds are exposed the same way.
+    Tasks blocked on a `Condition` or `Channel` are harmless here: they hold no
+    libuv handle, and a downstream image never serializes Dagger's globals.
+    Do periodic housekeeping on a path that already runs (the tracked list is
+    now swept by the push that doubles it). And check what a background loop's
+    *last* iteration did before removing it: the reaper's final sweep was what
+    emptied the tracked list of `Task`s before Dagger's own image was written,
+    and without it precompilation fails with "Task cannot be serialized". The
+    precompile workload now waits for the interrupted tasks and empties the
+    list itself.
