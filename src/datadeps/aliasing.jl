@@ -695,8 +695,10 @@ must not be recorded for freeing.
 `Chunk`. Beyond that, only values in one process can be the same object, so this
 compares payloads only when both are local. Under uniform (MPI) execution that
 comparison is skipped (`false`): whether a slot is freed must agree across ranks,
-and no rank holds both payloads; there, two spaces of one process are a host and
-a device, between which `move` always copies.
+and only the rank that owns both payloads could compare them, so the others would
+answer differently. This is a uniformity requirement, not a claim that MPI is
+safe: a GPU `move` can return its input (a device array already on the target
+device), so an identity move under MPI is not ruled out, only left undetected.
 """
 function slot_holds_value(accel, x, y::Chunk)
     y === x && return true
