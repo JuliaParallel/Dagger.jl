@@ -237,11 +237,16 @@ holds). Never re-point or `--rebind` on your own.
   requested solution, or says the solution is the agent's when the maintainer asked only for the finding
   to be addressed; then what was changed, and how it was verified (the test that fails without the change).
 - Follow AGENTS.md as for any change, and run the tests the change touches.
+- **Before pushing, check the commits `R changes` lists**: everything HEAD carries beyond the PR head is
+  pushed, and the branch may also hold the maintainer's experiments.
 - **Push directly to the original author's branch** (`R changes` prints the command). Fast-forward only:
   if the author pushed meanwhile, fetch and rebase onto their branch first. Never force-push someone
   else's branch. Then run `R start <N>` so the review records the new head.
-- **If a change cannot be pushed** (the PR does not allow maintainer edits, the push is refused, or a fix
-  needs a decision only the author can make), post it as a PR review instead (`gh pr review <N> --comment`),
+- **A merged or closed PR is not pushed to.** Its review branch starts at the base branch's tip (step 0),
+  so the commits are a follow-up: push them to a new branch and open a new PR (`R changes` prints both).
+- **If a change cannot be pushed** (a fork's PR that does not allow maintainer edits, which `R changes`
+  warns about; the push is refused; or a fix needs a decision only the author can make), post it as a PR
+  review instead (`gh pr review <N> --comment`),
   one section per finding with the proposed change. A posted review must open by saying it was written by
   an AI agent acting on the maintainer's review feedback (`R changes` prints the sentence to use).
 - Do not post or push anything else, and do not merge.

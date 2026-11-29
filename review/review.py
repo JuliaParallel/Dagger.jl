@@ -33,7 +33,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from reviewlib import answers, calibrate, collect as collect_mod, config, render, tasks, validate  # noqa: E402
 from reviewlib import holds as holds_mod, worktree  # noqa: E402
-from reviewlib.gitutil import WORKTREE, GitError, default_base, repo_root  # noqa: E402
+from reviewlib.gitutil import WORKTREE, GitError, default_base, git, repo_root  # noqa: E402
 
 
 def _out_dir(args) -> str:
@@ -69,6 +69,50 @@ def _dump(path: str, data) -> None:
 AGENT_REVIEW_NOTE = ("*This review was written by an AI agent, acting on {who}'s review feedback: {who} agreed "
                      "with the findings below and asked for them to be addressed before merging. They could not be "
                      "pushed to this branch directly ({why}).*")
+
+
+def _push_guidance(repo: str, pr: dict) -> list[str]:
+    """Where the commits go, after listing them. An open PR's fixes go to the author's branch; a merged or
+    closed PR's review branch started at its base branch's tip, so its commits are a follow-up for a new
+    branch and PR, and pushing it to the author's old branch would push the base branch with them."""
+    number = pr.get("number") or "<N>"
+    follow_up = (pr.get("state") or "OPEN").upper() != "OPEN"
+    since = pr.get("base_ref") if follow_up else pr.get("head")
+    out = []
+    if since:
+        log = git(repo, "log", "--oneline", "--no-decorate", f"{since}..HEAD", check=False).splitlines()
+        where = f"the tip of {since}" if follow_up else f"the PR head {since[:12]}"
+        out.append(f"HEAD carries {len(log)} commit(s) beyond {where}; every one of them is pushed below, so check "
+                   "that each is one of the commits above (the branch may also hold the maintainer's experiments):")
+        out += [f"  {line}" for line in log] or ["  (none yet: commit the fixes first)"]
+        out.append("")
+    if follow_up:
+        remote, _, base = (pr.get("base_ref") or "origin/master").partition("/")
+        branch = pr.get("branch") or "<branch>"
+        out.append(f"PR #{number} is {pr['state'].lower()}, so these commits are a follow-up, not more of its work: do "
+                   f"not push them to the author's old branch{' ' + pr['head_ref'] if pr.get('head_ref') else ''}. "
+                   f"Push them to a new branch and open a new PR against {base} that refers to #{number}:\n"
+                   f"  git push {remote} HEAD:{branch}\n"
+                   f"  gh pr create --base {base} --head {branch}")
+        return out
+    if pr.get("head_repo") and pr.get("head_ref"):
+        url = f"git@github.com:{pr['head_repo']}.git"
+        out.append(f"Push to the author's branch: `git push {url} HEAD:{pr['head_ref']}` (fast-forward only: if the "
+                   f"author pushed meanwhile, `git fetch {url} {pr['head_ref']}` and rebase onto it first; never "
+                   "force-push).")
+        cross = pr.get("cross_repository")
+        if cross is True and pr.get("maintainer_can_modify") is False:
+            out.append("NOTE: the PR comes from a fork that does not allow maintainers to push to its branch, so "
+                       "expect the push to be refused.")
+        elif cross is None:
+            out.append(f"NOTE: the review's pr.json does not say whether the PR comes from a fork; run "
+                       f"`review.py start {number}` again to record it.")
+    out.append(f"\nThen run `review.py start {number}` again, so the review records the new head.")
+    out.append(f"\nIf the commits cannot be pushed (refused, or a fix needs the author's decision), post them as a "
+               f"PR review instead (`gh pr review {number} --comment --body-file <file>`), one section per finding "
+               "with the proposed change, opening with:\n\n  "
+               + AGENT_REVIEW_NOTE.format(who="<maintainer>", why="<reason>"))
+    return out
 
 
 def cmd_changes(args) -> int:
@@ -122,17 +166,7 @@ def cmd_changes(args) -> int:
         print(f"     Requested: {how}" if c["solution"] else
               "     Requested: address as reported; the solution below is the agent's.")
         print("\n     <what was changed and why, and how it was verified>\n")
-    if pr.get("head_repo") and pr.get("head_ref"):
-        url = f"git@github.com:{pr['head_repo']}.git"
-        print(f"Push to the author's branch: `git push {url} HEAD:{pr['head_ref']}` (fast-forward only: if the author "
-              f"pushed meanwhile, `git fetch {url} {pr['head_ref']}` and rebase onto it first; never force-push).")
-        if pr.get("maintainer_can_modify") is False:
-            print("NOTE: the PR does not allow maintainers to push to its branch, so expect the push to be refused.")
-    print("\nThen run `review.py start <N>` again, so the review records the new head.")
-    print("\nIf the commits cannot be pushed (refused, or a fix needs the author's decision), post them as a PR "
-          "review instead (`gh pr review <N> --comment --body-file <file>`), one section per finding with the "
-          "proposed change, opening with:\n\n  "
-          + AGENT_REVIEW_NOTE.format(who="<maintainer>", why="<reason>"))
+    print("\n".join(_push_guidance(args.repo, pr)))
     return 0
 
 

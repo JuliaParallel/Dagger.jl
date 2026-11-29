@@ -1039,11 +1039,11 @@ class TestWorktree(unittest.TestCase):
         self.pr_json = os.path.join(self.tmp, "pr.json")
         self.set_pr("OPEN")
 
-    def set_pr(self, state):
+    def set_pr(self, state, **extra):
         with open(self.pr_json, "w") as fh:
             json.dump({"number": 7, "title": "Add tilecount", "state": state, "url": "https://example/pr/7",
                        "headRefOid": self.head, "headRefName": "feature", "baseRefName": "master",
-                       "author": {"login": "someone"}}, fh)
+                       "author": {"login": "someone"}, **extra}, fh)
 
     def run_cli(self, cwd, *argv):
         import contextlib, io
@@ -1115,6 +1115,57 @@ class TestWorktree(unittest.TestCase):
         self.assertEqual(self.git_out(wt, "rev-parse", "HEAD"), self.git_out(self.main, "rev-parse", "origin/master"))
         self.assertIn("follow-up", text)
         self.assertEqual(json.load(open(os.path.join(wt, ".review", "pr.json")))["head"], self.head)
+
+
+    def changes_in(self, wt):
+        """`changes` in worktree `wt`, with a one-finding brief and a [[change]] for it."""
+        sdir = os.path.join(wt, ".review")
+        claim = {"ref": "semantics.0", "category": "semantics", "severity": "should-fix", "basis": "traced", "text": "x"}
+        with open(os.path.join(sdir, "report.validated.json"), "w") as fh:
+            json.dump({"findings": [{"id": "F1", "title": "A defect", "detail": "", "severity": "should-fix",
+                                     "claims": [claim], "read": []}]}, fh)
+        with open(os.path.join(sdir, "answers.toml"), "w") as fh:
+            fh.write("[[change]]\nfinding = 1\n")
+        return self.run_cli(wt, "changes")
+
+    def test_changes_push_guidance(self):
+        # Same repository: GitHub says maintainerCanModify is false, and pushing works regardless.
+        self.set_pr("OPEN", headRepository={"name": "Proj", "nameWithOwner": "me/Proj"}, isCrossRepository=False,
+                    maintainerCanModify=False)
+        self.run_cli(self.main, "start", "7", "--prefix", "ab", "--pr-json", self.pr_json)
+        wt = os.path.join(self.tmp, "Proj-7")
+        write(wt, "src/fix.jl", "fix() = 1\n")
+        sh(wt, "add", "-A")
+        sh(wt, "commit", "-qm", "review: fix the defect")
+        code, text = self.changes_in(wt)
+        self.assertEqual(code, 0, text)
+        self.assertIn(f"HEAD carries 1 commit(s) beyond the PR head {self.head[:12]}", text)
+        self.assertIn("review: fix the defect", text)
+        self.assertLess(text.index("review: fix the defect"), text.index("git push git@github.com:me/Proj.git HEAD:feature"))
+        self.assertNotIn("NOTE", text)
+        # A fork that does not allow maintainer edits: the push will be refused.
+        self.set_pr("OPEN", headRepository={"name": "Proj", "nameWithOwner": "them/Proj"}, isCrossRepository=True,
+                    maintainerCanModify=False)
+        self.run_cli(self.main, "start", "7", "--pr-json", self.pr_json)
+        code, text = self.changes_in(wt)
+        self.assertIn("expect the push to be refused", text)
+
+    def test_changes_for_a_merged_pr_are_a_follow_up(self):
+        self.set_pr("MERGED", headRepository={"name": "Proj", "nameWithOwner": "me/Proj"}, isCrossRepository=False,
+                    maintainerCanModify=False)
+        self.run_cli(self.main, "start", "7", "--prefix", "ab", "--pr-json", self.pr_json)
+        wt = os.path.join(self.tmp, "Proj-7")
+        write(wt, "src/fix.jl", "fix() = 1\n")
+        sh(wt, "add", "-A")
+        sh(wt, "commit", "-qm", "review: follow-up fix")
+        code, text = self.changes_in(wt)
+        self.assertEqual(code, 0, text)
+        self.assertIn("HEAD carries 1 commit(s) beyond the tip of origin/master", text)
+        self.assertIn("review: follow-up fix", text)
+        self.assertIn("PR #7 is merged, so these commits are a follow-up", text)
+        self.assertIn("git push origin HEAD:ab/review/pr7", text)
+        self.assertNotIn("HEAD:feature", text)
+        self.assertNotIn("Push to the author's branch", text)
 
 
 class TestCalibration(unittest.TestCase):

@@ -198,6 +198,8 @@ def start(repo: str, number: int, *, prefix: str | None = None, branch: str | No
         "head_repo": (info.get("headRepository") or {}).get("nameWithOwner")
                      or ((info.get("headRepositoryOwner") or {}).get("login", "") + "/"
                          + (info.get("headRepository") or {}).get("name", "")).strip("/") or None,
+        # GitHub reports maintainerCanModify false for every same-repository PR, where pushing works anyway.
+        "cross_repository": info.get("isCrossRepository"),
         "maintainer_can_modify": info.get("maintainerCanModify"),
         "started": old.get("started", now), "updated": now,
     }
