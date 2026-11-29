@@ -991,6 +991,23 @@ class TestAnswerLoop(Fixture):
                                         {"number": 7}, self.repo, None)
         self.assertEqual(state, "met")
 
+    def test_collect_keeps_fragments_set_aside_by_rerun(self):
+        with open(os.path.join(self.out, "answers.toml"), "w") as fh:
+            fh.write('[[answer]]\nquestion = "necessity.q1"\ntext = """Yes, it stays."""\n')
+        self.assertEqual(self.run_cli("rerun")[0], 0)
+        prev = os.path.join(self.out, "fragments.previous")
+        set_aside = open(os.path.join(prev, "heterogeneity.json")).read()
+        # Necessity is redone; Heterogeneity is not, when the author pushes and the change is collected again.
+        with open(os.path.join(self.out, "fragments", "necessity.json"), "w") as fh:
+            json.dump({"verdict": "pass", "summary": "Redone.", "claims": []}, fh)
+        code, text = self.run_cli("collect", "--base", self.base, "--head", "HEAD")
+        self.assertEqual(code, 0, text)
+        self.assertEqual(os.listdir(os.path.join(self.out, "fragments")), [])
+        self.assertEqual(open(os.path.join(prev, "heterogeneity.json")).read(), set_aside)
+        self.assertIn("_findings.json", os.listdir(prev))
+        self.assertEqual(json.load(open(os.path.join(prev, "necessity.json")))["summary"], "Redone.")
+        self.assertIn("compatible.json", os.listdir(prev))
+
     def test_changes_and_holds_follow_their_finding_through_a_rerun(self):
         code, text = self.run_cli("submit")
         self.assertEqual(code, 0, text)

@@ -345,12 +345,16 @@ def cmd_collect(args) -> int:
     _dump(path, ev)
     # Fragments were written against the previous evidence. Set them aside rather than
     # deleting them: after a small change most are still right and only need re-checking.
+    # fragments.previous may already hold fragments that `rerun` set aside and nobody has redone
+    # yet; those are still the latest version of their category, so only a newer copy replaces one.
     frag_dir = os.path.join(out, "fragments")
     prev_dir = os.path.join(out, "fragments.previous")
     had = os.path.isdir(frag_dir) and any(f.endswith(".json") for f in os.listdir(frag_dir))
     if had:
-        shutil.rmtree(prev_dir, ignore_errors=True)
-        os.rename(frag_dir, prev_dir)
+        os.makedirs(prev_dir, exist_ok=True)
+        for name in os.listdir(frag_dir):
+            os.replace(os.path.join(frag_dir, name), os.path.join(prev_dir, name))
+        os.rmdir(frag_dir)
     os.makedirs(frag_dir, exist_ok=True)
     print(render.evidence_overview(ev))
     print(f"\nevidence: {os.path.relpath(path)}  (id {ev['evidence_id']})")
