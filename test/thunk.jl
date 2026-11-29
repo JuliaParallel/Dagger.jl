@@ -145,6 +145,26 @@ end
         sleep(0.5)
         @test_logs (:warn, Regex("^Cancelled Dagger task $(Int(t.uid)) \\(`cancel!`\\)")) Dagger.cancel!(Int(t.uid))
         @test_throws Exception fetch(t)
+        # Hold the scheduler lock across both requests so the first result
+        # remains pending when the second cancellation runs.
+        started = Base.Event()
+        release = Base.Event()
+        t = Dagger.spawn(Dagger.Options(; scope=Dagger.scope(worker=1))) do
+            notify(started)
+            wait(release)
+        end
+        wait(started)
+        try
+            state = Dagger.Sch.EAGER_STATE[]
+            lock(state.lock) do
+                @test Dagger._cancel!(state, Int(t.uid), false, true, false)
+                @test !Dagger._cancel!(state, Int(t.uid), false, true, false)
+            end
+            err = try fetch(t); nothing catch e; e end
+            @test Dagger.Sch.unwrap_nested_exception(err) isa InterruptException
+        finally
+            notify(release)
+        end
         t = Dagger.@spawn sleep(2)
         sleep(0.5)
         @test_logs Dagger.cancel!(Int(t.uid); warn=false)

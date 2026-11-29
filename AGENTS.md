@@ -1051,3 +1051,11 @@ lesson.
     anything (PR #803). When code infers a state ("not started yet") from the
     *absence* of one entry next to the *presence* of another, check that
     every exit path removes them as a pair.
+
+103. **A queued cancellation result does not yet mark the thunk finished.**
+     A second cancel can acquire the scheduler lock before its result loop.
+     It must recognize a cancellation already queued for this thunk, or the
+     fallback posts another result and reports a cancellation it did not make.
+     Hold the scheduler lock across both requests in a regression test so the
+     result loop cannot make the race disappear. Reset the pending marker
+     when recycling a thunk or invalidating a completed result for replay.

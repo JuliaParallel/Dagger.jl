@@ -348,6 +348,7 @@ function _cancel!(state, tid, force, graceful, halt_sch)
             tid !== nothing && t.id != tid && continue
             (@atomic t.finished) && continue
             (@atomic t.running) || continue
+            t.cancel_pending && continue
             t.running_on === nothing && continue
             # Never the eager scheduler's own root task (`eager_thunk`), as in the
             # processor-level pass above: interrupting it stops the scheduler,
@@ -373,6 +374,9 @@ function _cancel!(state, tid, force, graceful, halt_sch)
         end
         _put_sched_signal!(state.chan, Sch.TaskResult(
             wid, ron, task.id, InterruptException(), nothing))
+        # The scheduler cannot consume this result until it takes state.lock.
+        # Until then, another cancellation must not post or count it again.
+        task.cancel_pending = true
         cancelled = true
     end
 
