@@ -11,6 +11,9 @@ const backends = [
   { id: 'mpi-threads', label: 'MPI+Threads', topology: '2 ranks × 2 threads' },
 ];
 const categories = ['regressions', 'improvements', 'within_noise', 'insufficient'];
+const advisory = 'advisory_allocations';
+const entryIsValid = (entry, metrics) => typeof entry.name === 'string' &&
+  metrics.includes(entry.metric) && Number.isFinite(entry.ratio);
 const escape = value => String(value).replaceAll('&', '&amp;').replaceAll('<', '&lt;')
   .replaceAll('>', '&gt;').replaceAll('|', '&#124;').replaceAll('`', '&#96;').replaceAll('\n', ' ');
 
@@ -21,15 +24,16 @@ function readBackend(root, backend) {
     try {
       const data = JSON.parse(fs.readFileSync(file, 'utf8'));
       if (data.schema_version !== 1 || !Array.isArray(data.jobs) || !data.jobs.length ||
-          !categories.every(key => Array.isArray(data[key]) && data[key].every(entry =>
-            typeof entry.name === 'string' && ['time', 'allocs', 'memory'].includes(entry.metric) &&
-            Number.isFinite(entry.ratio)))) throw new Error('invalid summary');
+          !categories.every(key => Array.isArray(data[key]) &&
+            data[key].every(entry => entryIsValid(entry, ['time', 'allocs', 'memory']))) ||
+          (data[advisory] !== undefined && (!Array.isArray(data[advisory]) ||
+            !data[advisory].every(entry => entryIsValid(entry, ['allocs', 'memory']))))) throw new Error('invalid summary');
       return { suite, data };
     } catch {
       return { suite, error: 'invalid report' };
     }
   });
-  const entries = Object.fromEntries(categories.map(key => [key,
+  const entries = Object.fromEntries([...categories, advisory].map(key => [key,
     shards.flatMap(shard => (shard.data?.[key] ?? []).map(entry => ({ ...entry, backend: backend.label }))),
   ]));
   return { ...backend, shards, ...entries, available: shards.filter(shard => shard.data).length };
@@ -78,6 +82,12 @@ function renderReport(results, runUrl, limit) {
     changesTable(sortChanges(totals.regressions), limit), '',
     '### Improvements across all backends', '',
     changesTable(sortChanges(totals.improvements, true), limit));
+  const advisories = results.flatMap(backend => backend[advisory]);
+  if (advisories.length) {
+    parts.push('', '### Advisory allocation changes', '',
+      'Paired fixed-placement measurements gate Distributed CPU allocating LU counts and bytes and allocating X + X bytes. Review the advisory changes for costs specific to the allocating path. The original X + X count gate still applies.', '',
+      changesTable(sortChanges(advisories), limit));
+  }
 
   for (const backend of results) {
     parts.push('', '<details>', `<summary>${backend.label} (${backend.topology}) — ${backend.available ? `${backend.regressions.length} regressions, ${backend.improvements.length} improvements` : 'results unavailable'}</summary>`, '',

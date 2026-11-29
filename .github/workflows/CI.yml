@@ -181,6 +181,23 @@ jobs:
       - name: Test DaggerWebDash
         run: julia -e 'using Pkg; Pkg.develop([PackageSpec(path=pwd()), PackageSpec(path="lib/TimespanLogging"), PackageSpec(path="lib/DaggerWebDash")]); include("lib/DaggerWebDash/test/runtests.jl")'
 
+  review-tool:
+    # The review tool (review/) is Python with no dependencies beyond git. Its
+    # tests take a few seconds, so they run on every push rather than behind a
+    # path filter (GitHub can filter only whole workflows by path). They mock
+    # `gh`, so they need no token. 3.11 is the oldest Python the tool supports.
+    name: Review tool (Python unit tests)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: ${{ !contains(github.event.head_commit.message, '[skip tests]') }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Run review/ unit tests
+        run: python3 -m unittest discover -s review/tests
+
   benchmarks:
     name: Benchmarks (vs master, ${{ matrix.suite }})
     runs-on: ubuntu-latest

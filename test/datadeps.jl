@@ -98,6 +98,50 @@ end
     @test s.sz == sizeof(3)
 end
 
+@testset "merge_history! keeps write order" begin
+    # `compute_remainder_for_arg!` walks an argument's history newest-first.
+    # Here `A` is written (write 2), then `view(A, ...)` is written (write 4),
+    # which resets the view's history to that one write. The view's aliasing
+    # is then populated in a new space, which merges `A`'s history into it.
+    # The older write must land before the view's own write, not after it.
+    # Otherwise the view's write-back is sourced from, and waits on, the
+    # older writer (the MPI x CUDA "GPU SubArray + dep_mod dataflow" race).
+    A = zeros(8, 8)
+    vA = view(A, 3:6, 3:6)
+    space = memory_space(A)
+    A_w = ArgumentWrapper(A, identity)
+    vA_w = ArgumentWrapper(vA, identity)
+    A_ainfo = Dagger.AliasingWrapper(aliasing(A))
+    vA_ainfo = Dagger.AliasingWrapper(aliasing(vA))
+    t_A = Dagger.@spawn identity(1)
+    t_vA = Dagger.@spawn identity(2)
+    t_up = Dagger.@spawn identity(3)
+    wait(t_A); wait(t_vA); wait(t_up)
+
+    state = Dagger.DataDepsState()
+    state.arg_history[A_w] = [Dagger.HistoryEntry(A_ainfo, space, 2, t_A),
+                              Dagger.HistoryEntry(vA_ainfo, space, 4, t_vA)]
+    state.arg_history[vA_w] = [Dagger.HistoryEntry(vA_ainfo, space, 4, t_vA)]
+    Dagger.merge_history!(state, vA_w, A_w)
+    history = state.arg_history[vA_w]
+    @test [entry.write_num for entry in history] == [2, 4]
+    @test last(history).task === t_vA
+
+    # Merging the same history again adds nothing
+    Dagger.merge_history!(state, vA_w, A_w)
+    @test [entry.write_num for entry in state.arg_history[vA_w]] == [2, 4]
+
+    # A newer entry still goes at the end, and an entry sharing a write
+    # number goes before the existing ones with that number
+    insert!(state.arg_history[A_w], 3, Dagger.HistoryEntry(A_ainfo, space, 4, t_up))
+    push!(state.arg_history[A_w], Dagger.HistoryEntry(A_ainfo, space, 6, t_up))
+    Dagger.merge_history!(state, vA_w, A_w)
+    history = state.arg_history[vA_w]
+    @test [entry.write_num for entry in history] == [2, 4, 4, 6]
+    @test history[2].task === t_up
+    @test history[3].task === t_vA
+end
+
 @testset "ChunkView" begin
     DA = rand(Blocks(8, 8), 64, 64)
     task1 = DA.chunks[1,1]::DTask
