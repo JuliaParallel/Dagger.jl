@@ -1230,6 +1230,29 @@ class TestAnswerLoop(Fixture):
         self.assertIn("external/benchmarks", [n["what"] for n in ev()["not_collected"]])
         self.assertNotEqual(self.run_cli("attach", "--remove", "nothing")[0], 0)
 
+    def test_removing_part_of_an_attachment_marks_it_edited(self):
+        m = os.path.join(self.out, "suites.json")
+        regress = {"regressions": [{"name": "A*A", "metric": "time", "ratio": 1.8}], "improvements": [],
+                   "within_noise": [], "insufficient": [], "jobs": ["linalg"]}
+        clean = {"regressions": [], "improvements": [], "within_noise": [{"name": "fill", "metric": "time", "ratio": 1.0}],
+                 "insufficient": [], "jobs": ["array"]}
+        with open(m, "w") as fh:
+            json.dump({"linalg": regress, "array": clean}, fh)
+        self.assertEqual(self.run_cli("attach", f"benchmarks={m}")[0], 0)
+        ev = lambda: json.load(open(os.path.join(self.out, "evidence.json")))
+        sha = ev()["attachments"]["benchmarks"]["sha256"]
+        code, text = self.run_cli("attach", "--remove", "benchmarks/linalg")
+        self.assertEqual(code, 0, text)
+        self.assertIn(f"/external/benchmarks is now marked edited (no longer the contents of {m})", text)
+        prov = ev()["attachments"]["benchmarks"]
+        self.assertNotIn("sha256", prov)
+        self.assertNotIn(sha, json.dumps(ev()))
+        self.assertEqual(prov["edited"]["removed"], ["benchmarks/linalg"])
+        self.assertEqual(prov["source"], m)
+        self.assertEqual(ev()["external"]["benchmarks"], {"array": clean})
+        line = " ".join(text for _, text in render.attached_facts(ev()))
+        self.assertIn("EDITED since: removed /external/benchmarks/linalg", line)
+
     def test_changes_work_list(self):
         code, text = self.run_cli("submit")
         self.assertEqual(code, 0, text)

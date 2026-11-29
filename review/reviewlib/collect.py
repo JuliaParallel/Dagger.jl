@@ -823,16 +823,32 @@ def measurements(node, pointer: str, depth: int = 4) -> list[str]:
     return out
 
 
+def _user() -> str | None:
+    try:
+        return getpass.getuser()
+    except (KeyError, OSError):
+        return None
+
+
+def _now() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+
+
 def provenance(command: str, source: str, data: bytes) -> dict:
     """Who attached a measurement, when, and from where. The tool cannot tell a benchmark run from a
     hand-written file; this at least lets the maintainer ask."""
-    try:
-        user = getpass.getuser()
-    except (KeyError, OSError):
-        user = None
-    return {"by": "reviewer", "user": user, "command": command, "source": os.path.abspath(source),
-            "sha256": hashlib.sha256(data).hexdigest()[:16],
-            "at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")}
+    return {"by": "reviewer", "user": _user(), "command": command, "source": os.path.abspath(source),
+            "sha256": hashlib.sha256(data).hexdigest()[:16], "at": _now()}
+
+
+def mark_edited(prov: dict, removed: str) -> None:
+    """Record in an attachment's provenance that `removed` (a name under /external/, inside the attachment)
+    was taken out of its data after it was attached. The data is then no longer the file's contents, so the
+    provenance stops claiming the file's sha256 and says what was removed, when and by whom."""
+    prov.pop("sha256", None)
+    ed = prov.setdefault("edited", {"removed": []})
+    ed["removed"].append(removed)
+    ed.update(at=_now(), user=_user())
 
 
 def _set_path(root: dict, dotted: str, value) -> None:

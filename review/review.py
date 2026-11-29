@@ -465,9 +465,14 @@ def cmd_attach(args) -> int:
                 del parent[parts[k - 1]]
         for key in [k for k in ev.get("attachments") or {} if k == name or k.startswith(name + "/")]:
             del ev["attachments"][key]
+        # Part of an attached file's data: what is left is no longer that file, and its provenance says so.
+        edited = [k for k, prov in (ev.get("attachments") or {}).items() if name.startswith(k + "/")]
+        for key in edited:
+            collect_mod.mark_edited(ev["attachments"][key], name)
         if "benchmarks" not in ev["external"] and not any(n["what"] == "external/benchmarks" for n in ev["not_collected"]):
             ev["not_collected"].append({"what": "external/benchmarks", "why": collect_mod.NO_BENCHMARKS})
-        print(f"removed /external/{name}")
+        print(f"removed /external/{name}" + "".join(f"; /external/{k} is now marked edited (no longer the contents "
+                                                    f"of {ev['attachments'][k]['source']})" for k in edited))
     for item in args.items:
         if "=" not in item:
             sys.exit(f"attach expects NAME=PATH, got {item!r}")

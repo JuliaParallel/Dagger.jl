@@ -73,6 +73,8 @@ def attached_facts(ev: dict) -> list[tuple[str, str]]:
         else:
             lines = ["attached" + (f" ({len(node)} top-level key(s))" if isinstance(node, dict) else "")]
         srcs = [f"{k}: {p['command']} from {p['source']} at {p['at']}" + (f" by {p['user']}" if p.get("user") else "")
+                + (f" (EDITED since: removed {', '.join('/external/' + r for r in p['edited']['removed'])})"
+                   if p.get("edited") else "")
                 for k, p in prov.items() if k == name or k.startswith(name + "/")]
         tail = "; " + "; ".join(srcs) if srcs else "; provenance not recorded"
         out += [(name.capitalize() if name == "benchmarks" else name, line) for line in lines[:-1]]
