@@ -42,8 +42,14 @@ How fast do the affected algorithms run on the various processors, before and af
   use, so measure those (base and head, several runs each) and attach them under `benchmarks/` as
   `{"base": [seconds, ...], "head": [seconds, ...]}` (`R attach benchmarks/precompile=times.json`), where
   a `pass` can cite them. A measurement of any other shape, or an empty suite, cannot support a `pass`.
-- **unverified**: no benchmark comparison was attached, or none of the attached benchmarks reaches the
-  changed code. This is the expected verdict for most local reviews; say which suite would settle it.
+  Also `na`: you *measured* that none of the benchmark workloads executes the changed code (for example
+  a call counter or instrumented run over each workload the CI suites run), name the workloads you
+  instrumented, and attach the result. A benchmark that never runs the change cannot show its cost, so
+  its red or green rows are not evidence either way; say so, and flag any user path the change does run
+  that no benchmark covers as a `concern` instead.
+- **unverified**: no benchmark comparison was attached, or the attached benchmarks were not checked to
+  reach the changed code. This is the expected verdict for most local reviews; say which suite would
+  settle it.
 
 ## Dagger-specific
 
