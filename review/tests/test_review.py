@@ -715,6 +715,15 @@ class TestRenderAndTasks(Fixture):
             self.assertIn("precompile: base/head samples (2 base, 2 head)", attached)
             self.assertIn("attach from /tmp/fake.json at 2026-01-01T00:00:00+00:00 by u", attached)
 
+    def test_markdown_escapes_html_outside_code_spans_only(self):
+        self.assertEqual(render._md_escape("`start --branch <b>` adopts <main> ``a<b`` <x"),
+                         "`start --branch <b>` adopts &lt;main> ``a<b`` &lt;x")
+        self.assertEqual(render._md_escape("an unmatched ` before <b>"), "an unmatched ` before &lt;b>")
+        r = self.good_report()
+        r["findings"][0]["title"] = "`distribute(x::AbstractVector{<:Real}, n)` was removed for <reasons>"
+        md = render.brief(validate.finalize(r, self.ev, validate.validate(r, self.ev, self.repo)), self.ev, fmt="md")
+        self.assertIn("`distribute(x::AbstractVector{<:Real}, n)` was removed for &lt;reasons>", md)
+
     def test_pr_title_and_summary_lead_the_brief(self):
         r = self.good_report()
         final = validate.finalize(r, self.ev, validate.validate(r, self.ev, self.repo))

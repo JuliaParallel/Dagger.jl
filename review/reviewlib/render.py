@@ -1,6 +1,7 @@
 """Renders the brief: verdicts from the reviewer, facts from the tool."""
 from __future__ import annotations
 
+import re
 import textwrap
 
 from . import collect, config
@@ -459,9 +460,22 @@ def _brief_text(final: dict, ev: dict, nits: bool = False, verbose: bool = False
     return "\n".join(out)
 
 
+_CODE_SPAN = re.compile(r"(`+)(.+?)\1", re.S)
+
+
+def _md_escape(text) -> str:
+    """Escape `<` so GitHub does not read it as HTML, except inside code spans, where it is shown literally
+    (and `&lt;` would be too)."""
+    text, out, pos = str(text), [], 0
+    for m in _CODE_SPAN.finditer(text):
+        out += [text[pos:m.start()].replace("<", "&lt;"), m.group(0)]
+        pos = m.end()
+    return "".join(out) + text[pos:].replace("<", "&lt;")
+
+
 def _finding_md(n: int, f: dict, final: dict | None = None) -> list[str]:
     titles = _titles()
-    esc = lambda s: str(s).replace("<", "&lt;")
+    esc = _md_escape
     tag = "" if f["basis"] == "supported" else " *(inferred only: not verified)*"
     out = [f"{n}. **{SEV_LABEL[f['severity']]}** {esc(f['title'])}{tag}  "]
     out += [f"   **{esc(_hold_text(h))}**  " for h in _holds_on(final, f)]
