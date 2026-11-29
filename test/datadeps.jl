@@ -289,6 +289,25 @@ function test_move_rewrap_aliasing(obj, dest_space)
         end
     end
 end
+@testset "Repeated aliased argument restores its original mapping" begin
+    array = zeros(4, 4)
+    original = Dagger.tochunk(array)
+    other = Dagger.tochunk(transpose(array))
+    state = Dagger.DataDepsState()
+    task = Dagger.DTask(UInt(0), Dagger.ThunkFuture(), Dagger.DTaskMetadata(Nothing))
+    function track!(arg, modifier)
+        Dagger._populate_arg_deps!(state, state.scratch_args, state.scratch_deps,
+                                   arg, Dagger.ArgPosition(), ((modifier, true, false),), task)
+    end
+
+    track!(original, identity)
+    track!(other, identity)
+    @test state.remote_arg_to_original[original] === other
+
+    track!(original, UpperTriangular)
+    @test state.remote_arg_to_original[original] === original
+end
+
 @testset "Aliased Object Copying" begin
     nw = nprocs()
     spaces = [Dagger.CPURAMMemorySpace(w) for w in 1:nw]
