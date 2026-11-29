@@ -32,6 +32,74 @@ include(joinpath(@__DIR__, "compare.jl"))
                                    Dict("op" => stats(100))).regressions)
 end
 
+@testset "Distributed allocation pairs" begin
+    stats(; time=100, allocs=100, memory=1000, samples=5) =
+        Dict{String,Any}("median"=>time, "25"=>time, "75"=>time,
+                         "allocs"=>allocs, "memory"=>memory, "samples"=>samples)
+    lu = "linalg/dagger/N=1024 (block 128)/lu"
+    fixed_lu = "linalg/dagger/N=1024 (block 128)/lu! (fixed workspace)"
+    add = "array/dagger/N=1024 (block 128)/add (X + X)"
+    fixed_add = "array/dagger/N=1024 (block 128)/add! (fixed destination)"
+    other = "linalg/dagger/N=1024 (block 128)/qr"
+    gpu = replace(add, "dagger/"=>"dagger+cuda/")
+    fixed_gpu = replace(fixed_add, "dagger/"=>"dagger+cuda/")
+
+    base = Dict(name=>stats() for name in (lu, fixed_lu, add, fixed_add, other, gpu, fixed_gpu))
+    cur = merge(base, Dict(lu=>stats(; time=150, allocs=150, memory=1600),
+                           fixed_lu=>stats(; memory=1550),
+                           add=>stats(; allocs=150, memory=700), other=>stats(; memory=1450),
+                           gpu=>stats(; memory=1400)))
+    compare(base, cur; env=Dict("BENCHMARK_PROCS"=>"3:1")) =
+        compare_benchmarks(base, cur; pair_distributed_allocations=is_distributed_benchmark(env))
+
+    result = compare(base, cur)
+    @test Set(result.advisory_allocations) ==
+          Set([(lu, "allocs", 1.5), (lu, "memory", 1.6), (add, "memory", 0.7)])
+    @test Set(result.regressions) ==
+          Set([(lu, "time", 1.5), (fixed_lu, "memory", 1.55),
+               (add, "allocs", 1.5), (other, "memory", 1.45), (gpu, "memory", 1.4)])
+    @test isempty(result.improvements)
+    @test confirm_timing_regressions(result, result).advisory_allocations == result.advisory_allocations
+    @test !isempty(compare(base, cur; env=Dict("BENCHMARK_PROCS"=>"1:2")).advisory_allocations)
+    @test !isempty(compare(base, cur; env=Dict("BENCHMARK_REMOTES"=>"worker")).advisory_allocations)
+    for env in (Dict{String,String}(), Dict("BENCHMARK_PROCS"=>"0:4"),
+                Dict("BENCHMARK_MPI_RANKS"=>"4", "BENCHMARK_PROCS"=>"3:1"))
+        fallback = compare(base, cur; env)
+        @test isempty(fallback.advisory_allocations)
+        @test (lu, "memory", 1.6) in fallback.regressions
+        @test (add, "memory", 0.7) in fallback.improvements
+    end
+
+    # A peer must match the shape, metric, and actual sample count in both
+    # revisions. Missing or incomplete results preserve the original gate.
+    for remove_from_base in (true, false)
+        prior, current = copy(base), copy(cur)
+        side = remove_from_base ? prior : current
+        misplaced = replace(fixed_lu, "block 128"=>"block 512")
+        side[misplaced] = pop!(side, fixed_lu)
+        fallback = compare(prior, current)
+        @test (lu, "allocs", 1.5) in fallback.regressions
+        @test (lu, "memory", 1.6) in fallback.regressions
+    end
+    for missing_sample in (nothing, 0, 4)
+        partial = stats(; samples=missing_sample)
+        fallback = compare(base, merge(cur, Dict(fixed_lu=>partial)))
+        @test (lu, "memory", 1.6) in fallback.regressions
+        @test (lu, "allocs", 1.5) in fallback.regressions
+    end
+    for invalid_memory in (nothing, NaN, Inf, -1, "unknown", true)
+        partial = stats(; memory=invalid_memory)
+        fallback = compare(base, merge(cur, Dict(fixed_lu=>partial)))
+        @test (lu, "memory", 1.6) in fallback.regressions
+        @test (lu, "allocs", 1.5) in fallback.advisory_allocations
+    end
+    zero_base = compare(merge(base, Dict(fixed_lu=>stats(; memory=0))), cur)
+    @test (lu, "memory", 1.6) in zero_base.regressions
+    zero_cur = compare(base, merge(cur, Dict(fixed_lu=>stats(; memory=0))))
+    @test (lu, "memory", 1.6) in zero_cur.advisory_allocations
+    @test (fixed_lu, "memory", 0.0) in zero_cur.improvements
+end
+
 @testset "Sample count and independent confirmation" begin
     stats(t, n) = Dict("median"=>t, "25"=>t, "75"=>t, "samples"=>n)
     baseline = Dict("op"=>stats(100, 5))
