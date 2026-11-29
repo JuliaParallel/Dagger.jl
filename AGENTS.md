@@ -1023,3 +1023,19 @@ lesson.
     and MPI paths. When diagnosing MPI uniformity errors, check for an earlier
     task failure that left ranks on different operations. Compare the actual
     Julia versions behind rolling CI labels such as `pre`.
+
+101. **Make a value freeable where its payload lives, not on its handle.**
+    `libc_backed` passes anything but a CPU isbits `Array` through unchanged,
+    a `Chunk` included, so MPIExt's `libc_backed(mpi_endpoint_transfer(...))`
+    looked like the generic slot path and did nothing: no slot transferred
+    over MPI was Libc-backed, and Datadeps' region-end `unsafe_free!` released
+    none of them. Nothing failed, because the uninitialized-slot path
+    (`slot_may_be_uninit`) already allocates ordinary dense isbits slots with
+    `alloc_libc_array`, so only transferred slots were affected (types that
+    decline uninit allocation, and by-value `NoAliasing` arguments). Check a
+    slot with `is_libc_allocated` on the rank that holds it, and force the
+    transfer path in tests with a test-local type for which `can_alloc_uninit`
+    is `false`. Receive such a payload straight into Libc memory
+    (`mpi_slot_alloc`) rather than copying it afterwards; the copy leaves a
+    GC-managed buffer of the same size behind, which for 16 8 MB slots per
+    region was 989 MiB of GC allocation and 35 collections over 8 regions.
