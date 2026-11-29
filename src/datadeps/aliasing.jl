@@ -1592,6 +1592,24 @@ for wrapper in (UpperTriangular, LowerTriangular, UnitUpperTriangular, UnitLower
     end
 end
 
+# Transpose/Adjoint: parent payload, empty header. These must not be leaves:
+# their `aliasing` *is* their parent's, so as leaves a wrapper and its parent
+# shared one aliased-object cache key, and whichever reached a space first
+# became the other's slot (a `Transpose` handed to a task asking for the
+# `Matrix`, or vice versa). As wrappers, only the parent is cached, and each
+# argument gets its own wrapper rebuilt around the shared copy.
+for wrapper in (Transpose, Adjoint)
+    @eval begin
+        move_rewrap_parts(x::$wrapper) = ((parent(x),), nothing)
+        move_rewrap_build(::Type{<:$wrapper}, (p,), ::Nothing) = $wrapper(p)
+        move_rewrap_child_types(::Type{T}) where {T<:$wrapper} = (T.parameters[2],)
+        # N.B. Not `$wrapper{eltype(PT),PT}`: the wrapper's eltype is the
+        # transposed/adjointed element type, which differs for nested arrays.
+        move_rewrap_result_type(::Type{<:$wrapper}, (PT,), ::Nothing) =
+            Base.promote_op($wrapper, PT)
+    end
+end
+
 # Nested Chunk: unwrap on the owner and recurse
 move_rewrap(accel, cache::AliasedObjectCache, from_proc::Processor, to_proc::Processor, from_space::MemorySpace, to_space::MemorySpace, data::Chunk) =
     remotecall_endpoint_toplevel(move_rewrap, accel, cache, from_proc, to_proc, from_space, to_space, data)
