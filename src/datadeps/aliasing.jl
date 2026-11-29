@@ -1067,14 +1067,17 @@ function merge_history!(state::DataDepsState, arg_w::ArgumentWrapper, other_arg_
                 end
             end
             match && continue
-
-            # Insert at the first position
-            idx = first(range)
-        else
-            # Insert at the last position
-            idx = length(history) + 1
         end
-        insert!(history, idx, other_entry)
+        # Keep `history` sorted by `write_num`: `compute_remainder_for_arg!`
+        # walks it backwards, newest write first. When no entry has this
+        # `write_num`, `range` is empty, and `first(range)` is still the sorted
+        # insertion point. Appending here instead would put an older write
+        # through an overlapping argument after this argument's own newer
+        # write. The remainder walk would then take that region from the older
+        # writer, and wait on it instead of the newer writer. The copy could
+        # then read before the newer write finishes, or read stale data from
+        # another memory space.
+        insert!(history, first(range), other_entry)
     end
 end
 function truncate_history!(state::DataDepsState, arg_w::ArgumentWrapper)
