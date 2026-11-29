@@ -115,7 +115,9 @@ calls it. Then write `<out>/fragments/_meta.json`:
 ```
 
 The `summary` opens the brief, under the PR's title: describe the work itself (what changes, for whom,
-and how), not your verdict on it. Aim for 3-4 sentences.
+and how), not your verdict on it. Aim for 3-4 sentences. `submit` requires it to be one paragraph (no
+line breaks) of 120-900 characters, and `title` and `intent` to be one line of at most 240 characters
+each.
 
 Set `"independent": true` only if each category (or small group of related ones) is reviewed by a separate
 sub-agent with fresh context (step 3). The brief then calls agreement between categories independent;

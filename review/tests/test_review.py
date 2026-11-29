@@ -2,6 +2,7 @@
 import copy
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -753,6 +754,18 @@ class TestValidate(Fixture):
         res = validate.validate(r, self.ev, self.repo)
         self.assertEqual(res.errors, [])
         self.assertTrue(any("authored" in w for w in res.warnings))
+
+    def test_review_md_states_the_meta_limits_submit_enforces(self):
+        with open(os.path.join(config.REVIEW_DIR, "REVIEW.md"), encoding="utf-8") as fh:
+            text = re.sub(r"\s+", " ", fh.read())
+        self.assertIn(f"one paragraph (no line breaks) of {validate.SUMMARY_WORK_MIN}-{validate.SUMMARY_WORK_MAX} "
+                      "characters", text)
+        self.assertIn(f"one line of at most {validate.META_LINE_MAX} characters", text)
+        r = self.good_report()
+        r["summary"] = "x" * (validate.SUMMARY_WORK_MIN - 1)
+        self.assertIn("E001", self.codes(r))
+        r["summary"] = "x" * validate.SUMMARY_WORK_MIN
+        self.assertNotIn("E001", self.codes(r))
 
     def test_schema_file_is_current(self):
         with open(os.path.join(config.REVIEW_DIR, "report.schema.json")) as fh:

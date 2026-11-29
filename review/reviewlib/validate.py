@@ -16,6 +16,7 @@ SUMMARY_MAX = 200
 CLAIM_MAX = 500
 SUMMARY_WORK_MIN = 120     # _meta.json `summary`: what the PR does, in 3-4 sentences
 SUMMARY_WORK_MAX = 900
+META_LINE_MAX = 240        # _meta.json `title` and `intent`
 QUOTE_MIN = 12
 QUOTE_MAX = 200
 CITE_SPAN_MAX = 200
@@ -357,8 +358,8 @@ def validate(report, ev: dict, repo: str, check_stale: bool = True, pr_head: str
             return res
     for key in ("title", "intent"):
         val = report.get(key)
-        if not isinstance(val, str) or not val.strip() or len(val) > 240 or "\n" in val:
-            res.err("E001", key, "required: one line, at most 240 characters")
+        if not isinstance(val, str) or not val.strip() or len(val) > META_LINE_MAX or "\n" in val:
+            res.err("E001", key, f"required: one line, at most {META_LINE_MAX} characters")
     summ = report.get("summary")
     if not isinstance(summ, str) or "\n" in summ.strip() or not SUMMARY_WORK_MIN <= len(summ.strip()) <= SUMMARY_WORK_MAX:
         res.err("E001", "summary", f"required in _meta.json: one paragraph, {SUMMARY_WORK_MIN}-{SUMMARY_WORK_MAX} "
@@ -684,8 +685,8 @@ def json_schema() -> dict:
         "properties": {
             "schema_version": {"const": config.SCHEMA_VERSION},
             "evidence_id": {"type": "string"},
-            "title": {"type": "string", "maxLength": 240},
-            "intent": {"type": "string", "maxLength": 240, "description": "what the change is for, in one sentence"},
+            "title": {"type": "string", "maxLength": META_LINE_MAX},
+            "intent": {"type": "string", "maxLength": META_LINE_MAX, "description": "what the change is for, in one sentence"},
             "summary": {"type": "string", "minLength": SUMMARY_WORK_MIN, "maxLength": SUMMARY_WORK_MAX,
                         "description": "what the PR changes and why, in 3-4 plain sentences; shown at the top of the brief"},
             "reviewer": {
