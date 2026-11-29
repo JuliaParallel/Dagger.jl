@@ -128,6 +128,31 @@ function make_slot(cache, src_rank, dst_rank, obj)
                                                src_space, dst_space, obj)
 end
 
+# An isbits element type that declines uninitialized slots, so that its
+# cross-rank slots are transferred copies rather than fresh allocations.
+struct XferElt
+    x::Float64
+end
+Dagger.can_alloc_uninit(::Dagger.CPURAMMemorySpace, ::Type{<:Array{XferElt}}) = false
+xfer_tile(n) = [XferElt(i) for i in 1:n]
+# Readers keep the slot they were given (only to ask about it later, never to
+# read it again) and report whether it was still allocated when they finished.
+const XFER_SEEN = Any[]
+const XFER_SEEN_LOCK = ReentrantLock()
+function xfer_keep!(x)
+    sleep(0.25)
+    total = sum(e -> e.x, x)
+    @lock XFER_SEEN_LOCK push!(XFER_SEEN, x)
+    return (total, Dagger.is_libc_allocated(x))
+end
+function xfer_seen_freed()
+    @lock XFER_SEEN_LOCK begin
+        result = (length(XFER_SEEN), !any(Dagger.is_libc_allocated, XFER_SEEN))
+        empty!(XFER_SEEN)
+        return result
+    end
+end
+
 @testset "MPI" begin
 
 @testset "accelerate! idempotency and switch" begin
@@ -520,6 +545,44 @@ end
     end
 end
 
+@testset "Transferred cross-rank slots" begin
+    # A slot that cannot be left uninitialized is a transferred copy. As on the
+    # generic path, its payload must be Libc-backed on the receiving rank, or
+    # Datadeps' free at region end releases nothing and the copy lives until
+    # GC. Making the returned Chunk "Libc-backed" is not enough: `libc_backed`
+    # passes a Chunk through unchanged.
+    A = xfer_tile(16)
+    for (src, dst) in rank_pairs
+        src == dst && continue
+        @test !Dagger.slot_may_be_uninit(space_for_rank(src), space_for_rank(dst), typeof(A))
+        obj = Dagger.tochunk(A, proc_for_rank(src), space_for_rank(src))
+        slot = make_slot(fresh_cache(space_for_rank(dst)), src, dst, obj)
+        if rank == dst
+            val = Dagger.unwrap(slot)
+            @test val == A
+            @test Dagger.is_libc_allocated(val)
+        end
+    end
+
+    if nranks > 1
+        @testset "freed at region end, after its readers (hierarchical=$hierarchical)" for hierarchical in (false, true)
+            n, nreaders = 1000, 2
+            v = Dagger.@spawn scope=rank_scope(0) xfer_tile(n)
+            kept = Vector{Dagger.DTask}(undef, nreaders)
+            Dagger.spawn_datadeps(; hierarchical) do
+                for i in 1:nreaders
+                    kept[i] = Dagger.@spawn scope=rank_scope(1) xfer_keep!(In(v))
+                end
+            end
+            # Every reader saw the whole payload, in a copy that was still
+            # allocated when it finished...
+            @test all(i -> fetch(kept[i]) == (n * (n + 1) / 2, true), 1:nreaders)
+            # ...and which the region freed once they were done.
+            @test fetch(Dagger.@spawn scope=rank_scope(1) xfer_seen_freed()) == (nreaders, true)
+        end
+    end
+end
+
 @testset "Partial slot currency" begin
     # The load-bearing invariant behind uninitialized slots: a task may read
     # spans that were never written in its own space, and those must be copied
@@ -827,6 +890,19 @@ end # @testset "Datadeps"
     recon = norm(U_dist' * U_dist - B) / norm(B)
     @test err < 1e-12
     @test recon < 1e-12
+
+    # Not positive definite: every rank must report the same nonzero `info`
+    # (only the owner of `info` sees the failing potrf! write it).
+    Random.seed!(7)
+    N = rand(Float64, 64, 64); N = N + N'
+    for W in (LowerTriangular, UpperTriangular)
+        DN = zeros(Blocks(16, 16), Float64, 64, 64)
+        copyto!(DN, N)
+        _, info = LinearAlgebra._chol!(DN, W)
+        @test info > 0
+        infos = MPI.Allgather(Int(info), comm)
+        @test all(==(infos[1]), infos)
+    end
 end
 
 include("lu.jl")
