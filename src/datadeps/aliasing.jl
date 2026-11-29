@@ -1045,6 +1045,27 @@ function populate_ainfo!(state::DataDepsState, original_arg_w::ArgumentWrapper, 
         # Initialize owner and readers
         state.ainfos_owner[target_ainfo] = nothing
         state.ainfos_readers[target_ainfo] = Pair{DTask,Int}[]
+    else
+        # The ainfo is already known, but `original_arg_w` may not be: a
+        # *different* argument with exactly this aliasing registered it
+        # (`transpose(A)` and `A`, or `reshape(A, n)` and `A`). The overlap
+        # search above never sees that argument, since it skips equal ainfos,
+        # so without this the two would not be linked: a write through one
+        # would leave no history on the other, which would then be "refreshed"
+        # from its stale origin, overwriting the write. Link this argument to
+        # every argument of every ainfo overlapping this one, itself included.
+        for other_ainfo in state.ainfos_overlaps[target_ainfo]
+            for other_remote_arg_w in state.ainfo_arg[other_ainfo]
+                other_arg = state.remote_arg_to_original[other_remote_arg_w.arg]
+                other_arg_w = ArgumentWrapper(other_arg, other_remote_arg_w.dep_mod)
+                other_arg_w == original_arg_w && continue
+                if !(other_arg_w in state.arg_overlaps[original_arg_w])
+                    push!(state.arg_overlaps[original_arg_w], other_arg_w)
+                    push!(state.arg_overlaps[other_arg_w], original_arg_w)
+                    merge_history!(state, original_arg_w, other_arg_w)
+                end
+            end
+        end
     end
 end
 function merge_history!(state::DataDepsState, arg_w::ArgumentWrapper, other_arg_w::ArgumentWrapper)
