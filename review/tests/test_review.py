@@ -278,6 +278,29 @@ class TestScan(unittest.TestCase):
         sc = js.scan("push!(xs, 1)\nfoo(x) == 2 || error()\nbar(x) = 3\n")
         self.assertEqual([d.name for d in sc.defs], ["bar"])
 
+    def test_one_line_struct_has_no_fields(self):
+        # ext/ROCExt.jl at df943e5c: `AllocateUndef` took the next struct's three fields as its own.
+        sc = js.scan(textwrap.dedent("""
+            Dagger.allocate_array_func(::ROCArrayDeviceProc, ::typeof(zeros)) = AMDGPU.zeros
+            struct AllocateUndef{S} end
+            (::AllocateUndef{S})(T, dims::Dims{N}) where {S,N} = ROCArray{S,N}(undef, dims)
+
+            mutable struct BufferEvents
+                write::Union{HIPEvent,Nothing}
+                read::Union{HIPEvent,Nothing}
+                filled_by::UInt64
+            end
+            struct Point; x::Int; y::Int; end
+            struct DaggerBroadcastStyle <: BroadcastStyle end
+            struct AbstractBackend
+                ok::Bool
+            end
+            """))
+        fields = {d.name: d.fields for d in sc.defs if d.kind == "struct"}
+        self.assertEqual(fields, {"AllocateUndef": [], "BufferEvents": ["write::Union{HIPEvent,Nothing}",
+                                  "read::Union{HIPEvent,Nothing}", "filled_by::UInt64"],
+                                  "Point": ["x::Int", "y::Int"], "DaggerBroadcastStyle": [], "AbstractBackend": ["ok::Bool"]})
+
     def test_docs_api_names(self):
         self.assertEqual(js.docs_api_names("```@docs\nspawn\nDagger.@spawn\nmove(a, b)\n```\n"),
                          {"spawn", "Dagger.@spawn", "move"})

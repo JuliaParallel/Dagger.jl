@@ -156,6 +156,16 @@ def scan(text: str) -> Scan:
         if m:
             indent, name = m.group(1), m.group(2)
             has, rng = doc_for(i)
+            rest = line[m.end():]
+            if re.search(r"(?:^|[;\s])end\s*$", rest):
+                # `struct X end`, `struct X{S} <: Y end`, `struct P; x::Int; end`: the body is on this line.
+                # Scanning on for an `end` would take the next struct's fields as this one's.
+                parts = [p.strip() for p in re.sub(r"end\s*$", "", rest).split(";")]
+                fields = [_squash(p) for p in parts[1:] if p and (fm := _FIELD.match(p)) and fm.group(1) not in _KEYWORDS]
+                res.defs.append(Def(name, "struct", _squash(m.group(0) + parts[0]) + "{" + ";".join(fields) + "}",
+                                    i + 1, has, rng, fields))
+                i += 1
+                continue
             fields, j = [], i + 1
             depth = 0
             while j < n:
