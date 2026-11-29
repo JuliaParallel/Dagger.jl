@@ -1033,7 +1033,10 @@ lesson.
     after the argument's own newer write. For example, `InOut(A)`, then
     `InOut(view(A, ...))`, then `Deps(A, InOut(UpperTriangular))` in a new
     space: the view's write-back waited on the `A` writer instead of the view
-    writer. With both writers in one space, this is a race, not stale data.
+    writer. The wrong result is timing-dependent whether the two writers share
+    a space or not (with them on two workers, the history still misordered
+    but no trial of 10 gave a wrong value), so do not expect a reliable
+    end-to-end reproduction.
     It appeared as an intermittent MPI x CUDA failure that seemed to depend on
     unrelated precompile-workload changes, because those changes only moved
     the timing. A Distributed reproduction of the same plan failed only 1 time
