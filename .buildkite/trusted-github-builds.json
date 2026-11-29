@@ -1,0 +1,10 @@
+{
+  "provider_settings": {
+    "build_branches": true,
+    "build_tags": false,
+    "build_pull_requests": false,
+    "build_pull_request_forks": false,
+    "filter_enabled": true,
+    "filter_condition": "build.source_event == \"push\" && build.branch == \"master\" && build.tag == null && build.pull_request.id == null"
+  }
+}

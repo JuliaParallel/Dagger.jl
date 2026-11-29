@@ -1108,3 +1108,12 @@ this section verbatim). Each entry is one bullet starting with `- `.
     (`mpi_slot_alloc`) rather than copying it afterwards; the copy leaves a
     GC-managed buffer of the same size behind, which for 16 8 MB slots per
     region was 989 MiB of GC allocation and 35 collections over 8 regions.
+
+102. **A repository-wide Buildkite API token can bypass the relay.**
+     A workflow with access to that token can create a build directly,
+     whatever approval logic the relay enforces. GitHub reusable workflows
+     cannot inherit a caller's protected environment. The job that uses the
+     token must declare the environment itself, or a trusted external broker
+     must hold the token. Restrict native Buildkite triggers in provider
+     settings too, before the first checkout or pipeline upload. See
+     `.buildkite/security.md`.

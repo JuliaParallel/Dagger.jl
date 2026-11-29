@@ -1,0 +1,76 @@
+name: Buildkite GPU relay
+
+on:
+  workflow_run:
+    workflows: ["Buildkite GPU approval"]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  authorize:
+    if: >-
+      vars.BUILDKITE_PR_RELAY_ENABLED == 'true' &&
+      github.repository == 'JuliaParallel/Dagger.jl' &&
+      github.event.workflow_run.path == '.github/workflows/BuildkiteApproval.yml' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_repository.fork &&
+      github.event.workflow_run.triggering_actor.type == 'User' &&
+      github.event.workflow_run.triggering_actor.id != github.event.workflow_run.actor.id
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+    outputs:
+      allowed: ${{ steps.check.outputs.allowed }}
+    steps:
+      - name: Verify the approver and current PR head
+        id: check
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APPROVER_IDS: ${{ vars.BUILDKITE_PR_APPROVER_IDS }}
+          APPROVER_ID: ${{ github.event.workflow_run.triggering_actor.id }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          HEAD_OWNER: ${{ github.event.workflow_run.head_repository.owner.login }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ && "$APPROVER_ID" =~ ^[1-9][0-9]*$ ]]
+          read -r -a allowed_ids <<< "$APPROVER_IDS"
+          allowed=false
+          for user_id in "${allowed_ids[@]}"; do
+            if [[ "$user_id" == "$APPROVER_ID" ]]; then
+              allowed=true
+              break
+            fi
+          done
+          if [[ "$allowed" == false ]]; then
+            echo "The triggering account is outside the GPU approver list."
+            exit 0
+          fi
+          prs=$(gh api --method GET --paginate --slurp "repos/$GITHUB_REPOSITORY/pulls" \
+            -f state=open -f head="$HEAD_OWNER:$HEAD_BRANCH" -f base=master)
+          if jq -e --arg sha "$HEAD_SHA" --arg repo "$HEAD_REPO" --argjson approver "$APPROVER_ID" '
+            [.[][] | select(.head.sha == $sha and .head.repo.full_name == $repo)] |
+            length == 1 and .[0].user.id != $approver
+          ' <<< "$prs" >/dev/null; then
+            echo "allowed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  relay:
+    needs: authorize
+    if: needs.authorize.outputs.allowed == 'true'
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: write
+    uses: maleadt/buildkite-pr-relay/.github/workflows/relay.yml@2c7d7b8465ef6a212be34e067268a1484e25168e # v1
+    with:
+      organization: julialang
+      pipeline: ${{ vars.BUILDKITE_PR_RELAY_PIPELINE || 'dagger-dot-jl' }}
+      base-branches: master
+      protected-paths: .github .buildkite
+    secrets:
+      buildkite-token: ${{ secrets.BUILDKITE_PR_RELAY_TOKEN }}
