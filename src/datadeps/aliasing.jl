@@ -1457,10 +1457,20 @@ function generate_slot!(state::DataDepsState, dest_space, data)
         # Nothing to move: the slot for data already in `dest_space` is the data
         # itself. Going through `move_rewrap` here would allocate a second Chunk
         # (and DRef) over the very same memory, which costs a MemPool round-trip
-        # per argument per region and buys nothing. Still route through
+        # per argument per region and buys nothing. Still route a leaf through
         # `aliased_object!` so the cache records this object as the (never-freed)
         # original for its aliasing key, exactly as the general path does.
-        aliased_object!(Returns(data), aliased_object_cache, data)::Chunk
+        #
+        # N.B. The slot is `data` itself, never the cache's value: another
+        # argument with the same aliasing key may have registered a different
+        # object for it (a `Transpose`'s key is its parent's). And only a leaf
+        # may be registered, because `move_rewrap` caches only leaves and
+        # rebuilds wrappers around them; a wrapper registered here would be
+        # handed out as some later argument's parent copy.
+        if move_rewrap_child_types(chunktype(data)) === nothing
+            aliased_object!(Returns(data), aliased_object_cache, data)::Chunk
+        end
+        data
     else
         moved = with(DATADEPS_THUNK_ID=>tid) do
             remotecall_endpoint_toplevel(move_rewrap, current_acceleration(), aliased_object_cache, from_proc, to_proc, orig_space, dest_space, data)
