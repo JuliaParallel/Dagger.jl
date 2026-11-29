@@ -677,7 +677,7 @@ end
 
 # Remainder copies for common objects: each wrapper's spans lie in its parent
 for wrapper in (UpperTriangular, LowerTriangular, UnitUpperTriangular, UnitLowerTriangular, SubArray,
-                Transpose, Adjoint)
+                Transpose, Adjoint, PermutedDimsArray, Base.ReshapedArray)
     @eval function read_remainder!(copies::Vector{UInt8}, copies_offset::UInt64, from::$wrapper, from_ptr::UInt64, n::UInt64)
         read_remainder!(copies, copies_offset, parent(from), from_ptr, n)
     end

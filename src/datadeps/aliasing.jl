@@ -1610,6 +1610,29 @@ for wrapper in (Transpose, Adjoint)
     end
 end
 
+# PermutedDimsArray and ReshapedArray have no `aliasing` method of their own;
+# the generic struct fallback describes them by their parent's memory. As
+# leaves they were therefore *moved whole*, giving each one a private copy of
+# its parent's memory in the destination space, which the dependency tracking
+# (which assumes one copy of any memory per space) cannot keep coherent: a
+# write through the parent was invisible to the wrapper, and vice versa. As
+# wrappers they share the parent's copy.
+#
+# PermutedDimsArray: the permutation is a type parameter, so no header is needed
+move_rewrap_parts(x::PermutedDimsArray) = ((parent(x),), nothing)
+move_rewrap_build(::Type{<:PermutedDimsArray{T,N,perm}}, (p,), ::Nothing) where {T,N,perm} =
+    PermutedDimsArray(p, perm)
+move_rewrap_child_types(::Type{T}) where {T<:PermutedDimsArray} = (T.parameters[5],)
+move_rewrap_result_type(::Type{<:PermutedDimsArray{T,N,perm,iperm}}, (PT,), ::Nothing) where {T,N,perm,iperm} =
+    PermutedDimsArray{eltype(PT),N,perm,iperm,PT}
+# ReshapedArray: the shape is a value, so it is carried as the header
+move_rewrap_parts(x::Base.ReshapedArray) = ((parent(x),), size(x))
+move_rewrap_build(::Type{<:Base.ReshapedArray}, (p,), dims) = reshape(p, dims)
+move_rewrap_child_types(::Type{T}) where {T<:Base.ReshapedArray} = (T.parameters[3],)
+move_rewrap_header_mode(::Type{<:Base.ReshapedArray}) = :broadcast
+move_rewrap_result_type(::Type{<:Base.ReshapedArray}, (PT,), dims) =
+    Base.promote_op(reshape, PT, typeof(dims))
+
 # Nested Chunk: unwrap on the owner and recurse
 move_rewrap(accel, cache::AliasedObjectCache, from_proc::Processor, to_proc::Processor, from_space::MemorySpace, to_space::MemorySpace, data::Chunk) =
     remotecall_endpoint_toplevel(move_rewrap, accel, cache, from_proc, to_proc, from_space, to_space, data)
