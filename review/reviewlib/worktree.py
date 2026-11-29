@@ -193,6 +193,14 @@ def start(repo: str, number: int, *, prefix: str | None = None, branch: str | No
     old = load_pr(path) or {}
     now = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
     heads = list(old.get("previous_heads", []))
+    # Every head the review has seen, and when `start` first saw it, so a `watch = "push"` hold that records
+    # no head can be checked against the head at the time it was placed.
+    history = list(old.get("head_history") or [])
+    if not history and old.get("head"):
+        known = heads + [old["head"]]
+        history = [{"head": h, "seen": old.get("started") if k == 0 else None} for k, h in enumerate(known)]
+    if not history or history[-1]["head"] != head:
+        history.append({"head": head, "seen": now})
     if old.get("head") and old["head"] != head:
         heads.append(old["head"])
         notes.append(f"the PR head moved since the last start ({old['head'][:12]} → {head[:12]}): run collect "
@@ -200,7 +208,7 @@ def start(repo: str, number: int, *, prefix: str | None = None, branch: str | No
     record = {
         "number": number, "title": info.get("title"), "url": info.get("url"),
         "author": (info.get("author") or {}).get("login"), "state": info["state"],
-        "head": head, "previous_heads": heads, "base_ref": base_ref, "gh_repo": gh_repo,
+        "head": head, "previous_heads": heads, "head_history": history, "base_ref": base_ref, "gh_repo": gh_repo,
         # For a merged PR, where its own range starts (`collect` diffs from there, not from the base tip).
         "merge_commit": (info.get("mergeCommit") or {}).get("oid"), "base_oid": info.get("baseRefOid"),
         "branch": branch, "worktree": path,

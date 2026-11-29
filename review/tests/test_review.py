@@ -1201,6 +1201,22 @@ class TestAnswerLoop(Fixture):
             self.assertEqual(state, want, since)
         self.assertEqual(holds.check({"until": "x", "watch": "comment:bob", "since": "soon"}, {"number": 7},
                                      self.repo, None)[0], "error")
+        # A hand-written `watch = "push"` hold records no head: compare with the head when it began, not
+        # with pr.json's head, which `start` moves to every push.
+        pr = {"number": 7, "head": "c" * 40, "head_history": [
+            {"head": "a" * 40, "seen": "2026-11-01T00:00:00Z"}, {"head": "b" * 40, "seen": "2026-11-10T00:00:00Z"},
+            {"head": "c" * 40, "seen": "2026-11-20T00:00:00Z"}]}
+        with mock.patch.object(holds, "_gh", return_value={"head": {"sha": "c" * 40}}):
+            for since, want in (("2026-11-15", "met"), ("2026-11-25", "waiting"), (None, "met")):
+                state, detail = holds.check({"until": "x", "watch": "push", "since": since}, pr, self.repo,
+                                            "2026-11-01T00:00:00Z")
+                self.assertEqual(state, want, (since, detail))
+            state, detail = holds.check({"until": "x", "watch": "push", "since": "2026-11-15"}, pr, self.repo, None)
+            self.assertIn(f"was {'b' * 12}, the head when the hold began", detail)
+            # pr.json from before head_history: the head when the review started.
+            state, detail = holds.check({"until": "x", "watch": "push"}, {"number": 7, "head": "c" * 40,
+                                        "previous_heads": ["a" * 40]}, self.repo, None)
+            self.assertEqual(state, "met", detail)
 
     def test_collect_keeps_fragments_set_aside_by_rerun(self):
         with open(os.path.join(self.out, "answers.toml"), "w") as fh:
@@ -1544,6 +1560,9 @@ class TestWorktree(unittest.TestCase):
         old_head, self.head = self.head, new_head
         self.set_pr("OPEN")
         self.assertEqual(self.run_cli(self.main, "start", "7", "--pr-json", self.pr_json)[0], 0)
+        history = json.load(open(os.path.join(wt, ".review", "pr.json")))["head_history"]
+        self.assertEqual([h["head"] for h in history], [old_head, new_head])     # for `watch = "push"` holds
+        self.assertTrue(all(h["seen"] for h in history))
         code, text = self.run_cli(wt, "submit")
         self.assertEqual(code, 1, text)
         self.assertIn(f"[E004] evidence: the evidence is for {old_head[:12]}, but the PR head is now {new_head[:12]}", text)

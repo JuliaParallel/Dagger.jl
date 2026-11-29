@@ -38,6 +38,18 @@ def _when(text: str | None) -> datetime.datetime | None:
     return (t if t.tzinfo else t.replace(tzinfo=datetime.timezone.utc)).astimezone(datetime.timezone.utc)
 
 
+def _head_at(pr: dict, when: datetime.datetime | None) -> tuple[str | None, str]:
+    """The PR head when a hold without a recorded `head` was placed: the last head `start` had seen by
+    `when` (its `since`, or the review's start). pr.json's current head will not do, since `start` moves it
+    to every new push, after which a push could never be seen."""
+    hist = pr.get("head_history") or []
+    seen = [h for h in hist if h.get("seen") and (when is None or (_when(h["seen"]) or when) <= when)]
+    if seen:
+        return seen[-1]["head"], ", the head when the hold began"
+    first = hist[0]["head"] if hist else (pr.get("previous_heads") or [pr.get("head")])[0]
+    return first, ", the head when the review started"
+
+
 def check(hold: dict, pr: dict, repo: str, since_default: str | None) -> tuple[str, str]:
     """(state, detail) for one hold: state is "met", "waiting", "manual" (no `watch`), or "error"."""
     if not hold.get("watch"):
@@ -67,9 +79,11 @@ def check(hold: dict, pr: dict, repo: str, since_default: str | None) -> tuple[s
             return "waiting", f"nothing from @{w[1]} since {since[:10] or 'the start'}"
         if w[0] == "push":
             head = _gh(repo, f"repos/{{owner}}/{{repo}}/pulls/{n}", gh_repo)["head"]["sha"]
-            ref = hold.get("head") or pr.get("head")
-            return ("met", f"PR head is now {head[:12]} (was {ref[:12]})") if head != ref else \
-                ("waiting", f"PR head still {head[:12]}")
+            ref, how = (hold["head"], "") if hold.get("head") else _head_at(pr, after)
+            if not ref:
+                return "error", "the hold records no head, and pr.json none to compare with"
+            return ("met", f"PR head is now {head[:12]} (was {ref[:12]}{how})") if head != ref else \
+                ("waiting", f"PR head still {head[:12]}{how}")
         if w[0] == "pr":
             other = _gh(repo, f"repos/{{owner}}/{{repo}}/pulls/{w[1]}", gh_repo)
             if w[2] == "merged":
