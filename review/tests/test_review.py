@@ -1441,6 +1441,20 @@ class TestWorktree(unittest.TestCase):
         self.assertEqual(code, 0, text)
         self.assertIn("answers.toml unreadable", text)
 
+    def test_start_again_finds_a_review_on_a_custom_branch(self):
+        code, text = self.run_cli(self.main, "start", "7", "--branch", "mine/pr7", "--path",
+                                  os.path.join(self.tmp, "custom"), "--gh-repo", "o/r", "--pr-json", self.pr_json)
+        self.assertEqual(code, 0, text)
+        custom = os.path.join(self.tmp, "custom")
+        # No prefix was ever set, and none is needed to find it again, from either checkout.
+        for cwd in (custom, self.main):
+            code, text = self.run_cli(cwd, "start", "7", "--pr-json", self.pr_json)
+            self.assertEqual(code, 0, text)
+            self.assertIn(f"worktree: {custom}", text)
+            self.assertNotIn("created", text)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "Proj-7")))
+        self.assertEqual(json.load(open(os.path.join(custom, ".review", "pr.json")))["gh_repo"], "o/r")
+
     def test_invariants_come_from_the_main_checkout(self):
         self.run_cli(self.main, "start", "7", "--prefix", "ab", "--pr-json", self.pr_json)
         wt = os.path.join(self.tmp, "Proj-7")

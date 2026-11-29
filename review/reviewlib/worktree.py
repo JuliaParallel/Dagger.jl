@@ -141,6 +141,14 @@ def start(repo: str, number: int, *, prefix: str | None = None, branch: str | No
 
     An existing branch is never moved: it may hold fixes or the maintainer's experiments."""
     notes: list[str] = []
+    # A review of this PR that already exists, perhaps on a branch or path given the first time: starting
+    # again (after a push, as `changes` and REVIEW.md say to) refreshes it rather than starting another.
+    prior = next(((w, rec) for w in worktrees(repo) if w["branch"] and (rec := load_pr(w["path"]))
+                  and rec.get("number") == number), None)
+    if prior and not branch and not path:
+        branch = prior[0]["branch"]
+    if prior and gh_repo is None:
+        gh_repo = prior[1].get("gh_repo")
     info = pr_info(repo, number, gh_repo, pr_json)
     head = info["headRefOid"]
     if not _has_commit(repo, head):
