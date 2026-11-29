@@ -88,7 +88,10 @@ def tool_facts(ev: dict, final: dict | None = None) -> list[tuple[str, str]]:
 
     facts.append(("Churn", f"{ch['net_new_code_lines']} net new code lines, {ch['net_deleted_code_lines']} net deleted; "
                            f"{ch['moved_code_lines']} moved, {ch['whitespace_only_lines']} whitespace-only, "
-                           f"{ch['comment_lines_added']} comment lines added"))
+                           f"{ch['comment_lines_added']} comment lines added"
+                           + (f", {ch['docstring_lines_added']} docstring" if ch.get("docstring_lines_added") else "")
+                           + (f", {ch['prose_lines_added']} prose/data (docs, config)" if ch.get("prose_lines_added")
+                              else "")))
     bits = [f"public: {c['public_removed']} removed, {c['public_changed']} changed, {c['public_added']} added",
             f"internal: {c['internal_removed']} removed, {c['internal_changed']} changed, {c['internal_added']} added"]
     if api["exports_added"] or api["exports_removed"]:

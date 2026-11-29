@@ -11,8 +11,9 @@ Is the change really necessary, or is it code churn with minimal benefit?
 2. **Proof the problem exists.** A linked issue, a failing test that now passes, a benchmark that moved, a
    user-visible bug you can trace to a line in the base tree. "Cleaner", "more idiomatic" and "future-proof"
    are not problems.
-3. **Size against benefit.** Compare `/churn/net_new_code_lines` and the number of files touched with what
-   the change delivers. Is there a materially smaller change that solves the same problem?
+3. **Size against benefit.** Compare `/churn/net_new_code_lines` (code only: documentation, config and
+   docstring lines are counted apart, as `prose_lines_*` and `docstring_lines_*`) and the number of files
+   touched with what the change delivers. Is there a materially smaller change that solves the same problem?
 4. **Scope.** List every hunk that does not serve the stated problem: drive-by renames, reformatting,
    reordering, unrelated refactors, new abstractions with a single user, new dependencies.
 

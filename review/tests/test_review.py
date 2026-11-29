@@ -390,6 +390,20 @@ class TestCollect(Fixture):
         self.assertEqual(churn["net_new_code_lines"], 1)
         self.assertEqual(churn["comment_lines_added"], 1)
 
+    def test_churn_does_not_count_docs_and_docstrings_as_code(self):
+        from reviewlib.gitutil import FileChange
+        md = FileChange("docs/src/guide.md", "M", added=2, added_nonws=2,
+                        added_lines=[(1, "# Guide"), (2, "Call `spawn(f)` to run f somewhere else.")])
+        toml = FileChange("review/categories.toml", "M", added=1, added_nonws=1, added_lines=[(1, 'id = "x"')])
+        jl = FileChange("src/a.jl", "M", added=4, added_nonws=4,
+                        added_lines=[(1, '"""'), (2, "    spawn(f, args...)"), (3, '"""'), (4, "spawn(f, args...) = f(args...)")])
+        churn = collect._churn_section([md, toml, jl], {"src/a.jl": (set(), {1, 2, 3})})
+        self.assertEqual((churn["code_lines_added"], churn["net_new_code_lines"]), (1, 1))
+        self.assertEqual((churn["prose_lines_added"], churn["docstring_lines_added"]), (3, 3))
+        self.assertEqual(churn["comment_lines_added"], 0)
+        # The fixture's docstring edit in src/Mini.jl is a docstring line, not code.
+        self.assertEqual(self.ev["churn"]["docstring_lines_added"], 1)
+
     def test_project(self):
         p = self.ev["project"]
         self.assertEqual(p["version"], {"before": "0.1.0", "after": "0.2.0"})

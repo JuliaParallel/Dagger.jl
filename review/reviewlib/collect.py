@@ -81,19 +81,47 @@ def _diff_section(files: list[FileChange], repo: str, base: str, head: str) -> d
     }
 
 
-def _churn_section(files: list[FileChange]) -> dict:
+# Files whose lines are prose or data, not code: they are counted, but not as code.
+PROSE_SUFFIXES = (".md", ".toml", ".json", ".txt", ".rst", ".yml", ".yaml", ".csv", ".svg", ".html", ".css")
+
+
+def _string_lines(files: list[FileChange], base_tree: Tree, head_tree: Tree) -> dict[str, tuple[set, set]]:
+    """For each changed Julia file, the lines inside docstrings and other triple-quoted strings, at base
+    (by base line number) and at head."""
+    out = {}
+    for f in files:
+        if f.binary or not f.path.endswith(".jl"):
+            continue
+        base = base_tree.read(f.old_path or f.path) if f.status != "A" else None
+        head = head_tree.read(f.path) if f.status != "D" else None
+        out[f.path] = (js.scan(base).doc_lines if base else set(), js.scan(head).doc_lines if head else set())
+    return out
+
+
+def _churn_section(files: list[FileChange], strings: dict[str, tuple[set, set]] | None = None) -> dict:
+    """Line counts by kind. Code lines are the non-blank, non-comment lines of code files, outside
+    docstrings (`strings`: see _string_lines); lines of prose and data files (Markdown, TOML, JSON, ...)
+    and docstring lines are counted apart, so documentation does not read as new code."""
     removed_code: collections.Counter = collections.Counter()
     added_code: collections.Counter = collections.Counter()
     c = collections.Counter()
+    strings = strings or {}
     for f in files:
         if f.binary:
             continue
         c["whitespace_only_lines"] += (f.added - f.added_nonws) + (f.removed - f.removed_nonws)
-        for side, lines, bag in (("added", f.added_lines, added_code), ("removed", f.removed_lines, removed_code)):
-            for _, text in lines:
+        prose = f.path.lower().endswith(PROSE_SUFFIXES)
+        base_doc, head_doc = strings.get(f.path, (set(), set()))
+        for side, lines, bag, doc in (("added", f.added_lines, added_code, head_doc),
+                                      ("removed", f.removed_lines, removed_code, base_doc)):
+            for lineno, text in lines:
                 s = text.strip()
                 if not s:
                     c[f"blank_lines_{side}"] += 1
+                elif prose:
+                    c[f"prose_lines_{side}"] += 1
+                elif lineno in doc:
+                    c[f"docstring_lines_{side}"] += 1
                 elif s.startswith("#"):
                     c[f"comment_lines_{side}"] += 1
                 else:
@@ -107,12 +135,17 @@ def _churn_section(files: list[FileChange]) -> dict:
         "whitespace_only_lines": c["whitespace_only_lines"],
         "blank_lines_added": c["blank_lines_added"], "blank_lines_removed": c["blank_lines_removed"],
         "comment_lines_added": c["comment_lines_added"], "comment_lines_removed": c["comment_lines_removed"],
+        "docstring_lines_added": c["docstring_lines_added"], "docstring_lines_removed": c["docstring_lines_removed"],
+        "prose_lines_added": c["prose_lines_added"], "prose_lines_removed": c["prose_lines_removed"],
         "code_lines_added": c["code_lines_added"], "code_lines_removed": c["code_lines_removed"],
         "moved_code_lines": moved,
         "net_new_code_lines": c["code_lines_added"] - moved,
         "net_deleted_code_lines": c["code_lines_removed"] - moved,
         "renames": _cap(renames),
-        "note": "moved_code_lines counts identical (whitespace-stripped) code lines that were removed in one place and added in another.",
+        "note": "code lines exclude blank and comment lines, docstring (triple-quoted string) lines of Julia files, "
+                f"and every line of prose and data files ({', '.join(PROSE_SUFFIXES)}), which are counted as "
+                "prose_lines. moved_code_lines counts identical (whitespace-stripped) code lines that were "
+                "removed in one place and added in another.",
     }
 
 
@@ -814,7 +847,7 @@ def collect(repo: str, base: str, head: str, *, attach: dict[str, str] | None = 
             "repo": {"base": base_sha, "head": head_sha, "diff_id": diff_id,
                      "head_commit": git(repo, "rev-parse", "HEAD").strip()},
             "diff": _diff_section(files, repo, base_sha, head_sha),
-            "churn": _churn_section(files),
+            "churn": _churn_section(files, _string_lines(files, base_tree, head_tree)),
             "api": api,
             "docs": _docs_section(files, api, head_scans, head_pub, head_tree),
             "tests": _tests_section(files, head_tree),
