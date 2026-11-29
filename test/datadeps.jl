@@ -1366,3 +1366,50 @@ end
         end
     end
 end
+
+# The payloads above have a do-nothing `unsafe_free!`, so counting free tasks
+# cannot tell whether a free waited for the tasks reading the copy. An isbits
+# `Vector` declared `NoAliasing` gets a Libc-backed copy on another worker, which
+# `unsafe_free!` really frees, so a slow reader sees an early free.
+@everywhere begin
+struct IdlessTile; a::Float64; b::Int; end
+Dagger.aliasing(::Vector{IdlessTile}) = Dagger.NoAliasing()
+idless_tiles(n::Int) = [IdlessTile(i, i) for i in 1:n]
+# Slots the readers were given, to check after the region that they were freed.
+const IDLESS_SEEN = Vector{Any}()
+const IDLESS_SEEN_LOCK = ReentrantLock()
+# Whether the slot was still allocated after a deliberately slow read.
+function idless_slow_read(x::Vector{IdlessTile})
+    @lock IDLESS_SEEN_LOCK push!(IDLESS_SEEN, x)
+    Dagger.is_libc_allocated(x) || return false
+    sleep(0.5)
+    return Dagger.is_libc_allocated(x)
+end
+function idless_seen_freed()
+    @lock IDLESS_SEEN_LOCK begin
+        freed = !isempty(IDLESS_SEEN) && !any(Dagger.is_libc_allocated, IDLESS_SEEN)
+        empty!(IDLESS_SEEN)
+        return freed
+    end
+end
+end
+@testset "Identity-less copies are freed after their readers, hierarchical=$hierarchical" for hierarchical in (false, true)
+    if nprocs() >= 2
+        w = workers()[1]
+        dst = Dagger.scope(worker=w)
+        for rep in 1:3
+            # Built on the driver so the value has to cross to the worker.
+            v = Dagger.@spawn scope=Dagger.scope(worker=1) idless_tiles(8)
+            readers = Vector{Dagger.DTask}(undef, 2)
+            Dagger.spawn_datadeps(; hierarchical) do
+                for i in 1:2
+                    readers[i] = Dagger.@spawn scope=dst idless_slow_read(Dagger.In(v))
+                end
+            end
+            # Each reader's copy was still allocated when it finished...
+            @test all(fetch, readers)
+            # ...and freed once the region ended.
+            @test fetch(Dagger.@spawn scope=dst idless_seen_freed())
+        end
+    end
+end
