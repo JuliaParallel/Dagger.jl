@@ -45,9 +45,17 @@ def _out_dir(args) -> str:
     elif worktree.load_pr(args.repo):
         out = worktree.state_dir(args.repo)
     else:
-        out = os.path.join(args.repo, "review", "out")
+        out = os.path.join(args.repo, worktree.FALLBACK_OUT)
     os.makedirs(out, exist_ok=True)
     return out
+
+
+def _register_output(args, out: str) -> None:
+    if args.out:
+        try:
+            worktree.register_output(args.repo, out)
+        except (GitError, OSError) as err:
+            print(f"warning: could not register review output for the dashboard: {err}", file=sys.stderr)
 
 
 def _shown(path: str) -> str:
@@ -416,6 +424,7 @@ def cmd_collect(args) -> int:
             os.replace(os.path.join(frag_dir, name), os.path.join(prev_dir, name))
         os.rmdir(frag_dir)
     os.makedirs(frag_dir, exist_ok=True)
+    _register_output(args, out)
     print(render.evidence_overview(ev))
     print(f"\nevidence: {os.path.relpath(path)}  (id {ev['evidence_id']})")
     if carried:
@@ -713,6 +722,7 @@ def cmd_submit(args) -> int:
         fh.write(text + "\n")
     with open(os.path.join(out, "brief.md"), "w", encoding="utf-8") as fh:
         fh.write(render.brief(final, ev, fmt="md") + "\n")
+    _register_output(args, out)
     print(text)
     print(f"\nACCEPTED. Written: {_shown(out)}/report.validated.json, brief.txt, brief.md")
     return 0

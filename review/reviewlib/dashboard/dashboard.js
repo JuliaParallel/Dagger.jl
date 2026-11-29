@@ -29,6 +29,7 @@ function count(number, label) {
 }
 
 function checksLabel(review) {
+  if (review.number === null) return ["—", "muted"];
   if (!review.live) return ["Unavailable", "muted"];
   switch (review.ci) {
     case "SUCCESS": return ["Passing", "positive"];
@@ -45,18 +46,19 @@ function reviewRow(review) {
   tr.dataset.id = review.id;
 
   const pr = element("td", "", "pr");
-  const heading = review.url ? link(review.url, `#${review.number} ${review.title}`)
-                             : element("span", `#${review.number} ${review.title}`);
+  const labelText = review.number === null ? review.title : `#${review.number} ${review.title}`;
+  const heading = review.url ? link(review.url, labelText) : element("span", labelText);
   heading.className = "pr-title";
   pr.append(heading);
-  const info = [review.author, review.head?.slice(0, 8)];
+  const info = review.number === null ? ["Local", review.branch, review.head?.slice(0, 8)]
+                                      : [review.author, review.head?.slice(0, 8)];
   if (review.draft) info.push("Draft");
   if (review.queue === "archived") info.push(review.state.toLowerCase());
   pr.append(element("div", info.filter(Boolean).join(" · "), "minor"));
 
   const stage = element("td");
   const stages = {started: "Started", collected: "Evidence collected", reviewing: "Reviewing", briefed: "Brief ready"};
-  stage.append(element("span", review.stale ? "Head changed" : stages[review.stage], review.stale ? "attention" : ""));
+  stage.append(element("span", review.stale ? "Review out of date" : stages[review.stage], review.stale ? "attention" : ""));
   const findings = [
     count(review.findings.blocker, "blocker"),
     count(review.findings["should-fix"], "should-fix"),
@@ -110,8 +112,9 @@ function displayReviews() {
   const query = search.value.trim().toLowerCase();
   const shown = (includeClosed.checked ? reviews : active).filter(review => {
     if (selectedQueue !== "active" && review.queue !== selectedQueue) return false;
-    return `#${review.number} ${review.title} ${review.author || ""} ${review.repository} ${review.action}`
-      .toLowerCase().includes(query);
+    const number = review.number === null ? "" : `#${review.number}`;
+    return [number, review.title, review.author, review.branch, review.repository, review.action]
+      .join(" ").toLowerCase().includes(query);
   });
   const order = {maintainer: 0, review: 1, waiting: 2, archived: 3};
   shown.sort((a, b) => order[a.queue] - order[b.queue] || b.number - a.number);

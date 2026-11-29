@@ -12,14 +12,18 @@ the repository's git config (`dagger-review.prefix`), not in this code.
 from __future__ import annotations
 
 import datetime
+import hashlib
 import json
 import os
+from pathlib import Path
 import subprocess
+import tempfile
 
 from . import answers as answers_mod
 from .gitutil import GitError, git
 
 STATE_DIR = ".review"
+FALLBACK_OUT = os.path.join("review", "out")
 PR_FILE = "pr.json"
 PREFIX_KEY = "dagger-review.prefix"
 
@@ -228,18 +232,52 @@ def start(repo: str, number: int, *, prefix: str | None = None, branch: str | No
     return record, notes
 
 
-def load_report(path: str) -> dict | None:
+def register_output(repo: str, out: str) -> None:
+    """Remember a custom --out alongside the repository's shared Git metadata."""
+    root, folder = Path(repo).resolve(), Path(out).resolve()
+    if folder in (root / STATE_DIR, root / FALLBACK_OUT):
+        return
+    record = json.dumps({"worktree": str(root), "output": str(folder)}, ensure_ascii=False)
+    registry = Path(common_dir(repo)) / "dagger-review-outputs"
+    registry.mkdir(exist_ok=True)
+    key = hashlib.sha256(record.encode()).hexdigest()
+    target = registry / (key + ".json")
+    if not target.is_file():
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=registry, delete=False) as fh:
+            tmp = Path(fh.name)
+            try:
+                fh.write(record + "\n")
+                fh.close()
+                tmp.replace(target)
+            finally:
+                tmp.unlink(missing_ok=True)
+
+
+def registered_outputs(repo: str) -> dict[Path, list[Path]]:
+    registry = Path(common_dir(repo)) / "dagger-review-outputs"
+    outputs: dict[Path, list[Path]] = {}
+    for path in sorted(registry.glob("*.json")):
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+            root, folder = Path(record["worktree"]), Path(record["output"])
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        if root.is_absolute() and folder.is_absolute():
+            outputs.setdefault(root, []).append(folder)
+    return outputs
+
+
+def load_report(out: str | Path) -> dict | None:
     try:
-        with open(os.path.join(state_dir(path), "report.validated.json"), encoding="utf-8") as fh:
+        with open(os.path.join(out, "report.validated.json"), encoding="utf-8") as fh:
             return json.load(fh)
     except FileNotFoundError:
         return None
 
 
-def status_row(w: dict, pr: dict, rep: dict | None) -> dict:
-    """The local review stage and maintainer questions for one worktree."""
-    sdir = state_dir(w["path"])
-    row = {"number": pr["number"], "title": pr.get("title") or "", "path": w["path"], "branch": w["branch"],
+def status_row(w: dict, pr: dict, rep: dict | None, sdir: str | Path) -> dict:
+    """The local review stage and maintainer questions for one output directory."""
+    row = {"number": pr.get("number"), "title": pr.get("title") or "", "path": w["path"], "branch": w["branch"],
            "state": pr.get("state", "?"), "stage": "started", "verdicts": None, "open_questions": None,
            "unapplied_answers": None}
     if os.path.isfile(os.path.join(sdir, "evidence.json")):
@@ -275,5 +313,6 @@ def status(repo: str) -> list[dict]:
     for w in worktrees(repo):
         pr = load_pr(w["path"])
         if pr:
-            out.append(status_row(w, pr, load_report(w["path"])))
+            sdir = state_dir(w["path"])
+            out.append(status_row(w, pr, load_report(sdir), sdir))
     return sorted(out, key=lambda r: r["number"])

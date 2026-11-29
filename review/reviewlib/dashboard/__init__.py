@@ -1,6 +1,7 @@
 """Read-only browser view of local review worktrees and GitHub PR status."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 import datetime
 import hashlib
 from html import escape
@@ -22,20 +23,60 @@ ASSET_TYPES = {"/": ("index.html", "text/html"), "/dashboard.css": ("dashboard.c
 CSP = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'"
 
 
+@dataclass
+class ReviewOutput:
+    tree: dict
+    folder: Path
+    pr: dict
+    collected: dict
+
+    @property
+    def token(self):
+        # Keep existing .review URLs stable.
+        main_output = Path(self.tree["path"]).resolve() / worktree.STATE_DIR
+        identity = self.tree["path"] if self.folder == main_output else str(self.folder)
+        return hashlib.sha256(identity.encode()).hexdigest()[:16]
+
+    @property
+    def key(self):
+        number = self.pr.get("number")
+        if type(number) is not int or number < 1:
+            return None
+        match = PR_URL.fullmatch(self.pr.get("url") or "")
+        name = self.pr.get("gh_repo") or (match[1] if match else "")
+        return (name if re.fullmatch(REPOSITORY, name, re.ASCII) else "", number)
+
+
 def reviews(repo):
-    for w in worktree.worktrees(repo):
-        try:
-            pr = worktree.load_pr(w["path"])
-        except (OSError, ValueError):
-            continue  # Can be observed while `start` rewrites pr.json.
-        if not pr or not isinstance(pr.get("number"), int) or pr["number"] < 1:
-            continue
-        match = PR_URL.fullmatch(pr.get("url") or "")
-        name = pr.get("gh_repo") or (match[1] if match else "")
-        name = name if re.fullmatch(REPOSITORY, name, re.ASCII) else ""
-        key = (name, pr["number"])
-        token = hashlib.sha256(w["path"].encode()).hexdigest()[:16]
-        yield token, key, w, pr
+    registered = worktree.registered_outputs(repo)
+    seen = set()
+    for tree in worktree.worktrees(repo):
+        root = Path(tree["path"]).resolve()
+        standard = root / worktree.STATE_DIR
+        candidates = (standard, root / worktree.FALLBACK_OUT, *registered.get(root, ()))
+        for folder in candidates:
+            if folder in seen or not folder.is_dir() or folder.resolve() != folder:
+                continue
+            seen.add(folder)
+            pr = {}
+            if folder == standard:
+                try:
+                    pr = worktree.load_pr(tree["path"]) or {}
+                except (OSError, ValueError):
+                    pass  # Can be observed while `start` rewrites pr.json.
+            collected = {}
+            if not pr:
+                try:
+                    evidence = folder / "evidence.json"
+                    if not evidence.is_symlink():
+                        collected = json.loads(evidence.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    pass  # The output may consist only of an existing brief.
+                pr = collected.get("pr") or {}
+            if not pr and not collected and not any((folder / name).is_file()
+                                                    for name in ("report.validated.json", "brief.md")):
+                continue
+            yield ReviewOutput(tree, folder, pr, collected)
 
 
 def github_status(keys):
@@ -81,7 +122,9 @@ def action_for(row):
     if row["whole_hold"]:
         return "waiting", "Check the condition for releasing the review"
     if row["stale"]:
-        return "review", "Refresh and review the new head"
+        action = ("Refresh and review the new head" if row["number"] is not None
+                  else "Refresh the brief for the collected change")
+        return "review", action
     if row["unresolved"]:
         return "maintainer", "Confirm the findings named in answers.toml"
     if row["open_questions"]:
@@ -106,6 +149,8 @@ def action_for(row):
         return "waiting", "Check the conditions for the held findings"
     if (row["verdicts"] or {}).get("unverified"):
         return "maintainer", "Assess the evidence gaps"
+    if row["number"] is None:
+        return "maintainer", "Read the brief and decide"
     if not row["live"] or row["ci"] != "SUCCESS":
         return "maintainer", "Verify GitHub checks"
     if row["mergeable"] != "MERGEABLE":
@@ -113,39 +158,51 @@ def action_for(row):
     return "maintainer", "Read the brief and decide"
 
 
-def brief_path(w):
-    folder = Path(w["path"]) / worktree.STATE_DIR
+def brief_path(folder):
     brief = folder / "brief.md"
-    if not folder.is_symlink() and not brief.is_symlink() and brief.is_file():
+    if not brief.is_symlink() and brief.is_file() and folder.resolve() == folder:
         return brief
     return None
 
 
-def status_row(token, key, w, pr, remote, fresh):
+def status_row(output, remote, fresh):
+    w, pr, folder = output.tree, output.pr, output.folder
     local_error = None
     report, bindings = None, {}
     try:
-        report = worktree.load_report(w["path"])
-        row = worktree.status_row(w, pr, report)
+        report = worktree.load_report(folder)
+        row = worktree.status_row(w, pr, report, folder)
+        if report is None and brief_path(folder):
+            row["stage"] = "briefed"
     except (OSError, ValueError):
         local_error = "Review data is temporarily unreadable."
         row = {"stage": "started", "open_questions": None, "unapplied_answers": None, "verdicts": None}
     try:
-        bindings = answers.bind(worktree.state_dir(w["path"]), report or {}, record=False)
+        bindings = answers.bind(folder, report or {}, record=False)
     except (OSError, ValueError):
         local_error = "The finding requests or holds are temporarily unreadable."
     found = (report or {}).get("findings") or []
     holds = [r for r in bindings.get("hold", []) if r["state"] not in ("missing", "stale")]
     held = {r["finding"]["id"] for r in holds if r["finding"]}
-    report_head = ((report or {}).get("repo") or {}).get("head")
-    pr_head = (remote or {}).get("headRefOid") or pr.get("head")
-    stale = bool(validate.superseded(pr.get("head"), pr_head) or validate.superseded(report_head, pr_head))
-    name, number = key
+    reviewed = (report or {}).get("repo") or {}
+    collected = output.collected.get("repo") or {}
+    report_head = reviewed.get("head")
+    key = output.key
+    name, number = key or ("", None)
+    if key:
+        known_head = pr.get("head") or pr.get("head_commit")
+        head = (remote or {}).get("headRefOid") or known_head
+        stale = bool(validate.superseded(known_head, head) or validate.superseded(report_head, head))
+    else:
+        head = collected.get("head") or report_head or w.get("head")
+        stale = bool(reviewed.get("diff_id") and collected.get("diff_id") and
+                     reviewed["diff_id"] != collected["diff_id"])
+    title = pr.get("title") or (report or {}).get("title") or w.get("branch") or Path(w["path"]).name
     row.update(
-        id=token, number=number, title=pr.get("title") or f"PR #{number}", author=pr.get("author"),
+        id=output.token, number=number, title=title, author=pr.get("author"),
         path=w["path"], branch=w.get("branch"), repository=name, live=fresh and remote is not None,
         url=f"https://github.com/{name}/pull/{number}" if name else None,
-        state=(remote or {}).get("state") or pr.get("state"), head=pr_head, report_head=report_head, stale=stale,
+        state=(remote or {}).get("state") or pr.get("state"), head=head, report_head=report_head, stale=stale,
         draft=(remote or {}).get("isDraft"), mergeable=(remote or {}).get("mergeable"), ci=(remote or {}).get("ci"),
         local_error=local_error, unresolved=answers.unresolved(bindings) if report else [],
         whole_hold=any(r["state"] == "review" for r in holds),
@@ -154,7 +211,7 @@ def status_row(token, key, w, pr, remote, fresh):
                     for r in bindings.get("change", [])),
         findings={s: sum(f.get("severity") == s and f.get("id") not in held for f in found)
                   for s in ("blocker", "should-fix", "nit")},
-        brief=f"/brief/{token}" if brief_path(w) else None,
+        brief=f"/brief/{output.token}" if brief_path(folder) else None,
     )
     row["queue"], row["action"] = action_for(row)
     return row
@@ -175,7 +232,7 @@ def serve(repo, port, offline=False):
         nonlocal remote
         while not stop.is_set():
             try:
-                latest = github_status(key for _, key, _, _ in reviews(repo))
+                latest = github_status(output.key for output in reviews(repo) if output.key is not None)
                 remote = (latest, datetime.datetime.now(datetime.timezone.utc).isoformat(), "live")
             except (OSError, subprocess.SubprocessError, ValueError, KeyError):
                 remote = (remote[0], remote[1], "unavailable")
@@ -193,8 +250,8 @@ def serve(repo, port, offline=False):
                 self.send_body(kind, (ASSETS / asset).read_bytes())
             elif route == "/api/reviews":
                 statuses, checked_at, connection = remote
-                rows = [status_row(token, key, w, pr, statuses.get(key), connection == "live")
-                        for token, key, w, pr in reviews(repo)]
+                rows = [status_row(output, statuses.get(output.key), connection == "live")
+                        for output in reviews(repo)]
                 self.send_body("application/json", json.dumps({
                     "reviews": rows, "github": connection, "checked_at": checked_at,
                 }).encode())
@@ -206,8 +263,8 @@ def serve(repo, port, offline=False):
                     self.send_error(404)
 
         def send_brief(self, token, raw):
-            review = next(((w, pr) for ident, _, w, pr in reviews(repo) if ident == token), None)
-            path = brief_path(review[0]) if review else None
+            review = next((output for output in reviews(repo) if output.token == token), None)
+            path = brief_path(review.folder) if review else None
             if path is None:
                 self.send_error(404)
                 return
@@ -219,7 +276,7 @@ def serve(repo, port, offline=False):
             if raw:
                 self.send_body("text/markdown", markdown, download="brief.md")
                 return
-            number = review[1]["number"]
+            title = f"PR #{review.key[1]} review" if review.key else "Local review"
             try:
                 body = render_brief(markdown, pandoc) if pandoc else "<pre>" + escape(markdown.decode()) + "</pre>"
             except (OSError, subprocess.SubprocessError, ValueError):
@@ -227,7 +284,7 @@ def serve(repo, port, offline=False):
                 return
             html = f"""<!doctype html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>PR #{number} review</title><link rel="stylesheet" href="/dashboard.css">
+<title>{title}</title><link rel="stylesheet" href="/dashboard.css">
 <main class="report"><nav><a href="/">← All reviews</a><a href="/brief/{token}.md">Download Markdown</a></nav>
 <article>{body}</article></main></html>"""
             self.send_body("text/html", html.encode())

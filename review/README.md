@@ -44,7 +44,10 @@ for days side by side; `$R status` lists them. Agents follow [`REVIEW.md`](REVIE
 ## Live dashboard
 
 Run `$R serve` and open [the local dashboard](http://127.0.0.1:8787/). It groups active
-reviews by next action and links to GitHub checks and local Markdown briefs.
+reviews by next action and links to GitHub checks and local Markdown briefs. It lists both PR
+reviews and local branch, commit-range, and worktree reviews. It discovers `.review/` and
+`review/out/` in each Git worktree. Running `collect` or `submit` with a custom `--out`
+also makes that directory discoverable.
 The page rereads the worktrees every three seconds. When authenticated `gh` is available, one
 GitHub query every 45 seconds refreshes PR state, head, mergeability and the check rollup.
 `$R serve --offline` uses local review state only. The server binds to loopback and reads

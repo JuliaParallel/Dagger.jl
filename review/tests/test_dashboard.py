@@ -4,10 +4,11 @@ import shutil
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from reviewlib import answers, dashboard  # noqa: E402
+from reviewlib import answers, dashboard, worktree  # noqa: E402
 
 
 class DashboardTest(unittest.TestCase):
@@ -17,12 +18,12 @@ class DashboardTest(unittest.TestCase):
         self.tree = {"path": scratch.name, "branch": "review/pr1"}
         self.folder = Path(scratch.name) / ".review"
         self.folder.mkdir()
-        self.metadata = {"number": 1, "head": "a" * 40, "state": "OPEN"}
-        self.key = "example/dagger", 1
+        self.metadata = {"number": 1, "head": "a" * 40, "state": "OPEN", "gh_repo": "example/dagger"}
         self.remote = {"state": "OPEN", "headRefOid": self.metadata["head"], "mergeable": "MERGEABLE", "ci": "SUCCESS"}
 
     def row(self):
-        return dashboard.status_row("test", self.key, self.tree, self.metadata, self.remote, fresh=True)
+        output = dashboard.ReviewOutput(self.tree, self.folder, self.metadata, {})
+        return dashboard.status_row(output, self.remote, fresh=True)
 
     def test_superseded_and_merged_reviews(self):
         self.remote["headRefOid"] = "b" * 40
@@ -57,7 +58,50 @@ class DashboardTest(unittest.TestCase):
         other = self.folder.parent / "unrelated.md"
         other.write_text("private")
         (self.folder / "brief.md").symlink_to(other)
-        self.assertIsNone(dashboard.brief_path(self.tree))
+        self.assertIsNone(dashboard.brief_path(self.folder))
+
+    def test_local_branch_and_custom_output_are_discoverable(self):
+        root = self.folder.parent
+        alternate = root / worktree.FALLBACK_OUT
+        custom = root / "custom report"
+        gitdir = root / ".git"
+        gitdir.mkdir()
+        (self.folder / "brief.md").write_text("# Branch brief")
+        (self.folder / "report.validated.json").write_text(json.dumps({
+            "title": "Branch review", "repo": {"head": "a" * 40, "diff_id": "first"}, "categories": {},
+        }))
+        for folder in (alternate, custom):
+            folder.mkdir(parents=True)
+            (folder / "evidence.json").write_text(json.dumps({"repo": {"head": "b" * 40}}))
+        with mock.patch.object(worktree, "common_dir", return_value=str(gitdir)), \
+             mock.patch.object(worktree, "worktrees", return_value=[self.tree]):
+            worktree.register_output(str(root), str(custom))
+            worktree.register_output(str(root), str(custom))
+            outputs = {r.folder: r for r in dashboard.reviews(str(root))}
+            self.assertEqual(set(outputs), {self.folder, alternate, custom})
+            self.assertEqual(len({r.token for r in outputs.values()}), 3)
+            self.assertTrue(all(r.key is None for r in outputs.values()))
+            local = dashboard.status_row(outputs[self.folder], None, fresh=True)
+            self.assertEqual(local["title"], "Branch review")
+            self.assertEqual(local["stage"], "briefed")
+            self.assertEqual(local["action"], "Read the brief and decide")
+            self.assertIsNotNone(local["brief"])
+            self.assertEqual(dashboard.status_row(outputs[custom], None, fresh=True)["stage"], "collected")
+
+            (self.folder / "evidence.json").write_text(json.dumps({"repo": {"diff_id": "second"}}))
+            updated = next(r for r in dashboard.reviews(str(root)) if r.folder == self.folder)
+            self.assertTrue(dashboard.status_row(updated, None, fresh=True)["stale"])
+
+    def test_pr_collected_without_start_retains_github_identity(self):
+        collected = {"pr": {"number": 7, "url": "https://github.com/example/dagger/pull/7", "head_commit": "a" * 40}}
+        (self.folder / "evidence.json").write_text(json.dumps(collected))
+        with mock.patch.object(worktree, "registered_outputs", return_value={}), \
+             mock.patch.object(worktree, "worktrees", return_value=[self.tree]):
+            output, = dashboard.reviews(str(self.folder.parent))
+        self.assertEqual(output.key, ("example/dagger", 7))
+        row = dashboard.status_row(output, None, fresh=False)
+        self.assertEqual(row["head"], "a" * 40)
+        self.assertEqual(row["stage"], "collected")
 
     @unittest.skipUnless(shutil.which("pandoc"), "requires Pandoc")
     def test_brief_markup_is_sanitized(self):
