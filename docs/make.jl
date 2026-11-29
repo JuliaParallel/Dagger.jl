@@ -21,6 +21,7 @@ makedocs(;
         ],
         "Task Spawning" => "task-spawning.md",
         "Task Affinity" => "task-affinity.md",
+        "Thread Pinning" => "threadpinning.md",
         "Data Management" => "data-management.md",
         "Distributed Arrays" => "darray.md",
         "Sparse Arrays" => "sparse-arrays.md",
