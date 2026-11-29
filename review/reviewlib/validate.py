@@ -126,6 +126,12 @@ def _check_claim(res: Result, where: str, claim, ev: dict, files: _Files) -> str
         res.err("E020", where, "`evidence` and `cites` must be arrays")
         return None
     for ptr in pointers:
+        if ptr in ("", "/"):
+            # The whole of evidence.json resolves, and so would support any claim at all.
+            res.err("E021", where, f"evidence pointer {ptr!r} is the whole of evidence.json; cite the value the claim "
+                                   "rests on (e.g. /api/removed/0)")
+            ok = False
+            continue
         try:
             if not isinstance(ptr, str):
                 raise KeyError(ptr)
@@ -635,7 +641,7 @@ def json_schema() -> dict:
                         "its cited lines go on the maintainer's reading list"},
             "severity": {"enum": list(config.SEVERITIES), "description": "required when `problem` is true; the worst "
                          "supported severity fixes the verdict (blocker: fail, should-fix: concern, nit: pass)"},
-            "evidence": {"type": "array", "items": {"type": "string", "pattern": "^/"},
+            "evidence": {"type": "array", "items": {"type": "string", "pattern": "^/[^/]"},
                          "description": "JSON pointers into evidence.json; required when basis is `measured`"},
             "cites": {"type": "array", "items": cite, "description": "required when basis is `traced`"},
             "question": {"type": "string", "pattern": "^q[0-9]+$", "description": "id of a question in the same "

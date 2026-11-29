@@ -231,7 +231,7 @@
         "type": "array",
         "items": {
          "type": "string",
-         "pattern": "^/"
+         "pattern": "^/[^/]"
         },
         "description": "JSON pointers into evidence.json; required when basis is `measured`"
        },

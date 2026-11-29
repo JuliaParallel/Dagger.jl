@@ -482,6 +482,15 @@ class TestValidate(Fixture):
         r["categories"]["documented"]["claims"][0]["evidence"] = ["/docs/no_such_key"]
         self.assertIn("E021", self.codes(r))
 
+    def test_root_pointer_is_not_evidence(self):
+        for ptr in ("/", ""):
+            r = self.good_report()
+            r["categories"]["scalable"] = {"verdict": "pass", "summary": "Scales.", "claims": [
+                {"text": "It scales from 1 to 1024 nodes.", "basis": "measured", "evidence": [ptr]}]}
+            errs = validate.validate(r, self.ev, self.repo).errors
+            self.assertEqual([e.code for e in errs], ["E021"], ptr)
+            self.assertIn("is the whole of evidence.json", errs[0].message)
+
     def test_cite_outside_file(self):
         r = self.good_report()
         r["categories"]["necessity"]["claims"][0]["cites"][0]["lines"] = [900, 901]
