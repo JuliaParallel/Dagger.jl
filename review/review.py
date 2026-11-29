@@ -457,20 +457,31 @@ def cmd_rerun(args) -> int:
     if not new and not withdrawn:
         print(f"No new answers in {os.path.relpath(os.path.join(out, answers.ANSWERS_FILE))}; nothing to re-run.")
         return 0
-    qs = {q["ref"]: q for q in answers.questions(report["categories"])}
+    # Where a question may have been asked: the current fragments; those set aside by `collect` or an
+    # earlier `rerun` and not yet redone (an answer written while the author pushed is still an answer);
+    # and the brief the maintainer was reading.
+    sources = [report]
+    prev_dir = os.path.join(out, "fragments.previous")
+    if os.path.isdir(prev_dir):
+        sources.append(tasks.assemble(prev_dir, _load(os.path.join(out, "evidence.json"))))
+    validated = os.path.join(out, "report.validated.json")
+    briefed = {q["ref"]: q for q in (_load(validated).get("questions") or [])} if os.path.isfile(validated) else {}
     asked_before = {a["question"]: a.get("question_text") for a in state["applied"].values() if a["question"]}
     affected: list[str] = []
     for a in new:
-        if a["question"] and a["question"] not in qs and a["question"] not in asked_before:
-            raise ValueError(f"answer {a['id']} answers {a['question']}, which no current fragment asks")
-        a["question_text"] = (qs.get(a["question"]) or {}).get("text") or asked_before.get(a["question"])
-        a["applies_to"] = answers.applies_to(a, report)
+        src = next((r for r in sources if a["question"] in {q["ref"] for q in answers.questions(r["categories"])}),
+                   None)
+        if a["question"] and src is None and a["question"] not in briefed and a["question"] not in asked_before:
+            raise ValueError(f"answer {a['id']} answers {a['question']}, which no fragment asks or asked: not the "
+                             "current ones, those set aside, or the last brief; check its `question`")
+        q = next((q for q in answers.questions(src["categories"]) if q["ref"] == a["question"]), None) if src else None
+        a["question_text"] = (q or briefed.get(a["question"]) or {}).get("text") or asked_before.get(a["question"])
+        a["applies_to"] = answers.applies_to(a, src or report)
         affected += [c for c in a["applies_to"] if c not in affected]
     # An answer the maintainer deleted (or replaced) must stop reaching reviewers, and the categories
     # that considered it are redone without it.
     for aid in withdrawn:
         affected += [c for c in state["applied"][aid]["applies_to"] if c not in affected]
-    validated = os.path.join(out, "report.validated.json")
     if os.path.isfile(validated):
         shutil.copyfile(validated, os.path.join(out, answers.BEFORE_FILE))
     frag_dir, prev_dir = os.path.join(out, "fragments"), os.path.join(out, "fragments.previous")

@@ -1159,6 +1159,25 @@ class TestAnswerLoop(Fixture):
         self.assertEqual(json.load(open(os.path.join(prev, "necessity.json")))["summary"], "Redone.")
         self.assertIn("compatible.json", os.listdir(prev))
 
+    def test_rerun_after_collect_set_the_asking_fragment_aside(self):
+        self.assertEqual(self.run_cli("submit")[0], 0)
+        with open(os.path.join(self.out, "answers.toml"), "w") as fh:
+            fh.write('[[answer]]\nquestion = "necessity.q1"\ntext = """Yes, it stays."""\n')
+        # The author pushed and the change was collected again before the maintainer's answer was sent.
+        self.assertEqual(self.run_cli("collect", "--base", self.base, "--head", "HEAD")[0], 0)
+        code, text = self.run_cli("rerun")
+        self.assertEqual(code, 0, text)
+        state = json.load(open(os.path.join(self.out, "rerun.json")))
+        self.assertEqual(state["applied"]["A1"]["question_text"], "Is the println meant to stay?")
+        self.assertEqual(state["applied"]["A1"]["applies_to"], ["necessity", "heterogeneity"])
+        self.assertIn("Yes, it stays.", self.run_cli("task", "necessity")[1])
+        # A question nobody asked is still an error.
+        with open(os.path.join(self.out, "answers.toml"), "a") as fh:
+            fh.write('\n[[answer]]\nquestion = "semantics.q7"\ntext = """No."""\n')
+        code, text = self.run_cli("rerun")
+        self.assertEqual(code, 2, text)
+        self.assertIn("semantics.q7, which no fragment asks or asked", text)
+
     def test_changes_and_holds_follow_their_finding_through_a_rerun(self):
         code, text = self.run_cli("submit")
         self.assertEqual(code, 0, text)
