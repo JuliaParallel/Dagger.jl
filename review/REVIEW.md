@@ -90,6 +90,16 @@ the worktree. Running `test/runtests.jl` as a script activates `test/` and rewri
 `julia --project=<scratch>/env -e 'include("test/runtests.jl")' -- --test <name>` instead, and check
 `git status` is clean afterwards.
 
+**Running a PR's code runs its author's code with your credentials.** Julia executes whatever the PR
+puts in `src/`, `ext/`, `test/`, `deps/build.jl` or a package it adds, at load time as well as in the
+tests, and it runs as the maintainer: with their `gh` token, SSH keys and agent, git credentials and
+cloud configuration in reach. For a PR from a fork or an outside contributor, read the code you are
+about to run (the tests and anything they load, and every `Project.toml` change) before running it, and
+run it in a scratch environment that holds none of those: a container or VM, or at least an empty `HOME`
+with `GH_TOKEN`, `SSH_AUTH_SOCK` and cloud credentials unset. If you cannot, do not run it; report the
+measurement as not collected. A branch of the maintainer's own, or a trusted collaborator's, needs no
+more than the scratch environment above.
+
 ## 2. Read the change
 
 `git diff <base> <head>`, every file. Read enough surrounding code to know what each hunk does and what
