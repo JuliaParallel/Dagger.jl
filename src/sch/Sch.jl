@@ -932,16 +932,45 @@ Phase 1 / Phase 3 critical sections; **callers must not already hold
 `state.lock`**, so that Phase 2 runs genuinely lock-free and
 concurrently across threads.
 """
-# A short description of `x` for the "No processors available" message, built on the
-# failure path only. `:limit` and the cap keep it short: a callable struct prints all
-# of its fields, so a `Base.Fix1(f, big_array)` would otherwise put the whole array in
-# the exception. A `show` that throws costs only the description, not the exception.
-function short_show(x)
-    try
-        return first(sprint(show, x; context=(:compact => true, :limit => true)), 200)
-    catch
-        return string(typeof(x))
+# Build the failure diagnostic from metadata. Rendering a callable or a scope can
+# execute user code before set_failed! has signaled the waiting task.
+function scheduling_name(name::Symbol)
+    limit = 96
+    # A symbol's null-terminated spelling can be arbitrarily long. Copy only the
+    # prefix and retain complete UTF-8 characters.
+    GC.@preserve name begin
+        ptr = Base.unsafe_convert(Ptr{UInt8}, name)
+        for i in 1:limit
+            iszero(unsafe_load(ptr, i)) && return unsafe_string(ptr, i - 1)
+        end
+        n = limit
+        iszero(unsafe_load(ptr, n + 1)) && return unsafe_string(ptr, n)
+        while n > 0 && (unsafe_load(ptr, n + 1) & 0xc0) == 0x80
+            n -= 1
+        end
+        return unsafe_string(ptr, n) * "…"
     end
+end
+
+function scheduling_function_name(@nospecialize(f))
+    T = f isa Chunk ? getfield(f, :chunktype) : typeof(f)
+    return T isa DataType ? scheduling_name(nameof(T)) : "callable"
+end
+
+function scheduling_scope_name(@nospecialize(scope))
+    name = scheduling_name(nameof(typeof(scope)))
+    if scope isa Dagger.ExactScope
+        proc = scope.processor
+        if proc isa Dagger.ThreadProc
+            return "$name(worker=$(proc.owner), thread=$(proc.tid))"
+        end
+        return "$name(worker=$(scope.parent.wid), processor=$(scheduling_name(nameof(typeof(proc)))))"
+    elseif scope isa Dagger.ProcessScope
+        return "$name(worker=$(scope.wid))"
+    elseif scope isa Dagger.UnionScope
+        return "$name($(length(scope.scopes)) members)"
+    end
+    return name
 end
 
 @reuse_scope function schedule_one!(state, task, procs=procs_to_use(state.ctx, state.sch_options))
@@ -1119,8 +1148,8 @@ end
         end
     end
     if !scheduled
-        no_proc_diag = string(" for task ", task.id, " (", short_show(task.f), "): ", length(sorted_procs),
-                              " candidate processor(s) after scope ", short_show(scope),
+        no_proc_diag = string(" for task ", task.id, " (", scheduling_function_name(task.f), "): ", length(sorted_procs),
+                              " candidate processor(s) after scope ", scheduling_scope_name(scope),
                               ", ", length(procs_filt), " processor(s) known to this scheduler")
     end
     empty!(sorted_procs)

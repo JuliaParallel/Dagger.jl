@@ -870,22 +870,43 @@ end
     @test_throws_unwrap (Dagger.DTaskFailedException, Dagger.Sch.SchedulingException) reason<"No processors available, try widening scope" fetch(Dagger.@spawn scope=nowhere identity(1))
 end
 
-@everywhere struct NoProcShowThrows end
-@everywhere (::NoProcShowThrows)(x) = x
-@everywhere Base.show(io::IO, ::NoProcShowThrows) = error("show failed")
-@testset "No processors available: the task description stays short and safe" begin
-    nowhere = Dagger.ExactScope(Dagger.ThreadProc(1, typemax(Int) - 1))
-    reason_of(f) = try
-        fetch(Dagger.@spawn scope=nowhere f(1)); ""
-    catch err
-        Dagger.Sch.unwrap_nested_exception(err).reason
+@everywhere begin
+    const NO_PROC_SHOW_CALLS = Threads.Atomic{Int}(0)
+    struct NoProcShowThrows end
+    (::NoProcShowThrows)(x) = x
+    struct NoProcDiagnosticScope <: Dagger.AbstractScope end
+    Dagger.constrain(scope::NoProcDiagnosticScope, worker::Dagger.ProcessScope) =
+        Dagger.InvalidScope(scope, worker)
+    function Base.show(::IO, ::Union{NoProcShowThrows,NoProcDiagnosticScope})
+        Threads.atomic_add!(NO_PROC_SHOW_CALLS, 1)
+        error("show failed")
     end
-    # A callable struct prints all of its fields; the description is capped
+end
+@testset "No processors available: the task description stays short and safe" begin
+    thread = typemax(Int) - 1
+    nowhere = Dagger.ExactScope(Dagger.ThreadProc(1, thread))
+    reason_of(f, scope=nowhere) = try
+        fetch(Dagger.@spawn scope=scope f(1)); ""
+    catch err
+        cause = Dagger.Sch.unwrap_nested_exception(err)
+        cause isa Dagger.Sch.SchedulingException || rethrow()
+        cause.reason
+    end
+    # Large captured data has no effect on the diagnostic.
     big = reason_of(Base.Fix1(+, zeros(10^5)))
     @test startswith(big, "No processors available, try widening scope")
     @test length(big) < 1000
-    # A `show` that throws leaves the scheduling failure intact, naming the type instead
+    @test occursin("ExactScope(worker=1, thread=$thread)", big)
+
+    calls = NO_PROC_SHOW_CALLS[]
     bad = reason_of(NoProcShowThrows())
     @test startswith(bad, "No processors available, try widening scope")
     @test occursin("NoProcShowThrows", bad)
+    bad_scope = reason_of(identity, NoProcDiagnosticScope())
+    @test startswith(bad_scope, "No processors available, try widening scope")
+    @test occursin("NoProcDiagnosticScope", bad_scope)
+    @test NO_PROC_SHOW_CALLS[] == calls
+
+    prefix = repeat("a", 95)
+    @test Dagger.Sch.scheduling_name(Symbol(prefix * "é")) == prefix * "…"
 end
