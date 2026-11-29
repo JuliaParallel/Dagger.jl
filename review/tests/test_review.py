@@ -1157,6 +1157,28 @@ class TestAnswerLoop(Fixture):
         code, text = self.run_cli("submit")
         self.assertEqual(code, 0, text)
 
+    def test_nested_benchmark_attachment_counts_as_collected(self):
+        summary = {"jobs": ["cpu"], "regressions": [], "improvements": [{"name": "spawn", "metric": "time", "ratio": 0.8}],
+                   "within_noise": [], "insufficient": []}
+        m = os.path.join(self.out, "suite.json")
+        with open(m, "w") as fh:
+            json.dump(summary, fh)
+        code, text = self.run_cli("attach", f"benchmarks/linalg={m}")
+        self.assertEqual(code, 0, text)
+        ev = json.load(open(os.path.join(self.out, "evidence.json")))
+        self.assertNotIn("external/benchmarks", [n["what"] for n in ev["not_collected"]])
+        self.assertNotIn("external/benchmarks", dict(render.tool_facts(ev)).get("Not collected", ""))
+        _, prompt = self.run_cli("task", "performance")
+        self.assertNotIn("/external/benchmarks\n(not collected)", prompt)
+        self.assertNotIn("`external/benchmarks`", prompt)
+        # A Performance pass may cite the nested summary, or a value inside it.
+        for ptr in ("/external/benchmarks/linalg", "/external/benchmarks/linalg/improvements/0", "/external/benchmarks"):
+            r = self.good_report()
+            r["categories"]["performance"] = {"verdict": "pass", "summary": "spawn is 20% faster.", "claims": [
+                {"text": "The linalg suite shows one improvement and no regression.", "basis": "measured",
+                 "evidence": [ptr]}]}
+            self.assertEqual([e.code for e in validate.validate(r, ev, self.repo).errors], [], ptr)
+
     def test_changes_work_list(self):
         code, text = self.run_cli("submit")
         self.assertEqual(code, 0, text)

@@ -405,6 +405,12 @@ def cmd_collect(args) -> int:
     return 0
 
 
+def _same_or_nested(a: str, b: str) -> bool:
+    """Whether attachment names `a` and `b` are the same, or one is inside the other (`benchmarks/suite`)."""
+    a, b = a.strip("/"), b.strip("/")
+    return a == b or a.startswith(b + "/") or b.startswith(a + "/")
+
+
 def cmd_attach(args) -> int:
     """Add measurements to the current evidence without collecting again, so fragments already written stay
     valid: a measurement made during the review is the usual case, not the exception."""
@@ -425,7 +431,9 @@ def cmd_attach(args) -> int:
             sys.exit(f"{src} is not valid JSON: {err}")
         collect_mod._set_path(ev["external"], name, data)
         ev.setdefault("attachments", {})[name] = collect_mod.provenance("attach", src, raw)
-        ev["not_collected"] = [n for n in ev["not_collected"] if n["what"] != f"external/{name}"]
+        # `benchmarks/<suite>` collects `external/benchmarks` too (and `benchmarks` every suite under it).
+        ev["not_collected"] = [n for n in ev["not_collected"] if not (
+            n["what"].startswith("external/") and _same_or_nested(n["what"].removeprefix("external/"), name))]
         ptr = f"/external/{name}"
         gated = any(ptr == p or ptr.startswith(p + "/") or p.startswith(ptr + "/")
                     for c in config.categories() for p in c["pass_requires_evidence"] if p.startswith("/external/"))
