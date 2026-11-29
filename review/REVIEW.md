@@ -264,7 +264,7 @@ it writes into the entry (so deleting or adding another entry never moves it), a
 to its new number. If that finding was withdrawn, regrouped or revised, `R changes` refuses to list any
 work and says which entries no longer match. Tell the maintainer; they re-point an entry by editing its `finding`, or confirm that the finding
 now under the same number is the one they meant with `R changes --rebind` (`R holds --rebind` for
-holds). Never re-point or `--rebind` on your own.
+holds; each re-binds only the stale entries of its own kind). Never re-point or `--rebind` on your own.
 
 - Work in the PR's review worktree, on its review branch, which starts at the PR head.
 - **One commit per finding.** The commit message states the finding (number, severity, title) and the

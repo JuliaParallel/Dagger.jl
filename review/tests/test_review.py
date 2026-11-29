@@ -1481,6 +1481,37 @@ class TestAnswerLoop(Fixture):
         self.assertEqual(code, 0, text)
         self.assertNotIn("STALE", text)
 
+    def test_rebind_confirms_only_its_own_kind(self):
+        self.assertEqual(self.run_cli("submit")[0], 0)
+        # Brief numbers: 1 removed method, 2 docstring, 3 extra.jl, 4 spawn's local path.
+        with open(os.path.join(self.out, "answers.toml"), "w") as fh:
+            fh.write('[[change]]\nfinding = 2\nsolution = "Document it."\n\n[[hold]]\nfinding = 3\nuntil = "Bob"\n')
+        self.assertIn("## 1. Finding 2 (F2", self.run_cli("changes")[1])
+        # A re-run retitles both findings, so both entries are stale.
+        r = self.good_report()
+        r["findings"] = [f for f in r["findings"] if f["id"] not in ("F3", "F4")]
+        r["findings"].append({"id": "F3", "title": "spawn's local path", "claims": ["heterogeneity.0", "necessity.0"]})
+        r["findings"][1]["title"] = "tilecount has no docstring"
+        r["findings"][2]["title"] = "No runner includes test/extra.jl"
+        self.write_fragments(r)
+        self.assertEqual(self.run_cli("submit")[0], 0)
+        code, text = self.run_cli("changes")
+        self.assertEqual(code, 2, text)
+        self.assertIn("by running `changes --rebind` (which re-binds every stale [[change]], and nothing else)", text)
+        self.assertIn("by running `holds --rebind` (which re-binds every stale [[hold]], and nothing else)", text)
+        # Confirming the hold leaves the change stale; confirming the change then lists it, saying so.
+        code, text = self.run_cli("holds", "--rebind")
+        self.assertEqual(code, 0, text)
+        self.assertIn("finding 3 (F5: No runner includes test/extra.jl)", text)
+        code, text = self.run_cli("changes")
+        self.assertEqual(code, 2, text)
+        self.assertIn("[[change]] 1: `finding = 2` was recorded for finding 2 (F2)", text)
+        self.assertNotIn("[[hold]]", text)
+        code, text = self.run_cli("changes", "--rebind")
+        self.assertEqual(code, 0, text)
+        self.assertIn("## 1. Finding 2 (F2, blocker): tilecount has no docstring\n   (re-bound at the maintainer's request)",
+                      text)
+
     def test_bindings_recorded_before_tags_carry_over(self):
         self.assertEqual(self.run_cli("submit")[0], 0)
         path = os.path.join(self.out, "answers.toml")

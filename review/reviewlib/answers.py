@@ -460,7 +460,7 @@ def lookup(final: dict, ref) -> dict | None:
     return by_id.get(ref)
 
 
-def bind(out_dir: str, final: dict, rebind: bool = False) -> dict[str, list[dict]]:
+def bind(out_dir: str, final: dict, rebind: tuple[str, ...] = ()) -> dict[str, list[dict]]:
     """Resolve every [[change]] and [[hold]] in answers.toml against the brief `final`, binding each entry
     used for the first time to the finding its reference names now. Returns {"change": [...], "hold": [...]}
     with, per entry, {entry, state, finding, number, message}; `state` is:
@@ -471,8 +471,9 @@ def bind(out_dir: str, final: dict, rebind: bool = False) -> dict[str, list[dict
       "stale"   no finding in the brief matches the one it was bound to (withdrawn, regrouped, retitled)
       "missing" never bound, and the brief has no finding by that number or id
 
-    With `rebind`, a stale entry is bound afresh to what its reference names now: the maintainer's way
-    of saying "the finding under this number is still the one I meant"."""
+    `rebind` names the kinds ("change", "hold") whose stale entries are bound afresh to what their reference
+    names now: the maintainer's way of saying "the finding under this number is still the one I meant".
+    `changes --rebind` confirms stale changes and `holds --rebind` stale holds; neither touches the other."""
     path = os.path.join(out_dir, BINDINGS_FILE)
     old: dict[str, dict] = {}
     if os.path.isfile(path):
@@ -540,7 +541,7 @@ def bind(out_dir: str, final: dict, rebind: bool = False) -> dict[str, list[dict
                                f"recorded as finding {snap['number']} ({snap['id']}); the brief now shows it as "
                                f"finding {n} ({match['id']})")
                     continue
-                if not (rebind and lookup(final, ref) is not None):
+                if not (kind in rebind and lookup(final, ref) is not None):
                     new[key] = {**snap, "ref": ref}
                     now = lookup(final, ref)
                     row.update(state="stale", message=(
@@ -551,7 +552,8 @@ def bind(out_dir: str, final: dict, rebind: bool = False) -> dict[str, list[dict
                            f"There is no finding {json.dumps(ref)} now.")
                         + " Ask the maintainer which finding the entry means now: they re-point it by editing its "
                           "`finding` in answers.toml or, if the finding now under that reference is the one they "
-                          "meant, by running `changes --rebind` (or `holds --rebind`)."))
+                          f"meant, by running `{'changes' if kind == 'change' else 'holds'} --rebind` (which re-binds "
+                          f"every stale [[{kind}]], and nothing else)."))
                     continue
             f = lookup(final, ref)
             if f is None:

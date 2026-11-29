@@ -155,7 +155,7 @@ def cmd_changes(args) -> int:
         print(f"No [[change]] entries in {_shown(os.path.join(out, answers.ANSWERS_FILE))}: the maintainer has not "
               "asked for any finding to be fixed.")
         return 0
-    rows = answers.bind(out, final, rebind=args.rebind)
+    rows = answers.bind(out, final, rebind=("change",) if args.rebind else ())
     bad = answers.unresolved(rows)
     if bad:
         # Acting on a guess here pushes a fix for the wrong finding, or for one the maintainer put on hold.
@@ -258,7 +258,7 @@ def _hold_rows(out: str, pr: dict, repo: str, check: bool, rebind: bool = False)
     validated = os.path.join(out, "report.validated.json")
     final = _load(validated) if os.path.isfile(validated) else {}
     rows = []
-    for r in answers.bind(out, final, rebind=rebind)["hold"]:
+    for r in answers.bind(out, final, rebind=("hold",) if rebind else ())["hold"]:
         h, f = r["entry"], r["finding"]
         if r["state"] == "review":
             label = "whole review"
@@ -774,8 +774,8 @@ def main(argv=None) -> int:
 
     p = sub.add_parser("changes", help="the work list for findings the maintainer wants fixed ([[change]] in "
                                        "answers.toml): commit messages, and where to push")
-    p.add_argument("--rebind", action="store_true", help="the maintainer's confirmation: bind entries whose finding "
-                   "changed in a re-run to the finding their number or id names now")
+    p.add_argument("--rebind", action="store_true", help="the maintainer's confirmation: bind [[change]] entries "
+                   "whose finding changed in a re-run to the finding their number or id names now (holds: `holds --rebind`)")
     p.set_defaults(fn=cmd_changes)
 
     p = sub.add_parser("hold", help="put a finding (or `all`: the whole review) on hold until a condition holds")
@@ -787,7 +787,7 @@ def main(argv=None) -> int:
     p = sub.add_parser("holds", help="list this review's holds")
     p.add_argument("--check", action="store_true", help="check each hold's `watch` condition with gh")
     p.add_argument("--rebind", action="store_true", help="the maintainer's confirmation: bind holds whose finding "
-                   "changed in a re-run to the finding their number or id names now")
+                   "changed in a re-run to the finding their number or id names now ([[change]]s: `changes --rebind`)")
     p.set_defaults(fn=cmd_holds)
 
     p = sub.add_parser("promote", help="add answers marked scope = \"project\" to AGENTS.md's Invariants section")
