@@ -10,32 +10,36 @@ What comes back is a brief of about a screen: at most three findings to decide o
 however many categories raised it, with its severity and the lines to read), then one line per category,
 and added/removed counts per file. Nits are counted, not listed.
 
-    python3 review/review.py start 123 --prefix jps  # 0. worktree ../Dagger-123, branch jps/review/pr123
-    cd ../Dagger-123                                 #    then run the main checkout's review.py from here
-    python3 review/review.py collect                 # 1. evidence   (script, deterministic)
-    python3 review/review.py task <category>         # 2. per-category instructions for the agent
-    python3 review/review.py findings                # 3. merge duplicate problem claims into findings
-    python3 review/review.py submit                  # 4. validate the agent's report, print the brief
+From the main checkout (the worktree's own `review/` is the PR's copy of the tool, validator included,
+so always run this one):
+
+    R="python3 $PWD/review/review.py"
+    $R start 123 --prefix jps                        # 0. worktree ../Dagger-123, branch jps/review/pr123
+    cd ../Dagger-123                                 #    every later command runs from the worktree
+    $R collect                                       # 1. evidence   (script, deterministic)
+    $R task <category>                               # 2. per-category instructions for the agent
+    $R findings                                      # 3. merge duplicate problem claims into findings
+    $R submit                                        # 4. validate the agent's report, print the brief
 
 Then, if the reviewers asked you something (the brief's "Questions for you"):
 
-    python3 review/review.py questions --write       # stubs in <out>/answers.toml; fill them in
-    python3 review/review.py rerun                   # sends answers to the categories they affect
-    python3 review/review.py promote                 # copies `scope = "project"` answers to AGENTS.md
+    $R questions --write                             # stubs in <out>/answers.toml; fill them in
+    $R rerun                                         # sends answers to the categories they affect
+    $R promote                                       # copies `scope = "project"` answers to AGENTS.md
 
 And if you want findings fixed rather than answered (`[[change]]` in answers.toml), an agent makes one
 commit per finding and pushes it to the PR author's branch, or posts a PR review saying it was written by
 an agent when it cannot push:
 
-    python3 review/review.py changes                 # the work list, commit messages, and where to push
+    $R changes                                       # the work list, commit messages, and where to push
 
 Findings can also wait on someone or something; an agent can check the `--watch` conditions periodically:
 
-    python3 review/review.py hold 1 --until "@fda-tome's feedback" --watch comment:fda-tome
-    python3 review/review.py status --check-holds    # every review's holds, and whether they are met
+    $R hold 1 --until "@fda-tome's feedback" --watch comment:fda-tome
+    $R status --check-holds                          # every review's holds, and whether they are met
 
 Each PR's review lives in its own worktree, with its state in `.review/` there, so several reviews can run
-for days side by side; `python3 review/review.py status` lists them. Agents follow [`REVIEW.md`](REVIEW.md). Requires Python 3.11+ and git; `gh` only for `--pr`.
+for days side by side; `$R status` lists them. Agents follow [`REVIEW.md`](REVIEW.md). Requires Python 3.11+ and git; `gh` only for `--pr`.
 
 ## The categories
 
