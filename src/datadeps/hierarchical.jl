@@ -1832,7 +1832,7 @@ function _hierarchical_copy_from!(state::DataDepsState, arg_w::ArgumentWrapper, 
         enqueue_remainder_copy_from!(state, origin_space, arg_w, remainder, origin_scope, write_num)
     elseif remainder isa FullCopy
         origin_scope = UnionScope(map(ExactScope, collect(processors(origin_space)))...)
-        enqueue_copy_from!(state, origin_space, arg_w, origin_scope, write_num)
+        enqueue_copy_from!(state, origin_space, arg_w, remainder, origin_scope, write_num)
     else
         @assert remainder isa NoAliasing "Expected NoAliasing, got $(typeof(remainder))"
         # Emit the same elision event as flat `distribute_tasks!`. Consumers of

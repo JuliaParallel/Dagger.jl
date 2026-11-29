@@ -181,7 +181,11 @@ function move!(dep_mod, to_space::MemorySpace, from_space::MemorySpace, to::Chun
         from_w = root_worker_id(from_space)
         # TODO: Use dep_mod to fetch with less memory usage
         from_raw = to_w == from_w ? unwrap(from) : fetch_copy_source(from, to)
-        move!(dep_mod, to_space, from_space, to_raw, from_raw)
+        if dep_mod === aliasing_root
+            move!(identity, to_space, from_space, aliasing_root(to_raw), aliasing_root(from_raw))
+        else
+            move!(dep_mod, to_space, from_space, to_raw, from_raw)
+        end
     end
     return
 end

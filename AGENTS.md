@@ -1040,7 +1040,11 @@ lesson.
     opposite way: their key differs from the parent's, so as leaves each got
     a private copy of the parent's memory in a space that must hold only one.
     Any wrapper whose memory is its parent's needs the `move_rewrap` protocol
-    and remainder forwarding; the cache holds only leaves. Two gaps remain:
+    and remainder forwarding; the cache holds only leaves. For a whole-object
+    container such as `DSparseArray`, use the latest overlapping history entry
+    to find the source space. Copy the aliasing root itself: a view's copy
+    would update only part of the destination while marking the entire
+    container current. Two gaps remain:
     `reshape(A::Array, n)` is a second *leaf* over `A`'s memory with a
     different shape, which the cache cannot tell apart without per-hit shape
     information (a collective under MPI); and `Symmetric`/`Hermitian` claim

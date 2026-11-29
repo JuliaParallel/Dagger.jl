@@ -507,6 +507,39 @@ wrapper_snap!(dst, x) = (dst .= x; nothing)
     end
 end
 
+wrapper_sparse_update!(D::Dagger.DSparseArray) = (D.mat = 2 * D.mat; nothing)
+wrapper_sparse_update!(W) = wrapper_bump!(W, 1, 2)
+@testset "Cross-rank whole-object wrapper dataflow" begin
+    write_scope = rank_scope(min(1, nranks-1))
+    read_scope = rank_scope(min(2, nranks-1))
+    wrappers = [("transpose", transpose), ("view", D -> view(D, 1:2, 1:2))]
+    @testset "$name (write_parent=$write_parent, write_first=$write_first)" for
+        (name, wrap) in wrappers, write_parent in (false, true), write_first in (false, true)
+        D = Dagger.DSparseArray(sparse([1.0 0 2; 0 3 0; 4 0 5]))
+        reference = Dagger.DSparseArray(copy(D.mat))
+        writer, reader = write_parent ? (D, wrap(D)) : (wrap(D), D)
+        ref_writer, ref_reader = write_parent ? (reference, wrap(reference)) : (wrap(reference), reference)
+        write_first && wrapper_sparse_update!(ref_writer)
+        expected = collect(ref_reader)
+        write_first || wrapper_sparse_update!(ref_writer)
+
+        result = zeros(size(reader))
+        Dagger.spawn_datadeps() do
+            if write_first
+                Dagger.@spawn scope=write_scope wrapper_sparse_update!(InOut(writer))
+            end
+            Dagger.@spawn scope=read_scope wrapper_snap!(Out(result), In(reader))
+            if !write_first
+                Dagger.@spawn scope=write_scope wrapper_sparse_update!(InOut(writer))
+            end
+        end
+        if rank == 0
+            @test result == expected
+            @test D.mat == reference.mat
+        end
+    end
+end
+
 @testset "ChunkView dataflow" begin
     # Views over a DArray block as datadeps arguments, mixed with whole-chunk
     # access (exercises cross-rank remainder copies through the shared backing

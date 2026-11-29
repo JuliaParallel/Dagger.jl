@@ -1693,7 +1693,8 @@ function move!(dep_mod, to_space::MPIMemorySpace, from_space::MPIMemorySpace, to
         # source handle's tag outside of task context
         tag = Dagger.in_task() ? to_tag() : to_tag(from.handle)
         @dagdebug nothing :mpi "[$local_rank][$tag] Moving from  $(from_space.rank)  to  $(to_space.rank)\n"
-        if dep_mod === identity
+        # A whole-object wrapper transports its aliasing root as a full value.
+        if dep_mod === identity || dep_mod === Dagger.aliasing_root
             # Below the crossover, handle+ack overhead makes host staging
             # competitive; each side checks its own (equal-sized) buffer
             local_nbytes = local_rank == from_space.rank ? from.handle.size :
@@ -1710,15 +1711,16 @@ function move!(dep_mod, to_space::MPIMemorySpace, from_space::MPIMemorySpace, to
                 end
             # Full copy: receive directly into the destination buffer when possible
             elseif local_rank == from_space.rank
-                send_yield!(poolget(from.handle; uniform=false), to_space.comm, to_space.rank, tag)
+                from_val = dep_mod(poolget(from.handle; uniform=false))
+                send_yield!(from_val, to_space.comm, to_space.rank, tag)
             elseif local_rank == to_space.rank
-                to_val = poolget(to.handle; uniform=false)
+                to_val = dep_mod(poolget(to.handle; uniform=false))
                 val, inplace = recv_yield!(to_val, from_space.comm, from_space.rank, tag)
                 if !inplace
                     # Dense payloads may arrive host-staged; materialize in
                     # dest storage so inner move! sees matching spaces
                     val = mpi_localize(to_space.innerSpace, val)
-                    move!(dep_mod, to_space.innerSpace, from_space.innerSpace, to_val, val)
+                    move!(identity, to_space.innerSpace, from_space.innerSpace, to_val, val)
                 end
             end
         else

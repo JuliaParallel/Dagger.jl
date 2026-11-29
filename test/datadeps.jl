@@ -1,6 +1,7 @@
 import Dagger: ChunkView, Chunk, AbstractAliasing, MemorySpace, ArgumentWrapper
 import Dagger: aliasing, memory_space
 using LinearAlgebra, Graphs
+using SparseArrays
 
 @testset "Hierarchical timing gates" begin
     # Exercise both the identity slot and the general move_rewrap path. Timing
@@ -1315,6 +1316,8 @@ end
 
 @everywhere wrapper_bump!(x, idx...) = (x[idx...] += 10; nothing)
 @everywhere wrapper_snapshot(x) = (typeof(x), collect(x))
+@everywhere wrapper_sparse_update!(D::Dagger.DSparseArray) = (D.mat = 2 * D.mat; nothing)
+@everywhere wrapper_sparse_update!(W) = wrapper_bump!(W, 1, 2)
 @testset "Wrappers share their parent's slot" begin
     # `transpose(A)` has exactly `A`'s aliasing, and a `PermutedDimsArray` or
     # `ReshapedArray` is described by its parent's memory. Datadeps must give
@@ -1372,6 +1375,38 @@ end
                     @test A == B
                 end
             end
+        end
+    end
+end
+
+@testset "Wrappers share the complete sparse container" begin
+    if nprocs() >= 2
+        write_scope = Dagger.scope(worker=first(workers()))
+        read_scope = Dagger.scope(worker=last(workers()))
+        wrappers = [("transpose", transpose), ("view", D -> view(D, 1:2, 1:2))]
+        @testset "$name (hierarchical=$hierarchical, write_parent=$write_parent, write_first=$write_first)" for
+            (name, wrap) in wrappers, hierarchical in (false, true),
+            write_parent in (false, true), write_first in (false, true)
+            D = Dagger.DSparseArray(sparse([1.0 0 2; 0 3 0; 4 0 5]))
+            reference = Dagger.DSparseArray(copy(D.mat))
+            writer, reader = write_parent ? (D, wrap(D)) : (wrap(D), D)
+            ref_writer, ref_reader = write_parent ? (reference, wrap(reference)) : (wrap(reference), reference)
+            write_first && wrapper_sparse_update!(ref_writer)
+            expected = collect(ref_reader)
+            write_first || wrapper_sparse_update!(ref_writer)
+
+            local result
+            Dagger.spawn_datadeps(; hierarchical) do
+                if write_first
+                    Dagger.@spawn scope=write_scope wrapper_sparse_update!(InOut(writer))
+                end
+                result = Dagger.@spawn scope=read_scope collect(In(reader))
+                if !write_first
+                    Dagger.@spawn scope=write_scope wrapper_sparse_update!(InOut(writer))
+                end
+            end
+            @test fetch(result) == expected
+            @test D.mat == reference.mat
         end
     end
 end

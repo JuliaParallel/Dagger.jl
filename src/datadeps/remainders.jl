@@ -43,8 +43,19 @@ memory_spans(mra::MultiRemainderAliasing) = vcat(memory_spans.(mra.remainders)..
 Base.hash(mra::MultiRemainderAliasing, h::UInt) = hash(mra.remainders, hash(MultiRemainderAliasing, h))
 Base.:(==)(mra1::MultiRemainderAliasing, mra2::MultiRemainderAliasing) = mra1.remainders == mra2.remainders
 
-# A whole-object copy from the argument's recorded owner space.
-struct FullCopy end
+# An ordinary full copy uses the argument's direct owner and dependency
+# modifier. An indivisible object uses the latest writer of its aliasing root.
+struct FullCopy{S<:Union{Nothing,MemorySpace}}
+    whole_object_source::S
+end
+FullCopy() = FullCopy(nothing)
+full_copy_source(state, arg_w, ::FullCopy{Nothing}) = (state.arg_owner[arg_w], arg_w.dep_mod)
+function full_copy_source(state, arg_w, copy::FullCopy)
+    # An explicit modifier may select the whole object from a field of a
+    # larger argument. Keep that selection for the in-place move.
+    dep_mod = arg_w.dep_mod === identity ? aliasing_root : arg_w.dep_mod
+    return copy.whole_object_source, dep_mod
+end
 
 """
     compute_remainder_for_arg!(state::DataDepsState,
@@ -115,23 +126,13 @@ function compute_remainder_for_arg!(state::DataDepsState,
     # memory space -- the whole object is current in exactly one space: the most
     # recent writer (or the origin owner if never written). There is thus never a
     # meaningful span "remainder" to compute, so we short-circuit to a whole-object
-    # `FullCopy` from the owner space (or `NoAliasing` if the target already holds
-    # it). This avoids the span-diff computation and the construction + transfer of
-    # a `RemainderAliasing` entirely. We detect this from the aliasing info, which
-    # is a bare `ObjectAliasing` for such containers (see `aliases_as_whole`).
-    #
-    # `arg_owner` is the most-recent *direct* writer of `arg_w`, while the merged
-    # `arg_history` records the latest write through *any* overlapping argument.
-    # For every path Datadeps currently exercises a whole-object container is only
-    # ever reached through a single argument, so these agree -- the assertion below
-    # guards that invariant. They could only diverge under cross-argument aliasing
-    # of a whole-object container (the same container written through one argument
-    # and read through a different, overlapping one); supporting that would require
-    # sourcing the copy from `history[end].space` instead of `arg_owner`.
+    # `FullCopy` of the aliasing root. The latest history entry includes writes
+    # through overlapping wrappers, while `arg_owner` only records direct
+    # writes to this argument.
     if aliases_as_whole(aliasing!(state, target_space, arg_w))
         history = state.arg_history[arg_w]
-        @assert isempty(history) || history[end].space == owner_space "whole-object container reached through a different overlapping argument than its owner; cross-argument aliasing of whole-object containers is unsupported"
-        return owner_space == target_space ? (NoAliasing(), 0) : (FullCopy(), 0)
+        source_space = isempty(history) ? owner_space : history[end].space
+        return source_space == target_space ? (NoAliasing(), 0) : (FullCopy(source_space), 0)
     end
 
     spaces_set = Set{MemorySpace}()
@@ -471,10 +472,9 @@ function enqueue_remainder_copy_from!(state::DataDepsState, dest_space::MemorySp
 end
 
 # FIXME: Document me
-function enqueue_copy_to!(state::DataDepsState, dest_space::MemorySpace, arg_w::ArgumentWrapper,
+function enqueue_copy_to!(state::DataDepsState, dest_space::MemorySpace, arg_w::ArgumentWrapper, copy::FullCopy,
                           f, idx, dest_scope, task, write_num::Int)
-    dep_mod = arg_w.dep_mod
-    source_space = state.arg_owner[arg_w]
+    source_space, dep_mod = full_copy_source(state, arg_w, copy)
     target_ainfo = aliasing!(state, dest_space, arg_w)
 
     @dagdebug task.uid :spawn_datadeps "($(repr(f)))[$(idx-1)][$dep_mod] Enqueueing full copy-to for $(typeof(arg_w.arg))[$(arg_w.dep_mod)]: $source_space => $dest_space"
@@ -506,10 +506,9 @@ function enqueue_copy_to!(state::DataDepsState, dest_space::MemorySpace, arg_w::
     add_reader!(state, arg_w, source_space, source_ainfo, copy_task, write_num)
     add_writer!(state, arg_w, dest_space, target_ainfo, copy_task, write_num; copied=true)
 end
-function enqueue_copy_from!(state::DataDepsState, dest_space::MemorySpace, arg_w::ArgumentWrapper,
+function enqueue_copy_from!(state::DataDepsState, dest_space::MemorySpace, arg_w::ArgumentWrapper, copy::FullCopy,
                             dest_scope, write_num::Int)
-    dep_mod = arg_w.dep_mod
-    source_space = state.arg_owner[arg_w]
+    source_space, dep_mod = full_copy_source(state, arg_w, copy)
     target_ainfo = aliasing!(state, dest_space, arg_w)
 
     @dagdebug nothing :spawn_datadeps "($(typeof(arg_w.arg)))[$dep_mod] Enqueueing full copy-from: $source_space => $dest_space"
