@@ -19,7 +19,6 @@ SUMMARY_WORK_MAX = 900
 QUOTE_MIN = 12
 QUOTE_MAX = 200
 CITE_SPAN_MAX = 200
-SLACK = 3
 SEVERITY = {"fail": 0, "concern": 1, "unverified": 2, "pass": 3, "na": 4}
 EXPLAIN_MAX = 2
 EXPLAIN_Q_MAX = 160
@@ -186,8 +185,9 @@ def _check_cite(res: Result, where: str, cite, files: _Files) -> bool:
         res.err("E023", where, f"quote is {len(quote)} chars; a short distinctive snippet is enough (max {QUOTE_MAX})")
         return False
     needle = _squash(quote)
-    lo, hi = max(0, a - 1 - SLACK), min(len(lines), b + SLACK)
-    if needle in _squash("\n".join(lines[lo:hi])):
+    # Exactly the cited lines: they are what the maintainer is sent to read, so a quote from a few lines
+    # away would send them to the wrong code. Whitespace is free; the message below says where it is.
+    if needle in _squash("\n".join(lines[a - 1:b])):
         return True
     # Not there. Say where it is, if anywhere, so the fix is mechanical.
     joined, starts = "", []

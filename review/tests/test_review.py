@@ -621,11 +621,16 @@ class TestValidate(Fixture):
         r["categories"]["necessity"]["claims"][0]["cites"][0]["quote"] = "this text is not in the file at all"
         self.assertIn("E023", self.codes(r))
 
-    def test_quote_tolerates_whitespace_and_small_line_drift(self):
+    def test_quote_tolerates_whitespace_but_not_line_drift(self):
         r = self.good_report()
         c = r["categories"]["necessity"]["claims"][0]["cites"][0]
-        c["quote"], c["lines"] = 'println(   "local" )', [12, 12]
+        c["quote"] = 'println(   "local" )'
         self.assertEqual(self.codes(r), [])
+        # Two lines off: the reading list would name lines that do not hold the quoted code.
+        c["lines"] = [12, 12]
+        errs = [e for e in validate.validate(r, self.ev, self.repo).errors if e.code == "E023"]
+        self.assertEqual(len(errs), 1)
+        self.assertIn("quote is not at lines 12-12 of src/Mini.jl; it is at lines 10-10", errs[0].message)
 
     def test_inference_cannot_support_a_verdict(self):
         r = self.good_report()
