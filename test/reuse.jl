@@ -1213,11 +1213,15 @@ reuse_test_bound(n) = @reusable :test_reusable_bound Vector{Int} 0 4 n P begin
     resize!(P, n)
     length(P)
 end
-reuse_test_bound_vec(n) = @reusable :test_reusable_bound_vec Vector{Int} 0 4 n P begin
+reuse_test_bound_vec(n) = @reusable :test_reusable_bound_vec Vector{ReusableScratchTestEntry} ReusableScratchTestEntry(0) 4 n P begin
     resize!(P, n)
+    P
+end
+reuse_test_bound_unsized() = @reusable :test_reusable_bound_unsized Vector{ReusableScratchTestEntry} ReusableScratchTestEntry(0) 4 P begin
     P
 end
 @testset "@reusable binds a concretely typed variable" begin
     @test (@inferred reuse_test_bound(3)) == 3
-    @test (@inferred reuse_test_bound_vec(3)) isa Vector{Int}
+    @test (@inferred reuse_test_bound_vec(3)) isa Vector{ReusableScratchTestEntry}
+    @test (@inferred reuse_test_bound_unsized()) isa Vector{ReusableScratchTestEntry}
 end
