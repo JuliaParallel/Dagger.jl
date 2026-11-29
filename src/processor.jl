@@ -18,19 +18,25 @@ const PROCESSOR_CALLBACKS = Dict{Symbol,Any}()
 const OSPROC_PROCESSOR_CACHE = LockedObject(Dict{Int,Set{Processor}}())
 
 # Pids whose processor hierarchy is in `OSPROC_PROCESSOR_CACHE`, readable without a lock: the
-# set is never mutated after it is published, only replaced (under the cache's lock).
+# dictionary is never mutated after it is published, only replaced under the cache's lock.
+# Publish the mutable Dict directly. On Julia 1.10 and 1.11 an atomic field holding an
+# immutable Set can lose its backing Dict to GC after assignment into an older holder.
 # `OSProc(pid)` checked the cache under `@safe_lock1` (a lock plus disabling and re-enabling
 # finalizers) on every construction, and `get_parent(::ThreadProc)` constructs one each time,
 # several times per candidate processor and task: with 64 threads that was hundreds of lock
 # operations per task.
 mutable struct KnownOSProcs
-    @atomic pids::Set{Int}
+    @atomic pids::Dict{Int,Nothing}
 end
-const OSPROC_KNOWN = KnownOSProcs(Set{Int}())
+const OSPROC_KNOWN = KnownOSProcs(Dict{Int,Nothing}())
 function osproc_mark_known!(pid::Int, known::Bool)
     # caller holds OSPROC_PROCESSOR_CACHE's lock
     pids = copy(@atomic OSPROC_KNOWN.pids)
-    known ? push!(pids, pid) : delete!(pids, pid)
+    if known
+        pids[pid] = nothing
+    else
+        delete!(pids, pid)
+    end
     @atomic OSPROC_KNOWN.pids = pids
     return
 end
@@ -128,7 +134,7 @@ computations.
 struct OSProc <: Processor
     pid::Int
     function OSProc(pid::Int=myid())
-        pid in (@atomic OSPROC_KNOWN.pids) && return new(pid)
+        haskey(@atomic(OSPROC_KNOWN.pids), pid) && return new(pid)
         if !(@safe_lock1 OSPROC_PROCESSOR_CACHE cache haskey(cache, pid))
             procs = remotecall_fetch(get_processor_hierarchy, pid)
             @safe_lock1 OSPROC_PROCESSOR_CACHE cache begin
