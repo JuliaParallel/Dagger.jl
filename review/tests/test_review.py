@@ -28,6 +28,20 @@ def write(repo, path, text):
         fh.write(textwrap.dedent(text).lstrip("\n"))
 
 
+# The least evidence render.tool_facts needs, for tests of one section.
+EV_STUB = {
+    "churn": {"net_new_code_lines": 0, "net_deleted_code_lines": 0, "moved_code_lines": 0, "whitespace_only_lines": 0,
+              "comment_lines_added": 0},
+    "api": {"counts": {k: 0 for k in ("public_removed", "public_changed", "public_added", "internal_removed",
+                                      "internal_changed", "internal_added", "struct_layouts_changed")},
+            "exports_added": [], "exports_removed": [], "extension_points_added": []},
+    "docs": {"new_public_without_docstring": [], "new_internal_without_docstring": {"count": 0}, "manual_pages_changed": []},
+    "tests": {"assertions": {"added": 0, "removed": 0}, "test_files_changed": [], "code_changed_without_test_change": False,
+              "new_test_files_not_referenced": [], "allocation_bounds_changed": None},
+    "backends": {"families": []}, "duplication": [], "flag_summary": {"address": 0, "info": 0}, "not_collected": [],
+}
+
+
 BASE = {
     "Project.toml": """
         name = "Mini"
@@ -417,6 +431,38 @@ class TestChecks(unittest.TestCase):
         self.assertIn("metal", chk["failing_on_base_too"])
         self.assertEqual(chk["failed_jobs_on_base_too"]["cpu-distributed"], ["Julia nightly - ubuntu-latest (x64)"])
         self.assertEqual(chk["configs"]["cpu-multithreaded"], "pending")   # a re-run in progress, not "pass/pending"
+
+
+    def test_failures_are_compared_with_the_same_job_on_base(self):
+        rows = lambda rs: [{"name": n, "bucket": b} for n, b in rs]
+        facts = lambda chk: dict(render.tool_facts({**EV_STUB, "checks": chk}))["CI"]
+        j10, j1, jn = "Julia 1.10 - ubuntu-latest (x64)", "Julia 1 - ubuntu-latest (x64)", "Julia nightly - ubuntu-latest (x64)"
+        # A job that passes on base fails here, while the base had a skipped job: the configuration is
+        # "pass/skipped" on base, which used to match neither "new" nor "also fails".
+        chk = collect._checks_section(rows([(j10, "failure"), (j1, "success")]), None,
+                                      rows([(j10, "success"), (j1, "success"), (jn, "skipped")]))
+        self.assertEqual(chk["new_failures"], ["cpu-distributed"])
+        self.assertEqual(chk["new_failed_jobs"], {"cpu-distributed": [j10]})
+        self.assertIn(f"cpu-distributed (1 of 2 jobs: {j10}; NEW: {j10} passes on base)", facts(chk))
+        # The base fails only on nightly, and the head fails on 1.10 too: 1.10 is new, not "also fails".
+        chk = collect._checks_section(rows([(j10, "failure"), (jn, "failure")]), None,
+                                      rows([(j10, "success"), (jn, "failure")]))
+        self.assertEqual((chk["new_failures"], chk["failing_on_base_too"]), (["cpu-distributed"], []))
+        self.assertEqual(chk["failed_jobs_on_base_too"], {"cpu-distributed": [jn]})
+        self.assertIn(f"NEW: {j10} passes on base; also failing on base: {jn}", facts(chk))
+        # A different job fails on base, and this one did not run there: unknown, not "also fails".
+        chk = collect._checks_section(rows([(j10, "failure")]), None, rows([(jn, "failure")]))
+        self.assertEqual((chk["new_failures"], chk["failing_on_base_too"]), ([], []))
+        self.assertIn(f"no base result for {j10}; different jobs fail on base", facts(chk))
+        self.assertNotIn("also fails on base", facts(chk))
+        # Only when every failing job also fails on base.
+        chk = collect._checks_section(rows([(jn, "failure"), (j1, "success")]), None, rows([(jn, "failure")]))
+        self.assertEqual(chk["failing_on_base_too"], ["cpu-distributed"])
+        self.assertIn("also fails on base", facts(chk))
+        # Checks in no configuration are compared the same way.
+        chk = collect._checks_section(rows([("Documentation / build", "failure"), ("custom", "failure")]), None,
+                                      rows([("Documentation / build", "success"), ("custom", "failure")]))
+        self.assertIn("fail: Documentation / build (NEW: passes on base), custom (also fails on base)", facts(chk))
 
 
 class TestGitHubFetch(Fixture):

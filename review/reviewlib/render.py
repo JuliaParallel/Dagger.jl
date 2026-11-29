@@ -124,7 +124,10 @@ def tool_facts(ev: dict, final: dict | None = None) -> list[tuple[str, str]]:
     if "checks" in ev:
         chk = ev["checks"]
         cfg = chk["configs"]
-        new, old = set(chk.get("new_failures") or []), set(chk.get("failing_on_base_too") or [])
+        compared = "new_failed_jobs" in chk
+
+        def jobs_text(names: list[str]) -> str:
+            return names[0] if len(names) == 1 else f"{len(names)} jobs"
 
         def label(k: str, v: str) -> str:
             j = (chk.get("jobs") or {}).get(k) or {}
@@ -133,14 +136,28 @@ def tool_facts(ev: dict, final: dict | None = None) -> list[tuple[str, str]]:
             if v not in ("fail", "mixed"):
                 return k
             bits = []
-            j = (chk.get("jobs") or {}).get(k) or {}
             total, bad = sum(j.values()), j.get("fail", 0) + j.get("mixed", 0)
+            names = (chk.get("failed_jobs") or {}).get(k) or []
             if total > 1 and bad < total:
-                names = (chk.get("failed_jobs") or {}).get(k) or []
                 bits.append(f"{bad} of {total} jobs" + (f": {names[0]}" if len(names) == 1 else ""))
-            if k in new:
+            if compared:
+                # Job by job: another job of the configuration failing on the base says nothing about this one.
+                new = chk["new_failed_jobs"].get(k) or []
+                old = chk["failed_jobs_on_base_too"].get(k) or []
+                unknown = chk["failed_jobs_without_base_result"].get(k) or []
+                if new:
+                    bits.append(f"NEW: {jobs_text(new)} pass{'es' if len(new) == 1 else ''} on base")
+                if old and not new and not unknown:
+                    bits.append("also fails on base")
+                elif old:
+                    bits.append(f"also failing on base: {jobs_text(old)}")
+                if unknown:
+                    bits.append(f"no base result for {jobs_text(unknown)}"
+                                + ("; different jobs fail on base" if (chk.get("configs_on_base") or {}).get(k)
+                                   in ("fail", "mixed") and not old else ""))
+            elif k in (chk.get("new_failures") or []):          # evidence from before the per-job comparison
                 bits.append("NEW: passes on base")
-            elif k in old:
+            elif k in (chk.get("failing_on_base_too") or []):
                 bits.append("also fails on base")
             return k + (f" ({'; '.join(bits)})" if bits else "")
         groups = {}
@@ -150,7 +167,9 @@ def tool_facts(ev: dict, final: dict | None = None) -> list[tuple[str, str]]:
         other: dict[str, list[str]] = {}
         for name, r in (chk.get("other") or {}).items():
             if r in ("fail", "mixed", "pending"):
-                other.setdefault(r, []).append(name)
+                tag = (" (NEW: passes on base)" if name in (chk.get("other_new_failures") or []) else
+                       " (also fails on base)" if name in (chk.get("other_failing_on_base_too") or []) else "")
+                other.setdefault(r, []).append(name + tag)
         if other:
             text += "; other checks (in no configuration): " + "; ".join(
                 f"{r}: {', '.join(other[r])}" for r in ("fail", "mixed", "pending") if r in other)

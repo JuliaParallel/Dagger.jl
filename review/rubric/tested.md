@@ -25,6 +25,9 @@ configurations?
   run only `test/gpu.jl` and `test/array/stencil.jl`.
 - `/checks/other`: checks in no configuration (the documentation build, bot workflows). A failing docs
   build is a Documented problem too.
+- `/checks/new_failed_jobs`, `/checks/failed_jobs_on_base_too`, `/checks/failed_jobs_without_base_result`:
+  each failing job compared with the same job on the base commit. Only a job that passed on the base is
+  a failure the change may have caused; one with no base result is unknown, not pre-existing.
 - `/tests/assertions`: assertions added and removed. Removed assertions need a reason.
 - `/tests/code_changed_without_test_change`: true means the change relies entirely on existing tests;
   then you must name the existing tests that cover it.

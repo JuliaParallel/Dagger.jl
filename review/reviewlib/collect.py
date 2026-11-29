@@ -555,20 +555,30 @@ def _ranges(nums: list[int]) -> list[list[int]]:
 def _checks_section(raw, reviewed: str | None = None, base_raw=None) -> dict:
     """Normalize CI results: a list of {name, bucket|conclusion|state} (the shape of
     `gh pr checks <n> --json name,state,bucket,workflow`), or {"checks": [...], "commit": sha}.
-    With `base_raw` (the same for the base commit), say which failing configurations also fail there."""
+    With `base_raw` (the same for the base commit), say of each failing job whether that same job passed
+    on the base (a new failure), failed there too, or has no result there (not run, skipped, cancelled or
+    pending): a configuration is a set of jobs, and another job failing on the base says nothing about
+    this one."""
     out = _checks_core(raw, reviewed)
+    out.pop("_per_name")
     if base_raw is not None:
         base = _checks_core(base_raw, None)
+        on_base = base.pop("_per_name")
         out["base_commit"] = base.get("commit")
         out["configs_on_base"] = base["configs"]
-        out["new_failures"] = [c for c, r in out["configs"].items()
-                               if r in ("fail", "mixed") and base["configs"].get(c) == "pass"]
-        out["failing_on_base_too"] = [c for c, r in out["configs"].items()
-                                      if r in ("fail", "mixed") and base["configs"].get(c) in ("fail", "mixed")]
-        for c, n in out["failed_jobs"].items():
-            gone = sorted(set(n) & set(base["failed_jobs"].get(c, [])))
-            if gone:
-                out.setdefault("failed_jobs_on_base_too", {})[c] = gone
+        new: dict[str, list[str]] = {}
+        old: dict[str, list[str]] = {}
+        unknown: dict[str, list[str]] = {}
+        for c, names in out["failed_jobs"].items():
+            for n in names:
+                r = on_base.get(n)
+                (new if r == "pass" else old if r in ("fail", "mixed") else unknown).setdefault(c, []).append(n)
+        out["new_failures"] = [c for c in out["configs"] if c in new]
+        out["failing_on_base_too"] = [c for c in out["configs"] if c in old and c not in new and c not in unknown]
+        out["new_failed_jobs"], out["failed_jobs_on_base_too"], out["failed_jobs_without_base_result"] = new, old, unknown
+        bad = [n for n, r in out["other"].items() if r in ("fail", "mixed")]
+        out["other_new_failures"] = [n for n in bad if on_base.get(n) == "pass"]
+        out["other_failing_on_base_too"] = [n for n in bad if on_base.get(n) in ("fail", "mixed")]
     return out
 
 
@@ -630,6 +640,7 @@ def _checks_core(raw, reviewed: str | None) -> dict:
     other = {name: r for name, r in sorted(per_name.items()) if not any(rx.search(name) for rx in rxs)}
     tally = collections.Counter(n["result"] for n in norm)
     out = {"configs": configs, "jobs": jobs, "failed_jobs": failed_jobs, "other": other, "tally": dict(tally),
+           "_per_name": per_name,          # removed by _checks_section
            "checks": _cap(sorted(norm, key=lambda n: n["name"]), 120),
            "note": "'absent' means no check name matched that configuration's pattern in review/backends.toml; "
                    "`other` lists the checks that matched no configuration, with their results. "
@@ -637,15 +648,20 @@ def _checks_core(raw, reviewed: str | None) -> dict:
                    "flaky job): read its logs before attributing the failure to the change. "
                    "`fail` means at least one job failed every time it ran; `jobs` says how many of the "
                    "configuration's jobs did, and `failed_jobs` which (e.g. only a nightly). When the base "
-                   "commit's CI was fetched, `new_failures` lists configurations that fail here but pass on "
-                   "the base, and `failing_on_base_too` those that already failed there (not caused by the "
-                   "change unless the failure is different: compare the logs). "
+                   "commit's CI was fetched, each failing job is compared with the same job there: "
+                   "`new_failed_jobs` passed on the base (new failures; `new_failures` lists their "
+                   "configurations), `failed_jobs_on_base_too` failed there too (not caused by the change "
+                   "unless the failure is different: compare the logs), and `failed_jobs_without_base_result` "
+                   "did not run, was skipped or cancelled, or is pending there (unknown). `failing_on_base_too` "
+                   "lists configurations every one of whose failing jobs also failed on the base. "
+                   "`other_new_failures` and `other_failing_on_base_too` do the same for `other`. "
                    "`buildkite-aggregate` is the AND of all Buildkite steps; the per-step results are "
                    "under the GPU and MPI configurations."}
     if commit:
         out["commit"] = commit
         out["commit_is_reviewed_head"] = commit == reviewed
     return out
+
 
 
 def _pr_section(raw: dict) -> dict:
