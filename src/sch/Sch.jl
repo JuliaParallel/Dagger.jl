@@ -1031,7 +1031,7 @@ concurrently across threads.
     # (fastpath.jl); anything it does not handle takes the general path below.
     scheduled = false
     local best_loc, best_spec
-    fast_cand = local_fast_candidates(state, task, options, procs, accel)
+    fast_cand = local_fast_candidates(task, options, procs_filt, accel)
     if fast_cand !== nothing
         placed = local_fast_place!(state, task, options, sig, fast_cand[1], fast_cand[2])
         if placed !== nothing

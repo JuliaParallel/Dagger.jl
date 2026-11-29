@@ -103,16 +103,16 @@ function unscoped_scope()
 end
 
 """
-    local_fast_candidates(state, task, options, procs, accel) -> Union{Nothing,Tuple{LocalFast,AbstractScope}}
+    local_fast_candidates(task, options, procs, accel) -> Union{Nothing,Tuple{LocalFast,AbstractScope}}
 
 The fast path's candidate set and the scope the task is scheduled under, or `nothing` when the
-task must take the general path (see the file header). Reads only; reserves nothing.
+task must take the general path (see the file header). The caller has already filtered `procs`
+to workers registered with the scheduler. This function reserves nothing.
 """
-function local_fast_candidates(state, task, options, procs, accel)::Union{Nothing,Tuple{LocalFast,Dagger.AbstractScope}}
+function local_fast_candidates(task, options, procs, accel)::Union{Nothing,Tuple{LocalFast,Dagger.AbstractScope}}
     (options.proclist === nothing && options.single === nothing && options.time_util === nothing &&
      options.alloc_util === nothing && options.occupancy === nothing) || return nothing
     accel isa Dagger.DistributedAcceleration || return nothing
-    haskey(state.worker_chans, myid()) || return nothing
     exec = options.exec_scope
     if exec !== nothing
         # The scope was fixed by the caller (Datadeps): it is used as is
