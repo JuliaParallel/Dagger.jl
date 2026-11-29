@@ -81,6 +81,10 @@ end
 
     @testset "Tracked tasks stay bounded" begin
         tracked = Dagger.Sch.ERRORMONITOR_TRACKED
+        # Earlier suites leave many long-lived tasks tracked (hundreds with
+        # several threaded workers), so bound the list relative to them: a
+        # sweep leaves at most the live entries and allows the list to double.
+        before = lock(length, tracked)
         # A tracked task that never finishes must survive every sweep.
         cond = Threads.Event()
         live = Threads.@spawn wait(cond)
@@ -91,7 +95,7 @@ end
             Dagger.Sch.errormonitor_tracked("precompile test: done", t)
         end
         lock(tracked) do list
-            @test length(list) < 1_000
+            @test length(list) <= 2 * (before + 1) + Dagger.Sch.ERRORMONITOR_SWEEP_MIN
             @test any(o -> last(o) === live, list)
         end
         notify(cond)
