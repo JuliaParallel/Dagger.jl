@@ -1027,8 +1027,10 @@ lesson.
 102. **Never leave a timer running that Dagger cannot stop on its own.**
     A background task that loops on `sleep` (or any repeating `Timer`) keeps
     libuv's event loop alive. Julia writes a package image only once that loop
-    is idle (`jl_task_wait_empty`), printing "waiting for IO to finish" after
-    10 ms and every 15 s after that. The `errormonitor_tracked` reaper slept
+    is idle (`jl_task_wait_empty`), printing a notice after 10 ms and every
+    15 s after that: "waiting for IO to finish" on Julia 1.10-1.12, "Waiting
+    for background task / IO / timer to finish" on 1.13 and later (match
+    both when testing for it). The `errormonitor_tracked` reaper slept
     once a second until the tracked list was empty, but a downstream package
     whose precompile workload ran one `Dagger.@spawn` left the eager
     scheduler's tasks tracked forever, so its precompilation never finished

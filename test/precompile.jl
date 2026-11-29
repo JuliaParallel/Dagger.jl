@@ -3,9 +3,15 @@ import UUIDs: uuid4
 # Precompiling a package whose top level runs a Dagger task, in a subprocess.
 # Julia writes a package image only once its event loop is idle; an active
 # libuv handle that never closes (such as a periodic `sleep` in a background
-# task Dagger starts on demand) makes that wait last forever, printing
-# "waiting for IO to finish" every 15 seconds. The notice appears as soon as
-# the wait exceeds 10 ms, so the subprocess is stopped as soon as it is seen.
+# task Dagger starts on demand) makes that wait last forever, printing a notice
+# every 15 seconds. The notice appears as soon as the wait exceeds 10 ms, so the
+# subprocess is stopped as soon as it is seen.
+#
+# The notice's wording depends on the Julia version (`wait_empty_func` in
+# `src/jl_uv.c`): 1.10-1.12 print "waiting for IO to finish:", and 1.13 and
+# later print "Waiting for background task / IO / timer to finish:".
+const PRECOMPILE_WAIT_NOTICE =
+    r"waiting for (?:IO|background task / IO / timer) to finish"i
 function precompile_downstream_package(pkg_code::String; timeout::Real)
     mktempdir() do dir
         name = "DaggerDownstreamWorkload"
@@ -54,7 +60,7 @@ function precompile_downstream_package(pkg_code::String; timeout::Real)
         lines = String[]
         reader = Threads.@spawn for line in eachline(out)
             push!(lines, line)
-            occursin("waiting for IO to finish", line) && stop!()
+            occursin(PRECOMPILE_WAIT_NOTICE, line) && stop!()
         end
         start = time()
         hung = timedwait(() -> process_exited(proc), timeout; pollint=0.5) != :ok
@@ -76,7 +82,7 @@ end
         end
         @test !result.hung
         @test result.success
-        @test !any(line -> occursin("waiting for IO to finish", line), result.lines)
+        @test !any(line -> occursin(PRECOMPILE_WAIT_NOTICE, line), result.lines)
     end
 
     @testset "Tracked tasks stay bounded" begin

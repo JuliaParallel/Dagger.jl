@@ -38,7 +38,8 @@ end
 # loop is idle (`jl_task_wait_empty`). A precompile workload that runs any
 # Dagger task (Dagger's own, or a downstream package's) leaves the eager
 # scheduler's tasks tracked, so such a reaper never stops and precompilation
-# waits forever, printing "waiting for IO to finish".
+# waits forever, printing "waiting for IO to finish" (Julia 1.10-1.12) or
+# "Waiting for background task / IO / timer to finish" (1.13 and later).
 const ERRORMONITOR_SWEEP_MIN = 64
 const ERRORMONITOR_SWEEP_AT = Ref{Int}(ERRORMONITOR_SWEEP_MIN)
 
