@@ -342,7 +342,7 @@ def _decide_header(final: dict) -> str:
 
 
 def _unmeasured(final: dict, ev: dict) -> tuple[list[str], list[str]]:
-    """Categories that are `unverified` only because their required measurement was not collected,
+    """Categories that are `unverified` only because usable evidence is missing,
     and raised nothing: one line for all of them says as much as one line each."""
     from .validate import usable_evidence
     ids, needs = [], []
@@ -489,8 +489,8 @@ def _brief_text(final: dict, ev: dict, nits: bool = False, verbose: bool = False
     for cat, entry in rows:
         out.append(f"  {LABEL[entry['verdict']]:<10} {cat['title']:<13} {_basis(entry):<4} {entry['summary']}")
     if collapsed:
-        out.append(f"  {'UNMEASURED':<10} {', '.join(titles[c] for c in collapsed)}: nothing raised; "
-                   f"a verdict needs {', '.join(needs)}, which was not collected")
+        out.append(f"  {'UNMEASURED':<10} {', '.join(titles[c] for c in collapsed)}. "
+                   f"A verdict needs usable evidence under {', '.join(needs)}")
     if _changes_line(final):
         out.append(f"  since your answers: {_changes_line(final)}")
     if major[DECIDE_MAX:]:
@@ -611,8 +611,8 @@ def _brief_md(final: dict, ev: dict) -> str:
         v = f"**{v}**" if entry["verdict"] in ("fail", "concern", "unverified") else v
         out.append(f"| {v} | {cat['title']} | {basis_names[_basis(entry)]} | {esc(entry['summary'])} |")
     if collapsed:
-        out.append(f"| unmeasured | {', '.join(titles[c] for c in collapsed)} | – | Nothing raised; a verdict needs "
-                   f"{', '.join('`' + n + '`' for n in needs)}, which was not collected |")
+        out.append(f"| unmeasured | {', '.join(titles[c] for c in collapsed)} | – | Nothing raised. A verdict needs "
+                   f"usable evidence under {', '.join('`' + n + '`' for n in needs)} |")
     if _changes_line(final):
         out += ["", f"**Since your answers:** {_changes_line(final)}"]
     if major[DECIDE_MAX:]:

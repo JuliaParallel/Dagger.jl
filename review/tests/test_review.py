@@ -684,6 +684,29 @@ class TestValidate(Fixture):
                         "cites": [{"file": "src/Mini.jl", "lines": [21, 21], "quote": "tilecount(x) = length(x)"}]}]}
         self.assertIn("E031", self.codes(r))
 
+    def test_tested_pass_requires_passing_checks_or_coverage(self):
+        report = self.good_report()
+        tested = report["categories"]["tested"]
+        tested.update(verdict="pass", summary="CI ran successfully.", claims=[
+            {"text": "The applicable tests pass.", "basis": "measured", "evidence": ["/checks"]},
+        ])
+        tested["flags"][0].update(disposition="benign", note="assume the flag was reviewed for this fixture")
+        report["findings"] = [f for f in report["findings"] if f["id"] != "F5"]
+        head = self.ev["repo"]["head"]
+        for status, commit, passes in (("IN_PROGRESS", head, False), ("SKIPPED", head, False),
+                                      ("FAILURE", head, False), ("SUCCESS", self.base, False),
+                                      ("SUCCESS", head, True)):
+            with self.subTest(status=status, commit=commit):
+                checks = collect._checks_section({"commit": commit, "checks": [{"name": "suite", "status": status}]}, head)
+                ev = {**self.ev, "checks": checks}
+                errors = validate.validate(report, ev, self.repo).errors
+                self.assertEqual([e.code for e in errors], [] if passes else ["E031"])
+
+        tested["claims"][0]["evidence"] = ["/coverage"]
+        pending = collect._checks_section([{"name": "suite", "status": "IN_PROGRESS"}])
+        ev = {**self.ev, "checks": pending, "coverage": {"changed_line_coverage": 1.0}}
+        self.assertEqual(validate.validate(report, ev, self.repo).errors, [])
+
     def test_concern_must_mark_its_problem(self):
         r = self.good_report()
         del r["categories"]["necessity"]["claims"][0]["problem"]

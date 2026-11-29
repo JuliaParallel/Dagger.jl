@@ -82,9 +82,15 @@ def _present(ev: dict, prefix: str) -> bool:
 
 def usable_evidence(ev: dict, prefix: str) -> list[str]:
     """The pointers under `prefix` that can satisfy a `pass_requires_evidence` requirement. A computed
-    section counts when it is present. Under /external/, which the reviewer attached, only measurements
+    section counts when it is present, and CI must have a passing check for the reviewed revision.
+    Under /external/, which the reviewer attached, only measurements
     the tool recognizes count (collect.measurements): an empty benchmark suite or a JSON of any other
     shape does not, however it is cited."""
+    if prefix == "/checks":
+        checks = ev.get("checks") or {}
+        if checks.get("commit_is_reviewed_head") is False or not checks.get("tally", {}).get("pass"):
+            return []
+        return [prefix]
     if not prefix.startswith("/external/"):
         return [prefix] if _present(ev, prefix) else []
     try:
@@ -471,12 +477,17 @@ def validate(report, ev: dict, repo: str, check_stale: bool = True, pr_head: str
             cited = [p for b, c in verified if b == "measured" for p in c.get("evidence", [])
                      if any(p == u or p.startswith(u + "/") or (p.startswith("/external/") and u.startswith(p + "/"))
                             for u in usable)]
-            unusable = [p for p in prefixes if _present(ev, p) and not usable_evidence(ev, p)]
+            unusable = [p for p in prefixes if p.startswith("/external/") and _present(ev, p)
+                        and not usable_evidence(ev, p)]
             if not usable and unusable:
                 res.err("E031", where, f"`pass` here requires a measurement under {' or '.join(prefixes)}; "
                                        f"{' and '.join(unusable)} was attached but is not one the tool recognizes "
                                        "(a benchmark/ci.jl summary that compared at least one job, or "
                                        "{\"base\": [...], \"head\": [...]} samples), so the verdict is `unverified`")
+            elif not usable and "/checks" in prefixes and _present(ev, "/checks"):
+                res.err("E031", where, "`pass` here requires a passing CI result on the reviewed revision or "
+                                       "coverage. The collected checks do not establish a pass, so the verdict "
+                                       "is `unverified`")
             elif not usable:
                 res.err("E031", where, f"`pass` here requires evidence under {' or '.join(prefixes)}, and none was "
                                        "collected; the verdict is `unverified` until it is")

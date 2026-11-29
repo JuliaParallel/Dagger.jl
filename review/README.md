@@ -50,7 +50,7 @@ Genericity · Extensible · Applicable · Scalable · Documented · Tested
 
 Verdicts are `pass`, `concern`, `fail`, `unverified` (could not be established; says what is missing) and
 `na`. Some categories cannot `pass` on reading alone: Performance and Allocations need an attached
-benchmark comparison, Tested needs CI results or coverage, Compatible and Documented need the static API
+benchmark comparison, Tested needs passing CI results or coverage, Compatible and Documented need the static API
 and docstring scan (always available). That gating is the `pass_requires_evidence` field.
 
 ## What is computed, and what is judged
