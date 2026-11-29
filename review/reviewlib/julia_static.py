@@ -11,22 +11,26 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
+# Reserved words: a line starting `if (...) = ...` is not a method named `if`. Ordinary functions such as
+# `length`, `get` or `push!` are not here: `Base.length(x::T) = ...` is exactly the kind of definition the
+# scan exists to see. (`in` and `isa` are reserved only as infix operators; `in(x, s::S) = ...` defines.)
 _KEYWORDS = {
     "if", "elseif", "else", "for", "while", "return", "let", "begin", "do", "try", "catch", "finally",
     "end", "function", "macro", "struct", "module", "using", "import", "export", "public", "const",
-    "global", "local", "quote", "where", "in", "isa", "throw", "error", "println", "print", "push!",
-    "ccall", "typeof", "length", "get", "get!", "haskey",
+    "global", "local", "quote", "where", "ccall",
 }
 
+# A name being defined: `f`, `f!`, `Mod.f`, or an operator `Mod.:+` / `Mod.:(==)`.
+_DEF_NAME = r"(?:[A-Za-z_]\w*\.)*(?:[A-Za-z_][\w!]*|:\([^()\s]+\)|:[^\s\w(){}\[\],;:'\"`.@$#]+)"
 _EXPORT = re.compile(r"^\s*(export|public)\s+(.+)$")
 _FUNC_LONG = re.compile(r"^(\s*)(?:[\w.]*@[\w.]+(?:\([^)]*\))?\s+)*function\s+(.*)$")
-_FUNC_SHORT = re.compile(r"^(?:[\w.]*@[\w.]+\s+)*((?:[A-Za-z_]\w*\.)*[A-Za-z_][\w!]*)(\{[^}=()]*\})?\(")
+_FUNC_SHORT = re.compile(r"^(?:[\w.]*@[\w.]+\s+)*(" + _DEF_NAME + r")(\{[^}=()]*\})?\(")
 _STRUCT = re.compile(r"^(\s*)(?:[\w.]*@[\w.]+(?:\([^)]*\))?\s+)*(?:mutable\s+)?struct\s+([A-Za-z_]\w*)")
 _ABSTRACT = re.compile(r"^\s*abstract\s+type\s+([A-Za-z_]\w*)")
 _MACRO = re.compile(r"^\s*macro\s+([A-Za-z_]\w*)\s*\(")
 _CONST = re.compile(r"^const\s+([A-Za-z_]\w*)\s*(?:::[^=]+)?=(?!=)")
 _FIELD = re.compile(r"^(?:const\s+)?(?:@atomic\s+)?([A-Za-z_]\w*)\s*(::.+)?$")
-_NAME = re.compile(r"^((?:[A-Za-z_]\w*\.)*[A-Za-z_][\w!]*|\([^()]*\))\s*(\{[^}=()]*\})?\s*(\(|$|end\b)")
+_NAME = re.compile(r"^(" + _DEF_NAME + r"|\([^()]*\))\s*(\{[^}=()]*\})?\s*(\(|$|end\b)")
 _AFTER_SHORT = re.compile(r"^\s*(::\s*[^=]+?)?(\s*where\s+[^=]+?)?\s*=(?![=>])")
 
 
@@ -224,7 +228,7 @@ def scan(text: str) -> Scan:
             continue
 
         m = _FUNC_SHORT.match(line)
-        if m and m.group(1).split(".")[-1] not in _KEYWORDS:
+        if m and m.group(1) not in _KEYWORDS:
             grp = _balanced(lines, i, m.end() - 1)
             if grp:
                 tail = _strip_comment(lines[grp[1]])[grp[2]:]
@@ -254,5 +258,7 @@ def docs_api_names(markdown: str) -> set[str]:
 
 
 def base_name(name: str) -> str:
-    """`Dagger.Sch.foo` -> `foo`; `Base.show` -> `show`; `@spawn` -> `@spawn`."""
+    """`Dagger.Sch.foo` -> `foo`; `Base.show` -> `show`; `@spawn` -> `@spawn`; `Base.:(==)` -> `:(==)`."""
+    if ".:" in name:
+        return name[name.index(".:") + 1:]
     return name.split(".")[-1]

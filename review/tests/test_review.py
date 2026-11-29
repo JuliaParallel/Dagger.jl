@@ -301,6 +301,31 @@ class TestScan(unittest.TestCase):
                                   "read::Union{HIPEvent,Nothing}", "filled_by::UInt64"],
                                   "Point": ["x::Int", "y::Int"], "DaggerBroadcastStyle": [], "AbstractBackend": ["ok::Bool"]})
 
+    def test_methods_named_like_keywords_and_operators(self):
+        # src/shard.jl:89, src/array/darray.jl:76 and operator methods as Dagger writes them, at df943e5c.
+        sc = js.scan(textwrap.dedent("""
+            Base.length(s::Shard) = length(s.chunks)
+            length(a::ArrayDomain) = prod(size(a))
+            Base.haskey(d::SmallDict{K,V}, key) where {K,V} = in(convert(K, key), d.keys)
+            Base.:+(ptr::RemotePtr{T}, offset::Integer) where T = RemotePtr{T}(ptr.addr + offset, ptr.space)
+            Base.:(==)(c1::Chunk, c2::Chunk) = c1.handle == c2.handle
+            function Base.:+(a::Foo, b::Foo)
+                return a
+            end
+            function Base.:\\(F::DaggerSparseLU, b::DVector)
+                length(b) == 0 && return b
+                push!(stack, b)
+                get!(cache, F) do
+                    F
+                end
+            end
+            """))
+        got = [(d.name, d.sig) for d in sc.defs if d.kind == "function"]
+        self.assertEqual([n for n, _ in got], ["Base.length", "length", "Base.haskey", "Base.:+", "Base.:(==)",
+                                               "Base.:+", "Base.:\\"])
+        self.assertEqual(got[3][1], "(ptr::RemotePtr{T},offset::Integer)whereT")
+        self.assertEqual([js.base_name(n) for n, _ in got[3:5]], [":+", ":(==)"])
+
     def test_docs_api_names(self):
         self.assertEqual(js.docs_api_names("```@docs\nspawn\nDagger.@spawn\nmove(a, b)\n```\n"),
                          {"spawn", "Dagger.@spawn", "move"})
