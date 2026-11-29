@@ -220,7 +220,11 @@ def cmd_hold(args) -> int:
     pr = worktree.load_pr(args.repo) or {}
     now = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
     lines = ["", "[[hold]]"]
+    tag = None
     if ref is not None:
+        # The hold's own tag ties it to the finding it is placed on now, whatever other entries say.
+        tag = answers.new_tag({e["binding"] for e in answers.load_changes(out) + answers.load_holds(out)})
+        lines.append(f"binding = {json.dumps(tag)}")
         lines.append(f"finding = {json.dumps(ref)}")
     lines.append(f"until = {json.dumps(args.until)}")
     if args.watch:
@@ -235,7 +239,9 @@ def cmd_hold(args) -> int:
     answers.load_holds(out)              # fail now, not later, if the file no longer parses
     what = "the review"
     if ref is not None:
-        r = answers.bind(out, final)["hold"][-1]
+        r = next(r for r in answers.bind(out, final)["hold"] if r["entry"]["binding"] == tag)
+        if r["finding"] is None:          # cannot happen for a fresh tag; say so rather than fail later
+            raise ValueError(f"the hold was recorded in {_shown(path)} but is not bound: {r['message']}")
         what = f"finding {r['number']} ({r['finding']['id']}: {r['finding']['title'][:70]})"
     print(f"held {what} until {args.until}"
           + (f" (watch: {args.watch})" if args.watch else "") + f"; recorded in {_shown(path)}. "

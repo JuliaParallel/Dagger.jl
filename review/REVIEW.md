@@ -259,9 +259,10 @@ message skeleton, and the author's branch to push to.
 
 A `[[change]]` or `[[hold]]` means the finding it named in the brief the maintainer was reading when they
 wrote it, not whatever that number names after a re-run: the tool records the finding (its title and
-claims) the first time the entry is used, and follows it to its new number. If that finding was
-withdrawn, regrouped or revised, `R changes` refuses to list any work and says which entries no longer
-match. Tell the maintainer; they re-point an entry by editing its `finding`, or confirm that the finding
+claims) the first time the entry is used, ties the entry to that record with a `binding = "b..."` line
+it writes into the entry (so deleting or adding another entry never moves it), and follows the finding
+to its new number. If that finding was withdrawn, regrouped or revised, `R changes` refuses to list any
+work and says which entries no longer match. Tell the maintainer; they re-point an entry by editing its `finding`, or confirm that the finding
 now under the same number is the one they meant with `R changes --rebind` (`R holds --rebind` for
 holds). Never re-point or `--rebind` on your own.
 

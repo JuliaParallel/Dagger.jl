@@ -1425,6 +1425,92 @@ class TestAnswerLoop(Fixture):
         self.assertIn("## 1. Finding 2 (F2, blocker): No runner includes test/extra.jl", text)
         self.assertIn("## 2. Finding 1 (F1", text)
 
+    def test_releasing_or_adding_an_entry_never_moves_another(self):
+        path = os.path.join(self.out, "answers.toml")
+        r = self.good_report()
+        removed, compatible = r["findings"][0], r["categories"]["compatible"]
+        # Brief 1: 1 docstring, 2 extra.jl, 3 spawn's local path. The maintainer holds the docstring finding.
+        r["findings"] = r["findings"][1:]
+        r["categories"]["compatible"] = {"verdict": "unverified", "summary": "Not checked yet.", "claims": []}
+        self.write_fragments(r)
+        self.assertEqual(self.run_cli("submit")[0], 0)
+        code, text = self.run_cli("hold", "1", "--until", "Alice explains it")
+        self.assertEqual(code, 0, text)
+        self.assertIn("finding 1 (F2: tilecount is exported without a docstring)", text)
+        # Brief 2 adds a blocker that sorts first: 1 removed method, 2 docstring, ... The maintainer holds the
+        # new finding 1 too, under the same number, and asks for it to be fixed once that hold is released.
+        r["findings"] = [removed] + r["findings"]
+        r["categories"]["compatible"] = compatible
+        self.write_fragments(r)
+        self.assertEqual(self.run_cli("submit")[0], 0)
+        code, text = self.run_cli("hold", "1", "--until", "Bob confirms the approach")
+        self.assertEqual(code, 0, text)
+        self.assertIn("finding 1 (F1: distribute(::AbstractVector, ::Int) was removed)", text)
+        with open(path, "a") as fh:
+            fh.write('\n[[change]]\nfinding = 1\nsolution = "Restore the method."\n')
+        code, text = self.run_cli("changes")
+        self.assertEqual(code, 0, text)
+        self.assertIn("## 1. Finding 1 (F1): ON HOLD until Bob confirms the approach", text)
+        # Releasing the first hold (deleting its entry) leaves the second on the finding it was placed on.
+        with open(path) as fh:
+            body = fh.read()
+        first = body.index("\n[[hold]]\n")
+        with open(path, "w") as fh:
+            fh.write(body[:first] + body[body.index("\n[[hold]]\n", first + 1):])
+        code, text = self.run_cli("holds")
+        self.assertEqual(code, 0, text)
+        self.assertNotIn("Alice", text)
+        self.assertIn("finding 1 (F1: distribute(::AbstractVector, ::Int) was removed)", text)
+        code, text = self.run_cli("changes")
+        self.assertEqual(code, 0, text)
+        self.assertIn("## 1. Finding 1 (F1): ON HOLD until Bob confirms the approach", text)
+        self.assertNotIn("Restore the method", text)
+
+        # A finding withdrawn in a re-run: its hold is released, and `hold` on the finding now under that
+        # number binds the new hold to it, not to the released one's record.
+        r["findings"] = r["findings"][1:]
+        r["categories"]["compatible"] = {"verdict": "unverified", "summary": "Not checked yet.", "claims": []}
+        self.write_fragments(r)
+        self.assertEqual(self.run_cli("submit")[0], 0)
+        with open(path, "w") as fh:
+            fh.write(body[:first] + "\n")
+        code, text = self.run_cli("hold", "1", "--until", "Carol confirms it")
+        self.assertEqual(code, 0, text)
+        self.assertIn("finding 1 (F2: tilecount is exported without a docstring)", text)
+        code, text = self.run_cli("holds")
+        self.assertEqual(code, 0, text)
+        self.assertNotIn("STALE", text)
+
+    def test_bindings_recorded_before_tags_carry_over(self):
+        self.assertEqual(self.run_cli("submit")[0], 0)
+        path = os.path.join(self.out, "answers.toml")
+        with open(path, "w") as fh:
+            fh.write('# the maintainer\'s note\n[[change]]  # first\nfinding = 3\n\n[[hold]]\nfinding = 3\nuntil = "x"\n')
+        # Bindings from before entries carried tags, keyed by the reference and its ordinal: here to the
+        # finding now shown as 4.
+        snap = lambda kind: {"id": "F3", "number": 3, "title": "spawn's local path", "bound_at": "t", "claims": sorted(
+            f"{c}: {t}" for c, t in (("heterogeneity", "The gate treats one remote worker as none."),
+                                     ("necessity", "Debug output on the spawn path.")))}
+        with open(os.path.join(self.out, "bindings.json"), "w") as fh:
+            json.dump({"change:3#1": snap("change"), "hold:3#1": snap("hold")}, fh)
+        code, text = self.run_cli("changes")
+        self.assertEqual(code, 0, text)
+        self.assertIn("## 1. Finding 4 (F3): ON HOLD", text)
+        with open(path) as fh:
+            body = fh.read()
+        self.assertTrue(body.startswith("# the maintainer's note\n[[change]]  # first\nbinding = \"b"), body)
+        self.assertEqual(body.count("binding = "), 2)
+        self.assertEqual(sorted(k.split("@")[0] for k in json.load(open(os.path.join(self.out, "bindings.json")))),
+                         ["change", "hold"])
+        self.assertIn("## 1. Finding 4 (F3): ON HOLD", self.run_cli("changes")[1])
+        # An entry the tool cannot write a tag into still works, under its ordinal key.
+        with open(path, "w") as fh:
+            fh.write('change = [{finding = 2}]\n')
+        code, text = self.run_cli("changes")
+        self.assertEqual(code, 0, text)
+        self.assertIn("## 1. Finding 2 (F2, blocker)", text)
+        self.assertEqual(open(path).read(), 'change = [{finding = 2}]\n')
+
     def test_answers_keep_their_ids_when_edited_inserted_or_removed(self):
         path = os.path.join(self.out, "answers.toml")
         state = lambda: json.load(open(os.path.join(self.out, "rerun.json")))

@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import tomllib
 
 from . import config
@@ -54,6 +55,9 @@ ANSWERS_HEADER = """\
 # The tool remembers which finding a number or id meant in the brief you were reading (bindings.json), so
 # a re-run that renumbers the findings does not retarget a [[change]] or [[hold]]; if the finding itself
 # was withdrawn or revised, `changes` refuses to act until you edit `finding` to the one you mean now.
+# To do so it writes a `binding = "b..."` line into each entry the first time it uses it: that line is
+# what ties the entry to its finding, so leave it as it is (deleting or adding another entry, even one
+# with the same `finding`, then never moves it), and leave it out of an entry you write or copy.
 #
 # To park findings until something happens, add a [[hold]] (or run `review.py hold`):
 #
@@ -246,8 +250,17 @@ def load_changes(out_dir: str) -> list[dict]:
         sol = c.get("solution")
         if sol is not None and not isinstance(sol, str):
             raise ValueError(f"{ANSWERS_FILE} change {n}: `solution` must be text")
-        out.append({"finding": f, "solution": (sol or "").strip() or None})
+        out.append({"finding": f, "solution": (sol or "").strip() or None,
+                    "binding": _binding(c, f"{ANSWERS_FILE} change {n}")})
     return out
+
+
+def _binding(entry: dict, where: str) -> str | None:
+    """The `binding` tag the tool wrote into an entry (see `bind`), or None for an entry not yet bound."""
+    tag = entry.get("binding")
+    if tag is not None and (not isinstance(tag, str) or not tag.strip()):
+        raise ValueError(f"{where}: `binding` is written by the tool; delete the line rather than edit it")
+    return tag
 
 
 WATCH_KINDS = ("comment:<login>", "push", "pr:<N>:merged", "pr:<N>:closed", "issue:<N>:closed")
@@ -295,7 +308,7 @@ def load_holds(out_dir: str) -> list[dict]:
             raise ValueError(f"{where}: `since` must be an ISO date or date-time")
         out.append({"id": h.get("id", f"H{n}"), "finding": f, "until": until.strip(), "watch": watch,
                     "since": since.isoformat() if isinstance(since, (datetime.date, datetime.datetime)) else since,
-                    "head": h.get("head")})
+                    "head": h.get("head"), "binding": _binding(h, where)})
     return out
 
 
@@ -328,8 +341,17 @@ def held_findings(holds: list[dict], numbers: dict[str, int]) -> dict[str, list[
 # maintainer re-points it. An entry is first used by `hold` (when it is recorded), by `changes`, `holds`
 # or `status`, or at the latest by `submit`, which binds every entry still unbound to the brief it is
 # about to replace: the one the maintainer was reading when they wrote it.
+#
+# What ties an entry to its record is a tag the entry itself carries: `binding = "b..."`, which `hold`
+# writes into the entry it appends and `bind` into any entry it first sees without one. Nothing about the
+# other entries enters into it, so deleting an entry (how a hold is released) or adding one with the same
+# `finding` never moves another entry's binding. Bindings recorded before entries carried tags were keyed
+# by the reference and its ordinal among entries with that reference (`_legacy_keys`); `bind` moves each
+# such record onto the tag it writes into the entry. An entry the tool cannot tag (one written as an
+# inline table, say) keeps the ordinal key.
 
 BINDINGS_FILE = "bindings.json"
+BINDING_KINDS = ("change", "hold")
 
 
 def finding_numbers(final: dict) -> dict[str, int]:
@@ -343,15 +365,14 @@ def _members(f: dict) -> list[str]:
     return sorted(f"{c['category']}: {c['text']}" for c in f.get("claims") or [])
 
 
-def _snapshot(f: dict, number: int) -> dict:
+def _snapshot(f: dict, number: int, ref) -> dict:
     now = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
-    return {"id": f["id"], "number": number, "title": f["title"], "claims": _members(f), "bound_at": now}
+    return {"id": f["id"], "number": number, "title": f["title"], "claims": _members(f), "ref": ref, "bound_at": now}
 
 
-def _keys(entries: list[dict], kind: str) -> list[str | None]:
-    """A stable key per entry: its kind, the reference as written, and which of the entries with that
-    same reference it is. Editing an entry's `solution` or `until` keeps its binding; changing the
-    reference (re-pointing it) starts a new one."""
+def _legacy_keys(entries: list[dict], kind: str) -> list[str | None]:
+    """The key bindings.json used before entries carried a `binding` tag: the kind, the reference as
+    written, and which of the entries with that same reference it is."""
     seen: dict[str, int] = {}
     out: list[str | None] = []
     for e in entries:
@@ -362,6 +383,73 @@ def _keys(entries: list[dict], kind: str) -> list[str | None]:
         seen[ref] = seen.get(ref, 0) + 1
         out.append(f"{kind}:{ref}#{seen[ref]}")
     return out
+
+
+def new_tag(used=()) -> str:
+    """A fresh `binding` tag, unlike any in `used`."""
+    while True:
+        tag = "b" + secrets.token_hex(4)
+        if tag not in used:
+            return tag
+
+
+_ENTRY_HEADER = re.compile(r"^[ \t]*\[\[[ \t]*(change|hold)[ \t]*\]\][ \t]*(#.*)?$")
+_ANY_HEADER = re.compile(r"^[ \t]*\[")
+_BINDING_LINE = re.compile(r"^[ \t]*binding[ \t]*=")
+
+
+def _write_tags(out_dir: str, planned: dict[tuple[str, int], str]) -> bool:
+    """Write `binding = "<tag>"` into the entries `planned` names ((kind, index) -> tag), editing
+    answers.toml as text so the maintainer's comments and layout survive. The result is parsed again and
+    must be the same entries with only those tags set; if it is not (an entry written as an inline table,
+    a header inside a multi-line string), nothing is written and False is returned."""
+    path = os.path.join(out_dir, ANSWERS_FILE)
+    with open(path, encoding="utf-8") as fh:
+        text = fh.read()
+    lines = text.splitlines(keepends=True)
+    seen = {k: -1 for k in BINDING_KINDS}
+    out: list[str] = []
+    k = 0
+    while k < len(lines):
+        line = lines[k]
+        out.append(line)
+        k += 1
+        m = _ENTRY_HEADER.match(line.rstrip("\r\n"))
+        if not m:
+            continue
+        kind = m.group(1)
+        seen[kind] += 1
+        tag = planned.get((kind, seen[kind]))
+        if tag is None:
+            continue
+        if not line.endswith("\n"):
+            out[-1] = line + "\n"
+        tag_line = f"binding = {json.dumps(tag)}\n"
+        # An entry that already has a `binding` line (one copied from another entry) has it replaced.
+        j = k
+        while j < len(lines) and not _ANY_HEADER.match(lines[j]) and not _BINDING_LINE.match(lines[j]):
+            j += 1
+        if j < len(lines) and _BINDING_LINE.match(lines[j]):
+            out += lines[k:j] + [tag_line]
+            k = j + 1
+        else:
+            out.append(tag_line)
+    new = "".join(out)
+    try:
+        before, after = tomllib.loads(text), tomllib.loads(new)
+    except tomllib.TOMLDecodeError:
+        return False
+    for (kind, i), tag in planned.items():
+        if i >= len(before.get(kind) or []):
+            return False
+        before[kind][i] = {**before[kind][i], "binding": tag}
+    if before != after:
+        return False
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(new)
+    os.replace(tmp, path)
+    return True
 
 
 def lookup(final: dict, ref) -> dict | None:
@@ -392,21 +480,60 @@ def bind(out_dir: str, final: dict, rebind: bool = False) -> dict[str, list[dict
             old = json.load(fh)
     numbers = finding_numbers(final)
     findings = final.get("findings") or []
+    loaded = {"change": load_changes(out_dir), "hold": load_holds(out_dir)}
+    # Which record each entry is tied to. An entry without a tag (new, or bound before tags existed) gets
+    # one, and takes over the record its ordinal key had; so does the second of two entries with one tag
+    # (an entry copied with its tag), which takes the record over only if it still names the same finding.
+    keys: dict[str, list[str | None]] = {}
+    inherited: dict[str, list[dict | None]] = {}
+    planned: dict[tuple[str, int], str] = {}
+    used = {e["binding"] for es in loaded.values() for e in es if e["binding"]}
+    for kind, entries in loaded.items():
+        legacy = _legacy_keys(entries, kind)
+        ks, inh, mine = [], [], set()
+        for i, (e, lkey) in enumerate(zip(entries, legacy)):
+            tag = e["binding"]
+            if e["finding"] is None:
+                ks.append(None)
+                inh.append(None)
+            elif tag is not None and tag not in mine:
+                mine.add(tag)
+                ks.append(f"{kind}@{tag}")
+                inh.append(None)
+            else:
+                prior = old.get(lkey) if tag is None else old.get(f"{kind}@{tag}")
+                if prior is not None and tag is None:
+                    prior = {**prior, "ref": e["finding"]}
+                fresh = new_tag(used)
+                used.add(fresh)
+                planned[(kind, i)] = fresh
+                ks.append(f"{kind}@{fresh}")
+                inh.append(prior)
+        keys[kind], inherited[kind] = ks, inh
+    if planned and not _write_tags(out_dir, planned):
+        for (kind, i) in planned:                     # untaggable: the entry keeps the ordinal key
+            keys[kind][i] = _legacy_keys(loaded[kind], kind)[i]
+        planned = {}
+    for (kind, i), tag in planned.items():
+        loaded[kind][i]["binding"] = tag
     new: dict[str, dict] = {}
     out: dict[str, list[dict]] = {}
-    for kind, entries in (("change", load_changes(out_dir)), ("hold", load_holds(out_dir))):
+    for kind, entries in loaded.items():
         rows = out.setdefault(kind, [])
-        for e, key in zip(entries, _keys(entries, kind)):
+        for e, key, prior in zip(entries, keys[kind], inherited[kind]):
             row = {"entry": e, "state": "review", "finding": None, "number": None, "message": ""}
             rows.append(row)
-            if key is None:
+            if e["finding"] is None:
                 continue
-            ref, snap = e["finding"], old.get(key)
+            ref = e["finding"]
+            snap = prior if prior is not None else old.get(key)
+            if snap is not None and snap.get("ref", ref) != ref:
+                snap = None                           # `finding` was edited: the entry is re-pointed
             if snap is not None:
                 match = next((f for f in findings if f["title"] == snap["title"] and _members(f) == snap["claims"]),
                              None)
                 if match is not None:
-                    new[key] = snap
+                    new[key] = {**snap, "ref": ref}
                     n = numbers[match["id"]]
                     same = n == ref if isinstance(ref, int) else match["id"] == ref
                     row.update(state="ok" if same else "moved", finding=match, number=n, message="" if same else
@@ -414,7 +541,7 @@ def bind(out_dir: str, final: dict, rebind: bool = False) -> dict[str, list[dict
                                f"finding {n} ({match['id']})")
                     continue
                 if not (rebind and lookup(final, ref) is not None):
-                    new[key] = snap
+                    new[key] = {**snap, "ref": ref}
                     now = lookup(final, ref)
                     row.update(state="stale", message=(
                         f"`finding = {json.dumps(ref)}` was recorded for finding {snap['number']} ({snap['id']}) "
@@ -432,7 +559,7 @@ def bind(out_dir: str, final: dict, rebind: bool = False) -> dict[str, list[dict
                     f"`finding = {json.dumps(ref)}`: the brief has no such finding (numbers 1-{len(numbers)}, "
                     f"ids {', '.join(numbers) or 'none'})"))
                 continue
-            new[key] = _snapshot(f, numbers[f["id"]])
+            new[key] = _snapshot(f, numbers[f["id"]], ref)
             row.update(state="ok", finding=f, number=numbers[f["id"]],
                        message="re-bound at the maintainer's request" if snap is not None else "")
     if new != old:
