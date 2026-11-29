@@ -2120,12 +2120,6 @@ function (dts::DoTaskSpec)()
     return
 end
 
-"""
-    do_tasks(to_proc, return_queue, tasks)
-
-Executes a batch of tasks on `to_proc`, returning their results through
-`return_queue`.
-"""
 # Rotates where `do_tasks` starts looking for a runner to wake, so that the same runners are not always the thieves
 const KICK_CURSOR = Threads.Atomic{Int}(0)
 
@@ -2133,6 +2127,12 @@ const KICK_CURSOR = Threads.Atomic{Int}(0)
 # recycle the specs. Tests set it to a sleep to make that window wide; `nothing` (the default) costs one load and compare per batch.
 const AFTER_ENQUEUE_HOOK = Ref{Any}(nothing)
 
+"""
+    do_tasks(to_proc, return_queue, tasks)
+
+Executes a batch of tasks on `to_proc`, returning their results through
+`return_queue`.
+"""
 function do_tasks(to_proc, return_queue, tasks)
     @dagdebug nothing :processor "Enqueuing task batch" batch_size=length(tasks)
 
