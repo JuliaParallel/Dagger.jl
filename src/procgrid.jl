@@ -101,9 +101,21 @@ function build_procgrid(assignment::AssignmentType{N}, sizeA::NTuple{N,Int},
             error("Unsupported assignment symbol: $assignment, use :arbitrary, :blockrow, :blockcol, :cyclicrow or :cycliccol")
         end
     elseif assignment isa AbstractArray{<:Int, N}
-        missingprocs = filter(p -> p ∉ procs(), assignment)
+        available_workers = procs()
+        missingprocs = filter(p -> p ∉ available_workers, assignment)
         isempty(missingprocs) || error("Specified workers are not available: $missingprocs")
-        return DenseProcGrid([first_thread_proc(proc) for proc in assignment])
+        if length(assignment) <= 1
+            return DenseProcGrid([first_thread_proc(pid) for pid in assignment])
+        end
+        # Match the grid's element type so repeated entries reuse the same box.
+        first_procs = Dict{Int,Processor}()
+        grid = Array{Processor,N}(undef, size(assignment))
+        for (index, pid) in enumerate(assignment)
+            grid[index] = get!(first_procs, pid) do
+                first_thread_proc(pid)
+            end
+        end
+        return DenseProcGrid{N}(grid)
     elseif assignment isa AbstractArray{<:Processor, N}
         missingprocs = filter(p -> p ∉ availprocs, assignment)
         isempty(missingprocs) || error("Specified processors are not available: $missingprocs")
