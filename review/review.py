@@ -4,7 +4,7 @@
     python3 review/review.py start    <PR> [--prefix P]  # worktree ../Dagger-<PR>, branch <P>/review/pr<PR>
     python3 review/review.py status                   # every review worktree, and where its review stands
     python3 review/review.py collect  [--base REF] [--head REF|WORKTREE] [--pr N] ...
-    python3 review/review.py attach   NAME=PATH ...    # a measurement made during the review
+    python3 review/review.py attach   NAME=PATH ... [--remove NAME]   # a measurement made during the review
     python3 review/review.py task     <category>
     python3 review/review.py findings
     python3 review/review.py submit   [report.json]
@@ -361,7 +361,7 @@ def cmd_collect(args) -> int:
         if "=" not in item:
             sys.exit(f"--attach expects NAME=PATH, got {item!r}")
         name, path = item.split("=", 1)
-        attach[name] = path
+        attach[_attachment_name(name)] = path
     ev = collect_mod.collect(args.repo, base, args.head, attach=attach, lcov=args.lcov, pr_json=args.pr_json,
                              checks_json=args.checks_json, pr=args.pr, gh_repo=args.gh_repo)
     out = _out_dir(args)
@@ -411,18 +411,54 @@ def _same_or_nested(a: str, b: str) -> bool:
     return a == b or a.startswith(b + "/") or b.startswith(a + "/")
 
 
+def _attachment_name(name: str) -> str:
+    """NAME as given to `attach` or `--attach`: the path under /external/, so a leading `/external/` or
+    `external/` (the pointer the brief shows) is dropped rather than nested as /external/external/NAME."""
+    name = name.strip().strip("/")
+    if name.startswith("external/"):
+        name = name[len("external/"):]
+    if not name or name == "external":
+        raise ValueError("attach: NAME is the path under /external/ to attach at, e.g. benchmarks or benchmarks/linalg")
+    return name
+
+
 def cmd_attach(args) -> int:
     """Add measurements to the current evidence without collecting again, so fragments already written stay
-    valid: a measurement made during the review is the usual case, not the exception."""
+    valid: a measurement made during the review is the usual case, not the exception. `--remove NAME` takes
+    one out again (one attached by mistake, or under the wrong name)."""
     out = _out_dir(args)
     path = os.path.join(out, "evidence.json")
     if not os.path.isfile(path):
         sys.exit(f"no evidence at {path}; run `review.py collect` first")
+    if not args.items and not args.remove:
+        sys.exit("attach expects NAME=PATH ..., or --remove NAME")
     ev = _load(path)
+    for name in args.remove or []:
+        name = _attachment_name(name)
+        parts = name.split("/")
+        node = ev["external"]
+        for p in parts[:-1]:
+            node = node.get(p) if isinstance(node, dict) else None
+        if not isinstance(node, dict) or parts[-1] not in node:
+            raise ValueError(f"nothing is attached at /external/{name} (attached: "
+                     f"{', '.join('/external/' + k for k in ev['external']) or 'nothing'})")
+        del node[parts[-1]]
+        for k in range(len(parts) - 1, 0, -1):          # drop parents the removal left empty
+            parent = ev["external"]
+            for p in parts[:k - 1]:
+                parent = parent[p]
+            if parent[parts[k - 1]] == {}:
+                del parent[parts[k - 1]]
+        for key in [k for k in ev.get("attachments") or {} if k == name or k.startswith(name + "/")]:
+            del ev["attachments"][key]
+        if "benchmarks" not in ev["external"] and not any(n["what"] == "external/benchmarks" for n in ev["not_collected"]):
+            ev["not_collected"].append({"what": "external/benchmarks", "why": collect_mod.NO_BENCHMARKS})
+        print(f"removed /external/{name}")
     for item in args.items:
         if "=" not in item:
             sys.exit(f"attach expects NAME=PATH, got {item!r}")
         name, src = item.split("=", 1)
+        name = _attachment_name(name)
         with open(src, "rb") as fh:
             raw = fh.read()
         try:
@@ -709,7 +745,10 @@ def main(argv=None) -> int:
 
     p = sub.add_parser("attach", help="add JSON measurements under /external/NAME to the current evidence, "
                                       "keeping the fragments already written")
-    p.add_argument("items", nargs="+", metavar="NAME=PATH")
+    p.add_argument("items", nargs="*", metavar="NAME=PATH", help="NAME is the path under /external/, e.g. "
+                   "benchmarks or benchmarks/linalg")
+    p.add_argument("--remove", action="append", metavar="NAME", help="take the attachment at /external/NAME out "
+                   "again (repeatable)")
     p.set_defaults(fn=cmd_attach)
 
     p = sub.add_parser("task", help="print the instructions, rubric and evidence for one category")

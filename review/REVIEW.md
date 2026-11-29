@@ -62,7 +62,8 @@ R collect --base <base> --head <head>
 - Attach whatever measurements exist. Do not run long jobs unless asked; report them as not collected.
   A measurement you make later, during the review, goes in with `R attach NAME=FILE`, which keeps the
   fragments already written (re-running `collect` sets them aside; it does keep earlier attachments when
-  the diff is unchanged).
+  the diff is unchanged). NAME is the path under `/external/` (`benchmarks`, `benchmarks/linalg`; a
+  leading `external/` is dropped), and `R attach --remove NAME` takes an attachment out again.
   - Benchmarks: `--attach benchmarks=benchmark_results/summary.json` (written by `benchmark/ci.jl`).
   - Coverage: `--lcov lcov.info` from a test run of head.
   - Anything else as JSON: `--attach <name>=<file>` appears under `/external/<name>`.

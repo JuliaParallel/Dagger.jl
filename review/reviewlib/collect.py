@@ -787,6 +787,8 @@ def fetch_pr(repo: str, number: str, gh_repo: str | None, base_sha: str | None =
 # reviewer's own {"base": [...], "head": [...]} samples of the same quantity, each non-empty.
 
 BENCH_LISTS = ("regressions", "improvements", "within_noise", "insufficient")
+NO_BENCHMARKS = ("no benchmark comparison (run benchmark/ci.jl, then pass "
+                 "--attach benchmarks=benchmark_results/summary.json)")
 
 
 def benchmark_summary_size(node) -> int | None:
@@ -920,9 +922,7 @@ def collect(repo: str, base: str, head: str, *, attach: dict[str, str] | None = 
         if key not in ev and key not in have:
             not_collected.append({"what": key, "why": why})
     if "benchmarks" not in ev["external"]:
-        not_collected.append({"what": "external/benchmarks", "why":
-                              "no benchmark comparison (run benchmark/ci.jl, then pass "
-                              "--attach benchmarks=benchmark_results/summary.json)"})
+        not_collected.append({"what": "external/benchmarks", "why": NO_BENCHMARKS})
     ev["not_collected"] = not_collected
     ev["evidence_id"] = digest.hexdigest()[:16]
     return ev

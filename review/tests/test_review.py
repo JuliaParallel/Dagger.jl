@@ -1190,6 +1190,28 @@ class TestAnswerLoop(Fixture):
                  "evidence": [ptr]}]}
             self.assertEqual([e.code for e in validate.validate(r, ev, self.repo).errors], [], ptr)
 
+    def test_attach_strips_external_and_can_remove(self):
+        m = os.path.join(self.out, "t.json")
+        with open(m, "w") as fh:
+            json.dump({"base": [120.0], "head": [20.0]}, fh)
+        ev = lambda: json.load(open(os.path.join(self.out, "evidence.json")))
+        for given in ("external/timing", "/external/timing2"):
+            code, text = self.run_cli("attach", f"{given}={m}")
+            self.assertEqual(code, 0, text)
+        self.assertEqual(sorted(ev()["external"]), ["timing", "timing2"])
+        self.assertIn("timing", ev()["attachments"])
+        code, text = self.run_cli("attach", "--remove", "timing2", "--remove", "external/timing")
+        self.assertEqual(code, 0, text)
+        self.assertEqual((ev()["external"], ev().get("attachments")), ({}, {}))
+        # A nested benchmark suite: removing it removes its now-empty parent, and the benchmarks are
+        # not collected again.
+        self.assertEqual(self.run_cli("attach", f"benchmarks/linalg={m}")[0], 0)
+        self.assertNotIn("external/benchmarks", [n["what"] for n in ev()["not_collected"]])
+        self.assertEqual(self.run_cli("attach", "--remove", "benchmarks/linalg")[0], 0)
+        self.assertNotIn("benchmarks", ev()["external"])
+        self.assertIn("external/benchmarks", [n["what"] for n in ev()["not_collected"]])
+        self.assertNotEqual(self.run_cli("attach", "--remove", "nothing")[0], 0)
+
     def test_changes_work_list(self):
         code, text = self.run_cli("submit")
         self.assertEqual(code, 0, text)
