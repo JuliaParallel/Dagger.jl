@@ -13,6 +13,11 @@ import Dagger.Sch: COMPAT_PROCS_CACHE
     FP_TINY(x) = x + 1
     struct NoThreadArg end
     Dagger.iscompatible_arg(::Dagger.ThreadProc, opts, ::Type{NoThreadArg}) = false
+    struct FirstThreadFn end
+    (::FirstThreadFn)() = Dagger.task_processor()
+    Dagger.iscompatible_func(proc::ThreadProc, opts, ::Type{FirstThreadFn}) = proc.tid == 1
+    struct FirstThreadArg end
+    Dagger.iscompatible_arg(proc::ThreadProc, opts, ::Type{FirstThreadArg}) = proc.tid == 1
     fp_proc() = (sleep(0.002); Dagger.task_processor())
 end
 
@@ -147,6 +152,28 @@ fast_values() = collect(values(@atomic Dagger.Sch.FAST_INDEX.dict))
             fetch.([Dagger.@spawn FP_TINY(i) for i in 1:50])
             @test any(e -> e.fast isa LocalFast && (@atomic e.fast.counters) !== nothing, fast_values())
         end
+    end
+
+    @testset "compatibility is checked on the selected thread" begin
+        # Force the chooser to select the second thread, which refuses these
+        # inputs. The fast path should leave pressure untouched and fall back.
+        procs = Processor[ThreadProc(me, 1), ThreadProc(me, 2)]
+        refs = fp_refs([1, 0])
+        uid = UInt64(1)
+        fast = LocalFast(procs, Dagger.OSProc(me), me, Dagger.Sch.FastCounters(uid, refs))
+        reservations = Dict{Int,Tuple{Threads.Atomic{UInt64},UInt64}}()
+        state = (; uid,
+                   signature_time_cost=Dagger.LockedObject(Dict{Any,UInt64}()),
+                   signature_alloc_cost=Dagger.LockedObject(Dict{Any,UInt64}()),
+                   running_pressure_refs=Dagger.LockedObject(reservations))
+        opts = Dagger.Options()
+        scope = Dagger.DefaultScope()
+        @test Dagger.Sch.local_fast_place!(state, Dagger.Thunk(FirstThreadFn(); options=opts),
+                                          opts, :func, fast, scope) === nothing
+        @test Dagger.Sch.local_fast_place!(state, Dagger.Thunk(FP_PROCARG, nothing => FirstThreadArg(); options=opts),
+                                          opts, :arg, fast, scope) === nothing
+        @test [r[] for r in refs] == [1, 0]
+        @test isempty(reservations)
     end
 
     @testset "options the fast path does not model are not decided by it" begin

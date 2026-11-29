@@ -201,26 +201,25 @@ nothing reserved) when a thread would refuse the function or an argument: the ge
 decides.
 """
 function local_fast_place!(state, task, options, sig, fast::LocalFast, scope)
-    procs = fast.procs
-    proc1 = @inbounds procs[1]::Dagger.ThreadProc
-    # Compatibility depends on the processor's type only, so one thread speaks for all
-    inputs = task.inputs
-    Dagger.iscompatible_func(proc1, options, chunktype(task.f)) || return nothing
-    for idx in 2:length(inputs)
-        value = unwrap_weak_checked(Dagger.value(@inbounds inputs[idx]))
-        value isa Thunk && return nothing
-        Dagger.iscompatible_arg(proc1, options, chunktype(value)) || return nothing
-    end
-
-    est_time_util = round(UInt64, locked_get(state.signature_time_cost, sig, UInt64(1000^3)))::UInt64
-    est_alloc_util = locked_get(state.signature_alloc_cost, sig, UInt64(0))::UInt64
-
     counters = @atomic fast.counters
     if counters === nothing || counters.uid != state.uid
         counters = build_fast_counters!(state, fast)
     end
     refs = counters.refs
     idx = pick_fast_candidate(refs)
+    proc = @inbounds fast.procs[idx]::Dagger.ThreadProc
+    # Compatibility hooks can inspect the processor instance, including its tid.
+    inputs = task.inputs
+    Dagger.iscompatible_func(proc, options, chunktype(task.f)) || return nothing
+    for idx in 2:length(inputs)
+        value = unwrap_weak_checked(Dagger.value(@inbounds inputs[idx]))
+        value isa Thunk && return nothing
+        Dagger.iscompatible_arg(proc, options, chunktype(value)) || return nothing
+    end
+
+    est_time_util = round(UInt64, locked_get(state.signature_time_cost, sig, UInt64(1000^3)))::UInt64
+    est_alloc_util = locked_get(state.signature_alloc_cost, sig, UInt64(0))::UInt64
+
     counter_ref = @inbounds refs[idx]
     Threads.atomic_add!(counter_ref, est_time_util)
     lock(state.running_pressure_refs)
@@ -229,7 +228,7 @@ function local_fast_place!(state, task, options, sig, fast::LocalFast, scope)
     finally
         unlock(state.running_pressure_refs)
     end
-    loc = ScheduleTaskLocation(fast.gproc, @inbounds(procs[idx]))
+    loc = ScheduleTaskLocation(fast.gproc, proc)
     spec = ScheduleTaskSpec(task, scope, est_time_util, est_alloc_util, typemax(UInt32))
     return (loc, spec)
 end
