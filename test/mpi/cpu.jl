@@ -451,6 +451,62 @@ end
     end
 end
 
+# A wrapper whose memory is its parent's (`transpose(A)` has exactly `A`'s
+# aliasing) must get a slot of its own type around the *one* copy of the
+# parent per rank. Mirrors the Distributed "Wrappers share their parent's
+# slot" testset, through the MPIWireValue `move_rewrap` path.
+wrapper_bump!(x, idx...) = (x[idx...] += 10; nothing)
+wrapper_snap!(dst, x) = (dst .= x; nothing)
+@testset "Cross-rank wrapper dataflow" begin
+    r1 = min(1, nranks-1)
+    r2 = min(2, nranks-1)
+    P = A -> A
+    wrappers = [
+        ("Transpose", A -> transpose(A), (2, 1)),
+        ("Adjoint", A -> adjoint(A), (2, 1)),
+        ("PermutedDimsArray", A -> PermutedDimsArray(A, (2, 1)), (2, 1)),
+        ("ReshapedArray", A -> reshape(view(A, 1:3, 1:2), 6), (4,)),
+    ]
+    @testset "$name" for (name, Wr, widx) in wrappers
+        sequences = [
+            [(Wr, :R, (), r1), (P, :W, (1, 2), r1)],
+            [(P, :W, (1, 2), r1), (Wr, :R, (), r1)],
+            [(Wr, :W, widx, r1), (P, :R, (), r2)],
+            [(P, :W, (1, 2), r1), (Wr, :R, (), 0)],
+        ]
+        for ops in sequences
+            A = reshape(collect(1.0:9.0), 3, 3)
+            B = copy(A)
+            expected = Any[]
+            outs = Any[]
+            for (mk, mode, idx, _) in ops
+                if mode == :W
+                    wrapper_bump!(mk(B), idx...)
+                else
+                    push!(expected, collect(mk(B)))
+                    push!(outs, zeros(size(mk(B))))
+                end
+            end
+            Dagger.spawn_datadeps() do
+                i = 0
+                for (mk, mode, idx, r) in ops
+                    if mode == :W
+                        Dagger.@spawn scope=rank_scope(r) wrapper_bump!(InOut(mk(A)), idx...)
+                    else
+                        i += 1
+                        Dagger.@spawn scope=rank_scope(r) wrapper_snap!(Out(outs[i]), In(mk(A)))
+                    end
+                end
+            end
+            # Rank 0 owns the original arguments and receives the write-backs
+            if rank == 0
+                @test A == B
+                @test outs == expected
+            end
+        end
+    end
+end
+
 @testset "ChunkView dataflow" begin
     # Views over a DArray block as datadeps arguments, mixed with whole-chunk
     # access (exercises cross-rank remainder copies through the shared backing
