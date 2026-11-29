@@ -568,9 +568,19 @@ class TestValidate(Fixture):
         r["categories"]["necessity"]["flags"][0]["disposition"] = "benign"
         self.assertEqual(self.codes(r), [])
 
-    def test_unverified_may_carry_any_problem(self):
+    def test_unverified_cannot_hide_a_supported_problem(self):
         r = self.good_report()
-        r["categories"]["necessity"]["verdict"] = "unverified"
+        r["categories"]["necessity"]["verdict"] = "unverified"     # its traced should-fix decides the verdict
+        self.assertEqual(self.codes(r), ["E034"])
+        r["categories"]["compatible"]["verdict"] = "unverified"    # a traced blocker
+        self.assertEqual(self.codes(r), ["E034", "E034"])
+        # Unsupported problems, and supported nits, may sit under `unverified` (a pass may need evidence).
+        r = self.good_report()
+        nec = r["categories"]["necessity"]
+        nec["verdict"] = "unverified"
+        nec["claims"][0] = {k: v for k, v in nec["claims"][0].items() if k != "cites"} | {"basis": "inferred"}
+        self.assertEqual(self.codes(r), [])
+        nec["claims"][0] = {**r["categories"]["heterogeneity"]["claims"][0], "severity": "nit"}
         self.assertEqual(self.codes(r), [])
 
     def test_address_flag_must_be_dispositioned(self):

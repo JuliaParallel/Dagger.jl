@@ -181,7 +181,8 @@ prints the brief or lists what is wrong. Fix and resubmit until it is accepted. 
 - a `pass` in a category whose required evidence was never collected (the verdict is `unverified`);
 - an `address`-level flag nobody dispositioned;
 - a `concern` or `fail` with no claim marked as the problem, or a `pass` with a problem worse than a nit;
-- a verdict that disagrees with the worst severity (fix whichever of the two is wrong);
+- a verdict that disagrees with the worst severity (fix whichever of the two is wrong), including an
+  `unverified` verdict over a measured or traced blocker or should-fix: that problem *is* the verdict;
 - a verdict supported only by inference;
 - a problem claim in no finding, or in two.
 

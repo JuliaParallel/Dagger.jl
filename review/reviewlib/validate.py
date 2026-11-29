@@ -427,6 +427,12 @@ def validate(report, ev: dict, repo: str, check_stale: bool = True) -> Result:
             res.err("E034", where, f"the worst supported problem is `{worst}`, so the verdict is "
                                    f"`{config.VERDICT_FOR_SEVERITY[worst]}`, not `{verdict}`. Either the verdict or "
                                    "a severity is wrong; decide which from the rubric, not from what gets accepted")
+        elif verdict == "unverified" and worst in ("blocker", "should-fix"):
+            # `unverified` is for a verdict that cannot be supported; a supported blocker or should-fix
+            # supports one, and hiding it there would leave the verdict table and `status` without it.
+            res.err("E034", where, f"a measured or traced `{worst}` problem supports a verdict, so the verdict is "
+                                   f"`{config.VERDICT_FOR_SEVERITY[worst]}`, not `unverified`; if the problem is "
+                                   "not really established, its basis is `inferred`")
         unsupported_bad = [c for c in claims if isinstance(c, dict) and c.get("problem") and c.get("severity") != "nit"]
         if verdict == "pass" and unsupported_bad:
             res.err("E033", where, "a claim marked as a problem worse than a `nit` cannot sit under `pass`; "
