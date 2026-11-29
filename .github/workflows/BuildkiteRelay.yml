@@ -29,7 +29,6 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          APPROVER_IDS: ${{ vars.BUILDKITE_PR_APPROVER_IDS }}
           APPROVER_ID: ${{ github.event.workflow_run.triggering_actor.id }}
           APPROVER_TYPE: ${{ github.event.workflow_run.triggering_actor.type }}
           ORIGINAL_ACTOR_ID: ${{ github.event.workflow_run.actor.id }}
@@ -59,14 +58,11 @@ jobs:
           [[ "$APPROVER_ID" =~ ^[1-9][0-9]*$ && "$ORIGINAL_ACTOR_ID" =~ ^[1-9][0-9]*$ ]]
           [[ "$APPROVER_ID" != "$ORIGINAL_ACTOR_ID" && "$APPROVER_ID" != "$author_id" ]] || exit 0
 
-          read -r -a allowed_ids <<< "$APPROVER_IDS"
-          for user_id in "${allowed_ids[@]}"; do
-            if [[ "$user_id" == "$APPROVER_ID" ]]; then
-              echo "allowed=true" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-          done
-          echo "The triggering account is outside the GPU approver list."
+          # GitHub IDs for jpsamaroo and fda-tome. Changes require a review on master.
+          case "$APPROVER_ID" in
+            17912843|62853093) echo "allowed=true" >> "$GITHUB_OUTPUT" ;;
+            *) echo "The triggering account is outside the GPU approver list." ;;
+          esac
 
   relay:
     needs: authorize

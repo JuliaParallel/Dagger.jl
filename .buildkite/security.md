@@ -11,10 +11,11 @@ permissions. A fork can edit its copy of the workflow, so review workflow
 changes before approving hosted CI as well.
 The default-branch relay checks the originating workflow and requires the
 triggering account to be a different person from both the original workflow
-actor and the PR author. The account's numeric GitHub user ID must be in
-`BUILDKITE_PR_APPROVER_IDS`, a space-separated list maintained by repository
-admins. The pinned upstream relay also checks the account's current repository
-permission and the PR's current head, blocks changes to `.github/` and
+actor and the PR author. The [relay workflow](../.github/workflows/BuildkiteRelay.yml)
+lists the numeric GitHub account IDs for `jpsamaroo` and `fda-tome`. Changes
+to the list go through review on `master`. The pinned upstream relay also
+checks the account's current repository permission and the PR's current
+head, blocks changes to `.github/` and
 `.buildkite/`, and passes the approved SHA to Buildkite. The privileged
 relay never checks out or executes PR code. Buildkite executes the approved
 code, so review source, tests, build scripts, and dependency changes as well
@@ -32,9 +33,9 @@ as CI files.
    and any other Dagger pipeline that can reach the GPU queues. The settings
    filter GitHub webhook events before any checkout. Review separate
    triggers and restrict manual builds and rebuilds to trusted operators.
-3. Configure the approver IDs using GitHub account records. Keep
-   `BUILDKITE_PR_RELAY_ENABLED` unset until the credential boundary below
-   is in place. For initial testing, set `BUILDKITE_PR_RELAY_PIPELINE` to an
+3. Keep `BUILDKITE_PR_RELAY_ENABLED` unset until the chosen pipeline and
+   its credential are ready. For initial testing, set
+   `BUILDKITE_PR_RELAY_PIPELINE` to an
    isolated scratch pipeline. With a limited token, verify a fork
    starts no build before approval, the approved build uses the reviewed
    SHA, a newer SHA needs fresh approval, and the author cannot approve

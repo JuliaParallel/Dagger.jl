@@ -1117,3 +1117,8 @@ this section verbatim). Each entry is one bullet starting with `- `.
      must hold the token. Restrict native Buildkite triggers in provider
      settings too, before the first checkout or pipeline upload. See
      `.buildkite/security.md`.
+
+103. **GitHub repository variables are writable by repository writers.**
+     Use them for relay rollout and scratch pipeline selection. Store the
+     identities that may approve GPU execution in the default-branch
+     workflow, where changes require the same review as the workflow itself.
