@@ -1115,6 +1115,17 @@ class TestAnswerLoop(Fixture):
         self.assertIn("spawn always logs", tasks.task_prompt("semantics", self.ev, repo=self.repo))
         code, text = self.run_cli("promote")              # idempotent
         self.assertIn("Nothing to add", text)
+        # A multi-paragraph answer, with a heading in it, becomes one bullet and does not end the section.
+        from reviewlib import answers
+        added = answers.promote(self.repo, [{"scope": "project", "text": "`execute!` is only called by the scheduler.\n\n"
+                                                                     "## Why\nBecause the scheduler owns task-local state.\n"}], "T")
+        self.assertEqual(len(added), 1)
+        self.assertNotIn("\n", added[0])
+        inv = answers.invariants(self.repo)
+        self.assertIn("`execute!` is only called by the scheduler. ## Why Because the scheduler owns task-local state.", inv)
+        self.assertIn("- An existing rule.", inv)
+        self.assertEqual(answers.promote(self.repo, [{"scope": "project", "text": "`execute!` is only called by the "
+                                                      "scheduler. ## Why Because the scheduler owns task-local state."}], "T"), [])
 
     def test_attach_keeps_fragments(self):
         m = os.path.join(self.out, "m.json")

@@ -96,7 +96,10 @@ def promote(repo: str, answers: list[dict], title: str | None) -> list[str]:
         if a["scope"] != "project" or squash(a["text"]) in have:
             continue
         src = f"maintainer, {date}" + (f", answering a review of {title}" if title else "")
-        added.append(f"- {a['text'].strip()} ({src})")
+        # One bullet, one line: AGENTS.md's Invariants are one `- ` bullet each, and a blank line or a
+        # `## ` line copied from a multi-line answer would end the section that reviewers are given.
+        one = re.sub(r"^[-*]\s+", "", squash(a["text"]))
+        added.append(f"- {one} ({src})")
     if added:
         body = m.group(1).rstrip("\n")
         new = body + "\n" + "\n".join(added) + "\n\n"
