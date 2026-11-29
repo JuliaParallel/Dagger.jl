@@ -607,6 +607,17 @@ class TestValidate(Fixture):
         r["categories"]["documented"]["claims"][0]["evidence"] = ["/docs/no_such_key"]
         self.assertIn("E021", self.codes(r))
 
+    def test_claim_may_carry_both_evidence_and_cites(self):
+        r = self.good_report()
+        claim = r["categories"]["compatible"]["claims"][1]
+        claim["evidence"] = ["/api/removed/0"]
+        self.assertEqual(self.codes(r), [])
+        claim["basis"] = "measured"                       # the same claim, resting on the pointer
+        self.assertEqual(self.codes(r), [])
+        claim["cites"][0]["quote"] = "nothing like this is there"
+        self.assertIn("E023", self.codes(r))              # its cites are checked all the same
+        self.assertIn("carry both `evidence` and `cites`", tasks.task_prompt("compatible", self.ev))
+
     def test_root_pointer_is_not_evidence(self):
         for ptr in ("/", ""):
             r = self.good_report()

@@ -101,7 +101,8 @@ def task_prompt(cat_id: str, ev: dict, out_dir: str = "review/out", repo: str | 
         "",
         "- Every claim has a basis. `measured`: it is in the evidence below, and you cite it by JSON pointer. "
         "`traced`: you read it in the code, and you cite file, line range and a verbatim quote from those lines. "
-        "`inferred`: anything else. An inferred claim can inform, but cannot support a verdict.",
+        "`inferred`: anything else. An inferred claim can inform, but cannot support a verdict. A claim may "
+        "carry both `evidence` and `cites` (a measurement and the lines that explain it); every one is checked.",
         "- `pass`, `concern`, `fail` and `na` each need at least one measured or traced claim. "
         "If you cannot support a verdict, the verdict is `unverified`, and the summary says what is missing. "
         "`unverified` is a correct answer; a guessed `pass` is the worst possible answer.",

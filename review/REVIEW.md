@@ -147,6 +147,10 @@ Claims have a basis:
 | `traced` | you read it in the code | `cites`: file, `[start, end]` lines, and a verbatim `quote` from those lines |
 | `inferred` | anything else | nothing; cannot support a verdict |
 
+A claim may carry both `evidence` and `cites`: a measurement and the lines that explain it, say. `submit`
+checks every pointer and every quote either way, and the basis says what the claim rests on (`measured`
+needs at least one pointer, `traced` at least one cite).
+
 Mark a claim that states something wrong with the change with `"problem": true` and a `severity`:
 
 | severity | means |
