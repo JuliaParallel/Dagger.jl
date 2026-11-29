@@ -408,15 +408,7 @@ def _at_toml_boundary(lines: list[str], index: int) -> bool:
     return True
 
 
-def _write_tags(out_dir: str, planned: dict[tuple[str, int], str]) -> bool:
-    """Write `binding = "<tag>"` into the entries `planned` names ((kind, index) -> tag), editing
-    answers.toml as text so the maintainer's comments and layout survive. The result is parsed again and
-    must be the same entries with only those tags set; if it is not (e.g. an entry is written as an
-    inline table), nothing is written and False is returned."""
-    path = os.path.join(out_dir, ANSWERS_FILE)
-    with open(path, encoding="utf-8") as fh:
-        text = fh.read()
-    lines = text.splitlines(keepends=True)
+def _insert_tags(lines: list[str], planned: dict[tuple[str, int], str], *, check_boundaries: bool) -> str:
     seen = {k: -1 for k in BINDING_KINDS}
     out: list[str] = []
     k = 0
@@ -425,7 +417,7 @@ def _write_tags(out_dir: str, planned: dict[tuple[str, int], str]) -> bool:
         out.append(line)
         k += 1
         m = _ENTRY_HEADER.match(line.rstrip("\r\n"))
-        if not m or not _at_toml_boundary(lines, k - 1):
+        if not m or (check_boundaries and not _at_toml_boundary(lines, k - 1)):
             continue
         kind = m.group(1)
         seen[kind] += 1
@@ -438,7 +430,9 @@ def _write_tags(out_dir: str, planned: dict[tuple[str, int], str]) -> bool:
         # An entry that already has a `binding` line (one copied from another entry) has it replaced.
         j = k
         while j < len(lines):
-            if (_ANY_HEADER.match(lines[j]) or _BINDING_LINE.match(lines[j])) and _at_toml_boundary(lines, j):
+            if (_ANY_HEADER.match(lines[j]) or _BINDING_LINE.match(lines[j])) and (
+                not check_boundaries or _at_toml_boundary(lines, j)
+            ):
                 break
             j += 1
         if j < len(lines) and _BINDING_LINE.match(lines[j]):
@@ -446,22 +440,42 @@ def _write_tags(out_dir: str, planned: dict[tuple[str, int], str]) -> bool:
             k = j + 1
         else:
             out.append(tag_line)
-    new = "".join(out)
+    return "".join(out)
+
+
+def _write_tags(out_dir: str, planned: dict[tuple[str, int], str]) -> bool:
+    """Write `binding = "<tag>"` into the entries `planned` names ((kind, index) -> tag), editing
+    answers.toml as text so the maintainer's comments and layout survive. The result is parsed again and
+    must be the same entries with only those tags set; if it is not (e.g. an entry is written as an
+    inline table), nothing is written and False is returned."""
+    path = os.path.join(out_dir, ANSWERS_FILE)
+    with open(path, encoding="utf-8") as fh:
+        text = fh.read()
     try:
-        before, after = tomllib.loads(text), tomllib.loads(new)
+        expected = tomllib.loads(text)
     except tomllib.TOMLDecodeError:
         return False
     for (kind, i), tag in planned.items():
-        if i >= len(before.get(kind) or []):
+        if i >= len(expected.get(kind) or []):
             return False
-        before[kind][i] = {**before[kind][i], "binding": tag}
-    if before != after:
-        return False
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        fh.write(new)
-    os.replace(tmp, path)
-    return True
+        expected[kind][i]["binding"] = tag
+
+    # Most files can be edited in one scan. If an example inside a multiline
+    # value was mistaken for syntax, the round-trip check rejects the edit.
+    lines = text.splitlines(keepends=True)
+    for check_boundaries in (False, True):
+        new = _insert_tags(lines, planned, check_boundaries=check_boundaries)
+        try:
+            actual = tomllib.loads(new)
+        except tomllib.TOMLDecodeError:
+            continue
+        if actual == expected:
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                fh.write(new)
+            os.replace(tmp, path)
+            return True
+    return False
 
 
 def lookup(final: dict, ref) -> dict | None:

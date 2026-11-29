@@ -1556,6 +1556,15 @@ class TestAnswerLoop(Fixture):
         self.assertEqual(code, 0, text)
         self.assertNotIn("STALE", text)
 
+    def test_ordinary_bindings_need_no_toml_prefix_parses(self):
+        text = '[[hold]] # keep this comment\nfinding = 1\nuntil = "Alice"\n'
+        write(self.out, answers.ANSWERS_FILE, text)
+        finding = {"id": "F1", "title": "Original finding", "severity": "should-fix"}
+        with mock.patch.object(answers, "_at_toml_boundary", side_effect=AssertionError("parsed a prefix")):
+            holds = answers.bind(self.out, {"findings": [finding]})["hold"]
+        self.assertEqual(holds[0]["finding"], finding)
+        self.assertIsNotNone(holds[0]["entry"]["binding"])
+
     def test_multiline_answer_cannot_retarget_a_hold(self):
         path = os.path.join(self.out, answers.ANSWERS_FILE)
         feedback = '[[answer]]\ntext = """An example header:\n[[hold]]\n"""\n'
