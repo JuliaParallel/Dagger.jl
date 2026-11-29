@@ -62,6 +62,7 @@ tests = [
     ("File IO", "file-io.jl"),
     ("Reusable Data Structures", "reuse.jl"),
     ("External Languages - Python", "extlang/python.jl"),
+    ("Precompilation", "precompile.jl"),
     ("Preferences", "preferences.jl"),
     #("Fault Tolerance", "fault-tolerance.jl"),
 ]

@@ -1144,3 +1144,24 @@ this section verbatim). Each entry is one bullet starting with `- `.
      Hold the scheduler lock across both requests in a regression test so the
      result loop cannot make the race disappear. Reset the pending marker
      when recycling a thunk or invalidating a completed result for replay.
+
+105. **Never leave a timer running that Dagger cannot stop on its own.**
+    A background task that loops on `sleep` (or any repeating `Timer`) keeps
+    libuv's event loop alive. Julia writes a package image only once that loop
+    is idle (`jl_task_wait_empty`), printing a notice after 10 ms and every
+    15 s after that: "waiting for IO to finish" on Julia 1.10-1.12, "Waiting
+    for background task / IO / timer to finish" on 1.13 and later (match
+    both when testing for it). The `errormonitor_tracked` reaper slept
+    once a second until the tracked list was empty, but a downstream package
+    whose precompile workload ran one `Dagger.@spawn` left the eager
+    scheduler's tasks tracked forever, so its precompilation never finished
+    (killed after 300 s); PackageCompiler builds are exposed the same way.
+    Tasks blocked on a `Condition` or `Channel` are harmless here: they hold no
+    libuv handle, and a downstream image never serializes Dagger's globals.
+    Do periodic housekeeping on a path that already runs (the tracked list is
+    now swept by the push that doubles it). And check what a background loop's
+    *last* iteration did before removing it: the reaper's final sweep was what
+    emptied the tracked list of `Task`s before Dagger's own image was written,
+    and without it precompilation fails with "Task cannot be serialized". The
+    precompile workload now waits for the interrupted tasks and empties the
+    list itself.
