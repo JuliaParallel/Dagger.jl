@@ -1,4 +1,5 @@
-using Dagger, Test, Distributed
+using Dagger, Test
+using .Distributed
 import Dagger: ThreadProc, Processor, LockedObject
 
 @testset "Two-choices placement" begin

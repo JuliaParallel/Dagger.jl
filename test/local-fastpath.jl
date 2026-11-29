@@ -1,4 +1,5 @@
-using Dagger, Test, Distributed, LinearAlgebra, Random
+using Dagger, Test, LinearAlgebra, Random
+using .Distributed
 import Dagger: ThreadProc, Processor
 import Dagger.Sch: COMPAT_PROCS_CACHE
 
