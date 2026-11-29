@@ -38,8 +38,49 @@ as CI files.
    isolated scratch pipeline. With a limited token, verify a fork
    starts no build before approval, the approved build uses the reviewed
    SHA, a newer SHA needs fresh approval, and the author cannot approve
-   their own PR. Verify that protected-path edits create no build, and
-   that a same-repository feature branch creates no webhook build.
+   their own PR. Verify that protected-path edits and same-repository PRs
+   get manual-build instructions and create no webhook build.
+
+## Reviewed manual builds
+
+The relay posts a reminder on same-repository PRs and on fork revisions
+it refuses because they change protected CI paths. The reminder identifies
+the full commit SHA. Confirm it still matches the head and review that
+revision before creating a build.
+
+For a branch in Dagger's repository, open the
+[Buildkite pipeline](https://buildkite.com/julialang/dagger-dot-jl), choose
+**New Build**, and fill in **Branch** with the source branch and **Commit**
+with the full SHA you reviewed. Choose **Create Build**.
+
+For a fork, use the Buildkite CLI so the build keeps its pull request and
+fork metadata. After `bk auth login`, replace the PR number, full SHA, and
+pipeline with the values in the reminder. The GitHub lookup checks that the
+PR is still open, targets `master`, and points to that SHA.
+
+```bash
+pr=123
+reviewed_sha=FULL_SHA_YOU_REVIEWED
+pipeline=dagger-dot-jl
+
+pr_metadata=$(gh api "repos/JuliaParallel/Dagger.jl/pulls/$pr") &&
+payload=$(jq -ec --arg sha "$reviewed_sha" '
+  select(.state == "open" and .base.ref == "master" and
+         .head.sha == $sha and .head.repo.fork == true) |
+  {
+    commit: $sha,
+    branch: (.head.repo.owner.login + ":" + .head.ref),
+    message: ("Reviewed fork PR #" + (.number | tostring)),
+    pull_request_id: .number,
+    pull_request_base_branch: .base.ref,
+    pull_request_repository: .head.repo.clone_url
+  }
+' <<< "$pr_metadata") &&
+bk api --org julialang --method POST "/pipelines/$pipeline/builds" --data - <<< "$payload"
+```
+
+The [Buildkite build API](https://buildkite.com/docs/apis/rest-api/builds#create-a-build)
+requires permission to create builds on the target pipeline.
 
 ## Relay credential
 
