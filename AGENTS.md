@@ -1109,7 +1109,14 @@ this section verbatim). Each entry is one bullet starting with `- `.
     GC-managed buffer of the same size behind, which for 16 8 MB slots per
     region was 989 MiB of GC allocation and 35 collections over 8 regions.
 
-102. **In eager mode, the scheduler's root thunk counts as running for the
+102. **Check TOML edit locations with the parser before inserting bindings.**
+    A maintainer's multiline answer can contain a literal `[[hold]]` or
+    `binding = ...`. Counting it as syntax can make the tag rewrite fail its
+    round-trip check and fall back to ordinal keys, so deleting one real hold
+    moves another onto the wrong finding. Parse the prefix at each candidate
+    location to distinguish complete TOML from an open multiline value.
+
+103. **In eager mode, the scheduler's root thunk counts as running for the
     scheduler's whole life.** `start_state` credits it to `running_count`, and
     it gives the credit back only after `state.halt` is notified. So
     `running_count == 0` never happens before a halt, and any wait for "all
@@ -1123,7 +1130,7 @@ this section verbatim). Each entry is one bullet starting with `- `.
     Compare the root by identity and not-finished state, not by id alone:
     Thunk pooling (lesson 8) hands a recycled thunk a fresh id.
 
-103. **Per-processor bookkeeping registered together must be dropped
+104. **Per-processor bookkeeping registered together must be dropped
     together.** The processor runner records a task's `cancel_tokens` entry
     in the same lock as its `task_specs` entry, but `DoTaskSpec` dropped the
     token only for cancelled tasks. Every normally finished task's token
@@ -1137,7 +1144,7 @@ this section verbatim). Each entry is one bullet starting with `- `.
     *absence* of one entry next to the *presence* of another, check that
     every exit path removes them as a pair.
 
-104. **A queued cancellation result does not yet mark the thunk finished.**
+105. **A queued cancellation result does not yet mark the thunk finished.**
      A second cancel can acquire the scheduler lock before its result loop.
      It must recognize a cancellation already queued for this thunk, or the
      fallback posts another result and reports a cancellation it did not make.
@@ -1145,7 +1152,7 @@ this section verbatim). Each entry is one bullet starting with `- `.
      result loop cannot make the race disappear. Reset the pending marker
      when recycling a thunk or invalidating a completed result for replay.
 
-105. **Never leave a timer running that Dagger cannot stop on its own.**
+106. **Never leave a timer running that Dagger cannot stop on its own.**
     A background task that loops on `sleep` (or any repeating `Timer`) keeps
     libuv's event loop alive. Julia writes a package image only once that loop
     is idle (`jl_task_wait_empty`), printing a notice after 10 ms and every
