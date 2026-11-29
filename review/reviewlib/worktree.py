@@ -16,6 +16,7 @@ import json
 import os
 import subprocess
 
+from . import answers as answers_mod
 from .gitutil import GitError, git
 
 STATE_DIR = ".review"
@@ -236,8 +237,18 @@ def status(repo: str) -> list[dict]:
             for entry in (rep.get("categories") or {}).values():
                 counts[entry.get("verdict", "?")] = counts.get(entry.get("verdict", "?"), 0) + 1
             row["verdicts"] = counts
-            qs = [q for q in rep.get("questions") or [] if not q.get("answered")]
-            row["open_questions"] = len(qs)
-            row["unapplied_answers"] = len(rep.get("answers_pending") or [])
+        # Questions and answers as they stand now, not as the brief recorded them: the maintainer answers
+        # after reading the brief, and `status` is how they see that `rerun` is still to do.
+        try:
+            given = answers_mod.load_answers(sdir, record=False)
+            new, withdrawn = answers_mod.pending(sdir, given)
+        except ValueError as err:
+            row["answers_error"] = str(err)
+            given, new, withdrawn = [], [], []
+        if os.path.isfile(validated):
+            answered = {a["question"] for a in given if a["question"]}
+            row["open_questions"] = sum(1 for q in rep.get("questions") or []
+                                        if not q.get("answered") and q.get("ref") not in answered)
+        row["unapplied_answers"] = len(new) + len(withdrawn)
         out.append(row)
     return sorted(out, key=lambda r: r["number"])

@@ -1410,6 +1410,27 @@ class TestWorktree(unittest.TestCase):
         self.assertIn("collected", text)
         self.assertIn("ab/review/pr7", text)
 
+    def test_status_counts_answers_written_after_the_brief(self):
+        self.run_cli(self.main, "start", "7", "--prefix", "ab", "--pr-json", self.pr_json)
+        sdir = os.path.join(self.tmp, "Proj-7", ".review")
+        with open(os.path.join(sdir, "report.validated.json"), "w") as fh:
+            json.dump({"categories": {"necessity": {"verdict": "concern"}},
+                       "questions": [{"ref": "necessity.q1", "answered": False},
+                                     {"ref": "semantics.q1", "answered": False}]}, fh)
+        code, text = self.run_cli(self.main, "status")
+        self.assertIn("2 open question(s)", text)
+        self.assertNotIn("to rerun", text)
+        with open(os.path.join(sdir, "answers.toml"), "w") as fh:
+            fh.write('[[answer]]\nquestion = "necessity.q1"\ntext = """Yes."""\n')
+        code, text = self.run_cli(self.main, "status")
+        self.assertIn("1 open question(s); 1 answer(s) to rerun", text)
+        self.assertNotIn("answer_ids.json", os.listdir(sdir))     # status only reports
+        with open(os.path.join(sdir, "answers.toml"), "w") as fh:
+            fh.write('[[answer]]\nquestion = "necessity"\n')
+        code, text = self.run_cli(self.main, "status")
+        self.assertEqual(code, 0, text)
+        self.assertIn("answers.toml unreadable", text)
+
     def test_invariants_come_from_the_main_checkout(self):
         self.run_cli(self.main, "start", "7", "--prefix", "ab", "--pr-json", self.pr_json)
         wt = os.path.join(self.tmp, "Proj-7")

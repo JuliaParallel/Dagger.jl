@@ -298,6 +298,8 @@ def cmd_status(args) -> int:
             extra.append(f"{r['open_questions']} open question(s)")
         if r["unapplied_answers"]:
             extra.append(f"{r['unapplied_answers']} answer(s) to rerun")
+        if r.get("answers_error"):
+            extra.append(f"answers.toml unreadable: {r['answers_error']}")
         print(f"#{r['number']:<5} {r['stage']:<10} {r['state'].lower():<7} {r['title'][:60]}")
         print(f"       {r['path']}  [{r['branch']}]" + (f"\n       {verdicts}" if verdicts else "")
               + (f"; {'; '.join(extra)}" if extra else ""))

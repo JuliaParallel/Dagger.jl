@@ -121,7 +121,7 @@ def _id_number(aid: str) -> int:
     return int(m.group(1)) if m else 0
 
 
-def _assign_ids(out_dir: str, entries: list[dict]) -> None:
+def _assign_ids(out_dir: str, entries: list[dict], record: bool = True) -> None:
     """Give every entry without an explicit `id` a stable one, recorded in answer_ids.json with its content.
     An entry keeps the id recorded for the same content; an edited answer to a question keeps the id of
     the one answer to that question whose content is gone; anything else gets a new id, never one that
@@ -151,16 +151,17 @@ def _assign_ids(out_dir: str, entries: list[dict]) -> None:
         e["id"] = same
         used.add(same)
         known[same] = {"id": same, "digest": e["digest"], "question": e["question"]}
-    if json.dumps(known, sort_keys=True) != before:
+    if record and json.dumps(known, sort_keys=True) != before:
         with open(path, "w", encoding="utf-8") as fh:
             json.dump(sorted(known.values(), key=lambda r: (_id_number(r["id"]), r["id"])), fh, indent=1,
                       ensure_ascii=False)
             fh.write("\n")
 
 
-def load_answers(out_dir: str) -> list[dict]:
+def load_answers(out_dir: str, record: bool = True) -> list[dict]:
     """answers.toml, normalized: every answer gets an `id` (its own, or a stable one the tool assigns: see
-    ANSWERS_HEADER) and a `digest` of its content."""
+    ANSWERS_HEADER) and a `digest` of its content. `record=False` reads without recording newly assigned
+    ids, for a command that only reports (`status`)."""
     path = os.path.join(out_dir, ANSWERS_FILE)
     if not os.path.isfile(path):
         return []
@@ -195,15 +196,15 @@ def load_answers(out_dir: str) -> list[dict]:
         entry = {"id": aid, "question": q, "text": text.strip(), "scope": scope, "categories": cats}
         entry["digest"] = answer_digest(entry)
         out.append(entry)
-    _assign_ids(out_dir, out)
+    _assign_ids(out_dir, out, record)
     return out
 
 
-def pending(out_dir: str, given: list[dict] | None = None) -> tuple[list[dict], list[str]]:
+def pending(out_dir: str, given: list[dict] | None = None, record: bool = True) -> tuple[list[dict], list[str]]:
     """What `rerun` has yet to send: (answers that are new or were edited since they were sent, ids of sent
     answers that are no longer in answers.toml)."""
     applied = load_state(out_dir)["applied"]
-    given = load_answers(out_dir) if given is None else given
+    given = load_answers(out_dir, record) if given is None else given
     new = [a for a in given if a["id"] not in applied
            or (applied[a["id"]].get("digest") or answer_digest(applied[a["id"]])) != a["digest"]]
     present = {a["id"] for a in given}
