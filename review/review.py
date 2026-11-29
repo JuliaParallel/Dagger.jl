@@ -33,7 +33,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from reviewlib import answers, calibrate, collect as collect_mod, config, render, tasks, validate  # noqa: E402
 from reviewlib import holds as holds_mod, worktree  # noqa: E402
-from reviewlib.gitutil import WORKTREE, GitError, default_base, git, repo_root  # noqa: E402
+from reviewlib.gitutil import WORKTREE, GitError, default_base, git, pr_base, repo_root  # noqa: E402
 
 
 def _out_dir(args) -> str:
@@ -316,7 +316,13 @@ def cmd_collect(args) -> int:
         args.head = args.head or pr["head"]
         args.gh_repo = args.gh_repo or pr.get("gh_repo")
     args.head = args.head or "HEAD"
-    base = args.base or default_base(args.repo, args.head, prefer=(pr or {}).get("base_ref"))
+    if args.base:
+        base = args.base
+    elif pr and args.head == pr["head"] and pr.get("base_ref"):
+        # The PR's own range, also once it has been merged into its base branch.
+        base = pr_base(args.repo, args.head, pr["base_ref"], pr.get("merge_commit"), pr.get("base_oid"))
+    else:
+        base = default_base(args.repo, args.head, prefer=(pr or {}).get("base_ref"))
     attach = {}
     for item in args.attach or []:
         if "=" not in item:
@@ -616,7 +622,8 @@ def main(argv=None) -> int:
     p.set_defaults(fn=cmd_status)
 
     p = sub.add_parser("collect", help="gather evidence about a change into evidence.json")
-    p.add_argument("--base", help="base revision (default: merge base of head with the PR's base branch or origin/master)")
+    p.add_argument("--base", help="base revision (default: where the PR head forked from its base branch, even once merged; "
+                                  "else the merge base of head with origin/master)")
     p.add_argument("--head", help=f"head revision, or {WORKTREE} to include uncommitted and untracked changes "
                                   "(default: the PR head in a review worktree, else HEAD)")
     p.add_argument("--pr", help="pull request number; fetches its description and the CI results for its head commit with `gh api`")

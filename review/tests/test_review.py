@@ -1326,6 +1326,34 @@ class TestWorktree(unittest.TestCase):
         self.assertEqual(json.load(open(os.path.join(wt, ".review", "pr.json")))["head"], self.head)
 
 
+    def test_merged_pr_with_a_merge_commit_collects_its_own_range(self):
+        seed = os.path.join(self.tmp, "seed")
+        base = self.git_out(seed, "rev-parse", "master")
+        sh(seed, "checkout", "-q", "master")
+        sh(seed, "merge", "-q", "--no-ff", "feature", "-m", "Merge pull request #7")
+        write(seed, "src/after.jl", "after() = 3\n")          # master moves on after the merge
+        sh(seed, "add", "-A")
+        sh(seed, "commit", "-qm", "later work on master")
+        merge = self.git_out(seed, "rev-parse", "HEAD~1")
+        sh(seed, "push", "-q", os.path.join(self.tmp, "remote.git"), "master")
+        for recorded in ({"mergeCommit": {"oid": merge}}, {}):          # from gh, and from git alone
+            with self.subTest(recorded=bool(recorded)):
+                wt = os.path.join(self.tmp, "Proj-7")
+                if os.path.isdir(wt):
+                    subprocess.run(["git", "worktree", "remove", "--force", wt], cwd=self.main, check=True)
+                    sh(self.main, "branch", "-D", "ab/review/pr7")
+                self.set_pr("MERGED", **recorded)
+                code, text = self.run_cli(self.main, "start", "7", "--prefix", "ab", "--pr-json", self.pr_json)
+                self.assertEqual(code, 0, text)
+                with mock.patch.object(collect, "fetch_pr", return_value=(None, None, None, [])):
+                    code, text = self.run_cli(wt, "collect")
+                self.assertEqual(code, 0, text)
+                ev = json.load(open(os.path.join(wt, ".review", "evidence.json")))
+                self.assertEqual((ev["repo"]["base"], ev["repo"]["head"]), (base, self.head))
+                paths = [f["path"] for f in ev["diff"]["files"]]
+                self.assertIn("test/extra.jl", paths)
+                self.assertNotIn("src/after.jl", paths)
+
     def changes_in(self, wt):
         """`changes` in worktree `wt`, with a one-finding brief and a [[change]] for it."""
         sdir = os.path.join(wt, ".review")

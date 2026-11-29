@@ -52,6 +52,37 @@ def default_base(repo: str, head: str = "HEAD", prefer: str | None = None) -> st
     raise GitError("could not find a base revision; pass --base explicitly")
 
 
+def _is_ancestor(repo: str, a: str, b: str) -> bool:
+    return subprocess.run(["git", "merge-base", "--is-ancestor", a, b], cwd=repo, capture_output=True).returncode == 0
+
+
+def pr_base(repo: str, head: str, base_ref: str, merge_commit: str | None = None, base_oid: str | None = None) -> str:
+    """The base of a pull request's own range: the merge base of `head` with `base_ref`, unless `head` is
+    already in `base_ref`. That is the case once the PR was merged with a merge commit (as Dagger merges),
+    and the merge base is then `head` itself, an empty diff. The PR's range then ends where it forked from
+    the merge commit's first parent: the merge commit is `merge_commit` (from `gh`), or else the oldest
+    commit on `base_ref`'s first-parent chain that descends from `head`. Failing both (a fast-forward
+    merge), `base_oid`, the base branch's tip that `gh` recorded for the PR, is used."""
+    head = git(repo, "rev-parse", "--verify", f"{head}^{{commit}}").strip()
+    mb = git(repo, "merge-base", head, base_ref, check=False).strip()
+    if mb and mb != head:
+        return mb
+    merge = merge_commit if merge_commit and _is_ancestor(repo, head, merge_commit) else None
+    if merge is None:
+        chain = git(repo, "rev-list", "--first-parent", "--ancestry-path", f"{head}..{base_ref}", check=False).split()
+        merge = chain[-1] if chain else None
+    if merge is not None:
+        first = git(repo, "rev-parse", f"{merge}^1", check=False).strip()
+        if first and not _is_ancestor(repo, head, first):
+            return git(repo, "merge-base", head, first).strip()
+    if base_oid and git(repo, "cat-file", "-t", base_oid, check=False).strip() == "commit" \
+            and not _is_ancestor(repo, head, base_oid):
+        return git(repo, "merge-base", head, base_oid).strip()
+    if mb:
+        return mb
+    raise GitError(f"could not find where {head[:12]} forked from {base_ref}; pass --base explicitly")
+
+
 def _range(base: str, head: str) -> list[str]:
     return [base] if head == WORKTREE else [base, head]
 
