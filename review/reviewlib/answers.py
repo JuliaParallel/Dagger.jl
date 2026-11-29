@@ -398,6 +398,21 @@ _ANY_HEADER = re.compile(r"^[ \t]*\[")
 _BINDING_LINE = re.compile(r"^[ \t]*binding[ \t]*=")
 
 
+def _entry_kind(line: str) -> str | None:
+    match = _ENTRY_HEADER.match(line.rstrip("\r\n"))
+    if match:
+        return match.group(1)
+    if not line.lstrip(" \t").startswith("[["):
+        return None
+    # TOML permits quoted keys in array-of-table headers. Accept only an
+    # empty top-level hold or change, excluding nested tables.
+    try:
+        header = tomllib.loads(line)
+    except tomllib.TOMLDecodeError:
+        return None
+    return next((kind for kind in BINDING_KINDS if header == {kind: [{}]}), None)
+
+
 def _at_toml_boundary(lines: list[str], index: int) -> bool:
     # A real header or assignment follows a complete prefix. The same text inside a multiline
     # string or array follows an unterminated value. Let tomllib distinguish those cases.
@@ -416,10 +431,9 @@ def _insert_tags(lines: list[str], planned: dict[tuple[str, int], str], *, check
         line = lines[k]
         out.append(line)
         k += 1
-        m = _ENTRY_HEADER.match(line.rstrip("\r\n"))
-        if not m or (check_boundaries and not _at_toml_boundary(lines, k - 1)):
+        kind = _entry_kind(line)
+        if kind is None or (check_boundaries and not _at_toml_boundary(lines, k - 1)):
             continue
-        kind = m.group(1)
         seen[kind] += 1
         tag = planned.get((kind, seen[kind]))
         if tag is None:

@@ -8,6 +8,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
+from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
@@ -1599,6 +1600,35 @@ class TestAnswerLoop(Fixture):
         holds = answers.bind(self.out, {"findings": [finding]})["hold"]
         self.assertIsNotNone(holds[0]["entry"]["binding"])
         self.assertEqual(answers.load_holds(self.out)[0]["until"], 'An example field:\nbinding = "placeholder"')
+
+    def test_deleting_a_quoted_entry_preserves_the_other_binding(self):
+        first = {"id": "F1", "title": "Original finding", "severity": "should-fix"}
+        second = {"id": "F2", "title": "New finding", "severity": "blocker"}
+        for kind, quoted, field in (("hold", '"hold"', "until"), ("change", "'change'", "solution")):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as out:
+                path = Path(out) / answers.ANSWERS_FILE
+                header = f"[[ {quoted} ]]"
+                feedback = f'[[answer]]\ntext = """An example header:\n{header}\n"""\n'
+                path.write_text(feedback + f'\n{header} # original\nfinding = 1\n{field} = "Alice"\n',
+                                encoding="utf-8")
+                entries = answers.bind(out, {"findings": [first]})[kind]
+                self.assertEqual(entries[0]["finding"], first)
+                self.assertIsNotNone(entries[0]["entry"]["binding"])
+
+                later_header = f"\n{header} # remaining"
+                with path.open("a", encoding="utf-8") as fh:
+                    fh.write(later_header + f'\nfinding = 1\n{field} = "Bob"\n')
+                final = {"findings": [second, first]}
+                entries = answers.bind(out, final)[kind]
+                self.assertEqual([row["finding"] for row in entries], [first, second])
+                later_tag = entries[1]["entry"]["binding"]
+                self.assertIsNotNone(later_tag)
+                body = path.read_text(encoding="utf-8")
+                self.assertTrue(body.startswith(feedback))
+                path.write_text(feedback + body[body.index(later_header):], encoding="utf-8")
+                remaining, = answers.bind(out, final)[kind]
+                self.assertEqual(remaining["finding"], second)
+                self.assertEqual(remaining["entry"]["binding"], later_tag)
 
     def test_rebind_confirms_only_its_own_kind(self):
         self.assertEqual(self.run_cli("submit")[0], 0)
