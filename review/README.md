@@ -54,7 +54,9 @@ also makes that directory discoverable.
 The page rereads the worktrees every three seconds. When authenticated `gh` is available, one
 GitHub query every 45 seconds refreshes PR state, head, mergeability and the check rollup.
 `$R serve --offline` uses local review state only. The server binds to loopback and reads
-review files without changing them.
+review files without changing them. Unresolved change requests and holds link to a live
+section above the rendered brief. It shows the reference as written, the original finding
+when recorded, and whether that reference points to a different finding today.
 
 Install [Pandoc](https://pandoc.org/installing.html) to render the briefs in the browser. The
 Markdown source and download remain available without Pandoc. Use `--port` to pick another port.

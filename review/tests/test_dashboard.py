@@ -76,12 +76,32 @@ class DashboardTest(unittest.TestCase):
         self.assertFalse((self.folder / "bindings.json").exists())
 
         answers.bind(str(self.folder), report)
-        report["findings"][0]["title"] = "A different finding"
+        report["findings"][0]["title"] = "A different <finding>"
         (self.folder / "report.validated.json").write_text(json.dumps(report))
+        (self.folder / "brief.md").write_text("# Branch brief")
         bindings = (self.folder / "bindings.json").read_bytes()
-        self.assertTrue(self.row()["unresolved"])
-        self.assertEqual(self.row()["changes"], 0)
+        answers_text = request.read_bytes()
+        row = self.row()
+        self.assertTrue(row["unresolved"])
+        self.assertEqual(row["changes"], 0)
+        self.assertEqual(row["action_url"], row["brief"] + "#answer-issues")
+        panel = dashboard.render_answer_issues(self.folder)
+        self.assertIn("Change request 1", panel)
+        self.assertIn("finding = 1", panel)
+        self.assertIn("Originally pointed to “A finding”", panel)
+        self.assertIn("now points to “A different &lt;finding&gt;”", panel)
+
+        report["findings"] = []
+        (self.folder / "report.validated.json").write_text(json.dumps(report))
+        panel = dashboard.render_answer_issues(self.folder)
+        self.assertIn("Originally pointed to “A finding”", panel)
+        self.assertIn("<code>1</code> is absent from the current brief", panel)
         self.assertEqual((self.folder / "bindings.json").read_bytes(), bindings)
+        self.assertEqual(request.read_bytes(), answers_text)
+
+        request.write_text("")
+        self.assertEqual(dashboard.render_answer_issues(self.folder), "")
+        self.assertIsNone(self.row()["action_url"])
 
     def test_brief_path_rejects_symlinks(self):
         other = self.folder.parent / "unrelated.md"

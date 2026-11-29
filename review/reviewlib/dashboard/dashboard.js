@@ -83,10 +83,12 @@ function reviewRow(review) {
   checks.append(check);
 
   const next = element("td", "", "next");
-  next.append(element("span", review.action, review.queue === "maintainer" ? "attention" : ""));
+  const action = review.action_url ? link(review.action_url, review.action) : element("span", review.action);
+  if (review.queue === "maintainer") action.className = "attention";
+  next.append(action);
   const details = [
     review.local_error, review.answers_error,
-    ...review.unresolved, count(review.open_questions, "open question"),
+    ...(review.action_url ? [] : review.unresolved), count(review.open_questions, "open question"),
     review.unapplied_answers ? `${count(review.unapplied_answers, "answer")} to rerun` : "", count(review.changes, "requested fix"),
     ...review.holds.map(until => `On hold until ${until}`),
   ].filter(Boolean);

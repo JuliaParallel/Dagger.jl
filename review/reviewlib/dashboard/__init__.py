@@ -18,6 +18,8 @@ from .. import answers, validate, worktree
 ASSETS = Path(__file__).parent
 FINDING_WEIGHTS = {"blocker": 100, "should-fix": 10, "nit": 1}
 READ_BRIEF = "Read the brief and decide"
+RESOLVE_ANSWERS = "Resolve entries in answers.toml"
+ANSWERS_ANCHOR = "answer-issues"
 REPOSITORY = r"[\w.-]+/[\w.-]+"
 PR_URL = re.compile(rf"https://github\.com/({REPOSITORY})/pull/(\d+)")
 ASSET_TYPES = {"/": ("index.html", "text/html"), "/dashboard.css": ("dashboard.css", "text/css"),
@@ -128,7 +130,7 @@ def action_for(row):
                   else "Refresh the brief for the collected change")
         return "review", action
     if row["unresolved"]:
-        return "maintainer", "Confirm the findings named in answers.toml"
+        return "maintainer", RESOLVE_ANSWERS
     if row["open_questions"]:
         return "maintainer", "Answer the reviewer questions"
     if row["unapplied_answers"]:
@@ -216,6 +218,8 @@ def status_row(output, remote, fresh):
         brief=f"/brief/{output.token}" if brief_path(folder) else None,
     )
     row["queue"], row["action"] = action_for(row)
+    row["action_url"] = (f"{row['brief']}#{ANSWERS_ANCHOR}"
+                         if row["action"] == RESOLVE_ANSWERS and row["brief"] else None)
     row["finding_score"] = (sum(row["findings"][severity] * weight for severity, weight in FINDING_WEIGHTS.items())
                             if report is not None and not stale and not local_error else None)
     return row
@@ -237,6 +241,39 @@ def merge_order(row):
     else:
         group = 1
     return group, score if score is not None else float("inf"), not passing, -(row["number"] or 0), row["title"]
+
+
+def render_answer_issues(folder):
+    """Show current binding issues beside the saved brief without recording any changes."""
+    try:
+        report = worktree.load_report(folder)
+        if report is None:
+            return ""
+        bindings = answers.bind(folder, report, record=False)
+    except (OSError, ValueError):
+        return ""
+
+    items = []
+    for kind, index, row in answers.unresolved_entries(bindings):
+        label = "Change request" if kind == "change" else "Hold"
+        ref = escape(json.dumps(row["entry"]["finding"], ensure_ascii=False))
+        parts = [f"<p><strong>{label} {index}</strong> · <code>finding = {ref}</code></p>"]
+        if row.get("previous_title"):
+            parts.append(f"<p>Originally pointed to “{escape(row['previous_title'])}”.</p>")
+        if row.get("current_title"):
+            parts.append(f"<p>The reference now points to “{escape(row['current_title'])}”.</p>")
+        else:
+            parts.append(f"<p><code>{ref}</code> is absent from the current brief.</p>")
+        items.append("<li>" + "".join(parts) + "</li>")
+    if not items:
+        return ""
+
+    return f"""<section id="{ANSWERS_ANCHOR}" class="answer-issues" aria-labelledby="answer-issues-heading">
+<h2 id="answer-issues-heading">Entries to resolve in <code>answers.toml</code></h2>
+<ul>{''.join(items)}</ul>
+<p>Remove entries for completed work. For requests that still apply, update the <code>finding</code> reference
+to the intended finding in this brief.</p>
+</section>"""
 
 
 def render_brief(markdown, pandoc):
@@ -305,11 +342,12 @@ def serve(repo, port, offline=False):
             except (OSError, subprocess.SubprocessError, ValueError):
                 self.send_error(500, "Markdown rendering failed")
                 return
+            issues = render_answer_issues(review.folder)
             html = f"""<!doctype html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{title}</title><link rel="stylesheet" href="/dashboard.css">
 <main class="report"><nav><a href="/">← All reviews</a><a href="/brief/{token}.md">Download Markdown</a></nav>
-<article>{body}</article></main></html>"""
+{issues}<article>{body}</article></main></html>"""
             self.send_body("text/html", html.encode())
 
         def send_body(self, kind, content, download=None):

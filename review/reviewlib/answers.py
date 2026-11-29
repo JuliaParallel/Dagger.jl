@@ -471,6 +471,8 @@ def bind(out_dir: str, final: dict, rebind: tuple[str, ...] = (), *, record: boo
       "stale"   no finding in the brief matches the one it was bound to (withdrawn, regrouped, retitled)
       "missing" never bound, and the brief has no finding by that number or id
 
+    Stale rows also include the previous and current titles at the recorded reference.
+
     `rebind` names the kinds ("change", "hold") whose stale entries are bound afresh to what their reference
     names now: the maintainer's way of saying "the finding under this number is still the one I meant".
     `changes --rebind` confirms stale changes and `holds --rebind` stale holds; neither touches the other.
@@ -545,7 +547,8 @@ def bind(out_dir: str, final: dict, rebind: tuple[str, ...] = (), *, record: boo
                 if not (kind in rebind and lookup(final, ref) is not None):
                     new[key] = {**snap, "ref": ref}
                     now = lookup(final, ref)
-                    row.update(state="stale", message=(
+                    row.update(state="stale", previous_title=snap["title"],
+                               current_title=now["title"] if now else None, message=(
                         f"`finding = {json.dumps(ref)}` was recorded for finding {snap['number']} ({snap['id']}) "
                         f"\"{snap['title']}\", which is no longer in the brief: the review was re-run and that "
                         "finding was withdrawn, regrouped or retitled. "
@@ -572,10 +575,16 @@ def bind(out_dir: str, final: dict, rebind: tuple[str, ...] = (), *, record: boo
     return out
 
 
+def unresolved_entries(rows: dict[str, list[dict]]):
+    for kind in ("change", "hold"):
+        for index, row in enumerate(rows.get(kind, []), 1):
+            if row["state"] in ("stale", "missing"):
+                yield kind, index, row
+
+
 def unresolved(rows: dict[str, list[dict]]) -> list[str]:
-    """One line per [[change]] or [[hold]] that names no finding in the brief: reasons to refuse to act."""
-    return [f"[[{kind}]] {k}: {r['message']}" for kind in ("change", "hold")
-            for k, r in enumerate(rows.get(kind, []), 1) if r["state"] in ("stale", "missing")]
+    """One line per [[change]] or [[hold]] that needs its finding reference resolved."""
+    return [f"[[{kind}]] {index}: {row['message']}" for kind, index, row in unresolved_entries(rows)]
 
 
 def load_state(out_dir: str) -> dict:

@@ -88,6 +88,18 @@ summary { cursor: pointer; }
 
 .report { max-width: 990px; margin: 0 auto; padding: 28px clamp(16px, 4vw, 44px); }
 .report nav { display: flex; gap: 20px; font-size: .875rem; margin-bottom: 22px; }
+.answer-issues {
+  background: #fff0cc;
+  border: 1px solid #d9b96c;
+  border-radius: 8px;
+  margin-bottom: 16px;
+  padding: 14px 18px;
+  overflow-wrap: anywhere;
+}
+.answer-issues h2 { font-size: 1.05rem; margin: 0 0 10px; }
+.answer-issues ul { padding-inline-start: 20px; }
+.answer-issues p { margin: 0 0 4px; }
+.answer-issues li + li { margin-top: 10px; }
 .report article { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: clamp(14px, 4vw, 36px); line-height: 1.55; overflow: auto; }
 .report article h1 { font-size: clamp(1.7rem, 4vw, 2.45rem); letter-spacing: -.045em; }
 .report article table { margin: 1rem 0; }
