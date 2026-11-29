@@ -1012,6 +1012,22 @@ class TestRenderAndTasks(Fixture):
         r["categories"]["scalable"]["explain"] = [{"question": "Q?", "answer": "A.", "claims": [0]}]
         self.assertIn("E071", self.codes(r))
 
+    def test_extra_explanations_are_available_in_both_brief_formats(self):
+        final = self.final()
+        final["explained"] = [
+            {"category": "necessity", "question": f"Question {i}?", "answer": f"Answer {i}."}
+            for i in range(1, 5)
+        ]
+        text = render.brief(final, self.ev)
+        self.assertIn("Question 3?", text)
+        self.assertNotIn("Question 4?", text)
+        self.assertIn("1 more (`review.py render --verbose`)", text)
+        verbose = render.brief(final, self.ev, verbose=True)
+        self.assertIn("Question 4?", verbose)
+        markdown = render.brief(final, self.ev, fmt="md")
+        self.assertLess(markdown.index("Question 3?"), markdown.index("More explanations (1)"))
+        self.assertLess(markdown.index("More explanations (1)"), markdown.index("Question 4?"))
+
     def test_nits_are_hidden_unless_asked(self):
         r = self.good_report()
         r["categories"]["extensible"] = {

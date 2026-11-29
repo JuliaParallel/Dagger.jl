@@ -170,7 +170,8 @@ precisely and make each one stand alone.
 A fragment may also `explain` up to two things the maintainer is likely to wonder ("Why is this needed?",
 "Why doesn't the existing X already handle this?"), each backed by that fragment's supported claims. The
 Necessity reviewer always answers "Why is this needed?". These go in the brief under "You might ask", so
-the maintainer does not have to ask the author a question the review already answered.
+the maintainer does not have to ask the author a question the review already answered. The brief shows
+up to three explanations at first. Find the rest in the Markdown disclosure or run `R render --verbose`.
 
 ## 4. Consolidate findings
 

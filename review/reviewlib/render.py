@@ -479,11 +479,13 @@ def _brief_text(final: dict, ev: dict, nits: bool = False, verbose: bool = False
             tail = (f"finding {hangs}" if hangs else "") + (" · " if hangs and q["why"] else "") + (q["why"] or "")
             if tail:
                 out.append(f"  {'':<16} ({tail})")
-    asked = final.get("explained", [])[:EXPLAIN_SHOWN]
+    asked = final.get("explained", [])
     if asked:
         out += ["", "YOU MIGHT ASK"]
-        for e in asked:
+        for e in asked if verbose else asked[:EXPLAIN_SHOWN]:
             out += [f"  Q: {e['question']}", f"  A: {e['answer']}  ({titles[e['category']]})"]
+        if not verbose and len(asked) > EXPLAIN_SHOWN:
+            out.append(f"  {len(asked) - EXPLAIN_SHOWN} more (`review.py render --verbose`)")
     rows, collapsed, needs = _verdict_rows(final, ev)
     out += ["", f"VERDICTS  {_tally(final)}      (basis: M measured, T traced in code, i inferred only)"]
     for cat, entry in rows:
@@ -597,11 +599,13 @@ def _brief_md(final: dict, ev: dict) -> str:
             tail = (f"finding {hangs}" if hangs else "") + (" · " if hangs and q["why"] else "") + (q["why"] or "")
             out.append(f"- `{q['ref']}` {q['text']}" + (f"  \n  *{tail}*" if tail else ""))
         out.append("")
-    asked = final.get("explained", [])[:EXPLAIN_SHOWN]
+    asked = [f"- **{e['question']}**  \n  {e['answer']} *({titles[e['category']]})*"
+             for e in final.get("explained", [])]
     if asked:
-        out += ["### You might ask", ""]
-        for e in asked:
-            out += [f"- **{e['question']}**  ", f"  {e['answer']} *({titles[e['category']]})*"]
+        out += ["### You might ask", "", *asked[:EXPLAIN_SHOWN]]
+        if len(asked) > EXPLAIN_SHOWN:
+            out += ["", f"<details><summary>More explanations ({len(asked) - EXPLAIN_SHOWN})</summary>", "",
+                    *asked[EXPLAIN_SHOWN:], "", "</details>"]
         out.append("")
     rows, collapsed, needs = _verdict_rows(final, ev)
     out += ["### Verdicts", "", "| Verdict | Category | Basis | Summary |", "|:--|:--|:--|:--|"]
