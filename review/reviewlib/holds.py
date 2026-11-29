@@ -7,6 +7,7 @@ Checking never releases a hold: the maintainer decides what happens next.
 """
 from __future__ import annotations
 
+import datetime
 import json
 import subprocess
 
@@ -24,6 +25,19 @@ def _gh(repo: str, path: str, gh_repo: str | None, jq: str | None = None):
     return json.loads(proc.stdout)
 
 
+def _when(text: str | None) -> datetime.datetime | None:
+    """An ISO date or date-time as an aware UTC time: a date is its midnight UTC, a time without an offset is
+    UTC (as GitHub's are). Timestamps are compared as times, not strings: `2026-11-28T10:00:00-05:00` is
+    after `2026-11-28T12:00:00Z`."""
+    if not text:
+        return None
+    try:
+        t = datetime.datetime.fromisoformat(str(text).strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return (t if t.tzinfo else t.replace(tzinfo=datetime.timezone.utc)).astimezone(datetime.timezone.utc)
+
+
 def check(hold: dict, pr: dict, repo: str, since_default: str | None) -> tuple[str, str]:
     """(state, detail) for one hold: state is "met", "waiting", "manual" (no `watch`), or "error"."""
     if not hold.get("watch"):
@@ -33,6 +47,9 @@ def check(hold: dict, pr: dict, repo: str, since_default: str | None) -> tuple[s
     except ValueError as err:
         return "error", str(err)
     since = hold.get("since") or since_default or ""
+    after = _when(since)
+    if since and after is None:
+        return "error", f"`since` {since!r} is not an ISO date or date-time"
     gh_repo, n = pr.get("gh_repo"), pr.get("number")
     try:
         if w[0] == "comment":
@@ -42,9 +59,10 @@ def check(hold: dict, pr: dict, repo: str, since_default: str | None) -> tuple[s
                              (f"repos/{{owner}}/{{repo}}/pulls/{n}/reviews", ".[] | {user: .user.login, at: .submitted_at, url: .html_url}"),
                              (f"repos/{{owner}}/{{repo}}/pulls/{n}/comments", ".[] | {user: .user.login, at: .created_at, url: .html_url}")):
                 seen += [c for c in _gh(repo, path, gh_repo, jq)
-                         if (c.get("user") or "").lower() == login and (c.get("at") or "") > since]
+                         if (c.get("user") or "").lower() == login and _when(c.get("at")) is not None
+                         and (after is None or _when(c["at"]) > after)]
             if seen:
-                last = max(seen, key=lambda c: c["at"])
+                last = max(seen, key=lambda c: _when(c["at"]))
                 return "met", f"@{w[1]} wrote {len(seen)} comment(s)/review(s) since {since[:10] or 'the start'}; latest {last['at']}: {last['url']}"
             return "waiting", f"nothing from @{w[1]} since {since[:10] or 'the start'}"
         if w[0] == "push":

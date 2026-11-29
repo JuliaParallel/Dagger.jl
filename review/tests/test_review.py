@@ -1191,6 +1191,16 @@ class TestAnswerLoop(Fixture):
             state, detail = holds.check({"until": "x", "watch": "comment:someone", "since": "2026-01-01"},
                                         {"number": 7}, self.repo, None)
         self.assertEqual(state, "met")
+        # Times are compared as times: 10:00 New York is 15:00Z, after a comment at 12:00Z.
+        comment = [{"user": "bob", "at": "2026-11-28T12:00:00Z", "url": "u"}]
+        for since, want in (("2026-11-28T10:00:00-05:00", "waiting"), ("2026-11-28T06:00:00-05:00", "met"),
+                            ("2026-11-28", "met"), ("2026-11-28T12:00:00", "waiting")):
+            with mock.patch.object(holds, "_gh", return_value=comment):
+                state, _ = holds.check({"until": "x", "watch": "comment:bob", "since": since}, {"number": 7},
+                                       self.repo, None)
+            self.assertEqual(state, want, since)
+        self.assertEqual(holds.check({"until": "x", "watch": "comment:bob", "since": "soon"}, {"number": 7},
+                                     self.repo, None)[0], "error")
 
     def test_collect_keeps_fragments_set_aside_by_rerun(self):
         with open(os.path.join(self.out, "answers.toml"), "w") as fh:
