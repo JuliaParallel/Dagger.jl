@@ -1386,6 +1386,25 @@ class TestAnswerLoop(Fixture):
         self.assertIn("A3", state()["applied"])
         self.assertEqual(self.run_cli("rerun")[1].splitlines()[0][:14], "No new answers")
 
+    def test_unfilled_stubs_do_not_break_the_loop(self):
+        self.assertEqual(self.run_cli("submit")[0], 0)
+        code, text = self.run_cli("questions", "--write")
+        self.assertEqual(code, 0, text)
+        for cmd in (("questions",), ("findings",), ("submit",), ("render",), ("rerun",), ("status",)):
+            code, text = self.run_cli(*cmd)
+            self.assertNotIn("needs `text`", text, cmd)
+            self.assertIn(code, (0,), (cmd, text))
+        self.assertIn("[OPEN, stub to fill in]", self.run_cli("questions")[1])
+        self.assertIn("Skipping 1 stub(s) with no `text` yet (necessity.q1)", self.run_cli("rerun")[1])
+        self.assertIn("QUESTIONS FOR YOU", self.run_cli("submit")[1])         # still open
+        # A second --write adds no second stub for the same question.
+        self.assertIn("already has a stub", self.run_cli("questions", "--write")[1])
+        self.assertEqual(open(os.path.join(self.out, "answers.toml")).read().count("\n[[answer]]\n"), 1)
+        # An entry with no `text` at all is still an error, not a stub.
+        with open(os.path.join(self.out, "answers.toml"), "a") as fh:
+            fh.write('\n[[answer]]\nquestion = "necessity.q1"\n')
+        self.assertEqual(self.run_cli("rerun")[0], 2)
+
     def test_answer_ids_survive_a_review_begun_before_they_were_recorded(self):
         # rerun.json from an earlier version of the tool: positional ids, no answer_ids.json.
         with open(os.path.join(self.out, "answers.toml"), "w") as fh:

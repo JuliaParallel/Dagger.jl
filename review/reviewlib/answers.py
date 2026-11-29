@@ -30,7 +30,8 @@ QUESTION_TEXT_MAX = 300
 
 ANSWERS_HEADER = """\
 # Your answers to the reviewers' questions. Add one [[answer]] per question (stubs: `review.py questions`),
-# or with no `question` for feedback of your own; then run `review.py rerun`.
+# or with no `question` for feedback of your own; then run `review.py rerun`. A stub whose `text` is still
+# empty is not an answer yet: the tool skips it and keeps its question open.
 #
 #   question   = "<category>.<qid>" being answered (omit for general feedback)
 #   text       = the answer, as a fact reviewers can rely on
@@ -177,10 +178,12 @@ def load_answers(out_dir: str, record: bool = True) -> list[dict]:
     out, ids = [], set()
     for n, a in enumerate(data.get("answer", []), 1):
         where = f"{ANSWERS_FILE} answer {n}"
-        aid = a.get("id")
         text = a.get("text")
-        if not isinstance(text, str) or not text.strip():
+        if not isinstance(text, str):
             raise ValueError(f"{where}: needs `text`")
+        if not text.strip():
+            continue           # a stub from `questions --write` not yet filled in: no answer yet
+        aid = a.get("id")
         if aid is not None and (not isinstance(aid, str) or not aid.strip()):
             raise ValueError(f"{where}: `id` must be text")
         if aid in ids:
@@ -201,6 +204,20 @@ def load_answers(out_dir: str, record: bool = True) -> list[dict]:
         out.append(entry)
     _assign_ids(out_dir, out, record)
     return out
+
+
+def unfilled(out_dir: str) -> list[str | None]:
+    """The `question` of each [[answer]] whose `text` is still empty (a stub `questions --write` added)."""
+    path = os.path.join(out_dir, ANSWERS_FILE)
+    if not os.path.isfile(path):
+        return []
+    with open(path, "rb") as fh:
+        try:
+            data = tomllib.load(fh)
+        except tomllib.TOMLDecodeError as err:
+            raise ValueError(f"{path} is not valid TOML: {err}") from None
+    return [a.get("question") for a in data.get("answer", [])
+            if isinstance(a.get("text"), str) and not a["text"].strip()]
 
 
 def pending(out_dir: str, given: list[dict] | None = None, record: bool = True) -> tuple[list[dict], list[str]]:

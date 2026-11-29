@@ -455,12 +455,13 @@ def cmd_questions(args) -> int:
     report = _current_report(out)
     given = answers.load_answers(out)
     answered = {a["question"] for a in given if a["question"]}
+    stubbed = set(answers.unfilled(out))
     qs = answers.questions(report["categories"])
     open_q = [q for q in qs if q["ref"] not in answered]
     if not qs:
         print("The reviewers asked no questions.")
     for q in qs:
-        state = "answered" if q["ref"] in answered else "OPEN"
+        state = "answered" if q["ref"] in answered else "OPEN, stub to fill in" if q["ref"] in stubbed else "OPEN"
         print(f"{q['ref']:<18} [{state}] {q['text']}")
         if q["why"]:
             print(f"{'':<18} why: {q['why']}")
@@ -468,6 +469,12 @@ def cmd_questions(args) -> int:
             print(f"{'':<18} claims that depend on it: {', '.join(q['claims'])}")
     if not open_q:
         return 0
+    if args.write:
+        open_q = [q for q in open_q if q["ref"] not in stubbed]      # already has a stub: do not add another
+        if not open_q:
+            print(f"\nEvery open question already has a stub in {os.path.relpath(os.path.join(out, answers.ANSWERS_FILE))}; "
+                  "fill in its `text`, then run `review.py rerun`")
+            return 0
     stubs = "".join(f'\n[[answer]]\nquestion = "{q["ref"]}"   # {q["text"]}\nscope = "change"   # or "project": '
                     f'true of Dagger in general\ntext = """\n"""\n' for q in open_q)
     path = os.path.join(out, answers.ANSWERS_FILE)
@@ -487,6 +494,10 @@ def cmd_rerun(args) -> int:
     report = _current_report(out)
     state = answers.load_state(out)
     new, withdrawn = answers.pending(out)
+    blank = answers.unfilled(out)
+    if blank:
+        print(f"Skipping {len(blank)} stub(s) with no `text` yet ({', '.join(q or 'feedback' for q in blank)}): "
+              "they are sent once filled in.")
     if not new and not withdrawn:
         print(f"No new answers in {os.path.relpath(os.path.join(out, answers.ANSWERS_FILE))}; nothing to re-run.")
         return 0
