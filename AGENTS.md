@@ -1037,3 +1037,17 @@ lesson.
     they become ready, so `running_count` covers running and ready work only.
     Compare the root by identity and not-finished state, not by id alone:
     Thunk pooling (lesson 8) hands a recycled thunk a fresh id.
+
+102. **Per-processor bookkeeping registered together must be dropped
+    together.** The processor runner records a task's `cancel_tokens` entry
+    in the same lock as its `task_specs` entry, but `DoTaskSpec` dropped the
+    token only for cancelled tasks. Every normally finished task's token
+    stayed behind for the processor's lifetime, and `cancel!`'s pre-running
+    pass (tokens with no `istate.tasks` entry) took each one for a task that
+    had not started yet: every `cancel!()` re-"cancelled" every task the
+    processor had ever run, posting a discarded `InterruptException` result
+    and leaving its id in `istate.cancelled` for good. Nothing visible broke,
+    so it went unnoticed until `cancel!` had to report whether it did
+    anything (PR #803). When code infers a state ("not started yet") from the
+    *absence* of one entry next to the *presence* of another, check that
+    every exit path removes them as a pair.

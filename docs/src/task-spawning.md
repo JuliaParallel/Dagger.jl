@@ -178,8 +178,10 @@ reason, one can call `Dagger.cancel!(;halt_sch=true)` to stop the scheduler and
 all tasks. The scheduler will be automatically restarted on the next
 `@spawn`/`spawn` call.
 
-Each of these calls logs a warning saying what was cancelled (and whether the
-scheduler was halted); pass `warn=false` to `cancel!` to leave it out.
+Each of these calls logs a warning saying what it cancelled and whether it
+halted the scheduler; a call that did neither (for example, on a task that has
+already finished) logs nothing. Pass `warn=false` to `cancel!` to leave the
+warning out.
 
 ## Lazy API
 

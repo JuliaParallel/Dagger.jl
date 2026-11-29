@@ -81,7 +81,7 @@ it.
 - `force`: If `true`, the task will be interrupted with an `InterruptException` (not recommended, this is unsafe).
 - `graceful`: If `true`, the task will be allowed to finish its current execution before being cancelled; otherwise, it will be cancelled as soon as possible.
 - `halt_sch`: If `true`, the scheduler will be halted after the task is cancelled (it will restart automatically upon the next `@spawn`/`spawn` call).
-- `warn`: If `true` (the default), log a warning saying what was cancelled (and that the scheduler was halted, with `halt_sch`). Nothing is logged when there was nothing to cancel.
+- `warn`: If `true` (the default), log a warning saying what was cancelled, and that the scheduler was halted (with `halt_sch`, which halts it even when there was nothing to cancel). Nothing is logged when there was nothing to cancel and the scheduler was not halted.
 
 As an example, the following code will cancel task `t` before it finishes
 executing:
@@ -99,12 +99,13 @@ avoids unintended side effects.
 """
 function cancel!(task::DTask; force::Bool=false, graceful::Bool=true, halt_sch::Bool=false, warn::Bool=true)
     # Eager DTask uid and Sch thunk id are the same value. A task that already
-    # finished has nothing left to cancel, so it is not reported.
-    cancel!(Int(task.uid); force, graceful, halt_sch, warn=warn && !isready(task))
+    # finished has nothing left to cancel, so only a halt is reported for it.
+    cancel!(Int(task.uid); force, graceful, halt_sch, warn)
 end
 function cancel!(tid::Union{Int,Nothing}=nothing;
                  force::Bool=false, graceful::Bool=true, halt_sch::Bool=false, warn::Bool=true)
-    acted = remotecall_fetch(1, tid, force, halt_sch) do tid, force, halt_sch
+    # Whether a task was actually cancelled, and whether the scheduler was halted
+    cancelled, halted = remotecall_fetch(1, tid, force, halt_sch) do tid, force, halt_sch
         state = Sch.EAGER_STATE[]
 
         # The eager scheduler may still be starting up, in which case
@@ -127,19 +128,25 @@ function cancel!(tid::Union{Int,Nothing}=nothing;
 
         # Check that the scheduler isn't stopping or has already stopped
         if !isnothing(state) && !state.halt.set
-            @lock state.lock _cancel!(state, tid, force, graceful, halt_sch)
-            return true
+            # (Not named `cancelled`: this closure would then share, and box,
+            # the caller's variable)
+            any_cancelled = @lock state.lock _cancel!(state, tid, force, graceful, halt_sch)
+            return (any_cancelled::Bool, halt_sch)
         end
-        return false
+        return (false, false)
     end
-    # Say what was cancelled, on the caller's side. Internal teardown (streaming)
-    # passes `warn=false`; nothing is reported when no scheduler was running.
-    if acted && warn
+    # Say what was done, on the caller's side. Internal teardown (streaming)
+    # passes `warn=false`; nothing is reported when no task was cancelled and
+    # the scheduler was not halted (no live scheduler, an idle one, or a task
+    # that had already finished).
+    if warn
         what = tid === nothing ? "every Dagger task" : "Dagger task $tid"
-        if halt_sch
+        if cancelled && halted
             @warn "Cancelled $what and halted Dagger's eager scheduler (`cancel!` with `halt_sch=true`); it restarts on the next `spawn`"
-        else
+        elseif cancelled
             @warn "Cancelled $what (`cancel!`)"
+        elseif halted
+            @warn "Halted Dagger's eager scheduler (`cancel!` with `halt_sch=true`); it restarts on the next `spawn`"
         end
     end
     return
@@ -171,6 +178,8 @@ function _eager_root_thunk(state)
     end
 end
 
+# Returns whether any task was cancelled (by any of the passes below), so that
+# `cancel!` reports only what it actually did
 function _cancel!(state, tid, force, graceful, halt_sch)
     @assert islocked(state.lock)
 
@@ -194,6 +203,7 @@ function _cancel!(state, tid, force, graceful, halt_sch)
             push!(cancel_tasks, t)
         end
     end
+    cancelled = !isempty(cancel_tasks)
     for task in cancel_tasks
         @dagdebug tid :cancel "Cancelling non-running task"
         ex = DTaskFailedException(task, task, InterruptException())
@@ -216,9 +226,13 @@ function _cancel!(state, tid, force, graceful, halt_sch)
         _wids
     end
     for wid in wids
-        remotecall_fetch(wid, tid, sch_uid, force) do _tid, sch_uid, force
+        wid_cancelled = remotecall_fetch(wid, tid, sch_uid, force) do _tid, sch_uid, force
             states = Dagger.Sch.proc_states(sch_uid)
             MemPool.lock_read(states.lock) do
+                # Whether a task was cancelled on any processor of this worker.
+                # Unlike `any_cancelled`, it is not set for a task whose
+                # cancellation was already posted by an earlier `cancel!`.
+                acted = false
                 for (proc, state) in states.dict
                     istate = state.state
                     any_cancelled = false
@@ -231,6 +245,7 @@ function _cancel!(state, tid, force, graceful, halt_sch)
                             istaskdone(task) && continue
                             any_cancelled = true
                             if force
+                                acted = true
                                 @dagdebug tid :cancel "Interrupting running task ($Tf)"
                                 # Guard against the task finishing before the
                                 # deferred throwto runs: throwing into an exited
@@ -240,6 +255,7 @@ function _cancel!(state, tid, force, graceful, halt_sch)
                             else
                                 # Skip if already cancelled to avoid duplicate results in the scheduler queue
                                 tid in istate.cancelled && continue
+                                acted = true
                                 @dagdebug tid :cancel "Cancelling running task ($Tf)"
                                 # Tell the processor to just drop this task
                                 task_occupancy = task_spec.est_occupancy
@@ -264,6 +280,7 @@ function _cancel!(state, tid, force, graceful, halt_sch)
                                 tid in istate.cancelled && continue
                                 @dagdebug tid :cancel "Cancelling pre-running task token"
                                 any_cancelled = true
+                                acted = true
                                 # task_specs is now populated in the same lock as
                                 # cancel_tokens and proc_occupancy (see Sch.jl step 3),
                                 # so we can safely look up occupancy here and undo the
@@ -297,6 +314,7 @@ function _cancel!(state, tid, force, graceful, halt_sch)
                             tid_q = task_spec.thunk_id
                             @dagdebug tid_q :cancel "Cancelling queued (not-yet-running) task"
                             any_cancelled = true
+                            acted = true
                             push!(istate.cancelled, tid_q)
                             delete!(raw_queue, task_spec)
                             # Clean up TASKS_RUNNING so re-submission works if needed
@@ -311,9 +329,10 @@ function _cancel!(state, tid, force, graceful, halt_sch)
                         notify(istate.reschedule)
                     end
                 end
+                return acted
             end
-            return
         end
+        cancelled |= wid_cancelled::Bool
     end
     # Fallback: tasks are fired immediately via schedule_one!, so a task
     # may have thunk.running=true but not yet be registered in the proc's
@@ -354,6 +373,7 @@ function _cancel!(state, tid, force, graceful, halt_sch)
         end
         _put_sched_signal!(state.chan, Sch.TaskResult(
             wid, ron, task.id, InterruptException(), nothing))
+        cancelled = true
     end
 
     # The scheduler may already be exiting (and have closed its channel) by the
@@ -421,5 +441,5 @@ function _cancel!(state, tid, force, graceful, halt_sch)
         end
     end
 
-    return
+    return cancelled
 end

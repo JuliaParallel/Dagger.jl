@@ -71,7 +71,8 @@ end
         path, io = mktemp()
         try
             elapsed = redirect_stderr(io) do
-                @test_logs (:warn, r"Cancelled every Dagger task and halted Dagger's eager scheduler") @elapsed Dagger.cancel!(;halt_sch=true)
+                # Nothing was running, so only the halt is reported
+                @test_logs (:warn, r"^Halted Dagger's eager scheduler \(`cancel!` with `halt_sch=true`\)") @elapsed Dagger.cancel!(;halt_sch=true)
             end
             close(io)
             @test !occursin("Error in eager scheduler", read(path, String))
@@ -131,6 +132,36 @@ end
         t = Dagger.@spawn 1+1
         @test fetch(t) == 2
         @test_logs Dagger.cancel!(t)   # nothing left to cancel
+    end
+    @testset "cancel! warns only when it cancelled a task or halted the scheduler" begin
+        # The scheduler is live but has nothing to cancel
+        @test fetch(Dagger.@spawn 1+1) == 2
+        @test_logs Dagger.cancel!()
+        # By thunk id: a finished task is not reported, a running one is
+        t = Dagger.@spawn 1+1
+        @test fetch(t) == 2
+        @test_logs Dagger.cancel!(Int(t.uid))
+        t = Dagger.@spawn sleep(2)
+        sleep(0.5)
+        @test_logs (:warn, Regex("^Cancelled Dagger task $(Int(t.uid)) \\(`cancel!`\\)")) Dagger.cancel!(Int(t.uid))
+        @test_throws Exception fetch(t)
+        t = Dagger.@spawn sleep(2)
+        sleep(0.5)
+        @test_logs Dagger.cancel!(Int(t.uid); warn=false)
+        @test_throws Exception fetch(t)
+        # A halt is always reported, even when the task had already finished
+        t = Dagger.@spawn 1+1
+        @test fetch(t) == 2
+        @test_logs (:warn, r"^Halted Dagger's eager scheduler \(`cancel!` with `halt_sch=true`\)") Dagger.cancel!(t; halt_sch=true)
+        Dagger.Sch.EAGER_CONTEXT[] = nothing
+        @test fetch(Dagger.@spawn 1+1) == 2
+        # ...unless the caller asks for silence
+        t = Dagger.@spawn sleep(2)
+        sleep(0.5)
+        @test_logs Dagger.cancel!(; halt_sch=true, warn=false)
+        @test_throws Exception fetch(t)
+        Dagger.Sch.EAGER_CONTEXT[] = nothing
+        @test fetch(Dagger.@spawn 1+1) == 2
     end
     @testset "per-call" begin
         x = 2
