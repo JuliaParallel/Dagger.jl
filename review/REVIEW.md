@@ -177,6 +177,7 @@ R submit
 This assembles the fragments, checks every pointer and every quote against the repository, and either
 prints the brief or lists what is wrong. Fix and resubmit until it is accepted. Typical rejections:
 
+- evidence collected for an earlier PR head: after `R start` records a push, `R collect` again first;
 - a quote that is not at the cited lines (the message says where it actually is);
 - a `pass` in a category whose required evidence was never collected (the verdict is `unverified`);
 - an `address`-level flag nobody dispositioned;

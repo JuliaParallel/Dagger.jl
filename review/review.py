@@ -547,7 +547,8 @@ def cmd_submit(args) -> int:
     except json.JSONDecodeError as err:
         print(f"REJECTED: {path} is not valid JSON: {err}")
         return 1
-    result = validate.validate(report, ev, args.repo, check_stale=not args.no_stale_check)
+    pr = worktree.load_pr(args.repo) or {}
+    result = validate.validate(report, ev, args.repo, check_stale=not args.no_stale_check, pr_head=pr.get("head"))
     if result.errors:
         print(f"REJECTED: {len(result.errors)} problem(s) in {os.path.relpath(path)}\n")
         for e in result.errors:
@@ -671,7 +672,8 @@ def main(argv=None) -> int:
     p = sub.add_parser("submit", help="validate a report against the evidence and print the brief")
     p.add_argument("report", nargs="?", help="report JSON (default: assemble <out>/fragments/*.json)")
     p.add_argument("--evidence")
-    p.add_argument("--no-stale-check", action="store_true", help="skip checking that the diff is unchanged since `collect`")
+    p.add_argument("--no-stale-check", action="store_true", help="skip checking that the diff is unchanged since `collect`, and that "
+                   "the evidence is for the PR head `start` last recorded")
     p.set_defaults(fn=cmd_submit)
 
     p = sub.add_parser("render", help="print the brief for an already validated report")

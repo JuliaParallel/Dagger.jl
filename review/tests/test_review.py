@@ -1278,6 +1278,44 @@ class TestWorktree(unittest.TestCase):
         _, prompt = self.run_cli(wt, "task", "semantics")
         self.assertIn("Main checkout rule.", prompt)
 
+    def test_submit_refuses_evidence_for_a_superseded_head(self):
+        self.run_cli(self.main, "start", "7", "--prefix", "ab", "--pr-json", self.pr_json)
+        wt = os.path.join(self.tmp, "Proj-7")
+        with mock.patch.object(collect, "fetch_pr", return_value=(None, None, None, [])):
+            self.assertEqual(self.run_cli(wt, "collect")[0], 0)
+        ev = json.load(open(os.path.join(wt, ".review", "evidence.json")))
+        frags = os.path.join(wt, ".review", "fragments")
+        for c in config.categories():
+            fl = [{"id": f["id"], "disposition": "benign", "note": "fixture"} for f in ev["flags"]
+                  if f["level"] == "address" and f["categories"][0] == c["id"]]
+            with open(os.path.join(frags, c["id"] + ".json"), "w") as fh:
+                json.dump({"verdict": "unverified", "summary": "Not checked.", "claims": [], "flags": fl}, fh)
+        with open(os.path.join(frags, "_meta.json"), "w") as fh:
+            json.dump({"title": "T", "intent": "I.", "summary": "S" * 130,
+                       "reviewer": {"harness": "h", "model": "m", "authored_change": False}}, fh)
+        code, text = self.run_cli(wt, "submit")
+        self.assertEqual(code, 0, text)
+        # The author pushes; `start` records the new head; the fragments describe the old one.
+        seed = os.path.join(self.tmp, "push")
+        subprocess.run(["git", "clone", "-q", os.path.join(self.tmp, "remote.git"), seed], check=True)
+        sh(seed, "checkout", "-q", self.head)
+        write(seed, "src/later.jl", "later() = 2\n")
+        sh(seed, "add", "-A")
+        sh(seed, "commit", "-qm", "later")
+        new_head = self.git_out(seed, "rev-parse", "HEAD")
+        sh(seed, "push", "-q", "origin", "HEAD:refs/pull/7/head")
+        old_head, self.head = self.head, new_head
+        self.set_pr("OPEN")
+        self.assertEqual(self.run_cli(self.main, "start", "7", "--pr-json", self.pr_json)[0], 0)
+        code, text = self.run_cli(wt, "submit")
+        self.assertEqual(code, 1, text)
+        self.assertIn(f"[E004] evidence: the evidence is for {old_head[:12]}, but the PR head is now {new_head[:12]}", text)
+        with mock.patch.object(collect, "fetch_pr", return_value=(None, None, None, [])):
+            self.assertEqual(self.run_cli(wt, "collect")[0], 0)
+        subprocess.run(["sh", "-c", f"mv {frags}.previous/*.json {frags}/"], check=True)
+        code, text = self.run_cli(wt, "submit")
+        self.assertEqual(code, 0, text)
+
     def test_merged_pr_branches_from_base(self):
         self.set_pr("MERGED")
         code, text = self.run_cli(self.main, "start", "7", "--prefix", "ab", "--pr-json", self.pr_json)

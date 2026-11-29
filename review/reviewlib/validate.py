@@ -325,7 +325,9 @@ def _check_findings(res: Result, report: dict) -> None:
                                     "add each to the finding it describes, or as a finding of its own")
 
 
-def validate(report, ev: dict, repo: str, check_stale: bool = True) -> Result:
+def validate(report, ev: dict, repo: str, check_stale: bool = True, pr_head: str | None = None) -> Result:
+    """`pr_head`: the head commit the review worktree's pr.json says the PR is at now (`start` records it);
+    evidence collected for any other commit describes a version of the PR that is no longer proposed."""
     res = Result()
     if not isinstance(report, dict):
         res.err("E001", "report", "the report must be a JSON object")
@@ -336,6 +338,11 @@ def validate(report, ev: dict, repo: str, check_stale: bool = True) -> Result:
         res.err("E003", "evidence_id", f"report was written against evidence {report.get('evidence_id')!r}, "
                                        f"but the current evidence is {ev.get('evidence_id')!r}")
     base, head = ev["repo"]["base"], ev["repo"]["head"]
+    if check_stale and pr_head and head not in (pr_head, WORKTREE):
+        res.err("E004", "evidence", f"the evidence is for {head[:12]}, but the PR head is now {pr_head[:12]} "
+                                    "(`review.py start` recorded the push); run `review.py collect` again and "
+                                    "re-check the fragments against the new evidence")
+        return res
     if check_stale:
         _, diff_id = changes(repo, base, head)
         if diff_id != ev["repo"]["diff_id"]:
