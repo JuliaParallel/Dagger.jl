@@ -4,6 +4,21 @@ Dagger's allows for precise control over task placement and result availability 
 
 For more information on how scopes work, see [Scopes](@ref).
 
+CPU scopes use the selected worker's Julia thread IDs. Dagger registers only
+default-pool threads as CPU processors. If Julia gives thread 1 to the
+interactive pool, a scope limited to that thread has no eligible CPU processor.
+To migrate `thread=1` code that meant the first compute thread, use the first
+registered CPU thread ID on the target worker.
+
+The examples below assume processes 1 through 4 each have at least four default
+threads. Look up their IDs once before constructing the scopes.
+
+```julia
+cpu_tids(worker) = sort!([p.tid for p in Dagger.get_processors(Dagger.OSProc(worker))
+                         if p isa Dagger.ThreadProc])
+tids1, tids2, tids3, tids4 = cpu_tids.(1:4)
+```
+
 ---
 
 ## Task Scopes
@@ -26,10 +41,11 @@ Like `scope`, `compute_scope` also specifies where a Dagger task can execute. Th
 
 **Example:**
 ```julia
-g1 = Dagger.@spawn scope=Dagger.scope(worker=2,thread=3) compute_scope=Dagger.scope((worker=1, thread=2), (worker=3, thread=1))  f(x,y)
-g2 = Dagger.@spawn compute_scope=Dagger.scope((worker=1, thread=2), (worker=3, thread=1)) f(x,y)
+compute_scope = Dagger.scope((worker=1, thread=tids1[2]), (worker=3, thread=tids3[1]))
+g1 = Dagger.@spawn scope=Dagger.scope(worker=2, thread=tids2[3]) compute_scope=compute_scope f(x,y)
+g2 = Dagger.@spawn compute_scope=compute_scope f(x,y)
 ```
-Tasks `g1` and `g2` execute on either thread 2 of worker 1, or thread 1 of worker 3. The `scope` argument to `g1` is ignored. Their result can be accessed by any worker.
+Tasks `g1` and `g2` execute on either the second default thread of worker 1 or the first default thread of worker 3. The `scope` argument to `g1` is ignored. Their result can be accessed by any worker.
 
 ---
 
@@ -39,9 +55,9 @@ The result_scope limits the processors from which a task's result can be accesse
 
 **Example:**
 ```julia
-g = Dagger.@spawn result_scope=Dagger.scope(worker=3, threads=[1, 3, 4]) f(x,y)
+g = Dagger.@spawn result_scope=Dagger.scope(worker=3, threads=tids3[[1, 3, 4]]) f(x,y)
 ```
-The result of `g` is accessible only from threads 1, 3 and 4 of worker process 3. The task's execution may happen anywhere on threads 1, 3 and 4 of worker 3.
+The result of `g` is accessible only from the first, third, and fourth default threads of worker 3. The task may execute on any of those threads.
 
 ---
 
@@ -51,9 +67,10 @@ When `scope`/`compute_scope` and `result_scope` are specified, the scheduler exe
 
 **Example:**
 ```julia
-g = Dagger.@spawn scope=Dagger.scope(worker=3,thread=2) compute_scope=Dagger.scope(worker=2) result_scope=Dagger.scope((worker=2, thread=2), (worker=4, thread=2)) f(x,y)
+result_scope = Dagger.scope((worker=2, thread=tids2[2]), (worker=4, thread=tids4[2]))
+g = Dagger.@spawn scope=Dagger.scope(worker=3, thread=tids3[2]) compute_scope=Dagger.scope(worker=2) result_scope=result_scope f(x,y)
 ```
-The task `g` computes on thread 2 of worker 2 (as it's the intersection of compute and result scopes), but accessng its result is restricted to thread 2 of worker 2 and thread 2 of worker 4.
+The task `g` computes on the second default thread of worker 2, the intersection of the compute and result scopes. The second default threads of workers 2 and 4 can access its result.
 
 ---
 
@@ -76,10 +93,11 @@ chunk_proc = Dagger.OSProc(3) # not important, just needs to be a valid processo
 g(x, y) = x * 2 + y * 3
 g_chunk = Dagger.tochunk(g, chunk_proc, chunk_scope)
 h1 = Dagger.@spawn scope=Dagger.scope(worker=3) g_chunk(10, 11)
-h2 = Dagger.@spawn compute_scope=Dagger.scope((worker=1, thread=2), (worker=3, thread=1)) g_chunk(20, 21)
-h3 = Dagger.@spawn scope=Dagger.scope(worker=2,thread=3) compute_scope=Dagger.scope((worker=1, thread=2), (worker=3, thread=1)) g_chunk(30, 31)
+compute_scope = Dagger.scope((worker=1, thread=tids1[2]), (worker=3, thread=tids3[1]))
+h2 = Dagger.@spawn compute_scope=compute_scope g_chunk(20, 21)
+h3 = Dagger.@spawn scope=Dagger.scope(worker=2, thread=tids2[3]) compute_scope=compute_scope g_chunk(30, 31)
 h4 = Dagger.@spawn result_scope=Dagger.scope(worker=3) g_chunk(40, 41)
-h5 = Dagger.@spawn scope=Dagger.scope(worker=3,thread=2) compute_scope=Dagger.scope(worker=3) result_scope=Dagger.scope(worker=3,threads=[2,3]) g_chunk(50, 51)
+h5 = Dagger.@spawn scope=Dagger.scope(worker=3, thread=tids3[2]) compute_scope=Dagger.scope(worker=3) result_scope=Dagger.scope(worker=3, threads=tids3[2:3]) g_chunk(50, 51)
 ```
 In all these cases (`h1` through `h5`), the tasks get executed on any processor within `chunk_scope` and its result is accessible only within `chunk_scope`.
 
@@ -105,8 +123,9 @@ Task `h` executes on any worker within the intersection of `scope` and `arg_scop
 If `arg_scope` and `compute_scope` do not intersect, the scheduler throws an exception. Otherwise, execution happens on the intersection of the effective compute scope (which will be `compute_scope` if provided, otherwise `scope`) and `arg_scope`.
 
 ```julia
-h1 = Dagger.@spawn compute_scope=Dagger.scope((worker=1, thread=2), (worker=2, thread=1)) g(arg, 11)
-h2 = Dagger.@spawn scope=Dagger.scope(worker=2,thread=3) compute_scope=Dagger.scope((worker=1, thread=2), (worker=2, thread=1)) g(arg, 21)
+compute_scope = Dagger.scope((worker=1, thread=tids1[2]), (worker=2, thread=tids2[1]))
+h1 = Dagger.@spawn compute_scope=compute_scope g(arg, 11)
+h2 = Dagger.@spawn scope=Dagger.scope(worker=2, thread=tids2[3]) compute_scope=compute_scope g(arg, 21)
 ```
 Tasks `h1` and `h2` execute on any processor within the intersection of the `compute_scope` and `arg_scope`. `scope` is ignored if `compute_scope` is specified. The result is accessible from any processor.
 
@@ -126,6 +145,7 @@ Task `h` executes on any processor within the intersection of `arg_scope` and `r
 When `scope`/`compute_scope`, `result_scope`, and `Chunk` argument scopes are all used, the scheduler executes the task on the intersection of `arg_scope`, the effective compute scope (which is `compute_scope` if provided, otherwise `scope`), and `result_scope`. If no intersection exists, the scheduler throws an exception.
 
 ```julia
-h = Dagger.@spawn scope=Dagger.scope(worker=3,thread=2) compute_scope=Dagger.scope(worker=2) result_scope=Dagger.scope((worker=2, thread=2), (worker=4, thread=2)) g(arg, 31)
+result_scope = Dagger.scope((worker=2, thread=tids2[2]), (worker=4, thread=tids4[2]))
+h = Dagger.@spawn scope=Dagger.scope(worker=3, thread=tids3[2]) compute_scope=Dagger.scope(worker=2) result_scope=result_scope g(arg, 31)
 ```
-Task `h` computes on thread 2 of worker 2 (as it's the intersection of `arg_scope`, `compute_scope`, and `result_scope`), and its result access is restricted to thread 2 of worker 2 or thread 2 of worker 4.
+Task `h` computes on the second default thread of worker 2, the intersection of `arg_scope`, `compute_scope`, and `result_scope`. The second default threads of workers 2 and 4 can access its result.

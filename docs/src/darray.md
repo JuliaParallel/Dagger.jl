@@ -244,12 +244,13 @@ The `assignment` argument accepts the following values:
 * `AbstractArray{<:Int, N}`:
 
     * Provide an integer **N**-dimensional array of worker IDs. The dimension **N** must match the number of dimensions of the `DArray`.
-    * Dagger maps blocks to worker IDs in a block-cyclic manner according to this processor-array. The block at index `(i,j,...)` is assigned to the first CPU thread of the worker with ID `assignment[mod1(i, size(assignment,1)), mod1(j, size(assignment,2)), ...]`. This pattern repeats block-cyclically across all dimensions.
+    * The block at index `(i,j,...)` is assigned to the first default-pool CPU thread of the worker with ID `assignment[mod1(i, size(assignment,1)), mod1(j, size(assignment,2)), ...]`. This pattern repeats block-cyclically across all dimensions.
 
 * `AbstractArray{<:Processor, N}`:
 
     * Provide an **N**-dimensional array of `Processor` objects. The dimension **N** must match the number of dimensions of the `DArray` blocks.
     * Blocks are mapped in a block-cyclic manner according to the `Processor` objects in the assignment array. The block at index `(i,j,...)` is assigned to the processor at `assignment[mod1(i, size(assignment,1)), mod1(j, size(assignment,2)), ...]`. This pattern repeats block-cyclically across all dimensions.
+    * Each explicit `ThreadProc(worker, tid)` must name a registered default-pool thread on that worker. If existing code uses `ThreadProc(worker, 1)` to mean the first CPU thread, use an integer worker assignment or look up its registered CPU processors as shown below.
 
 #### Examples and Usage
 
@@ -265,7 +266,10 @@ The `assignment` argument works similarly for `DArray`, `DVector`, and `DMatrix`
 
 * `rand`, `randn`, `sprand`, `ones`, `zeros`: Functions to create DArrays with initial values, also supporting `assignment`.
 
-Here are some examples using a setup with one master process and three worker processes.
+Here are some examples using one master process and three worker processes. The
+sample outputs show a configuration without interactive threads. Julia assigns
+interactive thread IDs first when that pool is enabled, so the default-pool IDs
+can differ across workers.
 
 First, let's create some sample arrays for `distribute` (and constructor functions):
 
@@ -419,7 +423,7 @@ M = zeros(5, 5, 5) # 3D array
     # distribute(sprand(7,11, 0.2), Blocks(2, 2), assignment_2d)
     ```
 
-    The assignment is an integer matrix of worker IDs, the blocks are assigned in block-cyclic manner to the first CPU thread of each worker. The assignment for `Ad` (and `Rd`) would be:
+    The assignment is an integer matrix of worker IDs. Blocks are assigned in a block-cyclic manner to the first default-pool CPU thread of each worker. The assignment for `Ad` (and `Rd`) would be:
 
     ```julia
     4×6 Matrix{Dagger.ThreadProc}:
@@ -431,21 +435,26 @@ M = zeros(5, 5, 5) # 3D array
 
 4.  **Block-Cyclic Assignment with Processor Array:**
 
+    This example assumes at least three default-pool threads on each process.
+
     ```julia
-    assignment_2d = [Dagger.ThreadProc(3, 2) Dagger.ThreadProc(1, 1);
-                     Dagger.ThreadProc(4, 3) Dagger.ThreadProc(2, 2)]
+    cpu_procs(worker) = sort!([p for p in Dagger.get_processors(Dagger.OSProc(worker))
+                              if p isa Dagger.ThreadProc]; by=p -> p.tid)
+    cpus1, cpus2, cpus3, cpus4 = cpu_procs.(1:4)
+
+    assignment_2d = [cpus3[2] cpus1[1]; cpus4[3] cpus2[2]]
     Ad = distribute(A, Blocks(2, 2), assignment_2d)
     # DMatrix(A, Blocks(2, 2), assignment_2d)
 
-    assignment_1d = [Dagger.ThreadProc(2,1), Dagger.ThreadProc(3,1), Dagger.ThreadProc(1,1), Dagger.ThreadProc(4,1)]
+    assignment_1d = [cpus2[1], cpus3[1], cpus1[1], cpus4[1]]
     vd = distribute(v, Blocks(3), assignment_1d)
     # DVector(v, Blocks(3), assignment_1d)
 
-    assignment_3d = cat([Dagger.ThreadProc(1,1) Dagger.ThreadProc(2,1); Dagger.ThreadProc(3,1) Dagger.ThreadProc(4,1)],
-                        [Dagger.ThreadProc(4,1) Dagger.ThreadProc(3,1); Dagger.ThreadProc(2,1) Dagger.ThreadProc(1,1)], dims=3)
+    assignment_3d = cat([cpus1[1] cpus2[1]; cpus3[1] cpus4[1]],
+                        [cpus4[1] cpus3[1]; cpus2[1] cpus1[1]], dims=3)
     Md = distribute(M, Blocks(2, 2, 2), assignment_3d)
     # DArray(M, Blocks(2, 2, 2), assignment_3d)
-    Rd = rand(Blocks(2, 2), 7, 11; assignment=assignment_2d))
+    Rd = rand(Blocks(2, 2), 7, 11; assignment=assignment_2d)
     # distribute(rand(7,11), Blocks(2, 2), assignment_2d)
     ```
 
