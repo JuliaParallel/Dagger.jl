@@ -98,6 +98,50 @@ end
     @test s.sz == sizeof(3)
 end
 
+@testset "merge_history! keeps write order" begin
+    # `compute_remainder_for_arg!` walks an argument's history newest-first.
+    # Here `A` is written (write 2), then `view(A, ...)` is written (write 4),
+    # which resets the view's history to that one write. The view's aliasing
+    # is then populated in a new space, which merges `A`'s history into it.
+    # The older write must land before the view's own write, not after it.
+    # Otherwise the view's write-back is sourced from, and waits on, the
+    # older writer (the MPI x CUDA "GPU SubArray + dep_mod dataflow" race).
+    A = zeros(8, 8)
+    vA = view(A, 3:6, 3:6)
+    space = memory_space(A)
+    A_w = ArgumentWrapper(A, identity)
+    vA_w = ArgumentWrapper(vA, identity)
+    A_ainfo = Dagger.AliasingWrapper(aliasing(A))
+    vA_ainfo = Dagger.AliasingWrapper(aliasing(vA))
+    t_A = Dagger.@spawn identity(1)
+    t_vA = Dagger.@spawn identity(2)
+    t_up = Dagger.@spawn identity(3)
+    wait(t_A); wait(t_vA); wait(t_up)
+
+    state = Dagger.DataDepsState()
+    state.arg_history[A_w] = [Dagger.HistoryEntry(A_ainfo, space, 2, t_A),
+                              Dagger.HistoryEntry(vA_ainfo, space, 4, t_vA)]
+    state.arg_history[vA_w] = [Dagger.HistoryEntry(vA_ainfo, space, 4, t_vA)]
+    Dagger.merge_history!(state, vA_w, A_w)
+    history = state.arg_history[vA_w]
+    @test [entry.write_num for entry in history] == [2, 4]
+    @test last(history).task === t_vA
+
+    # Merging the same history again adds nothing
+    Dagger.merge_history!(state, vA_w, A_w)
+    @test [entry.write_num for entry in state.arg_history[vA_w]] == [2, 4]
+
+    # A newer entry still goes at the end, and an entry sharing a write
+    # number goes before the existing ones with that number
+    insert!(state.arg_history[A_w], 3, Dagger.HistoryEntry(A_ainfo, space, 4, t_up))
+    push!(state.arg_history[A_w], Dagger.HistoryEntry(A_ainfo, space, 6, t_up))
+    Dagger.merge_history!(state, vA_w, A_w)
+    history = state.arg_history[vA_w]
+    @test [entry.write_num for entry in history] == [2, 4, 4, 6]
+    @test history[2].task === t_up
+    @test history[3].task === t_vA
+end
+
 @testset "ChunkView" begin
     DA = rand(Blocks(8, 8), 64, 64)
     task1 = DA.chunks[1,1]::DTask
@@ -1313,6 +1357,88 @@ end
     end
 end
 
+# A memory space and processor defined outside Dagger, as the processor docs
+# invite. It relies on the default `move`, which is the identity, so a slot made
+# in this space for an argument from host memory is the argument itself.
+@everywhere begin
+    struct IdentityMoveSpace <: Dagger.MemorySpace
+        owner::Int
+    end
+    struct IdentityMoveProc <: Dagger.Processor
+        owner::Int
+    end
+    Dagger.get_parent(proc::IdentityMoveProc) = Dagger.OSProc(proc.owner)
+    Dagger.root_worker_id(space::IdentityMoveSpace) = space.owner
+    Dagger.memory_spaces(proc::IdentityMoveProc) = Set([IdentityMoveSpace(proc.owner)])
+    Dagger.processors(space::IdentityMoveSpace) = Set([IdentityMoveProc(space.owner)])
+    Dagger.iscompatible_func(::IdentityMoveProc, opts, f) = true
+    Dagger.iscompatible_arg(::IdentityMoveProc, opts, x) = true
+    Dagger.default_enabled(::IdentityMoveProc) = true
+    Dagger.execute!(::IdentityMoveProc, f, args...) = f(args...)
+end
+
+@testset "Datadeps never frees the user's own object" begin
+    # Datadeps frees only slots it allocated itself. Each case below makes a
+    # slot that is the user's object (or holds its payload), in a space other
+    # than the one its aliasing was first registered in, and checks that the
+    # cache records it as an original -- which the region-end free loop skips --
+    # rather than as a Datadeps-allocated copy.
+    accel = Dagger.current_acceleration()
+    here = Dagger.CPURAMMemorySpace(myid())
+    there = IdentityMoveSpace(myid())
+    proc = IdentityMoveProc(myid())
+    new_cache(space) = (backing = Dagger.tochunk(Dagger.AliasedObjectCacheStore(accel));
+                        (Dagger.AliasedObjectCache(accel, space, backing), Dagger.unwrap(backing)))
+
+    @testset "a move that hands back the argument's payload" begin
+        x = rand(4)
+        key = Dagger.aliasing(accel, x, identity)
+        cache, store = new_cache(there)
+        y = Dagger.aliased_object!(_->Dagger.tochunk(x, proc, there), cache, x)
+        @test Dagger.unwrap(y) === x
+        @test Dagger.is_original(store, there, key)
+
+        # A real copy is still Datadeps' to free
+        cache, store = new_cache(there)
+        Dagger.aliased_object!(_->Dagger.tochunk(copy(x), proc, there), cache, x)
+        @test !Dagger.is_original(store, there, key)
+    end
+
+    @testset "a slot that is the argument itself" begin
+        # Two arguments with the same aliasing, labelled in different spaces of
+        # one process (as `transpose(X)`, which defaults to the host space, and
+        # a device array `X` are). The second one's in-place slot is itself.
+        x = rand(4)
+        x_there = Dagger.tochunk(x, proc, there)
+        x_here = Dagger.tochunk(x)
+        key = Dagger.aliasing(accel, x_here, identity)
+        backing = Dagger.tochunk(Dagger.AliasedObjectCacheStore(accel))
+        store = Dagger.unwrap(backing)
+        Dagger.aliased_object!(Returns(x_there), Dagger.AliasedObjectCache(accel, there, backing), x_there)
+        y = Dagger.aliased_object!(Returns(x_here), Dagger.AliasedObjectCache(accel, here, backing), x_here)
+        @test y === x_here
+        @test Dagger.is_original(store, here, key)
+    end
+
+    @testset "end to end, with a user-defined processor" begin
+        # A Libc-backed array is the one host array `unsafe_free!` releases, and
+        # `libc_backed` passes it through `move_rewrap` unchanged.
+        Dagger.add_processor_callback!(()->IdentityMoveProc(myid()), :identity_move_proc)
+        try
+            A = Dagger.alloc_libc_array(Float64, 4)
+            fill!(A, 1.0)
+            Dagger.spawn_datadeps() do
+                Dagger.@spawn scope=Dagger.ExactScope(proc) (x->(x[1] = 2.0; nothing))(InOut(A))
+            end
+            @test Dagger.is_libc_allocated(A)
+            @test A == [2.0, 1.0, 1.0, 1.0]
+            Dagger.unsafe_free!(A)
+        finally
+            Dagger.delete_processor_callback!(:identity_move_proc)
+        end
+    end
+end
+
 # Values whose aliasing carries no identity must get a slot of their own per
 # value, and the copies made for another worker must be freed at region end.
 @everywhere begin
@@ -1412,4 +1538,23 @@ end
             @test fetch(Dagger.@spawn scope=dst idless_seen_freed())
         end
     end
+end
+
+@testset "Identity-less slots only record their own copies" begin
+    accel = Dagger.current_acceleration()
+    there = IdentityMoveSpace(myid())
+    proc = IdentityMoveProc(myid())
+    x = IdlessBuf(1, rand(4))
+    backing = Dagger.tochunk(Dagger.AliasedObjectCacheStore(accel))
+    store = Dagger.unwrap(backing)
+    cache = Dagger.AliasedObjectCache(accel, there, backing)
+
+    y = Dagger.aliased_object!(_ -> Dagger.tochunk(x, proc, there), cache, x)
+    @test Dagger.unwrap(y) === x
+    @test isempty(store.keys)
+
+    copy_x = IdlessBuf(x.part, copy(x.v))
+    copied = Dagger.aliased_object!(_ -> Dagger.tochunk(copy_x, proc, there), cache, x)
+    @test Dagger.unwrap(copied) === copy_x
+    @test only(store.keys) isa Dagger.CopyKey
 end

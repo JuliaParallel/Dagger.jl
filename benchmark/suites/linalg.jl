@@ -91,6 +91,14 @@ function linalg_suite(ctx; method, accels)
                         setup = (A = rand(Blocks($b, $b), $T, $N, $N; assignment=$fixture_assignment); wait(A)),
                         teardown = (A = nothing; @everywhere GC.gc()))
 
+                    if fixture_assignment === :cyclicrow
+                        # lu(A) allocates its own factors, independently of A's
+                        # placement. Factor a fresh, cyclic workspace per sample.
+                        sub["lu! (fixed workspace)"] = @benchmarkable(wait(lu!(A, RowMaximum()).factors),
+                            setup = (A = rand(Blocks($b, $b), $T, $N, $N; assignment=$fixture_assignment); wait(A)),
+                            teardown = (A = nothing; @everywhere GC.gc()), evals = 1)
+                    end
+
                     sub["qr"] = @benchmarkable(wait(qr(A).factors),
                         setup = (A = rand(Blocks($b, $b), $T, $N, $N; assignment=$fixture_assignment); wait(A)),
                         teardown = (A = nothing; @everywhere GC.gc()))
