@@ -518,7 +518,8 @@ function write_medians(rows)
         sdv(xs) = (ys = filter(isfinite, xs); length(ys) < 2 ? 0.0 : std(ys))
         for (key, rs) in sort(collect(groups), by = k -> string(k[1]))
             wl = [r.wall_ms for r in rs]; ao = [r.aot_ms for r in rs]
-            resid = maximum(filter(isfinite, [r.residual for r in rs]); init=NaN)
+            finite_residuals = filter(isfinite, [r.residual for r in rs])
+            resid = isempty(finite_residuals) ? NaN : maximum(finite_residuals)
             mstat = any(r -> r.milp_status == "OPTIMAL", rs) ? "OPTIMAL" :
                     (isempty(rs) ? "" : rs[1].milp_status)
             mobj = med([r.milp_obj for r in rs])
