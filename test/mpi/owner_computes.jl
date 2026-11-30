@@ -35,6 +35,10 @@ end
         second_space = Dagger.TileSpace(1, _ -> 0, _ -> (1,), _ -> [2.0]; transport)
         @test first_space.tr.comm != transport.comm
         @test second_space.tr.comm != first_space.tr.comm
+        # A context visited by only one rank must not alter another context's
+        # tags, as happens after subgroup work before returning to world work.
+        rank == 0 && Dagger.tile_next_collective!(first_space.tr)
+        @test Dagger.tile_bcast_value(second_space.tr, 0, rank == 0 ? 17 : nothing) == 17
         # The same pair/tag is live in both spaces. Delaying the first producer must
         # never allow the second payload to satisfy the first receive.
         gate = Base.Event()

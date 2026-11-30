@@ -162,6 +162,8 @@ function _region_plan(queue, tr, np::Int, accel)
     for pair in pairs
         spec = pair.spec; task = pair.task
         opts = getfield(spec, :options)
+        (opts.acceleration === nothing || same_acceleration(opts.acceleration, accel)) ||
+            return _region_no("task acceleration differs from the region acceleration")
         bad = _region_unset_options(opts)
         bad === nothing || return _region_no("task option $bad is set")
         scope_rank = nothing                  # the rank a scope pins the task to (adopted as the task's rank)
@@ -265,6 +267,7 @@ end
 # Publish the same ordinary result representation as scheduler execution.
 # MPI specializes this to create an owner chunk and matching remote placeholders.
 owner_computes_result(::Acceleration, rank, value, metadata, uid) = tochunk(value)
+owner_computes_results_supported(::Acceleration) = true
 
 # Every rank needs the dimensions of every tile (to allocate receive buffers), but a chunk of another rank is only a placeholder. Each rank sends the
 # dimensions of the tiles it owns to all others (at most 3 dimensions); a tile whose owner could not tell makes every rank fall back. Returns false then.
@@ -295,6 +298,7 @@ Run the recorded region on the owner-computes layer when it qualifies (see the f
 function owner_computes_region!(queue)::Bool
     OWNER_COMPUTES_REGIONS[] || return false
     accel = current_acceleration()
+    owner_computes_results_supported(accel) || return false
     tr = tile_transport(accel)
     np = tile_nranks(tr)
     np <= 64 || return false

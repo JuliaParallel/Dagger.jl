@@ -2874,6 +2874,9 @@ Dagger.tile_chunk_array(c::Dagger.Chunk{<:Any,<:MPIRef}) = c.handle.rank == MPI.
 function Dagger.tile_chunk_transport_ok(t::MPITileTransport, c::Dagger.Chunk{<:Any,<:MPIRef})
     return c.handle.comm == t.source_comm
 end
+# Ordinary MPIRef storage currently supports COMM_WORLD only. Preserve the
+# ordinary planner on other communicators instead of exposing partial results.
+Dagger.owner_computes_results_supported(accel::MPIAcceleration) = accel.comm == MPI.COMM_WORLD
 function Dagger.owner_computes_result(accel::MPIAcceleration, rank, value, metadata, uid)
     T, dom = metadata
     proc = MPIProcessor(ThreadProc(myid(), Threads.threadpoolsize(:interactive) + 1), accel.comm, rank)
