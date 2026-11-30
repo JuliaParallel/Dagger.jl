@@ -818,7 +818,7 @@ def main(argv=None) -> int:
     p.add_argument("--evidence")
     p.add_argument("--format", choices=("text", "md"), default="text")
     p.add_argument("--nits", action="store_true", help="also list findings that are only nits (text format)")
-    p.add_argument("--verbose", action="store_true", help="show what each reviewer said under every finding (text format)")
+    p.add_argument("--verbose", action="store_true", help="show each reviewer's claims and all explanations (text format)")
     p.set_defaults(fn=cmd_render)
 
     p = sub.add_parser("schema", help="regenerate report.schema.json from categories.toml")

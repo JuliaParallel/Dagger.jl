@@ -83,9 +83,11 @@ To run Julia against the PR (a probe, a timing, one test file): the worktree has
 make a scratch environment instead of instantiating in the worktree, e.g.
 `julia --project=<scratch>/env -e 'using Pkg; Pkg.develop([PackageSpec(path="<worktree>"),
 PackageSpec(path="<worktree>/lib/TimespanLogging")])'`. Every worktree is the same package to Julia, so
-concurrent reviews contend for one set of precompile caches; for timings, put a scratch depot first in
-`JULIA_DEPOT_PATH` (`JULIA_DEPOT_PATH=<scratch>/depot:` with the trailing colon) so the measurement is not
-disturbed and does not evict the maintainer's caches. Keep everything in your scratch directory, never in
+concurrent reviews contend for one set of precompile caches. For timings, put a scratch depot first in
+`JULIA_DEPOT_PATH` (`JULIA_DEPOT_PATH=<scratch>/depot:` with the trailing colon) to isolate the benchmark's
+cache writes. When comparing base and head, give each revision its own scratch depot and reuse it for
+that revision's warmup and samples. Switching revisions in a shared depot can overwrite the same
+package image and charge a sample for recompilation. Keep everything in your scratch directory, never in
 the worktree. Running `test/runtests.jl` as a script activates `test/` and rewrites its `Project.toml`
 (and creates a `Manifest.toml`) even under `--project=<scratch>`; use
 `julia --project=<scratch>/env -e 'include("test/runtests.jl")' -- --test <name>` instead, and check
@@ -168,7 +170,8 @@ precisely and make each one stand alone.
 A fragment may also `explain` up to two things the maintainer is likely to wonder ("Why is this needed?",
 "Why doesn't the existing X already handle this?"), each backed by that fragment's supported claims. The
 Necessity reviewer always answers "Why is this needed?". These go in the brief under "You might ask", so
-the maintainer does not have to ask the author a question the review already answered.
+the maintainer does not have to ask the author a question the review already answered. The brief shows
+up to three explanations at first. Find the rest in the Markdown disclosure or run `R render --verbose`.
 
 ## 4. Consolidate findings
 
