@@ -178,15 +178,19 @@ end
 
 function index_keys_by_value(snap::MetricsSnapshot, mod::Module, context::Symbol,
                              m::M, target_value) where {M<:AbstractMetric}
-    indexes = ensure_key_indexes!(snap)
-    cache_key = ((mod, context), m, target_value)
-    cached = get(indexes, cache_key, nothing)
-    if cached !== nothing
-        return cached::Vector{Any}
+    # Publishing the dictionary atomically does not synchronize its entries.
+    # Snapshot readers may request different indexes concurrently.
+    return lock(snap.key_indexes_lock) do
+        indexes = ensure_key_indexes!(snap)
+        cache_key = ((mod, context), m, target_value)
+        cached = get(indexes, cache_key, nothing)
+        if cached !== nothing
+            return cached::Vector{Any}
+        end
+        result = find_keys(snap, mod, context, LookupExact(m, target_value))
+        indexes[cache_key] = result
+        return result
     end
-    result = find_keys(snap, mod, context, LookupExact(m, target_value))
-    indexes[cache_key] = result
-    return result
 end
 
 function values_for_metric(snap::MetricsSnapshot, mod::Module, context::Symbol,
