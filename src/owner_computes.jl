@@ -20,9 +20,11 @@ struct LocalTileTransport <: TileTransport end
 tile_transport(accel) = LocalTileTransport()
 tile_rank(::LocalTileTransport) = 0
 tile_nranks(::LocalTileTransport) = 1
-"`tile_post_send(tr, arr, dest, tag)` / `tile_post_recv(tr, arr, source, tag)`: start a non-blocking transfer, return a `Base.Event` that is notified when it is done."
+"`tile_post_send(tr, arr, dest, tag)` / `tile_post_recv(tr, arr, source, tag)`: start a non-blocking transfer, return a waitable handle that completes or throws when it is done."
 function tile_post_send end
 function tile_post_recv end
+"The concrete wait-handle type returned by a transport (Base.Event by default)."
+tile_wait_type(::TileTransport) = Base.Event
 "`tile_barrier(tr)`: a barrier that does not block the OS thread (cooperative)."
 tile_barrier(::LocalTileTransport) = nothing
 
@@ -263,7 +265,7 @@ function tile_allgather_ints(tr::TileTransport, v::Vector{Int})
     np == 1 && return [v]
     tag = TAG_MOD + 2000
     out = [i == me ? v : zeros(Int, length(v)) for i in 0:np-1]
-    evs = Base.Event[]
+    evs = Vector{tile_wait_type(tr)}()
     for r in 0:np-1; r == me || push!(evs, tile_post_recv(tr, out[r+1], r, tag)); end
     for r in 0:np-1; r == me || push!(evs, tile_post_send(tr, v, r, tag)); end
     for ev in evs; wait(ev); end
@@ -286,7 +288,7 @@ function tile_bcast_value(tr::TileTransport, root::Int, value)
     if me == root
         io = IOBuffer(); Serialization.serialize(io, value); bytes = take!(io)
         len = Int[length(bytes)]
-        evs = Base.Event[]
+        evs = Vector{tile_wait_type(tr)}()
         for r in 0:np-1
             r == root && continue
             push!(evs, tile_post_send(tr, len, r, tag)); push!(evs, tile_post_send(tr, bytes, r, tag + 1))

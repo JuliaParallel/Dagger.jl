@@ -2730,69 +2730,94 @@ Dagger.tile_transport(accel::MPIAcceleration) = MPITileTransport(accel.comm)
 Dagger.tile_rank(t::MPITileTransport) = MPI.Comm_rank(t.comm)
 Dagger.tile_nranks(t::MPITileTransport) = MPI.Comm_size(t.comm)
 
-const TILE_PENDING = Tuple{MPI.Request,Base.Event}[]
+mutable struct TileRequestState
+    request::MPI.Request
+    event::Base.Event
+    # Published before event notification; wait(event) provides synchronization.
+    failure::Any
+    keepalive::MPI.Comm
+end
+function Base.wait(state::TileRequestState)
+    wait(state.event)
+    state.failure === nothing || throw(state.failure)
+    return nothing
+end
+Dagger.tile_wait_type(::MPITileTransport) = TileRequestState
+
+const TILE_PENDING = TileRequestState[]
 const TILE_LOCK = ReentrantLock()
 const TILE_PROGRESS = Ref{Union{Nothing,Task}}(nothing)
 
 function tile_progress_loop()
-    idle = 0
-    while !MPI.Finalized()
-        done = 0; npend = 0
+    polls = 0
+    while true
         lock(TILE_LOCK)
         try
             i = 1
             while i <= length(TILE_PENDING)
-                req, ev = TILE_PENDING[i]
-                if MPI.Test(req)
-                    notify(ev); TILE_PENDING[i] = TILE_PENDING[end]; pop!(TILE_PENDING); done += 1
+                state = TILE_PENDING[i]
+                completed = try
+                    MPI.Test(state.request)
+                catch err
+                    state.failure = CapturedException(err, catch_backtrace())
+                    true
+                end
+                if completed
+                    notify(state.event)
+                    TILE_PENDING[i] = TILE_PENDING[end]
+                    pop!(TILE_PENDING)
                 else
                     i += 1
                 end
             end
-            npend = length(TILE_PENDING)
+            if isempty(TILE_PENDING)
+                # Retire under the same lock used for registration. A new
+                # request either belongs to this loop or starts its successor.
+                TILE_PROGRESS[] = nothing
+                return
+            end
         finally
             unlock(TILE_LOCK)
         end
-        if done > 0
-            idle = 0
-        elseif npend == 0
-            sleep(0.0005)                       # nothing in flight: a cooperative sleep costs nothing
+        polls += 1
+        if polls < 32
+            yield()
         else
-            idle += 1
-            if idle < 200
-                yield()                         # a message is probably about to arrive
-            else
-                sleep(0.0001)                   # really deschedule even if this task became sticky
-            end
+            sleep(0.0001)
+            polls = 0
         end
     end
 end
 
-function tile_ensure_progress!()
-    lock(TILE_LOCK) do
-        t = TILE_PROGRESS[]
-        (t === nothing || istaskdone(t)) || return
-        if Dagger.TILE_COMM_POOL === :interactive && Threads.threadpoolsize(:interactive) > 0
-            t = Threads.@spawn :interactive tile_progress_loop()      # the otherwise idle first thread: not behind the kernels of the workers
-        else
-            t = Task(tile_progress_loop)
-            Dagger.clear_task_scope!(t)         # no inherited dynamic scope on a long-lived task
-            Dagger.set_task_migratable!(t)      # do not stay on the creator's thread
-            schedule(t)
+# Caller holds TILE_LOCK and has already published at least one request.
+function tile_start_progress_locked!()
+    task = TILE_PROGRESS[]
+    (task === nothing || istaskdone(task)) || return
+    task = Task(tile_progress_loop)
+    Dagger.set_task_migratable!(task)
+    if Dagger.TILE_COMM_POOL === :interactive && Threads.threadpoolsize(:interactive) > 0
+        @static if isdefined(Base.Threads, :_spawn_set_thrpool)
+            Base.Threads._spawn_set_thrpool(task, :interactive)
         end
-        TILE_PROGRESS[] = t
     end
+    Dagger.clear_task_scope!(task)
+    TILE_PROGRESS[] = task
+    Dagger.Sch.errormonitor_tracked("MPI tile progress", schedule(task))
     return
 end
-
-function tile_register!(req)
-    ev = Base.Event()
-    tile_ensure_progress!()
-    lock(TILE_LOCK) do; push!(TILE_PENDING, (req, ev)); end
-    return ev
+function tile_register!(request, comm)
+    state = TileRequestState(request, Base.Event(), nothing, comm)
+    lock(TILE_LOCK)
+    try
+        push!(TILE_PENDING, state)
+        tile_start_progress_locked!()
+    finally
+        unlock(TILE_LOCK)
+    end
+    return state
 end
-Dagger.tile_post_send(t::MPITileTransport, arr, dest, tag) = tile_register!(MPI.Isend(arr, t.comm; dest, tag))
-Dagger.tile_post_recv(t::MPITileTransport, arr, source, tag) = tile_register!(MPI.Irecv!(arr, t.comm; source, tag))
+Dagger.tile_post_send(t::MPITileTransport, arr, dest, tag) = tile_register!(MPI.Isend(arr, t.comm; dest, tag), t.comm)
+Dagger.tile_post_recv(t::MPITileTransport, arr, source, tag) = tile_register!(MPI.Irecv!(arr, t.comm; source, tag), t.comm)
 Dagger.tile_chunk_owner(c::Dagger.Chunk{<:Any,<:MPIRef}) = c.handle.rank
 Dagger.tile_chunk_array(c::Dagger.Chunk{<:Any,<:MPIRef}) = c.handle.rank == MPI.Comm_rank(c.handle.comm) ? unwrap(c.handle) : nothing
 Dagger.tile_chunk_transport_ok(t::MPITileTransport, c::Dagger.Chunk{<:Any,<:MPIRef}) = c.handle.comm == t.comm
