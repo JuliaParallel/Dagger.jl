@@ -1220,6 +1220,8 @@ include("noaliasing_defs.jl")
             w1, w2 = workers()[1], workers()[2]
             test_noaliasing_copy_freed(; hierarchical, src_scope=on(w1), dst_scope=on(w2))
             test_noaliasing_copy_freed(; hierarchical, src_scope=on(w1), dst_scope=on(1))
+            test_noaliasing_copy_freed(; hierarchical, src_scope=on(w1), dst_scope=on(w2),
+                                      mk=noalias_view_tiles, reader=noalias_view_keep!)
             test_noaliasing_returns(; hierarchical, src_scope=on(w1), dst_scope=on(w2))
             test_noaliasing_returns(; hierarchical, src_scope=on(w1), dst_scope=on(1))
         end

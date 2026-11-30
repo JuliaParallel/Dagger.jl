@@ -37,6 +37,8 @@ include(joinpath(@__DIR__, "..", "noaliasing_defs.jl"))
             # MPI's slot transfer returns a `Chunk`, which `libc_backed` leaves
             # as it is, so its copies are not Libc-backed.
             test_noaliasing_copy_freed(; hierarchical, freeable=false, src_scope=on(0), dst_scope=on(1))
+            test_noaliasing_copy_freed(; hierarchical, freeable=false, src_scope=on(0), dst_scope=on(1),
+                                      mk=noalias_view_tiles, reader=noalias_view_keep!)
             test_noaliasing_returns(; hierarchical, src_scope=on(0), dst_scope=on(1))
         end
     end

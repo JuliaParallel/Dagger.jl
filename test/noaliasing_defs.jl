@@ -79,6 +79,7 @@ end
                  to::Vector{NoAliasTile}, from::Vector{NoAliasTile}) =
         noalias_no_copy(Vector{NoAliasTile})
     noalias_tiles(n::Int) = [NoAliasTile(i, i) for i in 1:n]
+    noalias_view_tiles(n::Int) = view(noalias_tiles(n), 2:n-1)
     noalias_sum(x::Vector{NoAliasTile}) = sum(t->t.b, x)
     noalias_return_input(x) = x
     noalias_return_view(x) = view(x, :)
@@ -91,14 +92,20 @@ end
     # not freed while they ran.
     const NOALIAS_SEEN = Vector{Any}()
     const NOALIAS_SEEN_LOCK = ReentrantLock()
+    noalias_copy_buffer(x::SubArray) = noalias_copy_buffer(parent(x))
+    noalias_copy_buffer(x) = x
     function noalias_keep!(x)
         sleep(0.25)
         @lock NOALIAS_SEEN_LOCK push!(NOALIAS_SEEN, x)
-        return Dagger.is_libc_allocated(x)
+        return Dagger.is_libc_allocated(noalias_copy_buffer(x))
+    end
+    function noalias_view_keep!(x)
+        @assert sum(t -> t.b, x) == 27
+        return noalias_keep!(x)
     end
     function noalias_seen_freed()
         @lock NOALIAS_SEEN_LOCK begin
-            freed = !isempty(NOALIAS_SEEN) && !any(Dagger.is_libc_allocated, NOALIAS_SEEN)
+            freed = !isempty(NOALIAS_SEEN) && !any(x -> Dagger.is_libc_allocated(noalias_copy_buffer(x)), NOALIAS_SEEN)
             empty!(NOALIAS_SEEN)
             return freed
         end
@@ -123,12 +130,13 @@ end
 # `freeable=false` is for transports whose copies are ordinary GC-managed
 # arrays, which there is nothing to free eagerly; it then only checks that
 # nothing is left allocated.
-function test_noaliasing_copy_freed(; src_scope, dst_scope, nreaders::Int=2, freeable::Bool=true, hierarchical=nothing)
-    v = Dagger.@spawn scope=src_scope noalias_tiles(8)
+function test_noaliasing_copy_freed(; src_scope, dst_scope, nreaders::Int=2, freeable::Bool=true, hierarchical=nothing,
+                                   mk=noalias_tiles, reader=noalias_keep!)
+    v = Dagger.@spawn scope=src_scope mk(8)
     kept = Vector{Dagger.DTask}(undef, nreaders)
     Dagger.spawn_datadeps(; hierarchical) do
         for i in 1:nreaders
-            kept[i] = Dagger.@spawn scope=dst_scope noalias_keep!(In(v))
+            kept[i] = Dagger.@spawn scope=dst_scope reader(In(v))
         end
     end
     # Each reader got a freeable copy, which was still allocated while it ran...
