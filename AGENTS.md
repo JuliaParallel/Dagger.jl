@@ -1023,3 +1023,10 @@ lesson.
     and MPI paths. When diagnosing MPI uniformity errors, check for an earlier
     task failure that left ranks on different operations. Compare the actual
     Julia versions behind rolling CI labels such as `pre`.
+
+99. **A task handle returned as a value must not become a dependency.**
+    `spawn(identity, result)` resolves a returned `DTask` or `Chunk` instead of
+    preserving that handle as the new task's value. When adapting another
+    asynchronous API's result, spawn `Returns(result)` with no arguments.
+    Test a failed returned task too: conversion must return its handle without
+    fetching it or inheriting its failure.

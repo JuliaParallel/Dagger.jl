@@ -171,6 +171,18 @@ using Dagger, Test, Random
         l2 = @light (() -> (sleep(0.05); 7))()
         @test tfetch(Dagger.@spawn +(ltd(l2), 1)) == 8
         @test tfetch(ltd(l2)) == 7
+        # Handles returned by the light body remain values of the DTask.
+        returned_task = tfetch(ltd(@light (() -> d2)()))
+        @test returned_task isa DTask
+        @test fetch(returned_task) == 5
+        failed_handle = Dagger.@spawn error("returned task failure")
+        returned_failure = tfetch(ltd(@light (() -> failed_handle)()))
+        @test returned_failure isa DTask
+        @test_throws Exception fetch(returned_failure)
+        chunk = Dagger.tochunk([1, 2])
+        chunk_task = ltd(@light (() -> chunk)())
+        @test fetch(await(chunk_task); raw=true) == chunk
+        @test fetch(chunk_task) == [1, 2]
         # failures cross the boundary in both directions
         dbad = Dagger.@spawn error("dtask boom")
         @test_throws Exception tfetch(@light identity(dbad))
