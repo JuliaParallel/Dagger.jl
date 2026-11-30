@@ -2926,7 +2926,12 @@ function mpi_handoff(f, ::Type{T}, comm::MPI.Comm, ids) where {T}
         bcast_serialize(metadata) # Fail locally before entering the exchange if metadata cannot travel.
         metadata
     catch err
-        (:error, sprint(showerror, CapturedException(err, catch_backtrace())))
+        message = try
+            sprint(showerror, CapturedException(err, catch_backtrace()))
+        catch
+            "Producer exception could not be displayed"
+        end
+        (:error, message)
     end
     packets = Vector{Any}(undef, P)
     for r in 0:P-1

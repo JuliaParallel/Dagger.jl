@@ -1234,3 +1234,9 @@ this section verbatim). Each entry is one bullet starting with `- `.
      result_scope is constrained against the compute scope: leaving either
      wrapper or result side unchanged rejects the same physical processors.
      Preserve the taint set and return unchanged scopes directly on the common path.
+
+
+111. **Rendering a producer error is part of the collective failure protocol.**
+     A user exception's showerror method can itself throw. Guard diagnostic
+     rendering with a constant fallback so every failed producer still sends
+     its status and every peer drains the same reports before throwing.
