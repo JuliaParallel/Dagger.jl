@@ -2751,13 +2751,13 @@ function MPITileTransport(source::MPI.Comm)
         transport = get(TILE_TRANSPORTS, source.val, nothing)
         if transport !== nothing
             original = transport.source_comm.value
-            original !== nothing && original == source && return transport
+            original isa MPI.Comm && original == source && return transport
         end
         # Cold communicator registration only; never iterate the shared registry
         # across the cooperative wait in tile_duplicate_comm below.
         for key in collect(keys(TILE_TRANSPORTS))
             original = TILE_TRANSPORTS[key].source_comm.value
-            (original === nothing || original == MPI.COMM_NULL) && delete!(TILE_TRANSPORTS, key)
+            (!(original isa MPI.Comm) || original == MPI.COMM_NULL) && delete!(TILE_TRANSPORTS, key)
         end
         transport = MPITileTransport(WeakRef(source), tile_duplicate_comm(source))
         TILE_TRANSPORTS[source.val] = transport
@@ -2866,7 +2866,7 @@ Dagger.tile_chunk_owner(c::Dagger.Chunk{<:Any,<:MPIRef}) = c.handle.rank
 Dagger.tile_chunk_array(c::Dagger.Chunk{<:Any,<:MPIRef}) = c.handle.rank == MPI.Comm_rank(c.handle.comm) ? unwrap(c.handle) : nothing
 function Dagger.tile_chunk_transport_ok(t::MPITileTransport, c::Dagger.Chunk{<:Any,<:MPIRef})
     source = t.source_comm.value
-    return source !== nothing && c.handle.comm == source
+    return source isa MPI.Comm && c.handle.comm == source
 end
 # An exact processor restriction cannot be represented by a migratable light
 # task. Rank-only scopes are safe only when they admit the entire default CPU
