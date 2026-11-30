@@ -234,6 +234,33 @@ function _region_plan(queue, tr, np::Int, accel)
     return (; tiles, calls)
 end
 
+# Distinct descriptors can name overlapping dense storage (e.g. a Chunk and
+# its original Array). The fast backend tracks descriptor identity only; retain
+# ordinary alias analysis for these regions. Check owned storage locally, then
+# agree collectively so a remote alias cannot split the execution decision.
+function _region_storage_overlaps(tr, tiles)
+    spans = Tuple{UInt,UInt}[]
+    me = tile_rank(tr)
+    for tile in tiles
+        tile.owner == me || continue
+        array = tile.kind === :chunk ? tile_chunk_array(tile.obj) : tile.obj
+        isempty(array) && continue
+        start = UInt(pointer(array))
+        push!(spans, (start, start + UInt(sizeof(array))))
+    end
+    sort!(spans)
+    overlap = false
+    finish = UInt(0)
+    for (start, stop) in spans
+        if start < finish
+            overlap = true
+            break
+        end
+        finish = stop
+    end
+    return tile_allreduce_max(tr, Int(overlap)) != 0
+end
+
 # Every rank needs the dimensions of every tile (to allocate receive buffers), but a chunk of another rank is only a placeholder. Each rank sends the
 # dimensions of the tiles it owns to all others (at most 3 dimensions); a tile whose owner could not tell makes every rank fall back. Returns false then.
 function _exchange_dims!(tr, tiles::Vector{RegionTile})
@@ -269,6 +296,7 @@ function owner_computes_region!(queue)::Bool
     plan = _region_plan(queue, tr, np, accel)
     plan === nothing && return false
     tiles = plan.tiles; me = tile_rank(tr)
+    _region_storage_overlaps(tr, tiles) && return false
     _exchange_dims!(tr, tiles) || return false
     # A plain array belongs to rank 0 of the region's communicator, as in `spawn_datadeps`: the others read it from there, only the owner gets the
     # result written back (they keep their own copy; a group's region must not change the arrays of the members that are not its owner).
