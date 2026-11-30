@@ -24,8 +24,9 @@ function Base.put!(cb::ChannelBuffer{T}, x) where T
     Threads.atomic_add!(cb.count, 1)
 end
 function Base.take!(cb::ChannelBuffer)
-    take!(cb.channel)
+    value = take!(cb.channel)
     Threads.atomic_sub!(cb.count, 1)
+    return value
 end
 
 "A cross-worker buffer backed by a `RemoteChannel{T}`."
@@ -43,8 +44,9 @@ function Base.put!(cb::RemoteChannelBuffer{T}, x) where T
     Threads.atomic_add!(cb.count, 1)
 end
 function Base.take!(cb::RemoteChannelBuffer)
-    take!(cb.channel)
+    value = take!(cb.channel)
     Threads.atomic_sub!(cb.count, 1)
+    return value
 end
 
 "A process-local ring buffer."
