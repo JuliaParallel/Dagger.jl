@@ -1225,3 +1225,10 @@ this section verbatim). Each entry is one bullet starting with `- `.
     wrapper disappears on one rank; that rank duplicates while its peers skip
     the collective. Retain the source wrapper until explicit communicator or
     acceleration teardown, and keep request contexts alive through completion.
+
+110. **A task handle returned as a value must not become a dependency.**
+    `spawn(identity, result)` resolves a returned `DTask` or `Chunk` instead of
+    preserving that handle as the new task's value. When adapting another
+    asynchronous API's result, spawn `Returns(result)` with no arguments.
+    Test a failed returned task too: conversion must return its handle without
+    fetching it or inheriting its failure.

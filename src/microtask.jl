@@ -219,5 +219,7 @@ function light_to_dtask(l::LightTask)
     wait(l)
     r = @atomic :acquire l.result
     r isa LightFailed && return spawn(_light_rethrow, r.ex)
-    return spawn(identity, r)
+    # `r` may itself be a DTask or Chunk handle. Passing it as an argument
+    # would resolve it as a dependency instead of returning that value.
+    return spawn(Returns(r))
 end
