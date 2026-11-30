@@ -300,3 +300,18 @@ end
     end
 end
 
+@testset "Scope serialization rebuilds derived membership metadata" begin
+    for original in (UnionScope(ExactScope(Dagger.ThreadProc(1, 1))),
+                     UnionScope(Dagger.ProcessorTypeScope(Dagger.ThreadProc)))
+        io = IOBuffer()
+        Dagger.Serialization.serialize(io, original)
+        seekstart(io)
+        received = Dagger.Serialization.deserialize(io)
+        fresh = UnionScope(received.scopes)
+        @test received === fresh
+        @test hash(received) == hash(fresh)
+        @test Dict(received => true)[fresh]
+        @test original == received
+        @test hash(original) == hash(received)
+    end
+end

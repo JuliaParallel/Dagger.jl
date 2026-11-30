@@ -78,6 +78,15 @@ UnionScope() = UnionScope(())
 # constructing another set. The retained UInt adds no mutable identity to the
 # scope: equivalent tuple constructions still share Sch objectid/=== cache keys.
 Base.hash(scope::UnionScope, h::UInt) = hash(scope.membership_hash, hash(UnionScope, h))
+# Derived hashes depend on the receiving process's member identities. Send
+# normalized members only and rebuild metadata/cache registration on receipt.
+function Serialization.serialize(s::AbstractSerializer, scope::UnionScope)
+    Serialization.serialize_type(s, UnionScope)
+    Serialization.serialize(s, scope.scopes)
+end
+Serialization.deserialize(s::AbstractSerializer, ::Type{UnionScope}) =
+    UnionScope(Serialization.deserialize(s))
+
 proc_in_scope(proc::Processor, scope::UnionScope) =
     any(subscope->proc_in_scope(proc, subscope), scope.scopes)
 

@@ -1253,3 +1253,8 @@ this section verbatim). Each entry is one bullet starting with `- `.
     compatible-set identity, not just equality. A hot cache key must also avoid
     indexing an abstract `Tuple`: that boxes its immutable elements. Retain a
     content hash at construction instead, and measure the lookup allocations.
+    Derived hashes must be rebuilt after serialization because member
+    identities can change. Do not serialize cached identity hashes as data.
+    Specializing a function on a large scope tuple also incurs its full tuple
+    ABI cost: a three-member fingerprint prototype took 18 s to compile at 1024
+    members and its lookup scaled with tuple size despite zero allocations.

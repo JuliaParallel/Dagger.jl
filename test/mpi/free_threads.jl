@@ -4,6 +4,7 @@ hog_busy(seconds::Float64) = (t0 = time(); while time() - t0 < seconds; end; 1) 
 free_quick(x::Int) = x + 1
 free_where() = Threads.threadid()
 free_reported_where() = (Threads.threadid(), Dagger.task_processor().innerProc.tid)
+free_scope_value() = Dagger.UnionScope(Dagger.ProcessorTypeScope(Dagger.ThreadProc))
 
 @testset "MPI CPU processor reports the executing thread" begin
     tasks = [Dagger.@spawn free_reported_where() for _ in 1:32]
@@ -41,6 +42,24 @@ end
     end
     @test MPIExt.mpi_thread_scopes(first(cpus)) !== cached
     @test MPIExt.mpi_exact_scope_members(all_threads) !== members
+end
+
+@testset "Serialized MPI scopes retain local identity and hash contracts" begin
+    cpus = filter(p -> p.innerProc isa Dagger.ThreadProc, mpi_procs())
+    original = Dagger.UnionScope(Dagger.ExactScope(first(cpus)))
+    io = IOBuffer(); Dagger.Serialization.serialize(io, original); seekstart(io)
+    received = Dagger.Serialization.deserialize(io)
+    fresh = Dagger.UnionScope(received.scopes)
+    @test received === fresh
+    @test hash(received) == hash(fresh)
+    @test Dict(received => true)[fresh]
+    # The non-owner receives this scope over MPI's serialized value path.
+    owner = first(filter(p -> p.rank == 0, cpus))
+    portable = fetch(Dagger.@spawn(scope=Dagger.ExactScope(owner), return_type=Dagger.UnionScope, free_scope_value()))
+    @test portable === Dagger.UnionScope(portable.scopes)
+    @test portable == free_scope_value()
+    @test hash(portable) == hash(free_scope_value())
+    @test Dict(portable => true)[free_scope_value()]
 end
 
 @testset "Free MPI threads" begin
