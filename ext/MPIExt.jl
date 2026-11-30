@@ -2762,8 +2762,7 @@ function tile_progress_loop()
             if idle < 200
                 yield()                         # a message is probably about to arrive
             else
-                Libc.systemsleep(20e-6)         # short blocking nap (Julia's sleep() has ~1 ms granularity) ...
-                yield()                         # ... and let anything bound to this thread run
+                sleep(0.0001)                   # really deschedule even if this task became sticky
             end
         end
     end
@@ -2831,11 +2830,22 @@ function Dagger.tile_scope_rank(scope::Dagger.UnionScope)
     end
     return rank
 end
-function Dagger.tile_barrier(t::MPITileTransport)
-    req = MPI.Ibarrier(t.comm)
-    while !MPI.Test(req); yield(); end
+# MPI waits may become sticky after transport/library activity. Bounded yields
+# are cheap, but a real deschedule is required to let spawned work run again.
+function tile_wait_request!(req)
+    polls = 0
+    while !MPI.Test(req)
+        polls += 1
+        if polls < 32
+            yield()
+        else
+            sleep(0.0001)
+        end
+    end
     return
 end
+Dagger.tile_barrier(t::MPITileTransport) = tile_wait_request!(MPI.Ibarrier(t.comm))
+
 
 
 end # module MPIExt
