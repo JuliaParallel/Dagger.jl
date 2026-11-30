@@ -150,7 +150,8 @@ end
 function allreduce!(op::Function, xs::Vector{<:DArray};
                     num_splits::Integer = 1,
                     split_dim::Integer = ndims(xs[1]))
-    # Split each chunk along the selected dimension
+    # spmd_reduce! gives each rank one tile over its local array.
+    # Split that tile along the selected dimension
     x1 = first(xs)::DArray
     chunk_size = cld(size(x1, split_dim), num_splits)
     chunk_dist = Blocks(ntuple(i->i == split_dim ? chunk_size : size(x1, i), ndims(x1)))
@@ -167,8 +168,8 @@ function allreduce!(op::Function, xs::Vector{<:DArray};
                 for step in 1:(num_par_chunks-1)
                     from_idx = i
                     to_idx = mod1(i+step, num_par_chunks)
-                    from_chunk = xs[from_idx]
-                    to_chunk = ys[to_idx]
+                    from_chunk = only(xs[from_idx].chunks)
+                    to_chunk = only(ys[to_idx].chunks)
                     sd = chunk_ds[mod1(j+i-1, length(chunk_ds))].indexes
                     # FIXME: Specify aliasing based on `sd`
                     Dagger.@spawn _reduce_view!(op,
@@ -180,7 +181,7 @@ function allreduce!(op::Function, xs::Vector{<:DArray};
 
         # Copy from temporary buffer back to origin
         for i in 1:num_par_chunks
-            Dagger.@spawn copyto!(Out(xs[i]), In(ys[i]))
+            Dagger.@spawn copyto!(Out(only(xs[i].chunks)), In(only(ys[i].chunks)))
         end
     end
 
