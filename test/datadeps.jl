@@ -1440,6 +1440,126 @@ end
     end
 end
 
+# Values whose aliasing carries no identity must get a slot of their own per
+# value, and the copies made for another worker must be freed at region end.
+@everywhere begin
+import Dagger
+struct IdlessBuf; part::Int; v::Vector{Float64}; end
+Dagger.aliasing(::IdlessBuf) = Dagger.NoAliasing()
+Dagger.move!(dep_mod, to_space::Dagger.MemorySpace, from_space::Dagger.MemorySpace, to::IdlessBuf, from::IdlessBuf) = (copyto!(to.v, from.v); nothing)
+struct IdlessOuter; x::IdlessBuf; end
+Dagger.move!(dep_mod, to_space::Dagger.MemorySpace, from_space::Dagger.MemorySpace, to::IdlessOuter, from::IdlessOuter) = (copyto!(to.x.v, from.x.v); nothing)
+idless_check!(out::Vector{Float64}, x::IdlessBuf, expect::Int) = (out[1] = x.part == expect ? 0.0 : 1.0; out[2] = x.part; nothing)
+idless_check!(out::Vector{Float64}, x::IdlessOuter, expect::Int) = idless_check!(out, x.x, expect)
+end
+function count_free_tasks(logs)
+    n = 0
+    for wl in keys(logs)
+        _logs = logs[wl]
+        for idx in 1:length(_logs[:core])
+            core_log = _logs[:core][idx]
+            if core_log.category == :add_thunk && core_log.kind == :start &&
+               _logs[:taskfuncnames][idx] == "unsafe_free!"
+                n += 1
+            end
+        end
+    end
+    return n
+end
+@testset "Identity-less aliasing: own slot per value, copies freed" begin
+    @test !Dagger.aliasing_has_identity(Dagger.NoAliasing())
+    @test !Dagger.aliasing_has_identity(Dagger.AliasingWrapper(Dagger.NoAliasing()))
+    @test !Dagger.aliasing_has_identity(Dagger.aliasing(IdlessOuter(IdlessBuf(1, zeros(1)))))
+    @test Dagger.aliasing_has_identity(Dagger.aliasing(zeros(2)))
+    if nprocs() >= 2
+        w = workers()[1]
+        for mk in (IdlessBuf, p -> IdlessOuter(IdlessBuf(p, fill(Float64(p), 4))))
+            mkv = mk === IdlessBuf ? (p -> IdlessBuf(p, fill(Float64(p), 4))) : mk
+            P = 3
+            # Built on the driver so every value has to cross to the worker.
+            vals = [Dagger.@spawn(scope=Dagger.scope(worker=1), mkv(i)) for i in 1:P]
+            outs = [zeros(2) for _ in 1:P]
+            logs = with_logs() do
+                Dagger.spawn_datadeps() do
+                    for i in 1:P
+                        Dagger.@spawn scope=Dagger.scope(worker=w) idless_check!(Dagger.InOut(outs[i]), vals[i], i)
+                    end
+                end
+            end
+            @test all(o -> o[1] == 0.0, outs)
+            @test [Int(o[2]) for o in outs] == collect(1:P)
+            # One free per distinct argument copy, plus one per `outs` copy.
+            @test count_free_tasks(logs) == 2P
+        end
+    end
+end
+
+# The payloads above have a do-nothing `unsafe_free!`, so counting free tasks
+# cannot tell whether a free waited for the tasks reading the copy. An isbits
+# `Vector` declared `NoAliasing` gets a Libc-backed copy on another worker, which
+# `unsafe_free!` really frees, so a slow reader sees an early free.
+@everywhere begin
+struct IdlessTile; a::Float64; b::Int; end
+Dagger.aliasing(::Vector{IdlessTile}) = Dagger.NoAliasing()
+idless_tiles(n::Int) = [IdlessTile(i, i) for i in 1:n]
+# Slots the readers were given, to check after the region that they were freed.
+const IDLESS_SEEN = Vector{Any}()
+const IDLESS_SEEN_LOCK = ReentrantLock()
+# Whether the slot was still allocated after a deliberately slow read.
+function idless_slow_read(x::Vector{IdlessTile})
+    @lock IDLESS_SEEN_LOCK push!(IDLESS_SEEN, x)
+    Dagger.is_libc_allocated(x) || return false
+    sleep(0.5)
+    return Dagger.is_libc_allocated(x)
+end
+function idless_seen_freed()
+    @lock IDLESS_SEEN_LOCK begin
+        freed = !isempty(IDLESS_SEEN) && !any(Dagger.is_libc_allocated, IDLESS_SEEN)
+        empty!(IDLESS_SEEN)
+        return freed
+    end
+end
+end
+@testset "Identity-less copies are freed after their readers, hierarchical=$hierarchical" for hierarchical in (false, true)
+    if nprocs() >= 2
+        w = workers()[1]
+        dst = Dagger.scope(worker=w)
+        for rep in 1:3
+            # Built on the driver so the value has to cross to the worker.
+            v = Dagger.@spawn scope=Dagger.scope(worker=1) idless_tiles(8)
+            readers = Vector{Dagger.DTask}(undef, 2)
+            Dagger.spawn_datadeps(; hierarchical) do
+                for i in 1:2
+                    readers[i] = Dagger.@spawn scope=dst idless_slow_read(Dagger.In(v))
+                end
+            end
+            # Each reader's copy was still allocated when it finished...
+            @test all(fetch, readers)
+            # ...and freed once the region ended.
+            @test fetch(Dagger.@spawn scope=dst idless_seen_freed())
+        end
+    end
+end
+
+@testset "Identity-less slots only record their own copies" begin
+    accel = Dagger.current_acceleration()
+    there = IdentityMoveSpace(myid())
+    proc = IdentityMoveProc(myid())
+    x = IdlessBuf(1, rand(4))
+    backing = Dagger.tochunk(Dagger.AliasedObjectCacheStore(accel))
+    store = Dagger.unwrap(backing)
+    cache = Dagger.AliasedObjectCache(accel, there, backing)
+
+    y = Dagger.aliased_object!(_ -> Dagger.tochunk(x, proc, there), cache, x)
+    @test Dagger.unwrap(y) === x
+    @test isempty(store.keys)
+
+    copy_x = IdlessBuf(x.part, copy(x.v))
+    copied = Dagger.aliased_object!(_ -> Dagger.tochunk(copy_x, proc, there), cache, x)
+    @test Dagger.unwrap(copied) === copy_x
+    @test only(store.keys) isa Dagger.CopyKey
+end
+
 @everywhere wrapper_bump!(x, idx...) = (x[idx...] += 10; nothing)
 @everywhere wrapper_snapshot(x) = (typeof(x), collect(x))
 @everywhere wrapper_sparse_update!(D::Dagger.DSparseArray) = (D.mat = 2 * D.mat; nothing)
