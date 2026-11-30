@@ -24,7 +24,7 @@ end
 
 # The compatible set of one (accel, scope) entry, when it qualifies for the fast path
 mutable struct LocalFast
-    const procs::Vector{Processor}    # all `ThreadProc`s of this process, in the compatible set's order
+    const procs::Vector{Dagger.ThreadProc}    # all `ThreadProc`s of this process, in the compatible set's order
     const gproc::OSProc
     const pid::Int
     @atomic counters::Union{Nothing,FastCounters}
@@ -35,7 +35,7 @@ function build_local_fast(entry, accel)
     compat = entry.compat
     isempty(compat) && return nothing
     me = myid()
-    procs = Vector{Processor}()
+    procs = Vector{Dagger.ThreadProc}()
     for p in compat
         (p isa Dagger.ThreadProc && p.owner == me) || return nothing
         push!(procs, p)
@@ -43,43 +43,45 @@ function build_local_fast(entry, accel)
     return LocalFast(procs, OSProc(me), me, nothing)
 end
 
-# The compatible-set cache (`COMPAT_PROCS_CACHE`) is one frequency-ordered cache behind one lock, and
-# a hit updates the frequency under that lock: every placing thread takes it for every task (4 us at
-# 16 threads, 12-29 us at 64). The fast path reads its entries from a snapshot instead: an immutable-
-# by-convention dictionary that is replaced (copy, then store) when an entry is added, so a lookup
-# takes no lock. It holds the same `CompatEntry`s the cache does, so processor-hierarchy changes
-# (`invalidate_compat_procs_cache!`) empty it too. Bounded: once full, new keys go through the cache.
-mutable struct FastIndex
-    @atomic dict::Dict{Tuple{UInt,UInt},CompatEntry}
+# Stable direct-mapped slots avoid copying the whole cache on each miss.
+# Entries are immutable and published atomically; a collision costs a miss.
+struct FastIndexEntry
+    key::Tuple{UInt,UInt}
+    entry::CompatEntry
 end
-const FAST_INDEX = FastIndex(Dict{Tuple{UInt,UInt},CompatEntry}())
-const FAST_INDEX_LOCK = ReentrantLock()
+mutable struct FastIndexSlot
+    @atomic value::Union{Nothing,FastIndexEntry}
+end
 const FAST_INDEX_MAX = 2048
+const FAST_INDEX = [FastIndexSlot(nothing) for _ in 1:FAST_INDEX_MAX]
+const FAST_INDEX_LOCK = ReentrantLock()
+fast_index_slot(key::Tuple{UInt,UInt}) = FAST_INDEX[Int(hash(key) & UInt(FAST_INDEX_MAX - 1)) + 1]
 
 function invalidate_fast_index!()
     lock(FAST_INDEX_LOCK) do
-        @atomic FAST_INDEX.dict = Dict{Tuple{UInt,UInt},CompatEntry}()
+        for slot in FAST_INDEX
+            @atomic :release slot.value = nothing
+        end
     end
     return
 end
 
 function fast_compat_entry(accel, scope, procs::Vector{<:Processor})
     key = (objectid(accel), scope_key(scope))
+    slot = fast_index_slot(key)
     while true
-        entry = get(@atomic(FAST_INDEX.dict), key, nothing)
-        if entry !== nothing && entry.generation == COMPAT_PROCS_GENERATION[] &&
-           entry.scope === scope && entry.procs == procs
-            return entry::CompatEntry
+        cached = @atomic :acquire slot.value
+        if cached !== nothing && cached.key == key
+            entry = cached.entry
+            if entry.generation == COMPAT_PROCS_GENERATION[] &&
+               entry.scope === scope && entry.procs == procs
+                return entry
+            end
         end
         entry = compat_entry(accel, scope, procs)
         published = lock(FAST_INDEX_LOCK) do
             entry.generation == COMPAT_PROCS_GENERATION[] || return false
-            dict = @atomic FAST_INDEX.dict
-            if haskey(dict, key) || length(dict) < FAST_INDEX_MAX
-                dict = copy(dict)
-                dict[key] = entry
-                @atomic FAST_INDEX.dict = dict
-            end
+            @atomic :release slot.value = FastIndexEntry(key, entry)
             return true
         end
         published && return entry

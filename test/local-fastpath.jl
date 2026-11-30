@@ -291,16 +291,22 @@ fast_values() = collect(values(@atomic Dagger.Sch.FAST_INDEX.dict))
     @testset "the lock-free snapshot is bounded and follows invalidation" begin
         procs = Processor[ThreadProc(me, 1)]
         Dagger.Sch.invalidate_compat_procs_cache!()
-        @test isempty(@atomic Dagger.Sch.FAST_INDEX.dict)
+        @test all(slot -> (@atomic slot.value) === nothing, Dagger.Sch.FAST_INDEX)
         fetch(Dagger.@spawn FP_TINY(1))
-        nprocs() == 1 && @test !isempty(@atomic Dagger.Sch.FAST_INDEX.dict)
+        nprocs() == 1 && @test !all(slot -> (@atomic slot.value) === nothing, Dagger.Sch.FAST_INDEX)
         Dagger.Sch.invalidate_compat_procs_cache!()
-        @test isempty(@atomic Dagger.Sch.FAST_INDEX.dict)
+        @test all(slot -> (@atomic slot.value) === nothing, Dagger.Sch.FAST_INDEX)
         scopes = [Dagger.ExactScope(ThreadProc(me, t)) for t in 1:(Dagger.Sch.FAST_INDEX_MAX + 50)]
         entries = [Dagger.Sch.fast_compat_entry(accel, sc, procs) for sc in scopes]
-        # beyond the bound an entry is still returned, it is just not kept in the snapshot
+        # More keys than slots replace collisions but still return exact entries.
         @test all(i -> entries[i].scope === scopes[i], eachindex(scopes))
-        @test length(@atomic Dagger.Sch.FAST_INDEX.dict) <= Dagger.Sch.FAST_INDEX_MAX
+        @test length(Dagger.Sch.FAST_INDEX) == Dagger.Sch.FAST_INDEX_MAX
+        # Force a collision with a different scope under the requested key.
+        scope = first(scopes)
+        key = (objectid(accel), Dagger.Sch.scope_key(scope))
+        slot = Dagger.Sch.fast_index_slot(key)
+        @atomic :release slot.value = Dagger.Sch.FastIndexEntry(key, last(entries))
+        @test Dagger.Sch.fast_compat_entry(accel, scope, procs).scope === scope
         Dagger.Sch.invalidate_compat_procs_cache!()
     end
 end
