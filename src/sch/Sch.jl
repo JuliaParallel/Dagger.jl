@@ -391,6 +391,7 @@ function _cleanup_proc(uid, log_sink)
         empty!(states.dict)
         @atomic states.snap = Dict{Processor,ProcessorState}()
         Threads.atomic_add!(states.version, 1)
+        states.retired[] = true
     end
 end
 function cleanup_proc(state, p, log_sink)
@@ -1739,9 +1740,11 @@ mutable struct ProcessorStateDict
     # runner with nothing of its own skips the steal scan while it is zero: the scan
     # locks every other queue, O(threads) per idle wake-up.
     queued::Threads.Atomic{Int}
+    # Retired schedulers may be omitted from the next registry snapshot.
+    retired::Threads.Atomic{Bool}
     ProcessorStateDict() = new(MemPool.ReadWriteLock(), Dict{Processor,ProcessorState}(), Dict{Processor,ProcessorState}(),
                                Threads.Atomic{Int}(0), Set{Int}(), ReentrantLock(),
-                               Threads.Atomic{Int}(0))
+                               Threads.Atomic{Int}(0), Threads.Atomic{Bool}(false))
 end
 mutable struct ProcessorStateTable
     @atomic table::Dict{UInt64,ProcessorStateDict}
@@ -1756,7 +1759,14 @@ function proc_states(uid::UInt64=Dagger.get_tls().sch_uid)
         existing = get(cur, uid, nothing)
         existing === nothing || return existing
         dict = ProcessorStateDict()
-        new = copy(cur); new[uid] = dict
+        # Retain active scheduler entries only. Without pruning, every batch
+        # startup recopies every UID ever used by this worker.
+        new = Dict{UInt64,ProcessorStateDict}()
+        sizehint!(new, length(cur) + 1)
+        for (old_uid, old_states) in cur
+            old_states.retired[] || (new[old_uid] = old_states)
+        end
+        new[uid] = dict
         @atomic PROCESSOR_TASK_STATE.table = new
         return dict
     end
