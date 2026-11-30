@@ -1857,6 +1857,7 @@ SPMD tag / `MPIRefID` allocation stays deterministic across ranks.
 function distribute_tasks_hierarchical!(queue::DataDepsTaskQueue)
     seen_tasks = queue.seen_tasks
     if isempty(seen_tasks)
+        report_hier_stats(0, 0, 0)
         return
     end
 

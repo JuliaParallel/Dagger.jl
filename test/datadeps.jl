@@ -176,6 +176,19 @@ end
  end
 end
 
+@testset "Empty planners each publish a timing report" begin
+    timings = Dagger.with_datadeps_timing() do
+        for hierarchical in (false, true)
+            Dagger.spawn_datadeps(;hierarchical) do
+                nothing
+            end
+        end
+    end
+    @test length(timings) == 2
+    @test map(s -> s.planner, timings) == [:flat, :hierarchical]
+    @test all(s -> s.ntasks == 0 && s.section_tasks == 0, timings)
+end
+
 @testset "Datadeps planning timing" begin
     old = (Dagger.HIER_TIMING[], Dagger.HIER_TIMING_REPORT[])
     A = zeros(4, 4); B = ones(4, 4)
