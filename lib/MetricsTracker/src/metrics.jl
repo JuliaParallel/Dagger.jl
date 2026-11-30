@@ -98,8 +98,11 @@ local_metrics_cache(mod::Module, context::Symbol, key) =
         Dict{AbstractMetric, Any}()
     end
 
-const GLOBAL_METRICS_CACHE = Base.Lockable(MetricsCache())
-global_metrics_cache(f) = lock(f, GLOBAL_METRICS_CACHE)
+const GLOBAL_METRICS_CACHE = MetricsCache()
+const GLOBAL_METRICS_LOCK = ReentrantLock()
+global_metrics_cache(f) = lock(GLOBAL_METRICS_LOCK) do
+    f(GLOBAL_METRICS_CACHE)
+end
 global_metrics_cache(f, mod::Module, context::Symbol, key) = global_metrics_cache() do cache
     inner_cache = get!(get!(cache, (mod, context)) do
         Dict{Any, Dict{AbstractMetric, Any}}()

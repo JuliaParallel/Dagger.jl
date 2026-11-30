@@ -12,7 +12,7 @@ TaskLocalValues = "ed4db957-447d-4319-bfb6-7fa9ae7ecf34"
 [compat]
 MacroTools = "0.5.13"
 ScopedValues = "1.2.1"
-Serialization = "1.11.0"
+Serialization = "1"
 TaskLocalValues = "0.1.1"
 
 [extras]
