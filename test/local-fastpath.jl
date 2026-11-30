@@ -314,6 +314,11 @@ end
         slot = Dagger.Sch.fast_index_slot(key)
         @atomic :release slot.value = Dagger.Sch.FastIndexEntry(key, last(entries))
         @test Dagger.Sch.fast_compat_entry(accel, scope, procs).scope === scope
+        current = Dagger.Sch.fast_compat_entry(accel, scope, procs)
+        stale = Dagger.Sch.CompatEntry(current.generation - UInt(1), current.scope,
+                                     current.procs, current.compat, nothing, missing)
+        @atomic :release slot.value = Dagger.Sch.FastIndexEntry(key, stale)
+        @test Dagger.Sch.fast_compat_entry(accel, scope, procs) !== stale
         Dagger.Sch.invalidate_compat_procs_cache!()
     end
 end
