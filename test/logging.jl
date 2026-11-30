@@ -260,7 +260,14 @@ end
         @test Dagger.render_logs(logs, :graphviz) !== nothing
 
         # PlotsExt
-        @test Dagger.render_logs(logs, :plots_gantt) !== nothing
+        gantt = Dagger.render_logs(logs, :plots_gantt)
+        @test gantt !== nothing
+        @test !isempty(gantt[1][:annotations])
+        hidden = Dagger.render_logs(logs, :plots_gantt; show_task_ids=false)
+        @test isempty(hidden[1][:annotations])
+        for target in (:processor, :scheduler)
+            @test isempty(Dagger.render_logs(logs, :plots_gantt; target)[1][:annotations])
+        end
 
         # JSON3Ext
         @test Dagger.show_logs(logs, :chrome_trace) !== nothing
