@@ -92,6 +92,10 @@ it does not rank threads by their individual measured transfer rates. Tasks
 with explicit resource overrides, restricted input scopes, remote or device
 candidates, or uniform execution use the general path.
 
+The general path also uses two-choice pressure ranking for a large candidate
+set consisting entirely of CPU threads on one worker, including a remote
+worker. Cross-worker and non-CPU candidates keep the transfer-aware cost path.
+
 After these operations have been performed for each task, the tasks will be
 fired off to their appropriate worker for handling.
 
