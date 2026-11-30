@@ -692,6 +692,52 @@ function set_key_stored!(accel::DistributedAcceleration, cache::AliasedObjectCac
     set_key_stored!(cache_raw, space, ainfo, value)
 end
 
+# Concrete arrays and registered wrappers retain their existing cache path.
+# Unknown declared types are checked on their owner, where their value is known.
+function slot_metadata_needs_check(::Type{T}) where T
+    type_may_alias(T) || return false
+    isconcretetype(T) || return true
+    return isstructtype(T) && !ismutabletype(T) && !isbitstype(T) &&
+           !(T <: AbstractArray) && move_rewrap_child_types(T) === nothing
+end
+slot_metadata_needs_check(::Type{C}) where {T,C<:Chunk{T}} = slot_metadata_needs_check(T)
+
+# Aliasing already identifies the mutable payload. Only immutable metadata must
+# match; payload contents may have changed since the source was registered.
+leaf_metadata_equal(x, y) = false
+leaf_metadata_equal(x::String, y::String) = isequal(x, y)
+function leaf_metadata_equal(x::T, y::T) where T
+    ismutabletype(T) && return true
+    isbitstype(T) && return x === y
+    isstructtype(T) || return x === y
+    for i in 1:fieldcount(T)
+        isdefined(x, i) == isdefined(y, i) || return false
+        isdefined(x, i) || continue
+        leaf_metadata_equal(getfield(x, i), getfield(y, i)) || return false
+    end
+    return true
+end
+function leaf_metadata_matches_chunk(x, original::Chunk)
+    value = x isa Chunk ? unwrap(x) : x
+    return !slot_metadata_needs_check(typeof(value)) || leaf_metadata_equal(value, unwrap(original))
+end
+function reject_aliased_leaf_metadata(::Type{T}) where T
+    throw(ArgumentError("Aliased leaf values of type $T have different metadata. " *
+                        "Define Dagger.move_rewrap_parts and Dagger.move_rewrap_build " *
+                        "(plus the MPI metadata hooks when using MPI) to rebuild " *
+                        "each wrapper around the shared storage."))
+end
+function check_aliased_leaf_metadata!(accel::Acceleration, cache::AliasedObjectCache,
+                                      x, ainfo::AbstractAliasing, x_space::MemorySpace)
+    source_cache = AliasedObjectCache(accel, x_space, cache.chunk)
+    original = get_stored(source_cache, ainfo)
+    owner = root_worker_id(original)
+    matches = owner == myid() ? leaf_metadata_matches_chunk(x, original) :
+              remotecall_fetch(leaf_metadata_matches_chunk, owner, x, original)
+    matches || reject_aliased_leaf_metadata(typeof(x))
+    return
+end
+
 function aliased_object!(f, cache::AliasedObjectCache, x; ainfo=aliasing(cache.accel, x, identity))
     # An aliasing without identity (`NoAliasing`, an empty `CombinedAliasing`,
     # ...) is equal for every value that has it, so it cannot be the cache key:
@@ -708,6 +754,11 @@ function aliased_object!(f, cache::AliasedObjectCache, x; ainfo=aliasing(cache.a
         set_key_stored!(cache.accel, cache, x_space, ainfo, x_chunk)
     end
     if is_stored(cache, ainfo)
+        # In-place slots return the requested object in `generate_slot!`.
+        # Cross-space leaf reuse must not substitute another wrapper's header.
+        if slot_metadata_needs_check(typeof(x)) && x_space != cache.space
+            check_aliased_leaf_metadata!(cache.accel, cache, x, ainfo, x_space)
+        end
         return get_stored(cache, ainfo)
     else
         y = f(x)

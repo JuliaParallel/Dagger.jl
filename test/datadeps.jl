@@ -1726,3 +1726,5 @@ end
         end
     end
 end
+
+include("datadeps/slot_metadata.jl")
