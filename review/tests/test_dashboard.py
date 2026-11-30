@@ -102,6 +102,22 @@ class DashboardTest(unittest.TestCase):
         path.write_text(json.dumps({"repo": {"head": self.metadata["head"], "diff_id": "new"}}))
         self.assertEqual(dashboard.merge_order(dashboard.status_row(output, self.remote, fresh=True))[0], 0)
 
+    def test_registered_brief_keeps_pr_identity_without_colocated_evidence(self):
+        output_dir = self.folder.parent / "custom-output"
+        output_dir.mkdir()
+        (output_dir / "report.validated.json").write_text(json.dumps({
+            "pr": self.metadata, "repo": {"head": self.metadata["head"]},
+        }))
+        (output_dir / "brief.md").write_text("# Review")
+        registry = {self.folder.parent: [output_dir]}
+        with mock.patch.object(worktree, "worktrees", return_value=[self.tree]), \
+                mock.patch.object(worktree, "registered_outputs", return_value=registry):
+            output, = dashboard.reviews(self.tree["path"])
+        self.assertEqual(output.key, ("example/dagger", 1))
+        row = dashboard.status_row(output, self.remote, fresh=True)
+        self.assertEqual(row["ci"], "SUCCESS")
+        self.assertEqual(dashboard.merge_order(row)[0], 0)
+
     def test_dashboard_does_not_bind_a_maintainer_request(self):
         report = {"repo": {"head": self.metadata["head"]}, "categories": {}, "findings": [
             {"id": "F1", "title": "A finding", "severity": "blocker", "claims": []}

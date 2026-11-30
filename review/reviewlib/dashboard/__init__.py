@@ -76,6 +76,11 @@ def reviews(repo):
             except (OSError, ValueError):
                 pass  # The output may consist only of an existing brief.
             pr = pr or collected.get("pr") or {}
+            if not pr and not collected:
+                try:
+                    pr = (worktree.load_report(folder) or {}).get("pr") or {}
+                except (OSError, ValueError):
+                    pass  # The report may be in the process of being written.
             if not pr and not collected and not any((folder / name).is_file()
                                                     for name in ("report.validated.json", "brief.md")):
                 continue

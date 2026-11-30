@@ -717,6 +717,8 @@ def cmd_submit(args) -> int:
         answers.bind(out, _load(validated))
     final = _with_holds(out, validate.finalize(report, ev, result))
     final["answer_round"] = answers.load_state(out)["rounds"]
+    if ev.get("pr"):
+        final["pr"] = ev["pr"]
     _dump(validated, final)
     text = render.brief(final, ev, fmt="text")
     with open(os.path.join(out, "brief.txt"), "w", encoding="utf-8") as fh:
