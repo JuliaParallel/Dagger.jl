@@ -114,6 +114,10 @@ end
         # default pool is threads 2 and 3.
         script = """
             using Dagger
+            const Distributed = parentmodule(Dagger.myid)
+            using .Distributed
+            worker = only(addprocs(1; exeflags=`--project=\$(Base.active_project()) -t 2,2`))
+            @everywhere using Dagger
             default_tids = Threads.threadpooltids(:default)
             interactive_tids = Threads.threadpooltids(:interactive)
             threadprocs = sort!([p for p in Dagger.get_processors(Dagger.OSProc())
@@ -122,14 +126,22 @@ end
             # Where a task pinned to each ThreadProc actually runs
             exact_tids = [fetch(Dagger.@spawn scope=Dagger.ExactScope(p) Threads.threadid())
                           for p in threadprocs]
-            # Where unconstrained tasks run
+            # Where tasks scoped to this worker run without an exact thread
             sleep_tid() = (sleep(0.05); Threads.threadid())
-            free_tids = sort!(unique(fetch.([Dagger.@spawn sleep_tid() for _ in 1:16])))
+            free_tids = sort!(unique(fetch.(
+                [Dagger.@spawn scope=Dagger.scope(worker=myid()) sleep_tid() for _ in 1:16])))
             # Worker-ID assignment picks the worker's first CPU thread
             A = Dagger.distribute(ones(4, 4), Dagger.Blocks(2, 2), fill(1, 2, 2))
             grid_tids = sort!(unique([fetch(c; raw=true).processor.tid for c in A.chunks]))
+            worker_first_tid = first(remotecall_fetch(Threads.threadpooltids, worker, :default))
+            data = reshape(collect(1:16), 4, 4)
+            B = Dagger.distribute(data, Dagger.Blocks(2, 2), fill(worker, 2, 2))
+            mixed_grid = unique([fetch(c; raw=true).processor for c in B.chunks])
+            mixed_grid_ok = mixed_grid == [Dagger.ThreadProc(worker, worker_first_tid)] &&
+                            collect(B) == data
+            rmprocs(worker)
             println(repr((; default_tids, interactive_tids, proc_tids, exact_tids,
-                            free_tids, grid_tids)))
+                            free_tids, grid_tids, worker_first_tid, mixed_grid_ok)))
             """
         # Resolve packages and preferences (the transport) like this process
         load_path = join(Base.load_path(), Sys.iswindows() ? ';' : ':')
@@ -158,6 +170,8 @@ end
             @test isempty(intersect(result.free_tids, result.interactive_tids))
             @test result.free_tids ⊆ result.default_tids
             @test result.grid_tids == [first(result.default_tids)]
+            @test result.worker_first_tid == 3
+            @test result.mixed_grid_ok
         end
     end
 end
