@@ -1825,7 +1825,7 @@ end
         # Base.datatype_pointerfree(typeof(ni_to.ptr_free_imm)) -> true (SimpleImmutable is pointer-free)
         # !ismutable(typeof(ni_to)) -> true (NestedImmutable is immutable)
 
-        Dagger.move!(ni_to, ni_from)
+        @test_logs Dagger.move!(ni_to, ni_from)
 
         # For an immutable `ni_to`, `move!` cannot change its direct fields using `setfield!`.
         # It can only affect `ni_to` if its fields are mutable objects whose contents are changed.
@@ -1883,7 +1883,6 @@ end
 
     @testset "LU Factorization Objects" begin
         using LinearAlgebra # Ensure it's explicitly used here, though already in outer scope
-        println("Julia version in LU test: ", VERSION) # Print version
 
         A_from_data = rand(Float64, 3, 3)
         # Ensure A_from_data is not singular for robust testing if needed, though LU handles singular.
@@ -1945,14 +1944,9 @@ end
 
         # More detailed check: reconstruct matrix from F_to and see if it matches A_from_data
         # L*U should give P*A_from_data
-        L_to = LowerTriangular(F_to.factors)
-        for i in 1:size(L_to,1); L_to[i,i] = 1.0; end
+        L_to = UnitLowerTriangular(F_to.factors)
         U_to = UpperTriangular(F_to.factors)
-        # Use LinearAlgebra.ipiv_to_perm to correctly convert ipiv to a permutation vector
-        # Try calling via getfield to diagnose UndefVarError
-        ipiv_to_perm_func = getfield(LinearAlgebra, :ipiv_to_perm)
-        perm_vec = ipiv_to_perm_func(F_to.ipiv, size(A_from_data,1))
-        P_to_matrix = Matrix{Float64}(I, size(A_from_data))[:, perm_vec] # Permutation matrix
+        @test L_to * U_to ≈ A_from_data[F_to.p, :]
 
         # Reconstructed A from F_to should be P_from_inv * L_from * U_from
         # A = P⁻¹LU. So P*A = LU.
