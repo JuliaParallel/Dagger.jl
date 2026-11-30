@@ -121,6 +121,16 @@ function compute_remainder_for_arg!(state::DataDepsState,
         all_local && return NoAliasing(), 0
     end
 
+    # A move may change the concrete value type (e.g. Array -> device array),
+    # and its physical aliasing can then differ. The original dependency's
+    # by-value contract still applies to every converted slot.
+    origin_ainfo = get(state.ainfo_cache, arg_w, nothing)
+    if origin_ainfo === nothing
+        # A wrapper containing handles can be rebuilt even in its own space.
+        origin_ainfo = aliasing!(state, state.arg_origin[arg_w.arg], arg_w)
+    end
+    describes_memory(origin_ainfo)::Bool || return NoAliasing(), 0
+
     target_ainfo = aliasing!(state, target_space, arg_w)
 
     # An argument whose aliasing describes no memory is read-only and passed by

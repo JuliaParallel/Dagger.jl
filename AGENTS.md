@@ -1232,7 +1232,7 @@ this section verbatim). Each entry is one bullet starting with `- `.
     must wait for a slot's users has to track them itself: a region-end free
     keyed on the slot's ainfo races the tasks still reading it (what happened
     to cached `NoAliasing` copies before PR #792), which is why
-    `free_unkeyed_copies!` waits on every task recorded in `add_reader!`. Test
+    `copy_users` records every reader for the matching `CopyKey` free. Test
     ordering with multithreaded workers, frees with slow readers that check the
     buffer is still allocated, and "nothing is copied in" with a `move!` that
     raises. Beware that aliasing is per *dependency*, and "no memory" must
@@ -1281,3 +1281,13 @@ this section verbatim). Each entry is one bullet starting with `- `.
      vector altogether: the existing cache tables hold copies and the lazy
      `UnkeyedSlots` holds their readers. The store stays mutable to avoid
      re-boxing its large immutable value on dynamically typed planning paths.
+
+114. **A by-value dependency keeps its contract after backend conversion.**
+     A host `Vector` can declare `NoAliasing` while `move` returns a device
+     array whose ordinary aliasing describes its device buffer. Remainder
+     planning must check the original dependency before comparing destination
+     spans: those spans can differ in both count and address space. Otherwise
+     a host-only NoAliasing declaration fails a host-to-device read with a span
+     count assertion, or schedules an unordered copy into an already complete
+     by-value slot. Test the host declaration alone; declaring the converted
+     GPU type NoAliasing as well hides this failure.

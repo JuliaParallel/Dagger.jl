@@ -14,6 +14,13 @@ end
 include(joinpath(@__DIR__, "array", "sparse_defs.jl"))
 include(joinpath(@__DIR__, "array", "linalg", "matvec_defs.jl"))
 include(joinpath(@__DIR__, "gpu_distributed.jl"))
+include(joinpath(@__DIR__, "noaliasing_gpu_defs.jl"))
+
+@testset "NoAliasing device arguments ($name)" for (name, scope) in GPU_SCOPES
+    cpu_proc = first(filter(p -> p isa Dagger.ThreadProc,
+                            collect(Dagger.get_processors(Dagger.OSProc()))))
+    test_noaliasing_gpu(; src_scope=Dagger.ExactScope(cpu_proc), dst_scope=scope)
+end
 
 @testset "Dense matvec ($name)" for (name, scope) in GPU_SCOPES
     Dagger.with_options(; scope) do
