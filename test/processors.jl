@@ -122,7 +122,7 @@ end
         # the flags this suite was started with. It takes thread 1, so the
         # default pool is threads 2 and 3.
         script = """
-            using Dagger
+            using Dagger, Test
             const Distributed = parentmodule(Dagger.myid)
             using .Distributed
             worker = only(addprocs(1; exeflags=`--project=\$(Base.active_project()) -t 2,2`))
@@ -149,8 +149,17 @@ end
             mixed_grid_ok = mixed_grid == [Dagger.ThreadProc(worker, worker_first_tid)] &&
                             collect(B) == data
             rmprocs(worker)
-            println(repr((; default_tids, interactive_tids, proc_tids, exact_tids,
-                            free_tids, grid_tids, worker_first_tid, mixed_grid_ok)))
+            @testset "Interactive-thread subprocess" begin
+                @test interactive_tids == [1]
+                @test default_tids == [2, 3]
+                @test proc_tids == default_tids
+                @test exact_tids == default_tids
+                @test isempty(intersect(free_tids, interactive_tids))
+                @test free_tids ⊆ default_tids
+                @test grid_tids == [first(default_tids)]
+                @test worker_first_tid == 3
+                @test mixed_grid_ok
+            end
             """
         # Resolve packages and preferences (the transport) like this process
         load_path = join(Base.load_path(), Sys.iswindows() ? ';' : ':')
@@ -168,19 +177,6 @@ end
         @test success(child)
         if !success(child)
             println(stderr, "Interactive-thread subprocess output:\n", output)
-        else
-            result = eval(Meta.parse(last(split(chomp(output), '\n'))))
-            @test result.interactive_tids == [1]
-            @test result.default_tids == [2, 3]
-            # A ThreadProc for every default thread, and none for the
-            # interactive one
-            @test result.proc_tids == result.default_tids
-            @test result.exact_tids == result.default_tids
-            @test isempty(intersect(result.free_tids, result.interactive_tids))
-            @test result.free_tids ⊆ result.default_tids
-            @test result.grid_tids == [first(result.default_tids)]
-            @test result.worker_first_tid == 3
-            @test result.mixed_grid_ok
         end
     end
 end
