@@ -324,8 +324,16 @@ function raw_all_plain(::Type{T}) where {T}
 end
 const RAW_ENABLED = Dict{DataType,Bool}()
 const RAW_ENABLED_LOCK = ReentrantLock()
+const RAW_ENABLED_WORLD = Ref{UInt}(0)
 function raw_enabled(::Type{T}) where {T}
     lock(RAW_ENABLED_LOCK) do
+        # A package loaded after the first transfer can add a custom
+        # serializer. Cached eligibility must follow that method-table change.
+        world = Base.get_world_counter()
+        if RAW_ENABLED_WORLD[] != world
+            empty!(RAW_ENABLED)
+            RAW_ENABLED_WORLD[] = world
+        end
         get!(() -> raw_all_plain(T), RAW_ENABLED, T)
     end
 end

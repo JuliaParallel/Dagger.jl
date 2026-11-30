@@ -59,6 +59,9 @@ end
 struct OwnSerialized                   # a type with its own `serialize` keeps it
     v::Vector{Float64}
 end
+struct LateSerialized
+    v::Vector{Float64}
+end
 Serialization.serialize(s::Serialization.AbstractSerializer, x::OwnSerialized) =
     (Serialization.serialize_type(s, OwnSerialized); Serialization.serialize(s, x.v .* 2))
 Serialization.deserialize(s::Serialization.AbstractSerializer, ::Type{OwnSerialized}) =
@@ -160,6 +163,11 @@ guard_check(b::GuardedBundle) = b.total == 2.0 * length(b.v)
         @test Dagger.inplace_mpi_parts((Padded[Padded(1, 2)], [1.0])) !== nothing   # the other array still goes raw
         @test length(first(Dagger.inplace_mpi_parts((Padded[Padded(1, 2)], [1.0])))) == 1
         @test Dagger.inplace_mpi_parts(own_make(3)) === nothing             # its own `serialize` is kept
+        late = LateSerialized(ones(3))
+        @test Dagger.inplace_mpi_parts(late) !== nothing
+        @eval Serialization.serialize(s::Serialization.AbstractSerializer, x::LateSerialized) =
+            (Serialization.serialize_type(s, LateSerialized); Serialization.serialize(s, 2 .* x.v))
+        @test Base.invokelatest(Dagger.inplace_mpi_parts, late) === nothing
         @test Dagger.inplace_mpi_parts(view_make(3)) === nothing            # array and a view of it: sharing kept
         let a = ones(4)
             header = Dict{Symbol,Any}(:a => Any[Ref(a)])
