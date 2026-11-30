@@ -180,7 +180,7 @@ end
 function set_failed!(state, origin, thunk=origin)
     @assert islocked(state.lock)
 
-    if haskey(state.cache, thunk)
+    if origin !== thunk && haskey(state.cache, thunk)
         @assert state.errored[thunk]
         # We've already been called previously with this thunk
         return

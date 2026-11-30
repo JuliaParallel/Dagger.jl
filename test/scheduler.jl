@@ -95,6 +95,33 @@ end
 end
 
 @testset "Scheduler" begin
+    @testset "cached root failures still notify dependents" begin
+        origin = delayed(error)("root failure")
+        dependent = delayed(identity)(origin)
+        root_error = ErrorException("root failure")
+        state = (lock=ReentrantLock(),
+                 cache=IdDict{Any,Any}(origin => root_error),
+                 errored=IdDict{Any,Bool}(origin => true),
+                 ready=[origin],
+                 waiting_data=IdDict{Any,Any}(origin => [dependent]),
+                 waiting=IdDict{Any,Any}(dependent => [origin]),
+                 futures=IdDict{Any,Any}())
+        lock(state.lock) do
+            Dagger.Sch.set_failed!(state, origin)
+        end
+        @test state.cache[origin] === root_error
+        @test isempty(state.ready)
+        @test isempty(state.waiting_data)
+        @test isempty(state.waiting)
+        @test state.errored[dependent]
+        @test state.cache[dependent] isa Dagger.DTaskFailedException
+        # A repeated edge must preserve the first failure object.
+        dependent_error = state.cache[dependent]
+        lock(state.lock) do
+            Dagger.Sch.set_failed!(state, origin, dependent)
+        end
+        @test state.cache[dependent] === dependent_error
+    end
     @testset "Scheduler options" begin
         @testset "single worker" begin
             options = SchedulerOptions(;single=1)
