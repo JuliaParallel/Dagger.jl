@@ -119,13 +119,22 @@ class DashboardTest(unittest.TestCase):
 
     def test_old_evidence_is_stale_before_the_first_brief(self):
         (self.folder / "pr.json").write_text(json.dumps(self.metadata))
-        (self.folder / "evidence.json").write_text(json.dumps({"repo": {"head": "b" * 40}}))
+        path = self.folder / "evidence.json"
+        head = self.metadata["head"]
+        path.write_text(json.dumps({"repo": {"head": "b" * 40, "head_commit": head}}))
         with mock.patch.object(worktree, "worktrees", return_value=[self.tree]), \
                 mock.patch.object(worktree, "registered_outputs", return_value={}):
             output, = dashboard.reviews(self.tree["path"])
-        row = dashboard.status_row(output, self.remote, fresh=True)
-        self.assertTrue(row["stale"])
-        self.assertEqual(row["action"], "Refresh and review the new head")
+            row = dashboard.status_row(output, self.remote, fresh=True)
+            self.assertTrue(row["stale"])
+            self.assertEqual(row["action"], "Refresh and review the new head")
+
+            # Refreshing a PR records its new head without moving the checkout.
+            path.write_text(json.dumps({"repo": {"head": head, "head_commit": "b" * 40}}))
+            output, = dashboard.reviews(self.tree["path"])
+            row = dashboard.status_row(output, self.remote, fresh=True)
+            self.assertFalse(row["stale"])
+            self.assertEqual(row["action"], "Finish the review")
 
     def test_pr_brief_requires_a_current_diff_and_committed_head(self):
         (self.folder / "pr.json").write_text(json.dumps(self.metadata))

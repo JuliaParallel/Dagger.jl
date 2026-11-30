@@ -217,7 +217,9 @@ def status_row(output, remote, fresh):
     if key:
         known_head = pr.get("head") or pr.get("head_commit")
         head = (remote or {}).get("headRefOid") or known_head
-        collected_head = collected.get("head_commit") or collected.get("head")
+        collected_head = collected.get("head")
+        if collected_head in (None, "WORKTREE"):
+            collected_head = collected.get("head_commit")
         head_stale = any(validate.superseded(candidate, head)
                          for candidate in (known_head, report_head, collected_head))
         stale = diff_stale or head_stale or report_head == "WORKTREE"
