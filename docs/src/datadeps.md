@@ -319,7 +319,7 @@ fetch(result) # 12.0
 
 Both tasks above use the piece stored on `owner`, since the selected thread
 processor has no exact piece of its own. Its reader follows the write through
-the same dependency rules as ordinary mutable data. Tasks selecting different
-pieces operate on different storage; sharing a `Shard` handle does not make
-those pieces one buffer. Asking for a processor with no piece or stored ancestor
+the same dependency rules as ordinary mutable data. Pieces with disjoint
+storage can proceed independently; pieces sharing memory retain the ordinary
+aliasing dependencies. Asking for a processor with no piece or stored ancestor
 raises `KeyError`.
