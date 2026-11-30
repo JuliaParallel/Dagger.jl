@@ -380,6 +380,8 @@ julia --project=test/cudaenv test/mpi/run.jl 2 2 test/mpi/cuda.jl
 
 ## Rank-local task graphs
 
+Rank-local graphs require an MPI tag limit of at least `2^22 - 1`.
+
 Under SPMD every rank plans every task. When a phase of a program has a
 data-dependent amount of work that differs per rank (building a local tree, say), the
 shared graph forces all ranks to plan all of it, and the task counts have to agree.
