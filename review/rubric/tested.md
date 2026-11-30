@@ -45,8 +45,9 @@ configurations?
 - **fail**: new behavior with no assertion; a bug fix with no regression test; a new test file that is
   never run; tests weakened, skipped or deleted to get green; an applicable configuration failing.
 - **na**: no behavior changed (comments, docs).
-- **unverified**: neither CI results nor coverage were collected, so you can show tests exist but not
-  that they ran or passed. Say exactly which command or CI job would settle it.
+- **unverified**: when there is no established test failure or gap and the available evidence does
+  not establish that the applicable tests passed. Pending or skipped jobs and results for another
+  revision cannot support a pass. Say which command or CI job would settle it.
 
 ## Dagger-specific
 

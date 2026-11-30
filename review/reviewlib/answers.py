@@ -398,15 +398,32 @@ _ANY_HEADER = re.compile(r"^[ \t]*\[")
 _BINDING_LINE = re.compile(r"^[ \t]*binding[ \t]*=")
 
 
-def _write_tags(out_dir: str, planned: dict[tuple[str, int], str]) -> bool:
-    """Write `binding = "<tag>"` into the entries `planned` names ((kind, index) -> tag), editing
-    answers.toml as text so the maintainer's comments and layout survive. The result is parsed again and
-    must be the same entries with only those tags set; if it is not (an entry written as an inline table,
-    a header inside a multi-line string), nothing is written and False is returned."""
-    path = os.path.join(out_dir, ANSWERS_FILE)
-    with open(path, encoding="utf-8") as fh:
-        text = fh.read()
-    lines = text.splitlines(keepends=True)
+def _entry_kind(line: str) -> str | None:
+    match = _ENTRY_HEADER.match(line.rstrip("\r\n"))
+    if match:
+        return match.group(1)
+    if not line.lstrip(" \t").startswith("[["):
+        return None
+    # TOML permits quoted keys in array-of-table headers. Accept only an
+    # empty top-level hold or change, excluding nested tables.
+    try:
+        header = tomllib.loads(line)
+    except tomllib.TOMLDecodeError:
+        return None
+    return next((kind for kind in BINDING_KINDS if header == {kind: [{}]}), None)
+
+
+def _at_toml_boundary(lines: list[str], index: int) -> bool:
+    # A real header or assignment follows a complete prefix. The same text inside a multiline
+    # string or array follows an unterminated value. Let tomllib distinguish those cases.
+    try:
+        tomllib.loads("".join(lines[:index]))
+    except tomllib.TOMLDecodeError:
+        return False
+    return True
+
+
+def _insert_tags(lines: list[str], planned: dict[tuple[str, int], str], *, check_boundaries: bool) -> str:
     seen = {k: -1 for k in BINDING_KINDS}
     out: list[str] = []
     k = 0
@@ -414,10 +431,9 @@ def _write_tags(out_dir: str, planned: dict[tuple[str, int], str]) -> bool:
         line = lines[k]
         out.append(line)
         k += 1
-        m = _ENTRY_HEADER.match(line.rstrip("\r\n"))
-        if not m:
+        kind = _entry_kind(line)
+        if kind is None or (check_boundaries and not _at_toml_boundary(lines, k - 1)):
             continue
-        kind = m.group(1)
         seen[kind] += 1
         tag = planned.get((kind, seen[kind]))
         if tag is None:
@@ -427,29 +443,53 @@ def _write_tags(out_dir: str, planned: dict[tuple[str, int], str]) -> bool:
         tag_line = f"binding = {json.dumps(tag)}\n"
         # An entry that already has a `binding` line (one copied from another entry) has it replaced.
         j = k
-        while j < len(lines) and not _ANY_HEADER.match(lines[j]) and not _BINDING_LINE.match(lines[j]):
+        while j < len(lines):
+            if (_ANY_HEADER.match(lines[j]) or _BINDING_LINE.match(lines[j])) and (
+                not check_boundaries or _at_toml_boundary(lines, j)
+            ):
+                break
             j += 1
         if j < len(lines) and _BINDING_LINE.match(lines[j]):
             out += lines[k:j] + [tag_line]
             k = j + 1
         else:
             out.append(tag_line)
-    new = "".join(out)
+    return "".join(out)
+
+
+def _write_tags(out_dir: str, planned: dict[tuple[str, int], str]) -> bool:
+    """Write `binding = "<tag>"` into the entries `planned` names ((kind, index) -> tag), editing
+    answers.toml as text so the maintainer's comments and layout survive. The result is parsed again and
+    must be the same entries with only those tags set; if it is not (e.g. an entry is written as an
+    inline table), nothing is written and False is returned."""
+    path = os.path.join(out_dir, ANSWERS_FILE)
+    with open(path, encoding="utf-8") as fh:
+        text = fh.read()
     try:
-        before, after = tomllib.loads(text), tomllib.loads(new)
+        expected = tomllib.loads(text)
     except tomllib.TOMLDecodeError:
         return False
     for (kind, i), tag in planned.items():
-        if i >= len(before.get(kind) or []):
+        if i >= len(expected.get(kind) or []):
             return False
-        before[kind][i] = {**before[kind][i], "binding": tag}
-    if before != after:
-        return False
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        fh.write(new)
-    os.replace(tmp, path)
-    return True
+        expected[kind][i]["binding"] = tag
+
+    # Most files can be edited in one scan. If an example inside a multiline
+    # value was mistaken for syntax, the round-trip check rejects the edit.
+    lines = text.splitlines(keepends=True)
+    for check_boundaries in (False, True):
+        new = _insert_tags(lines, planned, check_boundaries=check_boundaries)
+        try:
+            actual = tomllib.loads(new)
+        except tomllib.TOMLDecodeError:
+            continue
+        if actual == expected:
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                fh.write(new)
+            os.replace(tmp, path)
+            return True
+    return False
 
 
 def lookup(final: dict, ref) -> dict | None:
@@ -460,7 +500,7 @@ def lookup(final: dict, ref) -> dict | None:
     return by_id.get(ref)
 
 
-def bind(out_dir: str, final: dict, rebind: tuple[str, ...] = ()) -> dict[str, list[dict]]:
+def bind(out_dir: str, final: dict, rebind: tuple[str, ...] = (), *, record: bool = True) -> dict[str, list[dict]]:
     """Resolve every [[change]] and [[hold]] in answers.toml against the brief `final`, binding each entry
     used for the first time to the finding its reference names now. Returns {"change": [...], "hold": [...]}
     with, per entry, {entry, state, finding, number, message}; `state` is:
@@ -471,9 +511,12 @@ def bind(out_dir: str, final: dict, rebind: tuple[str, ...] = ()) -> dict[str, l
       "stale"   no finding in the brief matches the one it was bound to (withdrawn, regrouped, retitled)
       "missing" never bound, and the brief has no finding by that number or id
 
+    Stale rows also include the previous and current titles at the recorded reference.
+
     `rebind` names the kinds ("change", "hold") whose stale entries are bound afresh to what their reference
     names now: the maintainer's way of saying "the finding under this number is still the one I meant".
-    `changes --rebind` confirms stale changes and `holds --rebind` stale holds; neither touches the other."""
+    `changes --rebind` confirms stale changes and `holds --rebind` stale holds; neither touches the other.
+    `record=False` resolves bindings without writing tags or snapshots."""
     path = os.path.join(out_dir, BINDINGS_FILE)
     old: dict[str, dict] = {}
     if os.path.isfile(path):
@@ -481,16 +524,19 @@ def bind(out_dir: str, final: dict, rebind: tuple[str, ...] = ()) -> dict[str, l
             old = json.load(fh)
     numbers = finding_numbers(final)
     findings = final.get("findings") or []
+    by_id = {f["id"]: f for f in findings}
+    by_number = {number: by_id[ident] for ident, number in numbers.items()}
     loaded = {"change": load_changes(out_dir), "hold": load_holds(out_dir)}
     # Which record each entry is tied to. An entry without a tag (new, or bound before tags existed) gets
     # one, and takes over the record its ordinal key had; so does the second of two entries with one tag
     # (an entry copied with its tag), which takes the record over only if it still names the same finding.
     keys: dict[str, list[str | None]] = {}
+    legacy_keys: dict[str, list[str | None]] = {}
     inherited: dict[str, list[dict | None]] = {}
     planned: dict[tuple[str, int], str] = {}
     used = {e["binding"] for es in loaded.values() for e in es if e["binding"]}
     for kind, entries in loaded.items():
-        legacy = _legacy_keys(entries, kind)
+        legacy = legacy_keys[kind] = _legacy_keys(entries, kind)
         ks, inh, mine = [], [], set()
         for i, (e, lkey) in enumerate(zip(entries, legacy)):
             tag = e["binding"]
@@ -505,15 +551,18 @@ def bind(out_dir: str, final: dict, rebind: tuple[str, ...] = ()) -> dict[str, l
                 prior = old.get(lkey) if tag is None else old.get(f"{kind}@{tag}")
                 if prior is not None and tag is None:
                     prior = {**prior, "ref": e["finding"]}
-                fresh = new_tag(used)
-                used.add(fresh)
-                planned[(kind, i)] = fresh
-                ks.append(f"{kind}@{fresh}")
+                if record:
+                    fresh = new_tag(used)
+                    used.add(fresh)
+                    planned[(kind, i)] = fresh
+                    ks.append(f"{kind}@{fresh}")
+                else:
+                    ks.append(lkey)
                 inh.append(prior)
         keys[kind], inherited[kind] = ks, inh
     if planned and not _write_tags(out_dir, planned):
         for (kind, i) in planned:                     # untaggable: the entry keeps the ordinal key
-            keys[kind][i] = _legacy_keys(loaded[kind], kind)[i]
+            keys[kind][i] = legacy_keys[kind][i]
         planned = {}
     for (kind, i), tag in planned.items():
         loaded[kind][i]["binding"] = tag
@@ -527,6 +576,7 @@ def bind(out_dir: str, final: dict, rebind: tuple[str, ...] = ()) -> dict[str, l
             if e["finding"] is None:
                 continue
             ref = e["finding"]
+            f = (by_number if isinstance(ref, int) else by_id).get(ref)
             snap = prior if prior is not None else old.get(key)
             if snap is not None and snap.get("ref", ref) != ref:
                 snap = None                           # `finding` was edited: the entry is re-pointed
@@ -541,21 +591,20 @@ def bind(out_dir: str, final: dict, rebind: tuple[str, ...] = ()) -> dict[str, l
                                f"recorded as finding {snap['number']} ({snap['id']}); the brief now shows it as "
                                f"finding {n} ({match['id']})")
                     continue
-                if not (kind in rebind and lookup(final, ref) is not None):
+                if not (kind in rebind and f is not None):
                     new[key] = {**snap, "ref": ref}
-                    now = lookup(final, ref)
-                    row.update(state="stale", message=(
+                    row.update(state="stale", previous_title=snap["title"],
+                               current_title=f["title"] if f else None, message=(
                         f"`finding = {json.dumps(ref)}` was recorded for finding {snap['number']} ({snap['id']}) "
                         f"\"{snap['title']}\", which is no longer in the brief: the review was re-run and that "
                         "finding was withdrawn, regrouped or retitled. "
-                        + (f"Finding {json.dumps(ref)} is now \"{now['title']}\"." if now else
+                        + (f"Finding {json.dumps(ref)} is now \"{f['title']}\"." if f else
                            f"There is no finding {json.dumps(ref)} now.")
                         + " Ask the maintainer which finding the entry means now: they re-point it by editing its "
                           "`finding` in answers.toml or, if the finding now under that reference is the one they "
                           f"meant, by running `{'changes' if kind == 'change' else 'holds'} --rebind` (which re-binds "
                           f"every stale [[{kind}]], and nothing else)."))
                     continue
-            f = lookup(final, ref)
             if f is None:
                 row.update(state="missing", message=(
                     f"`finding = {json.dumps(ref)}`: the brief has no such finding (numbers 1-{len(numbers)}, "
@@ -564,17 +613,23 @@ def bind(out_dir: str, final: dict, rebind: tuple[str, ...] = ()) -> dict[str, l
             new[key] = _snapshot(f, numbers[f["id"]], ref)
             row.update(state="ok", finding=f, number=numbers[f["id"]],
                        message="re-bound at the maintainer's request" if snap is not None else "")
-    if new != old:
+    if record and new != old:
         with open(path, "w", encoding="utf-8") as fh:
             json.dump(new, fh, indent=1, ensure_ascii=False)
             fh.write("\n")
     return out
 
 
+def unresolved_entries(rows: dict[str, list[dict]]):
+    for kind in ("change", "hold"):
+        for index, row in enumerate(rows.get(kind, []), 1):
+            if row["state"] in ("stale", "missing"):
+                yield kind, index, row
+
+
 def unresolved(rows: dict[str, list[dict]]) -> list[str]:
-    """One line per [[change]] or [[hold]] that names no finding in the brief: reasons to refuse to act."""
-    return [f"[[{kind}]] {k}: {r['message']}" for kind in ("change", "hold")
-            for k, r in enumerate(rows.get(kind, []), 1) if r["state"] in ("stale", "missing")]
+    """One line per [[change]] or [[hold]] that needs its finding reference resolved."""
+    return [f"[[{kind}]] {index}: {row['message']}" for kind, index, row in unresolved_entries(rows)]
 
 
 def load_state(out_dir: str) -> dict:

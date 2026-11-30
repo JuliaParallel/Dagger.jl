@@ -3,6 +3,7 @@
 
     python3 review/review.py start    <PR> [--prefix P]  # worktree ../Dagger-<PR>, branch <P>/review/pr<PR>
     python3 review/review.py status                   # every review worktree, and where its review stands
+    python3 review/review.py serve                    # live review dashboard on localhost
     python3 review/review.py collect  [--base REF] [--head REF|WORKTREE] [--pr N] ...
     python3 review/review.py attach   NAME=PATH ... [--remove NAME]   # a measurement made during the review
     python3 review/review.py task     <category>
@@ -44,9 +45,17 @@ def _out_dir(args) -> str:
     elif worktree.load_pr(args.repo):
         out = worktree.state_dir(args.repo)
     else:
-        out = os.path.join(args.repo, "review", "out")
+        out = os.path.join(args.repo, worktree.FALLBACK_OUT)
     os.makedirs(out, exist_ok=True)
     return out
+
+
+def _register_output(args, out: str) -> None:
+    if args.out:
+        try:
+            worktree.register_output(args.repo, out)
+        except (GitError, OSError) as err:
+            print(f"warning: could not register review output for the dashboard: {err}", file=sys.stderr)
 
 
 def _shown(path: str) -> str:
@@ -355,6 +364,12 @@ def cmd_status(args) -> int:
     return 0
 
 
+def cmd_serve(args) -> int:
+    from reviewlib import dashboard
+
+    return dashboard.serve(args.repo, args.port, offline=args.offline)
+
+
 def cmd_collect(args) -> int:
     pr = worktree.load_pr(args.repo)
     if pr:
@@ -409,6 +424,7 @@ def cmd_collect(args) -> int:
             os.replace(os.path.join(frag_dir, name), os.path.join(prev_dir, name))
         os.rmdir(frag_dir)
     os.makedirs(frag_dir, exist_ok=True)
+    _register_output(args, out)
     print(render.evidence_overview(ev))
     print(f"\nevidence: {os.path.relpath(path)}  (id {ev['evidence_id']})")
     if carried:
@@ -675,6 +691,7 @@ def cmd_submit(args) -> int:
     if not os.path.isfile(ev_path):
         sys.exit(f"no evidence at {ev_path}; run `review.py collect` first")
     ev = _load(ev_path)
+    answer_round = answers.load_state(out)["rounds"]
     path = _report_path(args, out)
     if not os.path.isfile(path):
         sys.exit(f"no report at {path} and no fragments in {out}/fragments")
@@ -700,12 +717,16 @@ def cmd_submit(args) -> int:
         # Entries written while the maintainer read the brief being replaced mean findings of *that* brief.
         answers.bind(out, _load(validated))
     final = _with_holds(out, validate.finalize(report, ev, result))
+    final["answer_round"] = answer_round
+    if ev.get("pr"):
+        final["pr"] = ev["pr"]
     _dump(validated, final)
     text = render.brief(final, ev, fmt="text")
     with open(os.path.join(out, "brief.txt"), "w", encoding="utf-8") as fh:
         fh.write(text + "\n")
     with open(os.path.join(out, "brief.md"), "w", encoding="utf-8") as fh:
         fh.write(render.brief(final, ev, fmt="md") + "\n")
+    _register_output(args, out)
     print(text)
     print(f"\nACCEPTED. Written: {_shown(out)}/report.validated.json, brief.txt, brief.md")
     return 0
@@ -747,6 +768,11 @@ def main(argv=None) -> int:
     p = sub.add_parser("status", help="list review worktrees and where each review stands")
     p.add_argument("--check-holds", action="store_true", help="also check each hold's `watch` condition with gh")
     p.set_defaults(fn=cmd_status)
+
+    p = sub.add_parser("serve", help="serve the read-only review dashboard on localhost")
+    p.add_argument("--port", type=int, default=8787, help="loopback port (default: 8787)")
+    p.add_argument("--offline", action="store_true", help="use local review state without polling GitHub")
+    p.set_defaults(fn=cmd_serve)
 
     p = sub.add_parser("collect", help="gather evidence about a change into evidence.json")
     p.add_argument("--base", help="base revision (default: where the PR head forked from its base branch, even once merged; "
@@ -818,7 +844,7 @@ def main(argv=None) -> int:
     p.add_argument("--evidence")
     p.add_argument("--format", choices=("text", "md"), default="text")
     p.add_argument("--nits", action="store_true", help="also list findings that are only nits (text format)")
-    p.add_argument("--verbose", action="store_true", help="show what each reviewer said under every finding (text format)")
+    p.add_argument("--verbose", action="store_true", help="show each reviewer's claims and all explanations (text format)")
     p.set_defaults(fn=cmd_render)
 
     p = sub.add_parser("schema", help="regenerate report.schema.json from categories.toml")

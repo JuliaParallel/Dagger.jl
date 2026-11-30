@@ -1109,7 +1109,116 @@ this section verbatim). Each entry is one bullet starting with `- `.
     GC-managed buffer of the same size behind, which for 16 8 MB slots per
     region was 989 MiB of GC allocation and 35 collections over 8 regions.
 
-99. **Disabling interactive threads needs version-specific Julia CLI flags.**
+102. **Check TOML edit locations with the parser before inserting bindings.**
+    A maintainer's multiline answer can contain a literal `[[hold]]` or
+    `binding = ...`. Counting it as syntax can make the tag rewrite fail its
+    round-trip check and fall back to ordinal keys, so deleting one real hold
+    moves another onto the wrong finding. Parse the prefix at each candidate
+    location to distinguish complete TOML from an open multiline value.
+
+103. **In eager mode, the scheduler's root thunk counts as running for the
+    scheduler's whole life.** `start_state` credits it to `running_count`, and
+    it gives the credit back only after `state.halt` is notified. So
+    `running_count == 0` never happens before a halt, and any wait for "all
+    running work has drained" must allow for the root (`<= 1` while it is
+    alive, as `cancel!`'s halt drain does via `_eager_root_thunk`). The old
+    halt only looked fast because `cancel!`'s fallback pass interrupted the
+    root, which released its credit; once the fallback skipped the root,
+    every `cancel!(; halt_sch=true)` waited out its full 5 s timeout (PR
+    #803). Note also that thunks waiting on dependencies hold no credit until
+    they become ready, so `running_count` covers running and ready work only.
+    Compare the root by identity and not-finished state, not by id alone:
+    Thunk pooling (lesson 8) hands a recycled thunk a fresh id.
+
+104. **Per-processor bookkeeping registered together must be dropped
+    together.** The processor runner records a task's `cancel_tokens` entry
+    in the same lock as its `task_specs` entry, but `DoTaskSpec` dropped the
+    token only for cancelled tasks. Every normally finished task's token
+    stayed behind for the processor's lifetime, and `cancel!`'s pre-running
+    pass (tokens with no `istate.tasks` entry) took each one for a task that
+    had not started yet: every `cancel!()` re-"cancelled" every task the
+    processor had ever run, posting a discarded `InterruptException` result
+    and leaving its id in `istate.cancelled` for good. Nothing visible broke,
+    so it went unnoticed until `cancel!` had to report whether it did
+    anything (PR #803). When code infers a state ("not started yet") from the
+    *absence* of one entry next to the *presence* of another, check that
+    every exit path removes them as a pair.
+
+105. **A queued cancellation result does not yet mark the thunk finished.**
+     A second cancel can acquire the scheduler lock before its result loop.
+     It must recognize a cancellation already queued for this thunk, or the
+     fallback posts another result and reports a cancellation it did not make.
+     Hold the scheduler lock across both requests in a regression test so the
+     result loop cannot make the race disappear. Reset the pending marker
+     when recycling a thunk or invalidating a completed result for replay.
+
+106. **Never leave a timer running that Dagger cannot stop on its own.**
+    A background task that loops on `sleep` (or any repeating `Timer`) keeps
+    libuv's event loop alive. Julia writes a package image only once that loop
+    is idle (`jl_task_wait_empty`), printing a notice after 10 ms and every
+    15 s after that: "waiting for IO to finish" on Julia 1.10-1.12, "Waiting
+    for background task / IO / timer to finish" on 1.13 and later (match
+    both when testing for it). The `errormonitor_tracked` reaper slept
+    once a second until the tracked list was empty, but a downstream package
+    whose precompile workload ran one `Dagger.@spawn` left the eager
+    scheduler's tasks tracked forever, so its precompilation never finished
+    (killed after 300 s); PackageCompiler builds are exposed the same way.
+    Tasks blocked on a `Condition` or `Channel` are harmless here: they hold no
+    libuv handle, and a downstream image never serializes Dagger's globals.
+    Do periodic housekeeping on a path that already runs (the tracked list is
+    now swept by the push that doubles it). And check what a background loop's
+    *last* iteration did before removing it: the reaper's final sweep was what
+    emptied the tracked list of `Task`s before Dagger's own image was written,
+    and without it precompilation fails with "Task cannot be serialized". The
+    precompile workload now waits for the interrupted tasks and empties the
+    list itself.
+
+107. **A wrapper lives in the host memory space unless something says
+    otherwise, and may share its parent's aliasing.** `memory_space` has
+    methods for device arrays, not for `Transpose`, `Adjoint` or a `SubArray`
+    of one, so `transpose(X)` of a `CuArray` is a host-space argument whose
+    `aliasing` is exactly `X`'s. Datadeps' aliased-object cache keys slots by
+    aliasing and records a key's original in the space where it is *first*
+    seen, so a region using both `transpose(X)` and `X` registers `X`'s memory
+    as a host original, and the device slot for `X` -- `X` itself -- was
+    recorded as a Datadeps copy and freed at region end. The same key sharing
+    also handed one argument the other's slot before lesson 108's fix: a task
+    asking for `InOut(A)` on another worker, after one reading
+    `In(transpose(A))`, received a `Transpose`, and its write landed
+    transposed in `A`. Never assume one object has one key in one space, and
+    never assume a slot `f` returns is not the user's own object; check
+    `slot_holds_value` before recording it for freeing.
+
+108. **A wrapper reaches the aliased-object cache only through its leaf, and
+    two arguments can share one aliasing exactly.** `transpose(A)`'s
+    `aliasing` *is* `A`'s, and three places assumed one argument per aliasing
+    key. `move_rewrap` cached unregistered wrappers as leaves, so `Transpose`
+    and `A` shared a cache entry and one received the other's slot: a remote
+    `InOut(A)` after `In(transpose(A))` got a `Transpose`, and its
+    `x[1,2] += 10` landed in `A[2,1]`. `generate_slot!`'s in-place path
+    returned the cache's value rather than the argument, so a copy's
+    origin-space source could be the *other* argument, and the data arrived
+    transposed. And `populate_ainfo!` links arguments only when an ainfo is
+    new, so a second argument with an *equal* ainfo had no history and was
+    "refreshed" from its stale origin over a write. Wrappers that use the
+    generic struct `aliasing` (`PermutedDimsArray`, `ReshapedArray`) fail the
+    opposite way: their key differs from the parent's, so as leaves each got
+    a private copy of the parent's memory in a space that must hold only one.
+    Any wrapper whose memory is its parent's needs the `move_rewrap` protocol
+    and remainder forwarding; the cache holds only leaves. For a whole-object
+    container such as `DSparseArray`, use the latest overlapping history entry
+    to find the source space. Copy the aliasing root itself: a view's copy
+    would update only part of the destination while marking the entire
+    container current. Two gaps remain:
+    `reshape(A::Array, n)` is a second *leaf* over `A`'s memory with a
+    different shape, which the cache cannot tell apart without per-hit shape
+    information (a collective under MPI); and `Symmetric`/`Hermitian` claim
+    the whole parent while `copyto!` between them copies one triangle, so
+    the protocol alone is not enough for them. Test with a remote reader
+    *and* a remote writer, in both orders: in one process every slot is the
+    argument itself, so none of this is visible.
+
+109. **Disabling interactive threads needs version-specific Julia CLI flags.**
     Julia 1.10 and 1.11 reject `-t N,0`; their `-t N` already creates only
     default-pool threads. On Julia 1.12 and later, `-t N` adds an interactive
     thread, so use `-t N,0` when a subprocess requires no interactive pool.

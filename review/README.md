@@ -39,7 +39,29 @@ Findings can also wait on someone or something; an agent can check the `--watch`
     $R status --check-holds                          # every review's holds, and whether they are met
 
 Each PR's review lives in its own worktree, with its state in `.review/` there, so several reviews can run
-for days side by side; `$R status` lists them. Agents follow [`REVIEW.md`](REVIEW.md). Requires Python 3.11+ and git; `gh` only for `--pr`.
+for days side by side; `$R status` lists them. Agents follow [`REVIEW.md`](REVIEW.md). Requires Python 3.11+ and git.
+GitHub-backed reviews and the dashboard's optional live status use `gh`.
+
+## Live dashboard
+
+Run `$R serve` and open [the local dashboard](http://127.0.0.1:8787/). It groups active
+reviews by next action and links to GitHub checks and local Markdown briefs. Merge candidates
+with current briefs, passing checks and findings limited to nits come first. Each group sorts
+by increasing score using 100 points per active blocker, 10 per active should-fix and 1 per
+active nit. Stale and unfinished reviews follow the current PR reviews. The dashboard lists both PR
+reviews and local branch, commit-range, and worktree reviews. It discovers `.review/` and
+`review/out/` in each Git worktree. Discovery skips symlinked default output directories.
+Pass the target as a custom `--out` to `collect` or `submit` to register it.
+The page rereads the worktrees every three seconds. When authenticated `gh` is available, one
+GitHub query every 45 seconds refreshes PR state, head, mergeability and the check rollup.
+`$R serve --offline` uses local review state only. The server binds to loopback and reads
+review files without changing them. The rendered brief shows a live section for unresolved change
+requests and holds. The dashboard links directly to it when resolving entries is the next action.
+The section shows the reference as written, the original finding
+when recorded, and whether that reference points to a different finding today.
+
+Install [Pandoc](https://pandoc.org/installing.html) to render the briefs in the browser. The
+Markdown source and download remain available without Pandoc. Use `--port` to pick another port.
 
 ## The categories
 
@@ -50,7 +72,7 @@ Genericity · Extensible · Applicable · Scalable · Documented · Tested
 
 Verdicts are `pass`, `concern`, `fail`, `unverified` (could not be established; says what is missing) and
 `na`. Some categories cannot `pass` on reading alone: Performance and Allocations need an attached
-benchmark comparison, Tested needs CI results or coverage, Compatible and Documented need the static API
+benchmark comparison, Tested needs passing CI results or coverage, Compatible and Documented need the static API
 and docstring scan (always available). That gating is the `pass_requires_evidence` field.
 
 ## What is computed, and what is judged
