@@ -121,10 +121,10 @@ function write_dag(io, t::Thunk)
                     name = argids[arg]
                 else
                     argids[arg] = name
-                    c = write_node(io, arg, c, name)
+                    c = write_argument_node(io, arg, c, name)
                 end
             else
-                c = write_node(io, arg, c, name)
+                c = write_argument_node(io, arg, c, name)
             end
             # Arg-to-compute edges
             write_edge(io, name, id)
@@ -199,7 +199,7 @@ function write_node(io, t, c, ctx, id=dec(hash(t)))
     c
 end
 
-function write_node(io, t, c, name::String)
+function write_argument_node(io, t, c, name::String)
     l = replace(node_label(t), "\""=>"")
     println(io, "$(node_name(name)) [label=\"$l\"];")
     c

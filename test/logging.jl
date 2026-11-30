@@ -13,6 +13,19 @@ import Colors, GraphViz, DataFrames, Plots, JSON3
         @test startswith(output, "strict digraph {")
         @test endswith(output, "}\n")
     end
+    io = IOBuffer()
+    Dagger.show_logs(io, task, :graphviz_simple)
+    output = String(take!(io))
+    @test occursin("n_$(upstream.id) [label=", output)
+    @test occursin("n_$(task.id) [label=", output)
+    @test occursin("n_$(upstream.id) -> n_$(task.id)", output)
+
+    chunk_task = Thunk(identity, Dagger.Argument(1, Dagger.tochunk([1, 2])))
+    io = IOBuffer()
+    Dagger.show_logs(io, chunk_task, :graphviz_simple)
+    output = String(take!(io))
+    @test occursin("n_arg_1_to_$(chunk_task.id) [label=", output)
+    @test occursin("n_arg_1_to_$(chunk_task.id) -> n_$(chunk_task.id)", output)
 end
 @testset "GraphViz simple legacy and typed move events" begin
     tsl = Dagger.TimespanLogging
