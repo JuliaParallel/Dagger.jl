@@ -21,16 +21,6 @@ mutable struct StreamStore{T,B}
                  true, false, Threads.Condition())
 end
 
-function tid_to_uid(thunk_id)
-    lock(Sch.EAGER_ID_MAP) do id_map
-        for (uid, otid) in id_map
-            if thunk_id == otid
-                return uid
-            end
-        end
-    end
-end
-
 function Base.put!(store::StreamStore{T,B}, value) where {T,B}
     thunk_id = STREAM_THUNK_ID[]
     @lock store.lock begin
@@ -39,15 +29,37 @@ function Base.put!(store::StreamStore{T,B}, value) where {T,B}
             throw(InvalidStateException("Stream is closed", :closed))
         end
         @dagdebug thunk_id :stream "adding $value ($(length(store.output_streams)) outputs)"
-        for output_uid in keys(store.output_streams)
+        # Snapshot the output uids before iterating. The `wait` below drops
+        # `store.lock`, and `add_waiters!`/`remove_waiters!` mutate
+        # `output_streams` under that same lock. Julia's `Dict` iteration does
+        # not detect concurrent insertion: an insert that rehashes mid-iteration
+        # silently revisits some entries and skips others, so a value would be
+        # delivered twice to one output or never to another, with no error --
+        # and revisiting an output we already filled parks us on a full buffer
+        # that nobody will drain, hanging the producer for good.
+        # A waiter added while we wait therefore starts at the *next* value,
+        # which is both well-defined and what the old code did by accident
+        # whenever the Dict happened not to rehash.
+        output_uids = @reusable_vector :stream_store_put!_output_uids UInt UInt(0) 32
+        append!(output_uids, keys(store.output_streams))
+        for output_uid in output_uids
+            # An earlier output's wait may have outlived this one.
+            haskey(store.output_streams, output_uid) || continue
             if !haskey(store.output_buffers, output_uid)
                 initialize_output_stream!(store, output_uid)
             end
             buffer = store.output_buffers[output_uid]
+            skip = false
             while isfull(buffer)
                 if !isopen(store)
                     @dagdebug thunk_id :stream "closed!"
                     throw(InvalidStateException("Stream is closed", :closed))
+                end
+                # Buffer may have been removed by remove_waiters! while we waited
+                if !haskey(store.output_buffers, output_uid) || !isopen(buffer)
+                    @dagdebug thunk_id :stream "output buffer removed, skipping"
+                    skip = true
+                    break
                 end
                 @dagdebug thunk_id :stream "buffer full ($(length(buffer)) values), waiting"
                 wait(store.lock)
@@ -56,39 +68,9 @@ function Base.put!(store::StreamStore{T,B}, value) where {T,B}
                 end
                 task_may_cancel!()
             end
-            put!(buffer, value)
+            skip || put!(buffer, value)
         end
         notify(store.lock)
-    end
-end
-
-function Base.take!(store::StreamStore, id::UInt)
-    thunk_id = STREAM_THUNK_ID[]
-    @lock store.lock begin
-        if !haskey(store.output_buffers, id)
-            @assert haskey(store.output_streams, id)
-            error("Must first check isempty(store, id) before taking from a stream")
-        end
-        buffer = store.output_buffers[id]
-        while isempty(buffer) && isopen(store, id)
-            @dagdebug thunk_id :stream "no elements, not taking"
-            wait(store.lock)
-            task_may_cancel!()
-        end
-        @dagdebug thunk_id :stream "wait finished"
-        if !isopen(store, id)
-            @dagdebug thunk_id :stream "closed!"
-            throw(InvalidStateException("Stream is closed", :closed))
-        end
-        unlock(store.lock)
-        value = try
-            take!(buffer)
-        finally
-            lock(store.lock)
-        end
-        @dagdebug thunk_id :stream "value accepted"
-        notify(store.lock)
-        return value
     end
 end
 
@@ -97,24 +79,6 @@ Returns whether the store is actively open. Only check this when deciding if
 new values can be pushed.
 """
 Base.isopen(store::StreamStore) = store.open
-
-"""
-Returns whether the store is actively open, or if closing, still has remaining
-messages for `id`. Only check this when deciding if existing values can be
-taken.
-"""
-function Base.isopen(store::StreamStore, id::UInt)
-    @lock store.lock begin
-        if !haskey(store.output_buffers, id)
-            @assert haskey(store.output_streams, id)
-            return store.open
-        end
-        if !isempty(store.output_buffers[id])
-            return true
-        end
-        return store.open
-    end
-end
 
 function Base.close(store::StreamStore)
     @lock store.lock begin
@@ -146,9 +110,15 @@ end
 function remove_waiters!(store::StreamStore, waiters::Vector{UInt})
     @lock store.lock begin
         for w in waiters
-            delete!(store.output_buffers, w)
+            # Close and remove the output buffer so the output thread can exit
+            if haskey(store.output_buffers, w)
+                close(store.output_buffers[w])
+                delete!(store.output_buffers, w)
+            end
+            delete!(store.output_streams, w)
+            delete!(store.output_fetchers, w)
             idx = findfirst(wo->wo==w, store.waiters)
-            deleteat!(store.waiters, idx)
+            idx !== nothing && deleteat!(store.waiters, idx)
             delete!(store.input_streams, w)
         end
         notify(store.lock)
@@ -207,6 +177,9 @@ function initialize_input_stream!(our_store::StreamStore{OT,OB}, input_stream::S
                 rethrow()
             end
         finally
+            # Signal stream! that no more values will arrive, so it can exit
+            # gracefully instead of blocking forever on take!(buffer)
+            close(buffer)
             @dagdebug STREAM_THUNK_ID[] :stream "input stream closed"
         end
     end)
@@ -243,18 +216,15 @@ function initialize_output_stream!(our_store::StreamStore{T,B}, output_uid::UInt
                 rethrow()
             end
         finally
+            # Close the channel so the downstream input pull thread can detect
+            # that this upstream source is exhausted and exit gracefully
+            close(output_fetcher.chan)
             @dagdebug thunk_id :stream "output stream closed"
         end
     end)
 end
 
-Base.put!(stream::Stream, @nospecialize(value)) = put!(stream.store, value)
-
-function Base.isopen(stream::Stream, id::UInt)::Bool
-    return MemPool.access_ref(stream.store_ref.handle, id) do store, id
-        return isopen(store::StreamStore, id)
-    end
-end
+Base.put!(stream::Stream, value) = put!(stream.store, value)
 
 function Base.close(stream::Stream)
     MemPool.access_ref(stream.store_ref.handle) do store
@@ -289,6 +259,20 @@ struct StreamingFunction{F, S}
         new{F, S}(f, stream, max_evals)
 end
 
+struct DestPostMigration
+    thunk_id::Int
+    cancel_token::CancelToken
+    f
+    DestPostMigration(thunk_id, tls, f) = new(thunk_id, tls.cancel_token, f)
+end
+function (dpm::DestPostMigration)(store, unsent)
+    STREAM_THUNK_ID[] = dpm.thunk_id
+    @assert !in_task()
+    tls = DTaskTLS(OSProc(), typemax(UInt64), nothing, [], dpm.cancel_token, false, current_acceleration())
+    set_tls!(tls)
+    return dpm.f(store, unsent)
+end
+
 function migrate_stream!(stream::Stream, w::Integer=myid())
     # Perform migration of the StreamStore
     # MemPool will block access to the new ref until the migration completes
@@ -318,11 +302,8 @@ function migrate_stream!(stream::Stream, w::Integer=myid())
                                              empty!(store.output_buffers)
                                              return (unsent_inputs, unsent_outputs)
                                          end,
-                                         dest_post_migration=(store, unsent)->begin
+                                         dest_post_migration=DestPostMigration(thunk_id, tls, (store, unsent)->begin
                                              # Initialize the StreamStore on the destination with the unsent inputs/outputs.
-                                             STREAM_THUNK_ID[] = thunk_id
-                                             @assert !in_task()
-                                             set_tls!(tls)
                                              #get_tls().cancel_token = MemPool.access_ref(identity, remote_cancel_token; local_only=true)
                                              unsent_inputs, unsent_outputs = unsent
                                              for (input_uid, inputs) in unsent_inputs
@@ -342,7 +323,7 @@ function migrate_stream!(stream::Stream, w::Integer=myid())
                                              # Reset the state of this new store
                                              store.open = true
                                              store.migrating = false
-                                         end,
+                                         end),
                                          post_migration=store->begin
                                              # Indicate that this store has migrated
                                              store.migrating = true
@@ -361,26 +342,27 @@ function migrate_stream!(stream::Stream, w::Integer=myid())
 end
 
 struct StreamingTaskQueue <: AbstractTaskQueue
-    tasks::Vector{Pair{DTaskSpec,DTask}}
+    tasks::Vector{DTaskPair}
     self_streams::Dict{UInt,Any}
-    StreamingTaskQueue() = new(Pair{DTaskSpec,DTask}[],
+    StreamingTaskQueue() = new(DTaskPair[],
                                Dict{UInt,Any}())
 end
 
-function enqueue!(queue::StreamingTaskQueue, spec::Pair{DTaskSpec,DTask})
-    push!(queue.tasks, spec)
-    initialize_streaming!(queue.self_streams, spec...)
+function enqueue!(queue::StreamingTaskQueue, pair::DTaskPair)
+    pair = initialize_streaming!(queue.self_streams, pair)
+    push!(queue.tasks, pair)
 end
 
-function enqueue!(queue::StreamingTaskQueue, specs::Vector{Pair{DTaskSpec,DTask}})
-    append!(queue.tasks, specs)
-    for (spec, task) in specs
-        initialize_streaming!(queue.self_streams, spec, task)
+function enqueue!(queue::StreamingTaskQueue, pairs::Vector{DTaskPair})
+    for pair in pairs
+        push!(queue.tasks, initialize_streaming!(queue.self_streams, pair))
     end
 end
 
-function initialize_streaming!(self_streams, spec, task)
-    @assert !isa(spec.f, StreamingFunction) "Task is already in streaming form"
+function initialize_streaming!(self_streams, pair::DTaskPair)
+    spec = pair.spec
+    task = pair.task
+    @assert !isa(value(spec.fargs[1]), StreamingFunction) "Task is already in streaming form"
 
     # Calculate the return type of the called function
     T_old = Base.uniontypes(task.metadata.return_type)
@@ -390,33 +372,35 @@ function initialize_streaming!(self_streams, spec, task)
     T = task.metadata.return_type = !isempty(T_old) ? Union{T_old...} : Any
 
     # Get input buffer configuration
-    input_buffer_amount = get(spec.options, :stream_input_buffer_amount, 1)
+    input_buffer_amount = something(spec.options.stream_input_buffer_amount, 1)
     if input_buffer_amount <= 0
         throw(ArgumentError("Input buffering is required; please specify a `stream_input_buffer_amount` greater than 0"))
     end
 
     # Get output buffer configuration
-    output_buffer_amount = get(spec.options, :stream_output_buffer_amount, 1)
+    output_buffer_amount = something(spec.options.stream_output_buffer_amount, 1)
     if output_buffer_amount <= 0
         throw(ArgumentError("Output buffering is required; please specify a `stream_output_buffer_amount` greater than 0"))
     end
 
     # Create the Stream
-    buffer_type = get(spec.options, :stream_buffer_type, ProcessRingBuffer)
+    buffer_type = something(spec.options.stream_buffer_type, ProcessRingBuffer)
     stream = Stream{T,buffer_type}(task.uid, input_buffer_amount, output_buffer_amount)
     self_streams[task.uid] = stream
 
     # Get max evaluation count
-    max_evals = get(spec.options, :stream_max_evals, -1)
+    max_evals = something(spec.options.stream_max_evals, -1)
     if max_evals == 0
         throw(ArgumentError("stream_max_evals cannot be 0"))
     end
 
     # Wrap the function in a StreamingFunction
-    spec.f = StreamingFunction(spec.f, stream, max_evals)
+    sf = StreamingFunction(value(spec.fargs[1]), stream, max_evals)
+    new_fargs = with_fargs(spec, 1, sf)
 
     # Mark the task as non-blocking
-    spec.options = merge(spec.options, (;occupancy=Dict(Any=>0)))
+    spec.options.occupancy = @something(spec.options.occupancy, Dict())
+    spec.options.occupancy[Any] = 0
 
     # Register Stream globally
     remotecall_wait(1, task.uid, stream) do uid, stream
@@ -424,6 +408,8 @@ function initialize_streaming!(self_streams, spec, task)
             global_streams[uid] = stream
         end
     end
+
+    return DTaskPair(DTaskSpec(new_fargs, spec.options), task)
 end
 
 """
@@ -446,14 +432,14 @@ function spawn_streaming(f::Base.Callable; teardown::Bool=true)
 
         if teardown
             # Start teardown monitor
-            dtasks = map(last, queue.tasks)::Vector{DTask}
+            dtasks = map(pair->pair.task, queue.tasks)::Vector{DTask}
             Sch.errormonitor_tracked("streaming teardown", Threads.@spawn begin
                 # Wait for any task to finish
                 waitany(dtasks)
 
-                # Cancel all tasks
+                # Cancel all tasks (routine teardown, not a user cancellation: no warning)
                 for task in dtasks
-                    cancel!(task; graceful=false)
+                    cancel!(task; graceful=false, warn=false)
                 end
             end)
         end
@@ -516,16 +502,11 @@ function _run_streamingfunction(tls, cancel_token, sf, args...; kwargs...)
     STREAM_THUNK_ID[] = thunk_id
 
     # FIXME: Remove when scheduler is distributed
-    uid = remotecall_fetch(1, thunk_id) do thunk_id
-        lock(Sch.EAGER_ID_MAP) do id_map
-            for (uid, otid) in id_map
-                if thunk_id == otid
-                    return uid
-                end
-            end
-        end
-    end
+    uid = UInt(thunk_id)
 
+    # Save original args before initialize_input_stream! rebinds them to StreamingValues,
+    # so that remove_waiters! can find the upstream Stream objects in the finally block
+    original_args = args
     try
         # TODO: This kwarg song-and-dance is required to ensure that we don't
         # allocate boxes within `stream!`, when possible
@@ -538,7 +519,7 @@ function _run_streamingfunction(tls, cancel_token, sf, args...; kwargs...)
         if !sf.stream.store.migrating
             # Remove ourself as a waiter for upstream Streams
             streams = Set{Stream}()
-            for (idx, arg) in enumerate(args)
+            for (idx, arg) in enumerate(original_args)
                 if arg isa Stream
                     push!(streams, arg)
                 end
@@ -550,7 +531,7 @@ function _run_streamingfunction(tls, cancel_token, sf, args...; kwargs...)
             end
             for stream in streams
                 @dagdebug thunk_id :stream "dropping waiter"
-                remove_waiters!(stream, uid)
+                remove_waiters!(stream, UInt[uid])
                 @dagdebug thunk_id :stream "dropped waiter"
             end
 
@@ -582,8 +563,19 @@ function stream!(sf::StreamingFunction, uid,
         end
 
         # Get values from Stream args/kwargs
-        stream_args = _stream_take_values!(args)
-        stream_kwarg_values = _stream_take_values!(kwarg_values)
+        # An InvalidStateException here means an input stream was closed because
+        # the upstream task finished; exit gracefully in that case
+        local stream_args, stream_kwarg_values
+        try
+            stream_args = _stream_take_values!(args)
+            stream_kwarg_values = _stream_take_values!(kwarg_values)
+        catch err
+            if err isa InvalidStateException
+                @dagdebug STREAM_THUNK_ID[] :stream "input stream closed, exiting"
+                return
+            end
+            rethrow()
+        end
         stream_kwargs = _stream_namedtuple(kwarg_names, stream_kwarg_values)
 
         if length(stream_args) > 0 || length(stream_kwarg_values) > 0
@@ -651,15 +643,24 @@ function task_to_stream(uid::UInt)
     end
 end
 
-function finalize_streaming!(tasks::Vector{Pair{DTaskSpec,DTask}}, self_streams)
+function finalize_streaming!(tasks::Vector{DTaskPair}, self_streams)
     stream_waiter_changes = Dict{UInt,Vector{Pair{UInt,Any}}}()
 
-    for (spec, task) in tasks
+    for (task_idx, pair) in enumerate(tasks)
+        spec = pair.spec
+        task = pair.task
         @assert haskey(self_streams, task.uid)
         our_stream = self_streams[task.uid]
 
         # Adapt args to accept Stream output of other streaming tasks
-        for (idx, (pos, arg)) in enumerate(spec.args)
+        # N.B. `spec.fargs` may be an immutable `Tuple` (for a typed
+        # `DTaskSpec`), so replacement arguments are collected here and
+        # applied all at once afterwards, producing a new `fargs`/`DTaskSpec`.
+        # Allocated lazily (and as a plain `Vector`, not a `Dict`), since most
+        # tasks replace zero or one argument.
+        replacements = nothing
+        for (idx, pos_arg) in enumerate(spec.fargs)
+            arg = value(pos_arg)
             if arg isa DTask
                 # Check if this is a streaming task
                 if haskey(self_streams, arg.uid)
@@ -673,7 +674,10 @@ function finalize_streaming!(tasks::Vector{Pair{DTaskSpec,DTask}}, self_streams)
                     # FIXME: Be configurable
                     input_fetcher = RemoteChannelFetcher()
                     other_stream_handle = Stream(other_stream)
-                    spec.args[idx] = pos => other_stream_handle
+                    if replacements === nothing
+                        replacements = Pair{Int,Any}[]
+                    end
+                    push!(replacements, idx=>other_stream_handle)
                     our_stream.store.input_streams[arg.uid] = other_stream_handle
                     our_stream.store.input_fetchers[arg.uid] = input_fetcher
 
@@ -686,16 +690,9 @@ function finalize_streaming!(tasks::Vector{Pair{DTaskSpec,DTask}}, self_streams)
             end
         end
 
-        # Filter out all streaming options
-        to_filter = (:stream_buffer_type,
-                     :stream_input_buffer_amount, :stream_output_buffer_amount,
-                     :stream_max_evals)
-        spec.options = NamedTuple(filter(opt -> !(opt[1] in to_filter),
-                                         Base.pairs(spec.options)))
-        if haskey(spec.options, :propagates)
-            propagates = filter(opt -> !(opt in to_filter),
-                                spec.options.propagates)
-            spec.options = merge(spec.options, (;propagates))
+        if replacements !== nothing
+            new_fargs = with_fargs(spec, replacements)
+            tasks[task_idx] = DTaskPair(DTaskSpec(new_fargs, spec.options), task)
         end
     end
 

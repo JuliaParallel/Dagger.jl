@@ -148,7 +148,7 @@ function (ta::TaskArguments)(ev::Event{:finish})
     if ev.category == :move
         args = Pair{Union{Symbol,Int},Dagger.LoggedMutableObject}[]
         thunk_id = ev.id.thunk_id::Int
-        pos = ev.id.position::Union{Symbol,Int}
+        pos = Dagger.raw_position(ev.id.position::Dagger.ArgPosition)::Union{Symbol,Int}
         arg = ev.timeline.data
         if ismutable(arg)
             push!(args, pos => Dagger.objectid_or_chunkid(arg))
@@ -172,9 +172,9 @@ init_similar(::TaskArgumentMoves) = TaskArgumentMoves()
 function (ta::TaskArgumentMoves)(ev::Event{:start})
     if ev.category == :move
         data = ev.timeline.data
-        if ismutable(data)
-            thunk_id = ev.id.thunk_id::Int
-            position = ev.id.position::Union{Symbol,Int}
+        thunk_id = ev.id.thunk_id::Int
+        if ismutable(data) && thunk_id != 0 # Ignore Datadeps moves, because we don't have TIDs for them
+            position = Dagger.raw_position(ev.id.position::Dagger.ArgPosition)::Union{Symbol,Int}
             d = get!(Dict{Union{Int,Symbol},Dagger.LoggedMutableObject}, ta.pre_move_args, thunk_id)
             d[position] = Dagger.objectid_or_chunkid(data)
         end
@@ -186,7 +186,7 @@ function (ta::TaskArgumentMoves)(ev::Event{:finish})
         post_data = ev.timeline.data
         if ismutable(post_data)
             thunk_id = ev.id.thunk_id::Int
-            position = ev.id.position::Union{Symbol,Int}
+            position = Dagger.raw_position(ev.id.position::Dagger.ArgPosition)::Union{Symbol,Int}
             if haskey(ta.pre_move_args, thunk_id)
                 d = ta.pre_move_args[thunk_id]
                 if haskey(d, position)
@@ -195,7 +195,7 @@ function (ta::TaskArgumentMoves)(ev::Event{:finish})
                 else
                     @warn "No TID $(thunk_id), Position $(position)"
                 end
-            else
+            elseif thunk_id != 0
                 @warn "No TID $(thunk_id)"
             end
         end
@@ -227,32 +227,24 @@ end
 Records the dependencies of each submitted task.
 """
 struct TaskDependencies end
-function (::TaskDependencies)(ev::Event{:start})
+(td::TaskDependencies)(ev::Event{:start}) = nothing
+function (::TaskDependencies)(ev::Event{:finish})
     local deps_tids::Vector{Int}
     function get_deps!(deps)
         for dep in deps
+            @assert dep isa Dagger.ThunkSyncdep && dep.thunk isa Dagger.WeakThunk
             dep = Dagger.unwrap_weak_checked(dep)
-            if dep isa Dagger.Thunk || dep isa Dagger.Sch.ThunkID
-                push!(deps_tids, dep.id)
-            elseif dep isa Dagger.DTask && myid() == 1
-                tid = lock(Dagger.Sch.EAGER_ID_MAP) do id_map
-                    id_map[dep.uid]
-                end
-                push!(deps_tids, tid)
-            else
-                @warn "Unexpected dependency type: $dep"
-            end
+            @assert dep isa Dagger.Thunk
+            push!(deps_tids, dep.id)
         end
     end
     if ev.category == :add_thunk
         deps_tids = Int[]
-        get_deps!(Iterators.filter(Dagger.istask, Iterators.map(last, ev.timeline.args)))
-        get_deps!(get(Set, ev.timeline.options, :syncdeps))
+        get_deps!(@something(ev.timeline.options.syncdeps, Set{Dagger.ThunkSyncdep}()))
         return ev.id.thunk_id => deps_tids
     end
     return
 end
-(td::TaskDependencies)(ev::Event{:finish}) = nothing
 
 """
     TaskUIDtoTID
@@ -282,6 +274,98 @@ function (::TaskToChunk)(ev::Event{:finish})
         end
     end
     return
+end
+
+"""
+    GCStats
+
+Tracks GC allocations (`Base.GC_Diff.allocd`) between the start and finish of
+each event, using the `gc_num` field already captured in each `Event`.
+"""
+mutable struct GCStats
+    active_starts::Dict{Any, Base.GC_Num}
+end
+GCStats() = GCStats(Dict{Any, Base.GC_Num}())
+init_similar(::GCStats) = GCStats()
+
+function (gs::GCStats)(ev::Event{:start})
+    gs.active_starts[(ev.category, ev.id)] = ev.gc_num
+    nothing
+end
+function (gs::GCStats)(ev::Event{:finish})
+    start_gc = pop!(gs.active_starts, (ev.category, ev.id), nothing)
+    start_gc === nothing && return nothing
+    return Base.GC_Diff(ev.gc_num, start_gc).allocd
+end
+
+const _lock_contention_refcount = Threads.Atomic{Int}(0)
+
+"""
+    LockContentionMetrics
+
+Tracks the number of lock contention events between the start and finish of
+each event. Uses a global atomic refcount to enable/disable
+`Base.Threads.lock_profiling` only while at least one event is in-flight.
+
+Only supported on Julia 1.11+
+"""
+mutable struct LockContentionMetrics
+    active_starts::Dict{Any, Int64}
+end
+LockContentionMetrics() = LockContentionMetrics(Dict{Any, Int64}())
+init_similar(::LockContentionMetrics) = LockContentionMetrics()
+
+function (lc::LockContentionMetrics)(ev::Event{:start})
+    old = Threads.atomic_add!(_lock_contention_refcount, 1)
+    if old == 0
+        Base.Threads.lock_profiling(true)
+    end
+    lc.active_starts[(ev.category, ev.id)] = Int64(Base.Threads.LOCK_CONFLICT_COUNT[])
+    nothing
+end
+function (lc::LockContentionMetrics)(ev::Event{:finish})
+    baseline = pop!(lc.active_starts, (ev.category, ev.id), nothing)
+    baseline === nothing && return nothing
+    current = Int64(Base.Threads.LOCK_CONFLICT_COUNT[])
+    old = Threads.atomic_sub!(_lock_contention_refcount, 1)
+    if old == 1
+        Base.Threads.lock_profiling(false)
+    end
+    return current - baseline
+end
+
+const _compile_timing_refcount = Threads.Atomic{Int}(0)
+
+"""
+    CompileTimeMetrics
+
+Tracks cumulative Julia compile time (via `Base.cumulative_compile_time_ns`)
+between the start and finish of each event. Uses a global atomic refcount to
+enable/disable timing only while at least one event is in-flight.
+"""
+mutable struct CompileTimeMetrics
+    active_starts::Dict{Any, Int64}
+end
+CompileTimeMetrics() = CompileTimeMetrics(Dict{Any, Int64}())
+init_similar(::CompileTimeMetrics) = CompileTimeMetrics()
+
+function (ct::CompileTimeMetrics)(ev::Event{:start})
+    old = Threads.atomic_add!(_compile_timing_refcount, 1)
+    if old == 0
+        Base.cumulative_compile_timing(true)
+    end
+    ct.active_starts[(ev.category, ev.id)] = Int64(Base.cumulative_compile_time_ns()[1])
+    nothing
+end
+function (ct::CompileTimeMetrics)(ev::Event{:finish})
+    baseline = pop!(ct.active_starts, (ev.category, ev.id), nothing)
+    baseline === nothing && return nothing
+    current = Int64(Base.cumulative_compile_time_ns()[1])
+    old = Threads.atomic_sub!(_compile_timing_refcount, 1)
+    if old == 1
+        Base.cumulative_compile_timing(false)
+    end
+    return current - baseline
 end
 
 end # module Events
