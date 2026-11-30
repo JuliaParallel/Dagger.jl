@@ -399,3 +399,43 @@ julia> Dagger.spawn_datadeps() do
 julia> println("Row sums: ", row_sums)
 Row sums: [499.8765, 500.1234, ..., 499.9876]
 ```
+
+## Measuring planning time
+
+`Dagger.with_datadeps_timing` captures one report per region planned by the
+call, including empty regions. It measures planning rather than task execution:
+phase totals describe the planner, and `sections` contains the time spent
+preparing tasks, summed over `section_tasks`. All durations are nanoseconds.
+
+```julia
+A = zeros(8)
+B = ones(8)
+timings = Dagger.with_datadeps_timing() do
+    Dagger.spawn_datadeps(; hierarchical=false) do
+        Dagger.@spawn copyto!(InOut(A), In(B))
+    end
+end
+stats = only(timings)
+stats.planner             # :flat
+stats.sections.copy_to    # nanoseconds spent preparing argument copies
+stats.complete            # false if bounded timing buffers overflowed
+stats.dropped_events      # number of omitted events
+```
+
+Captures are local to the planning process. Concurrent calls collect their own
+regions; nested captures also include the regions of their inner calls. Each
+region owns its events independently of scheduler log collection. Timing
+buffers are bounded: an incomplete report always emits a warning, even with
+`report=false`, and its recorded totals describe only retained events.
+
+Use `Dagger.with_datadeps_timing(; report=true)` to also log each breakdown.
+For a process-wide session, call `Dagger.datadeps_timing!(true; report=true)`;
+`Dagger.last_datadeps_timing()` returns the most recently published report.
+Call `Dagger.datadeps_timing!(false)` to disable session timing. A scoped capture
+leaves the session setting unchanged.
+
+```@docs
+Dagger.with_datadeps_timing
+Dagger.datadeps_timing!
+Dagger.last_datadeps_timing
+```
