@@ -278,7 +278,7 @@ function owner_computes_region!(queue)::Bool
                    types = id -> tiles[id].T, initial = mask, homes = mask, transport = tr)
     Threads.atomic_add!(OWNER_COMPUTES_REGION_RUNS, 1)
     for c in plan.calls
-        c.call.task.stub = TileStub(c.rank)
+        c.call.task.stub = TileStub(c.rank, sp.tr)
         tile_spawn!(sp, c.call, [w ? TileRW(id) : TileIn(id) for (id, w) in c.slots]...; at=c.rank)
     end
     err, anyfail = tile_restore!(sp; throw_errors=false)

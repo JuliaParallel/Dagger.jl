@@ -27,6 +27,9 @@ end
         rank == 0 && GC.gc()
         @test source_ref.value isa MPI.Comm
         @test MPIExt.MPITileTransport(owned) === borrowed_transport
+        lock(MPIExt.TILE_TRANSPORTS_LOCK) do
+            delete!(MPIExt.TILE_TRANSPORTS, owned.val)
+        end
         MPI.free(owned)
         first_space = Dagger.TileSpace(1, _ -> 0, _ -> (1,), _ -> [1.0]; transport)
         second_space = Dagger.TileSpace(1, _ -> 0, _ -> (1,), _ -> [2.0]; transport)

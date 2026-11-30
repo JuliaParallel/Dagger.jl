@@ -84,8 +84,9 @@ mutable struct DTask
 end
 
 "The `stub` of a task that ran on the owner-computes path (a lowered `spawn_datadeps` region): there is no Thunk, and the result lives on rank `rank`."
-struct TileStub
+struct TileStub{T}
     rank::Int
+    transport::T
 end
 "What a rank that did not run a lowered task finds in its future (an internal marker: `fetch` replaces it by the value broadcast from the rank that ran the task)."
 struct TileRemoteResult
@@ -113,7 +114,7 @@ function Base.fetch(t::DTask; raw=false, move_value=!raw, unwrap=!raw, uniform=f
         # that rank sends the value to the others, so the result is the same everywhere. (The internal waits ask with move_value=false and do not.)
         v = fetch(t.future; move_value=false, unwrap=false)          # raises if the task failed
         move_value || return v
-        return tile_bcast_value(tile_transport(current_acceleration()), t.stub.rank, v isa TileRemoteResult ? nothing : v)
+        return tile_bcast_value(t.stub.transport, t.stub.rank, v isa TileRemoteResult ? nothing : v)
     end
     return fetch(t.future; move_value, unwrap, uniform)
 end
