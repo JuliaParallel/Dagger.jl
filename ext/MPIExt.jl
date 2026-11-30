@@ -358,16 +358,33 @@ function Dagger.record_union_scope_members!(scope::Dagger.UnionScope, members::S
     for inner in members
         inner isa Dagger.ExactScope || return nothing
     end
-    key = mpi_exact_scope_key(scope)
-    hit = get((@atomic MPI_EXACT_SCOPE_MEMBERS.table), key, nothing)
-    hit !== nothing && hit.scopes === scope.scopes && return nothing
-    lock(MPI_EXACT_SCOPE_MEMBERS_LOCK) do
-        old = @atomic MPI_EXACT_SCOPE_MEMBERS.table
-        table = length(old) >= 256 ? Dict{UInt,MPIExactScopeMembers}() : copy(old)
-        table[key] = MPIExactScopeMembers(scope.scopes, members.dict)
-        @atomic MPI_EXACT_SCOPE_MEMBERS.table = table
-    end
+    record_mpi_exact_scope_members!(scope, members)
     return nothing
+end
+function record_mpi_exact_scope_members!(scope::Dagger.UnionScope, members::Set{Dagger.AbstractScope})
+    key = mpi_exact_scope_key(scope)
+    return lock(MPI_EXACT_SCOPE_MEMBERS_LOCK) do
+        old = @atomic MPI_EXACT_SCOPE_MEMBERS.table
+        hit = get(old, key, nothing)
+        backing = members.dict
+        if hit !== nothing && length(hit.members) == length(members)
+            same_members = true
+            for inner in members
+                if !haskey(hit.members, inner)
+                    same_members = false
+                    break
+                end
+            end
+            same_members && (backing = hit.members)
+        end
+        table = hit === nothing && length(old) >= 256 ? Dict{UInt,MPIExactScopeMembers}() : copy(old)
+        # Refresh the tuple reference for this constructor. Equivalent tuples
+        # share immutable identity, but comparing distinct large tuple objects
+        # recursively on every task would restore a rank-count-dependent cost.
+        table[key] = MPIExactScopeMembers(scope.scopes, backing)
+        @atomic MPI_EXACT_SCOPE_MEMBERS.table = table
+        return backing
+    end
 end
 @inline function mpi_exact_scope_members(scope::Dagger.UnionScope)
     key = mpi_exact_scope_key(scope)
@@ -380,8 +397,7 @@ end
         inner isa Dagger.ExactScope || return nothing
     end
     members = Set{Dagger.AbstractScope}(scope.scopes)
-    Dagger.record_union_scope_members!(scope, members)
-    return members.dict
+    return record_mpi_exact_scope_members!(scope, members)
 end
 
 # Drop every cached uniform listing for `comm`, across all scopes.
