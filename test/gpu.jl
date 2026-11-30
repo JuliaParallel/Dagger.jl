@@ -4,7 +4,7 @@ using SparseArrays
 using Krylov
 
 @everywhere begin
-    using Distributed, Dagger
+    using Dagger
     import Dagger: Kernel
     using KernelAbstractions
 end
@@ -21,6 +21,59 @@ include(joinpath(@__DIR__, "gpu_distributed.jl"))
     end
 end
 
+@everywhere begin
+    wrapper_gpu_add!(x) = (x .+= 1f0; nothing)
+    wrapper_gpu_copy!(dst, src) = (dst .= src; nothing)
+end
+@testset "Datadeps wrapper and parent with a GPU task ($name)" for (name, scope) in GPU_SCOPES
+    # `transpose(A)` shares `A`'s aliasing. Each argument must still get a
+    # slot of its own type, around one shared copy of `A`'s memory per space.
+    # Before, a host read of `transpose(A)` followed by a device write of `A`
+    # handed one argument the other's slot, and the copy into the device slot
+    # failed with scalar indexing.
+    host = Dagger.scope(worker=1, thread=1)
+    A0 = reshape(Float32.(1:16), 4, 4)
+    Dagger.with_options(; scope=Dagger.UnionScope(host, scope)) do
+        # Host reads the transpose, then the device writes the parent
+        A = copy(A0)
+        local r
+        Dagger.spawn_datadeps() do
+            r = Dagger.@spawn scope=host collect(In(transpose(A)))
+            Dagger.@spawn scope=scope wrapper_gpu_add!(InOut(A))
+        end
+        @test fetch(r) == transpose(A0)
+        @test A == A0 .+ 1f0
+
+        # Device writes the parent, then the host reads the transpose
+        A = copy(A0)
+        Dagger.spawn_datadeps() do
+            Dagger.@spawn scope=scope wrapper_gpu_add!(InOut(A))
+            r = Dagger.@spawn scope=host collect(In(transpose(A)))
+        end
+        @test fetch(r) == transpose(A0 .+ 1f0)
+        @test A == A0 .+ 1f0
+
+        # Device writes the parent, then the device reads the transpose
+        A = copy(A0)
+        B = zeros(Float32, 4, 4)
+        Dagger.spawn_datadeps() do
+            Dagger.@spawn scope=scope wrapper_gpu_add!(InOut(A))
+            Dagger.@spawn scope=scope wrapper_gpu_copy!(Out(B), In(transpose(A)))
+        end
+        @test B == transpose(A0 .+ 1f0)
+        @test A == A0 .+ 1f0
+
+        # Device writes through the transpose, then the host reads the parent
+        A = copy(A0)
+        Dagger.spawn_datadeps() do
+            Dagger.@spawn scope=scope wrapper_gpu_add!(InOut(transpose(A)))
+            r = Dagger.@spawn scope=host copy(In(A))
+        end
+        @test fetch(r) == A0 .+ 1f0
+        @test A == A0 .+ 1f0
+    end
+end
+
 @testset "DArray reductions ($name)" for (name, scope) in GPU_SCOPES
     Dagger.with_options(; scope) do
         DA = rand(Blocks(4, 4), Float32, 16, 16)
@@ -34,6 +87,10 @@ end
         @test collect(sum(DA; dims=1)) ≈ sum(A; dims=1)
         @test collect(maximum(DA; dims=2)) == maximum(A; dims=2)
         @test collect(extrema(DA; dims=1)) == extrema(A; dims=1)
+        @test mean(DA) ≈ mean(A)
+        @test var(DA) ≈ var(A)
+        @test collect(mean(DA; dims=1)) ≈ mean(A; dims=1)
+        @test collect(std(DA; dims=2)) ≈ std(A; dims=2)
     end
 end
 
@@ -85,6 +142,24 @@ end
     function addarray!(x)
         x .= x .+ 1.0f0
     end
+end
+
+@testset "Datadeps never frees a device argument ($name)" for (name, scope) in GPU_SCOPES
+    # Datadeps frees only slots it allocated itself. `transpose(X)` has `X`'s
+    # aliasing but defaults to the host memory space, so a host task reading it
+    # registers `X`'s memory there first. The device task's slot for `X` is then
+    # `X` itself, which used to be recorded as a copy, and freed at region end.
+    proc = only(Dagger.compatible_processors(scope))
+    host = Dagger.scope(worker=1, thread=1)
+    X = Dagger.move(Dagger.ThreadProc(1, 1), proc, ones(Float32, 4, 4))
+    Dagger.with_options(; scope=Dagger.UnionScope(host, scope)) do
+        Dagger.spawn_datadeps() do
+            Dagger.@spawn scope=host size(In(transpose(X)))
+            Dagger.@spawn scope=scope addarray!(InOut(X))
+        end
+    end
+    Dagger.gpu_synchronize(proc)
+    @test Dagger.with_context(()->Array(X), proc) == fill(2f0, 4, 4)
 end
 
 function generate_thunks()

@@ -1,0 +1,20 @@
+diff --git a/src/array/darray.jl b/src/array/darray.jl
+index cf6d365..4e0fed4 100644
+--- a/src/array/darray.jl
++++ b/src/array/darray.jl
+@@ -327,13 +327,13 @@ _collect_host_tile(x) = _collect_host_tile_value(x)
+ function _collect_host_tile_local(chunk::Chunk)
+     proc = chunk.processor
+     x = fetch(chunk)
+-    x isa DSparseArray || x isa GPUArraysCore.AbstractGPUArray || return x
++    x isa DSparseArray || nameof(typeof(x)) in (:CuArray, :ROCArray) || return x
+     gpu_synchronize(proc)
+     return with_context(() -> _collect_host_tile_value(x), proc)
+ end
+ _collect_host_tile_value(x) =
+     x isa DSparseArray ? _sparse_collect(x.mat) :
+-    x isa GPUArraysCore.AbstractGPUArray ? Array(x) : x
++    nameof(typeof(x)) in (:CuArray, :ROCArray) ? Array(x) : x
+ 
+ Array{T,N}(A::DArray{S,N}) where {T,N,S} = convert(Array{T,N}, collect(A))
+ 
