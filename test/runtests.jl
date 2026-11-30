@@ -220,7 +220,9 @@ using Distributed
 if additional_workers > 0
     # We put this inside a branch because addprocs() takes a minimum of 1s to
     # complete even if doing nothing, which is annoying.
-    addprocs(additional_workers; exeflags=`--project=$(joinpath(@__DIR__, "..")) -t $worker_threads`)
+    # Pkg.test uses a temporary environment. GPU setup above can change its
+    # dependency versions, so workers must use that resolved environment too.
+    addprocs(additional_workers; exeflags=`--project=$(dirname(Base.active_project())) -t $worker_threads`)
 end
 
 include("imports.jl")
