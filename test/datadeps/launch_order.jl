@@ -1,5 +1,7 @@
 # Shared by the Distributed and MPI suites. Capture tasks without launching
 # them so ordering checks do not depend on execution speed or thread count.
+using Graphs: ne, has_path
+
 function capture_launch_graph(f)
     queue = Dagger.DataDepsTaskQueue(Dagger.DefaultTaskQueue();
                                     scheduler=Dagger.RoundRobinScheduler())
@@ -79,6 +81,43 @@ end
         @test 4 in Dagger.outneighbors(dag, 3)
         @test 5 in Dagger.outneighbors(dag, 4)
         @test 6 in Dagger.outneighbors(dag, 5)
+    end
+
+    @testset "Unknown readers reuse existing writer coverage" begin
+        A, B = ones(4), ones(4)
+        n = 32
+        metas, dag = capture_launch_graph() do
+            t = Dagger.@spawn identity(Dagger.In(A))
+            for _ in 1:n; Dagger.@spawn sum(Dagger.In(t)); end
+            for _ in 1:n; Dagger.@spawn fill!(Dagger.Out(A), 0); end
+            # A disjoint writer must still wait for every unknown reader, and
+            # remains independent of the unrelated known-writer chain.
+            Dagger.@spawn fill!(Dagger.Out(B), 0)
+        end
+        @test ne(dag) < 5n
+        last_writer = length(metas)
+        @test all(last_writer in Dagger.outneighbors(dag, i) for i in 2:(n+1))
+        @test !(last_writer in Dagger.outneighbors(dag, last_writer-1))
+        @test all(has_path(dag, i, 2n+1) for i in 2:(n+1))
+    end
+
+    @testset "Unknown-reader coverage resets across writes" begin
+        A, B = ones(4), ones(4)
+        _, dag = capture_launch_graph() do
+            t = Dagger.@spawn identity(Dagger.In(A)) # 1
+            Dagger.@spawn sum(Dagger.In(t))          # 2
+            Dagger.@spawn fill!(Dagger.Out(A), 0)    # 3
+            Dagger.@spawn fill!(Dagger.Out(t), 1)    # 4: new epoch
+            Dagger.@spawn sum(Dagger.In(t))          # 5
+            Dagger.@spawn fill!(Dagger.Out(B), 0)    # 6: independent writer
+            Dagger.@spawn tuple(Dagger.Out(A), Dagger.In(t)) # 7
+            Dagger.@spawn fill!(Dagger.Out(B), 0)    # 8
+            Dagger.@spawn sum(Dagger.In(t))          # 9: later reader
+            Dagger.@spawn fill!(Dagger.Out(A), 0)    # 10
+        end
+        @test all(has_path(dag, a, b) for (a,b) in
+                  ((2,3), (3,4), (4,5), (5,6), (5,7), (7,8), (9,10)))
+        @test 7 in Dagger.outneighbors(dag, 6) # unresolved read may alias B
     end
 
     @testset "Returned arrays and views retain program order" begin

@@ -1182,8 +1182,23 @@ function add_unresolved_alias_edges!(dag::SimpleDiGraph,
     readers = @reusable_vector :unresolved_alias_readers Int 0 32
     writers = @reusable_vector :unresolved_alias_writers Int 0 32
     unknown_readers = @reusable_vector :unresolved_alias_unknown_readers Int 0 32
+    # A prefix means every unknown reader up to that position already reaches
+    # this node. Existing predecessors can carry that coverage through WAW
+    # chains, without adding another reader-by-writer cross product.
+    coverage = @reusable_vector :unresolved_alias_coverage Int 0 32
+    coverage_epoch = @reusable_vector :unresolved_alias_coverage_epoch Int 0 32
+    resize!(coverage, length(task_metas)); fill!(coverage, 0)
+    resize!(coverage_epoch, length(task_metas)); fill!(coverage_epoch, 0)
     unknown_writer = 0
     for (v, meta) in enumerate(task_metas)
+        covered = 0
+        if !isempty(unknown_readers)
+            for pred in inneighbors(dag, v)
+                if pred < v && coverage_epoch[pred] == unknown_writer
+                    covered = max(covered, coverage[pred])
+                end
+            end
+        end
         reads = false
         writes = false
         for dep in meta.deps
@@ -1208,6 +1223,7 @@ function add_unresolved_alias_edges!(dag::SimpleDiGraph,
             empty!(writers)
             empty!(unknown_readers)
             unknown_writer = v
+            coverage_epoch[v] = v
         else
             if meta.unresolved_read
                 for pred in writers
@@ -1215,9 +1231,16 @@ function add_unresolved_alias_edges!(dag::SimpleDiGraph,
                 end
             end
             if writes
-                for pred in unknown_readers
-                    add_edge!(dag, pred, v)
+                for i in (covered + 1):length(unknown_readers)
+                    add_edge!(dag, unknown_readers[i], v)
                 end
+                covered = length(unknown_readers)
+            end
+            coverage_epoch[v] = unknown_writer
+            coverage[v] = covered
+            if meta.unresolved_read && covered == length(unknown_readers)
+                # A node reaches itself, but does not cover unrelated readers.
+                coverage[v] += 1
             end
             reads && push!(readers, v)
             writes && push!(writers, v)
