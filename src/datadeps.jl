@@ -755,7 +755,7 @@ function distribute_tasks_launch!(queue::DataDepsTaskQueue, state::DataDepsState
             args = Base.mapany(spec.args) do arg
                 pos, data = arg
                 data, _ = unwrap_inout(data)
-                data = fetch(data; raw=true)
+                data = fetch_ready(data)
                 return pos => tochunk(data)
             end
             f_chunk = tochunk(spec.f)
