@@ -551,7 +551,13 @@ end
     for _ in 1:3, (f, ats) in sigs
         @test Dagger.cached_return_type(f, ats) == Base.promote_op(f, ats...)
     end
-    # far more signatures than slots: every answer must stay exact (a collision is a miss, never a wrong hit)
+    # A slot collision must be a miss even when one key component matches.
+    slot = Dagger.RETURN_TYPE_FAST[Dagger.return_type_fast_slot(identity, (Int,))]
+    @atomic :release slot.entry = Dagger.ReturnTypeEntry(typeof(identity), (Float64,), String)
+    @test Dagger.cached_return_type(identity, (Int,)) === Int
+    @atomic :release slot.entry = Dagger.ReturnTypeEntry(typeof(string), (Int,), String)
+    @test Dagger.cached_return_type(identity, (Int,)) === Int
+    # Repeated mixed signatures must continue returning their exact types.
     for i in 1:6000
         T = NTuple{i % 17 + 1, Int}
         @test Dagger.cached_return_type(identity, (T,)) == T
