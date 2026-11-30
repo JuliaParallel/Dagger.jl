@@ -474,7 +474,10 @@ struct ReturnTypeEntry
     argtypes::Any
     rt::Any
 end
-const RETURN_TYPE_FAST = Vector{Any}(nothing, 1 << 12)
+mutable struct ReturnTypeSlot
+    @atomic entry::Union{Nothing,ReturnTypeEntry}
+end
+const RETURN_TYPE_FAST = [ReturnTypeSlot(nothing) for _ in 1:(1 << 12)]
 @inline function return_type_fast_slot(@nospecialize(f), @nospecialize(arg_types::Tuple))
     h = UInt(objectid(typeof(f)))
     for T in arg_types
@@ -484,12 +487,13 @@ const RETURN_TYPE_FAST = Vector{Any}(nothing, 1 << 12)
 end
 function cached_return_type(@nospecialize(f), @nospecialize(arg_types::Tuple))
     idx = return_type_fast_slot(f, arg_types)
-    e = @inbounds RETURN_TYPE_FAST[idx]
+    slot = @inbounds RETURN_TYPE_FAST[idx]
+    e = @atomic :acquire slot.entry
     if e isa ReturnTypeEntry && e.ftype === typeof(f) && e.argtypes === arg_types
         return e.rt::Type
     end
     rt = cached_return_type(call_signature_key(f, arg_types), f, arg_types)
-    @inbounds RETURN_TYPE_FAST[idx] = ReturnTypeEntry(typeof(f), arg_types, rt)
+    @atomic :release slot.entry = ReturnTypeEntry(typeof(f), arg_types, rt)
     return rt
 end
 function cached_return_type(@nospecialize(key), @nospecialize(f), @nospecialize(arg_types::Tuple))

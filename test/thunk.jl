@@ -556,6 +556,15 @@ end
         T = NTuple{i % 17 + 1, Int}
         @test Dagger.cached_return_type(identity, (T,)) == T
     end
+    # Exercise publication while other threads read and replace the same slots.
+    # In particular every result must belong to the exact signature requested.
+    @sync for worker in 1:4
+        Threads.@spawn for i in 1:2000
+            f, ats = sigs[mod1(i + worker, length(sigs))]
+            Dagger.cached_return_type(f, ats) == Base.promote_op(f, ats...) ||
+                error("Concurrent return-type cache mismatch")
+        end
+    end
     # an argument type of Union{} (an upstream task inferred never to return) is answered, not cached wrongly
     @test Dagger.cached_return_type(g1, (Union{},)) == Base.promote_op(g1, Union{})
 end
