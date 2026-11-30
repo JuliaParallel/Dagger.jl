@@ -295,7 +295,7 @@ function distribute_task!(queue::DataDepsTaskQueue, state::DataDepsState, all_pr
     end
 
     DATADEPS_CURRENT_TASK[] = task
-    timing = HIER_TIMING[]
+    timing = hier_timing_enabled()
     tm = timing ? time_ns() : UInt64(0)
 
     task_scope = @something(spec.options.compute_scope, spec.options.scope, DefaultScope())

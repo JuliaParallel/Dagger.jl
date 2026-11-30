@@ -80,6 +80,32 @@ end
     end
 end
 
+@testset "Overlapping timing scopes leave session policy unchanged" begin
+    old = (Dagger.HIER_TIMING[], Dagger.HIER_TIMING_REPORT[])
+    try
+        Dagger.datadeps_timing!(false; report=true)
+        a_started = Channel{Nothing}(1); b_started = Channel{Nothing}(1)
+        a_exit = Channel{Nothing}(1); b_exit = Channel{Nothing}(1)
+        a = @async Dagger.with_datadeps_timing() do
+            put!(a_started, nothing)
+            take!(a_exit)
+        end
+        take!(a_started)
+        b = @async Dagger.with_datadeps_timing() do
+            put!(b_started, nothing)
+            take!(b_exit)
+        end
+        take!(b_started)
+        # Exit in creation order, which breaks independent save/restore pairs.
+        put!(a_exit, nothing); fetch(a)
+        put!(b_exit, nothing); fetch(b)
+        @test !Dagger.HIER_TIMING[]
+        @test Dagger.HIER_TIMING_REPORT[]
+    finally
+        Dagger.datadeps_timing!(old[1]; report=old[2])
+    end
+end
+
 @testset "Datadeps planning timing" begin
     old = (Dagger.HIER_TIMING[], Dagger.HIER_TIMING_REPORT[])
     A = zeros(4, 4); B = ones(4, 4)

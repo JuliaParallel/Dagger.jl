@@ -301,10 +301,20 @@ const DATADEPS_UNIFORM_DEFER = Ref(true)
 const HIER_TIMING = Ref(false)
 "Whether `HIER_TIMING` also logs each region's report (vs. only recording it)."
 const HIER_TIMING_REPORT = Ref(true)
+# Captures are dynamically scoped. Overlapping callers never save/restore each
+# other's process-wide policy. The counter avoids a scope lookup while off.
+const HIER_TIMING_SCOPES = ScopedValue{Tuple}(())
+const HIER_TIMING_SCOPE_COUNT = Threads.Atomic{Int}(0)
+@inline hier_timing_enabled() = HIER_TIMING[] ||
+    (HIER_TIMING_SCOPE_COUNT[] > 0 && !isempty(HIER_TIMING_SCOPES[]))
+function hier_timing_report()
+    scopes = HIER_TIMING_SCOPES[]
+    return isempty(scopes) ? HIER_TIMING_REPORT[] : last(scopes).report
+end
 
 "Record `id`/`data` under category `C` when `HIER_TIMING[]` is set."
 @inline function hier_log!(::Type{C}, phase::UInt8, id, data) where C <: TimespanLogging.LogCategory
-    HIER_TIMING[] || return nothing
+    hier_timing_enabled() || return nothing
     TimespanLogging._emit(C, phase, id, data)
     return nothing
 end
@@ -337,9 +347,6 @@ end
 
 "Stats for the most recently planned region, for programmatic inspection."
 const LAST_HIER_STATS = Ref{Union{NamedTuple,Nothing}}(nothing)
-# The result vectors of the `with_datadeps_timing` calls in progress: each region's
-# stats are pushed to all of them
-const HIER_STATS_COLLECTORS = Vector{Vector{NamedTuple}}()
 const HIER_STATS_LOCK = ReentrantLock()
 
 # The sections of `distribute_task!` timed by `hier_section!`, in order
@@ -356,7 +363,7 @@ region, flat (`planner=:flat`) or hierarchical, so a region's events never end u
 in the next region's report.
 """
 function report_hier_stats(ntasks::Int, nargs::Int, npartitions::Int; planner::Symbol=:hierarchical)
-    HIER_TIMING[] || return nothing
+    hier_timing_enabled() || return nothing
 
     phase_ns = _hier_phase_ns(TimespanLogging.steal_typed(LogHierPhase))
     ns(phase) = get(phase_ns, phase, UInt64(0))
@@ -403,13 +410,13 @@ function report_hier_stats(ntasks::Int, nargs::Int, npartitions::Int; planner::S
              flush_ns=ns(:flush), close_ns=ns(:close), sections, section_tasks,
              slot_ns, slot_count, moved_ns, moved_count, samespace_ns, samespace_count,
              ainfo_ns, ainfo_count, samples=slot_samples)
-    LAST_HIER_STATS[] = stats
     lock(HIER_STATS_LOCK) do
-        for collector in HIER_STATS_COLLECTORS
-            push!(collector, stats)
+        LAST_HIER_STATS[] = stats
+        for capture in HIER_TIMING_SCOPES[]
+            push!(capture.stats, stats)
         end
     end
-    HIER_TIMING_REPORT[] && _print_hier_stats(stats)
+    hier_timing_report() && _print_hier_stats(stats)
     return stats
 end
 
@@ -455,8 +462,10 @@ see [`Dagger.with_datadeps_timing`](@ref). The switch is process-wide, so region
 planned concurrently by other tasks are timed too and their numbers can mix.
 """
 function datadeps_timing!(on::Bool=true; report::Bool=true)
-    HIER_TIMING_REPORT[] = report
-    HIER_TIMING[] = on
+    lock(HIER_STATS_LOCK) do
+        HIER_TIMING_REPORT[] = report
+        HIER_TIMING[] = on
+    end
     return on
 end
 
@@ -468,14 +477,14 @@ timing was on (see [`Dagger.datadeps_timing!`](@ref)), or `nothing`. Times are i
 nanoseconds; `sections` holds the per-section totals of the per-task planning step
 over `section_tasks` tasks.
 """
-last_datadeps_timing() = LAST_HIER_STATS[]
+last_datadeps_timing() = lock(() -> LAST_HIER_STATS[], HIER_STATS_LOCK)
 
 """
     Dagger.with_datadeps_timing(f; report::Bool=false) -> Vector{NamedTuple}
 
 Call `f()` with Datadeps planning timing on and return the timings of every region
 planned during the call, in order (one `NamedTuple` per region, as described for
-[`Dagger.last_datadeps_timing`](@ref)). The previous setting is restored afterwards.
+[`Dagger.last_datadeps_timing`](@ref)). The process-wide setting is left unchanged. Nested captures also receive their inner regions; independent concurrent captures collect their own regions.
 With `report=true`, each region's breakdown is also logged.
 
 ```julia
@@ -489,17 +498,12 @@ timings[1].sections.copy_to   # ns spent preparing copies, summed over the regio
 """
 function with_datadeps_timing(f; report::Bool=false)
     collected = NamedTuple[]
-    old_timing, old_report = HIER_TIMING[], HIER_TIMING_REPORT[]
-    lock(() -> push!(HIER_STATS_COLLECTORS, collected), HIER_STATS_LOCK)
-    HIER_TIMING_REPORT[] = report
-    HIER_TIMING[] = true
+    captures = (HIER_TIMING_SCOPES[]..., (;stats=collected, report))
+    Threads.atomic_add!(HIER_TIMING_SCOPE_COUNT, 1)
     try
-        f()
+        with(f, HIER_TIMING_SCOPES => captures)
     finally
-        HIER_TIMING[], HIER_TIMING_REPORT[] = old_timing, old_report
-        lock(HIER_STATS_LOCK) do
-            filter!(c -> c !== collected, HIER_STATS_COLLECTORS)
-        end
+        Threads.atomic_sub!(HIER_TIMING_SCOPE_COUNT, 1)
     end
     return collected
 end
@@ -1110,7 +1114,7 @@ function _compute_aliasing_batch(arg_ws::Vector{ArgumentWrapper})
     else
         for i in 1:n
             arg_w = arg_ws[i]
-            timing = HIER_TIMING[]
+            timing = hier_timing_enabled()
             t0 = timing ? time_ns() : UInt64(0)
             ainfo = AliasingWrapper(aliasing(accel, arg_w.arg, arg_w.dep_mod))
             timing && hier_log!(LogHierAinfo, 0x01, LogHierAinfoId(), (time_ns() - t0, 1))
