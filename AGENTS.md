@@ -1069,3 +1069,12 @@ lesson.
      scattering raw source-process pointers into a destination object bypasses
      Julia's GC and is invalid. Both Distributed and MPI need this protocol;
      MPI's previous partial-field path packed bytes even for `FullCopy`.
+
+103. **An eager slot free must preserve storage that escapes in a task result.**
+     A read-only, by-value input can be returned directly, through a view, or
+     inside a result container. Waiting for its readers to finish is therefore
+     necessary but insufficient: freeing their slot before the result is
+     serialized produces EFAULT or a worker crash. Pass resolved reader results
+     to cleanup as ordinary task inputs, inspect their owner-local storage
+     identities, and let GC own any escaping copy. `NoAliasing` itself cannot
+     answer this question because it deliberately hides the buffer's memory.

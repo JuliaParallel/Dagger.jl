@@ -80,6 +80,12 @@ end
         noalias_no_copy(Vector{NoAliasTile})
     noalias_tiles(n::Int) = [NoAliasTile(i, i) for i in 1:n]
     noalias_sum(x::Vector{NoAliasTile}) = sum(t->t.b, x)
+    noalias_return_input(x) = x
+    noalias_return_view(x) = view(x, :)
+    noalias_return_nested(x) = (x,)
+    noalias_returned_storage(x::Tuple) = noalias_returned_storage(first(x))
+    noalias_returned_storage(x::SubArray) = noalias_returned_storage(parent(x))
+    noalias_returned_storage(x) = x
 
     # Readers hold on to the slot they were given, after checking that it was
     # not freed while they ran.
@@ -96,6 +102,20 @@ end
             empty!(NOALIAS_SEEN)
             return freed
         end
+    end
+end
+
+function test_noaliasing_returns(; src_scope, dst_scope, hierarchical=nothing)
+    for returner in (noalias_return_input, noalias_return_view, noalias_return_nested)
+        input = Dagger.@spawn scope=src_scope noalias_tiles(8)
+        result = nothing
+        Dagger.spawn_datadeps(; hierarchical) do
+            result = Dagger.spawn(returner, Dagger.Options(; scope=dst_scope), In(input))
+        end
+        # The returned value owns the copy now, including through a view or a
+        # returned container. Region cleanup must leave it valid to serialize.
+        actual = fetch(result)
+        @test noalias_sum(noalias_returned_storage(actual)) == 36
     end
 end
 

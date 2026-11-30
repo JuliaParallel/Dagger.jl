@@ -1512,8 +1512,9 @@ end
 """
     free_unkeyed_copies!(state[, owner_syncdep!])
 
-Launch an `unsafe_free!` for every unkeyed copy in `state` (see
-`unkeyed_object!`), once every task that used its slot has finished.
+Release each unkeyed copy in `state` (see `unkeyed_object!`) once every task
+that used its slot has finished. A copy retained by a reader's result is left
+to GC, so the result remains valid after the region ends.
 
 The object cache's free loop cannot cover these: they are not in the cache, and
 even if they were, their aliasing describes no memory, so `get_write_deps!`
@@ -1536,10 +1537,61 @@ function free_unkeyed_copies!(state::DataDepsState, owner_syncdep! = nothing)
             end
             owner_syncdep! === nothing || owner_syncdep!(free_syncdeps, entry.slot)
             # `tag` keeps the free task rank-uniform under MPI/uniform execution.
-            Dagger.@spawn scope=free_scope syncdeps=free_syncdeps tag=datadeps_task_tag() Dagger.unsafe_free!(copies[i])
+            # The results are ordinary task inputs, so they resolve to Chunks
+            # before this meta task runs. Returning a slot transfers its
+            # lifetime to that result; it must then be released by GC instead.
+            Dagger.@spawn scope=free_scope syncdeps=free_syncdeps meta=true tag=datadeps_task_tag() free_unkeyed_copy!(copies[i], entry.users...)
         end
     end
     return
+end
+
+function free_unkeyed_copy!(copy::Chunk, results...)
+    payload = unwrap(copy)
+    for result in results
+        retains_unkeyed_storage(result, payload) && return
+    end
+    unsafe_free!(payload)
+    return
+end
+
+# `NoAliasing` deliberately hides the copy's memory from dependency tracking,
+# so use object identity / Base's storage identities to inspect returned values.
+# A bounded walk handles cycles conservatively without allocating a visited set:
+# when uncertain, leave the allocation to its ordinary GC finalizer.
+function retains_unkeyed_storage(result, payload, depth::Int=0)
+    result === payload && return true
+    depth >= 128 && return true
+    if result isa Chunk
+        is_local(current_acceleration(), processor(result)) || return false
+        return retains_unkeyed_storage(unwrap(result), payload, depth + 1)
+    elseif result isa AbstractArray
+        if payload isa AbstractArray && Base.mightalias(result, payload)
+            return true
+        end
+        p = parent(result)
+        if p !== result && retains_unkeyed_storage(p, payload, depth + 1)
+            return true
+        end
+        isbitstype(eltype(result)) && return false
+        if result isa Array
+            for i in eachindex(result)
+                isassigned(result, i) || continue
+                retains_unkeyed_storage(result[i], payload, depth + 1) && return true
+            end
+        elseif p === result
+            # An arbitrary non-bits array may prohibit scalar indexing.
+            return true
+        end
+    elseif !(isbits(result) || result isa Union{String,Symbol,Type,Module})
+        T = typeof(result)
+        isstructtype(T) || return false
+        for i in 1:fieldcount(T)
+            isdefined(result, i) || continue
+            retains_unkeyed_storage(getfield(result, i), payload, depth + 1) && return true
+        end
+    end
+    return false
 end
 
 # Make a copy of each piece of data on each worker

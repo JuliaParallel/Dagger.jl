@@ -585,7 +585,8 @@ different wrappers, which separate copies would silently split. (Dagger's own
 Datadeps treats such arguments as read-only, by-value inputs: `Out` and `InOut`
 are rejected, a slot in another memory space is a complete `move` copy rather
 than an uninitialized buffer, and no later copy-to or copy-back is scheduled.
-Private copies are released after their readers finish.
+Private copies are released after their readers finish, except when retained
+by a task result, which then owns their lifetime through GC.
 
 Dependency tracking skips bare `NoAliasing` alone. Empty `CombinedAliasing`
 values retain their existing per-argument dependency tracking.
