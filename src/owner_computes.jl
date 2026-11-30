@@ -44,7 +44,9 @@ tile_wait_type(::TileTransport) = Base.Event
 "`tile_barrier(tr)`: a barrier that does not block the OS thread (cooperative)."
 tile_barrier(::LocalTileTransport) = nothing
 
+"`TileIn(id)`: read the current version of tile `id` in a `tile_spawn!` call."
 struct TileIn; id::Int; end
+"`TileRW(id)`: read and write tile `id`; later readers and writers wait for this task."
 struct TileRW; id::Int; end
 
 mutable struct LocalTile                # the local copy of the CURRENT version of a tile
@@ -365,6 +367,7 @@ end
 
 "The local array of a tile (only valid on a rank that holds the current version, after `tile_sync!`)."
 tile_data(sp::TileSpace, id::Int) = (t = sp.tiles[id]; t === nothing ? nothing : t.arr)
+"`tile_stats(space)`: planned tasks, locally owned tasks, transfers, sends and receives as a named tuple."
 tile_stats(sp::TileSpace) = (tasks=sp.ntasks, own=sp.nown, transfers=sp.nxfer, sent=sp.nsent, received=sp.nrecv)
 
 
