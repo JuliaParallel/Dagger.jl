@@ -685,6 +685,7 @@ From `Base`:
 - `map`/`reduce`/`mapreduce`
 - `sum`/`prod`
 - `minimum`/`maximum`/`extrema`
+- `accumulate`/`cumsum`/`cumprod`
 - `map!`
 
 From `Random`:
@@ -700,6 +701,7 @@ From `Statistics`:
 
 From `LinearAlgebra`:
 - `norm`
+- `diag`/`tr`
 - `transpose`/`adjoint` (Out-of-place transpose)
 - `*` (Out-of-place Matrix-(Matrix/Vector) multiply)
 - `mul!` (In-place Matrix-Matrix and Matrix-Vector multiply)

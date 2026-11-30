@@ -18,8 +18,12 @@ import ..Dagger: Context, Processor, SchedulerOptions, Options, Thunk, WeakThunk
 import ..Dagger: Sealed, SEALED, FutureNode, futures_push!, futures_seal!
 import ..Dagger: DepNode, deps_push!, deps_seal!
 import ..Dagger: order, dependents, noffspring, istask, inputs, unwrap_weak, unwrap_weak_checked, wrap_weak, tochunk, timespan_start, timespan_finish, procs, move, chunktype, default_enabled, processor, get_processors, get_parent, execute!, rmprocs!, task_processor, constrain, cputhreadtime, maybe_take_or_alloc!
-import ..Dagger: datasize, root_worker_id, is_local_processor, fire_order_key, short_name, select_processors_uniform!, processor_order_key, current_acceleration, set_task_acceleration!, scheduling_ignore_capacity, scheduling_task_occupancy, schedule_argument_move, argument_move_may_inline, sched_move, bind_moved_argument
+import ..Dagger: datasize, root_worker_id, is_local_processor, fire_order_key, short_name, select_processors_uniform!, processor_order_key, uniform_execution, current_acceleration, set_task_acceleration!, scheduling_ignore_capacity, scheduling_task_occupancy, schedule_argument_move, argument_move_may_inline, sched_move, bind_moved_argument
 import ..Dagger: @dagdebug, @safe_lock_spin1, @maybelog, @take_or_alloc!
+import ..Dagger: LogCompute, LogComputeId, LogMove, LogMoveId, LogTake, LogTakeId
+import ..Dagger: LogProcRunWait, LogProcRunWaitId, LogProcRunFetch, LogProcRunFetchId
+import ..Dagger: LogEnqueue, LogEnqueueId, LogSchedule, LogScheduleId, LogFire, LogFireId, LogFinish, LogFinishId
+import TimespanLogging: @logstart, @logfinish
 import DataStructures: PriorityQueue
 
 import ..Dagger: ReusableCache, ReusableLinkedList, ReusableDict
@@ -94,7 +98,17 @@ completion handler (via `schedule_dependents!`) so there is no central ready que
 # The entry retains the scope object itself: hits require `===`, which both
 # guards against objectid reuse after GC and keeps the scope alive so its id
 # cannot be recycled while the entry lives.
-const COMPAT_PROCS_CACHE = LockedObject(Dagger.BasicLFUCache{Tuple{UInt,UInt},Tuple{Any,Vector{Processor},Set{Processor}}}(256))
+# One cached (accel, scope, procs) lookup. `ordered` is the same set in the
+# acceleration's canonical order, built on first use by uniform placement. It is
+# filled without the cache lock, so it is atomic: the release store publishes the
+# fully built vector to a thread that reads it with an acquire load.
+mutable struct CompatEntry
+    const scope::Any
+    const procs::Vector{Processor}
+    const compat::Set{Processor}
+    @atomic ordered::Union{Nothing,Vector{Processor}}
+end
+const COMPAT_PROCS_CACHE = LockedObject(Dagger.BasicLFUCache{Tuple{UInt,UInt},CompatEntry}(256))
 # Drop all cached compatible-processor sets. Called whenever the processor
 # hierarchy changes (add/delete_processor_callback!) — a callback change alters
 # `get_processors(::OSProc)` without changing the (accel, scope, procs) key, so
@@ -107,31 +121,60 @@ function invalidate_compat_procs_cache!()
     @safe_lock_spin1 COMPAT_PROCS_CACHE cache empty!(cache)
     return
 end
-function compatible_processors_cached(accel, scope, procs::Vector{<:Processor})
+function compat_entry(accel, scope, procs::Vector{<:Processor})
     key = (objectid(accel), objectid(scope))
     cached = @safe_lock_spin1 COMPAT_PROCS_CACHE cache begin
         entry = get(cache.cache, key, nothing)
-        if entry !== nothing && entry[1] === scope && entry[2] == procs
+        if entry !== nothing && entry.scope === scope && entry.procs == procs
             cache.freq[key] += 1
-            entry[3]
+            entry
         else
             nothing
         end
     end
-    cached !== nothing && return cached::Set{Processor}
+    cached !== nothing && return cached::CompatEntry
     compat = Dagger.compatible_processors(accel, scope, procs)
     # N.B. `Vector{Processor}`, not `copy(procs)`: the cache's value type is
-    # `Tuple{Any,Vector{Processor},Set{Processor}}`, and `copy` preserves the
-    # caller's concrete element type (`Vector{OSProc}` from a `Context`'s procs,
-    # `Vector{MPIProcessor{...}}` under MPI), which fails `get!`'s typeassert.
-    # Only on a *miss*, so it stays hidden until some run happens not to have
-    # this (accel, scope) pair cached already -- see the sibling fix in generic
-    # `compatible_processors`, which had the same defect with `Set(gen)`.
-    entry = (scope, Vector{Processor}(procs), compat)
-    @safe_lock_spin1 COMPAT_PROCS_CACHE cache begin
-        get!(()->entry, cache, key)
+    # `CompatEntry`, whose `procs` field is a `Vector{Processor}`, and `copy`
+    # preserves the caller's concrete element type (`Vector{OSProc}` from a
+    # `Context`'s procs, `Vector{MPIProcessor{...}}` under MPI), which fails
+    # the field conversion. Only on a *miss*, so it stays hidden until some run
+    # happens not to have this (accel, scope) pair cached already -- see the
+    # sibling fix in generic `compatible_processors`, which had the same defect
+    # with `Set(gen)`.
+    entry = CompatEntry(scope, Vector{Processor}(procs), compat, nothing)
+    return @safe_lock_spin1 COMPAT_PROCS_CACHE cache begin
+        # N.B. `get!` would keep a *stale* entry for this key (one whose `procs` no longer
+        # matches, because the processor list changed without a cache flush) and hand it
+        # back, so every later call would miss again and recompute the set
+        if haskey(cache.cache, key)
+            cache.cache[key] = entry
+        else
+            get!(()->entry, cache, key)
+        end
+    end::CompatEntry
+end
+compatible_processors_cached(accel, scope, procs::Vector{<:Processor}) =
+    compat_entry(accel, scope, procs).compat
+
+"""
+    compatible_processors_ordered(accel, scope, procs) -> Vector{Processor}
+
+The compatible processors in `accel`'s canonical order (see
+`Dagger.sort_processors_canonical!`), cached with the compatible set so uniform
+placement sorts a given candidate set once, not once per task. The returned
+vector is shared: callers must not mutate it.
+"""
+function compatible_processors_ordered(accel, scope, procs::Vector{<:Processor})
+    entry = compat_entry(accel, scope, procs)
+    ordered = @atomic :acquire entry.ordered
+    if ordered === nothing
+        # Two threads may both get here and sort the same set; the result is
+        # deterministic, so whichever store lands last is equal to the other.
+        ordered = Dagger.sort_processors_canonical!(Vector{Processor}(collect(entry.compat)), accel)
+        @atomic :release entry.ordered = ordered
     end
-    return compat
+    return ordered
 end
 
 # N.B. `mutable` (with no field ever assigned) so the 23-field struct has a
@@ -604,9 +647,9 @@ function handle_result!(ctx, state::ComputeState, pid, proc, thunk_id, res, meta
             end
         end
 
-        @maybelog ctx timespan_start(ctx, :finish, (;uid=state.uid, thunk_id), (;thunk_id, result=res))
+        @logstart ctx LogFinish LogFinishId(state.uid, thunk_id) (;thunk_id, result=res)
         finish_task!(ctx, state, node, thunk_failed, ready)
-        @maybelog ctx timespan_finish(ctx, :finish, (;uid=state.uid, thunk_id), (;thunk_id, result=res))
+        @logfinish ctx LogFinish LogFinishId(state.uid, thunk_id) (;thunk_id, result=res)
         return true
     end
     proceed || return
@@ -647,10 +690,10 @@ function scheduler_run(ctx, state::ComputeState, d::Thunk, options::SchedulerOpt
     while state.running_count[] > 0
         check_workers_available(ctx, options)
 
-        @maybelog ctx timespan_start(ctx, :take, (;uid=state.uid), nothing)
+        @logstart ctx LogTake LogTakeId(state.uid) nothing
         @dagdebug nothing :take "Waiting for results"
         tresult = take!(state.chan) # get result of completed thunk
-        @maybelog ctx timespan_finish(ctx, :take, (;uid=state.uid), nothing)
+        @logfinish ctx LogTake LogTakeId(state.uid) nothing
         if tresult isa RescheduleSignal
             continue
         end
@@ -873,6 +916,47 @@ function schedule_one_guarded!(state, task::Thunk, procs)
     return
 end
 
+# Build the failure diagnostic from metadata. Rendering a callable or a scope can
+# execute user code before set_failed! has signaled the waiting task.
+function scheduling_name(name::Symbol)
+    limit = 96
+    # A symbol's null-terminated spelling can be arbitrarily long. Copy only the
+    # prefix and retain complete UTF-8 characters.
+    GC.@preserve name begin
+        ptr = Base.unsafe_convert(Ptr{UInt8}, name)
+        for i in 1:limit
+            iszero(unsafe_load(ptr, i)) && return unsafe_string(ptr, i - 1)
+        end
+        n = limit
+        iszero(unsafe_load(ptr, n + 1)) && return unsafe_string(ptr, n)
+        while n > 0 && (unsafe_load(ptr, n + 1) & 0xc0) == 0x80
+            n -= 1
+        end
+        return unsafe_string(ptr, n) * "…"
+    end
+end
+
+function scheduling_function_name(@nospecialize(f))
+    T = f isa Chunk ? getfield(f, :chunktype) : typeof(f)
+    return T isa DataType ? scheduling_name(nameof(T)) : "callable"
+end
+
+function scheduling_scope_name(@nospecialize(scope))
+    name = scheduling_name(nameof(typeof(scope)))
+    if scope isa Dagger.ExactScope
+        proc = scope.processor
+        if proc isa Dagger.ThreadProc
+            return "$name(worker=$(proc.owner), thread=$(proc.tid))"
+        end
+        return "$name(worker=$(scope.parent.wid), processor=$(scheduling_name(nameof(typeof(proc)))))"
+    elseif scope isa Dagger.ProcessScope
+        return "$name(worker=$(scope.wid))"
+    elseif scope isa Dagger.UnionScope
+        return "$name($(length(scope.scopes)) members)"
+    end
+    return name
+end
+
 """
     schedule_one!(state, task[, procs])
 
@@ -906,7 +990,7 @@ concurrently across threads.
             return (true, procs_filt)
         end
         @dagdebug task :schedule "Scheduling task"
-        @maybelog ctx timespan_start(ctx, :schedule, (;uid=state.uid, thunk_id=task.id), (;thunk_id=task.id))
+        @logstart ctx LogSchedule LogScheduleId(state.uid, task.id) (;thunk_id=task.id)
 
         if has_result(state, task)
             if (@atomic task.errored)
@@ -928,7 +1012,7 @@ concurrently across threads.
             # nor `finish_task!` on this path — release that credit now so the
             # counter doesn't leak (which would otherwise hang the scheduler).
             Threads.atomic_sub!(state.running_count, 1)
-            @maybelog ctx timespan_finish(ctx, :schedule, (;uid=state.uid, thunk_id=task.id), (;thunk_id=task.id))
+            @logfinish ctx LogSchedule LogScheduleId(state.uid, task.id) (;thunk_id=task.id)
             return (true, procs_filt)
         end
 
@@ -993,7 +1077,7 @@ concurrently across threads.
             # entered `ready_out` (see comment at the other `set_failed!`
             # call sites in this function for why this is necessary).
             Threads.atomic_sub!(state.running_count, 1)
-            @maybelog ctx timespan_finish(ctx, :schedule, (;uid=state.uid, thunk_id=task.id), (;thunk_id=task.id))
+            @logfinish ctx LogSchedule LogScheduleId(state.uid, task.id) (;thunk_id=task.id)
         end
         return
     end
@@ -1004,27 +1088,31 @@ concurrently across threads.
     # rank picks the same processor for this task.
     accel = something(options.acceleration, current_acceleration())
 
-    input_procs = @reusable_vector :schedule_one!_input_procs Processor OSProc() 32
-    compat = compatible_processors_cached(accel, scope, procs_filt)
-    for proc in compat
-        if !(proc in input_procs)
-            push!(input_procs, proc)
-        end
-    end
-
     sorted_procs = @reusable_vector :schedule_one!_sorted_procs Processor OSProc() 32
-    resize!(sorted_procs, length(input_procs))
-    costs = @reusable_dict :schedule_one!_costs Processor Float64 OSProc() 0.0 32
-    estimate_task_costs!(sorted_procs, costs, state, input_procs, task; sig)
-    empty!(input_procs)
-
-    # Under uniform execution, measured costs are rank-local, so re-order by a
-    # deterministic, acceleration-dispatched key instead (no-op otherwise).
-    select_processors_uniform!(sorted_procs, accel, task, state)
+    if uniform_execution(accel)
+        # Measured costs are rank-local, so under uniform execution the
+        # candidates are ordered by a deterministic, acceleration-dispatched key
+        # instead and the cost estimate would be discarded unread. Start from
+        # the cached canonical order of the candidate set and apply only the
+        # per-task part (owner preference and rotation).
+        ordered = compatible_processors_ordered(accel, scope, procs_filt)
+        resize!(sorted_procs, length(ordered))
+        copyto!(sorted_procs, ordered)
+        Dagger.place_processors_uniform!(sorted_procs, accel, task, state)
+    else
+        input_procs = @reusable_vector :schedule_one!_input_procs Processor OSProc() 32
+        compat = compatible_processors_cached(accel, scope, procs_filt)
+        # N.B. `compat` is a `Set`: its elements are already unique
+        append!(input_procs, compat)
+        resize!(sorted_procs, length(input_procs))
+        estimate_task_costs!(sorted_procs, nothing, state, input_procs, task; sig)
+        empty!(input_procs)
+    end
 
     # Select the best available processor and reserve time pressure optimistically.
     # These operations use their own fine-grained locks — no state.lock needed.
     scheduled = false
+    no_proc_diag = ""   # filled only when no processor could be chosen, to say why in the exception
     local best_loc, best_spec
     for proc in sorted_procs
         gproc = get_parent(proc)
@@ -1048,7 +1136,7 @@ concurrently across threads.
                 lock(state.running_pressure_refs) do rpr
                     rpr[task.id] = (counter_ref, est_time_util)
                 end
-                @dagdebug task :schedule "Scheduling to $gproc -> $proc (cost: $(costs[proc]), pressure: $(counter_ref[]))"
+                @dagdebug task :schedule "Scheduling to $gproc -> $proc (pressure: $(counter_ref[]))"
                 # Uniform execution overlaps communicating tasks on a processor
                 # (rank-local shares); avoid serializing them into wait cycles.
                 est_occupancy = scheduling_task_occupancy(accel, est_occupancy)
@@ -1059,8 +1147,12 @@ concurrently across threads.
             end
         end
     end
+    if !scheduled
+        no_proc_diag = string(" for task ", task.id, " (", scheduling_function_name(task.f), "): ", length(sorted_procs),
+                              " candidate processor(s) after scope ", scheduling_scope_name(scope),
+                              ", ", length(procs_filt), " processor(s) known to this scheduler")
+    end
     empty!(sorted_procs)
-    empty!(costs)
 
     # Phase 3 — brief state.lock hold: fire or fail the task.
     # `restore_ready` only becomes non-empty if a task completes synchronously
@@ -1075,7 +1167,7 @@ concurrently across threads.
         if scheduled
             fire_tasks!(ctx, best_loc, [best_spec], state, restore_ready)
         else
-            ex = SchedulingException("No processors available, try widening scope")
+            ex = SchedulingException("No processors available, try widening scope" * no_proc_diag)
             set_failed!(state, task; ex)
             @dagdebug task :schedule "No processors available, skipping"
             # `task` was already credited to `running_count` when it entered
@@ -1083,7 +1175,7 @@ concurrently across threads.
             # `finish_task!` — release that credit now to avoid leaking it.
             Threads.atomic_sub!(state.running_count, 1)
         end
-        @maybelog ctx timespan_finish(ctx, :schedule, (;uid=state.uid, thunk_id=task.id), (;thunk_id=task.id))
+        @logfinish ctx LogSchedule LogScheduleId(state.uid, task.id) (;thunk_id=task.id)
     finally
         unlock(state.lock)
     end
@@ -1158,8 +1250,10 @@ function finish_task!(ctx, state, node, thunk_failed, ready::Vector{Thunk})
         # permanently unresolved.  Handle the three steps directly instead.
         fill_registered_futures!(state, node, true)
         node.sch_accessible = false
-        delete_unused_task!(state, node)
+        # Dependents read this error with load_result, so propagate before
+        # the result can be deleted
         schedule_dependents!(state, node, true, ready)
+        delete_unused_task!(state, node)
     else
         # Success path: seal dependents (collecting newly-ready ones into
         # `ready` for the caller to schedule outside state.lock), fulfill
@@ -1193,9 +1287,8 @@ function delete_unused_task!(state, thunk; recycle::Bool=false)
 end
 # `recycle=true` returns the Thunk to the global pool. Only callers for whom
 # the futures AND dependents Treiber lists are already sealed-and-drained may
-# pass it (success-path finish_task! and unref_thunk!): the failure paths run
-# schedule_dependents! AFTER deletion, and a recycled thunk's re-SEALED
-# dependents head would silently skip failure propagation.
+# pass it (success-path finish_task! and unref_thunk!): a recycled thunk's
+# re-SEALED dependents head would silently skip failure propagation.
 function task_delete!(state, thunk; recycle::Bool=false)
     clear_result!(state, thunk)
     @atomic thunk.valid = false
@@ -1302,12 +1395,7 @@ end
     # to keep the local copy alive/untouched for the duration of the send.
     # The pool lives under `istate.queue`'s lock, and the whole batch is
     # borrowed in a single acquisition (rather than one per task).
-    #
-    # N.B. The `::Vector{TaskSpec}` assertion matters: `@reusable_vector`
-    # expands to a *non-const* global, so without it `spec` infers as `Any` and
-    # every field store below becomes a boxing dynamic `setproperty!` (which
-    # cost more than the pooling saved).
-    pooled = (@reusable_vector :fire_tasks!_spec_pool TaskSpec nothing 32)::Vector{TaskSpec}
+    pooled = @reusable_vector :fire_tasks!_spec_pool TaskSpec nothing 32
     fire_istate = nothing
     if root_worker_id(gproc) == myid()
         pstate = maybe_proc_state(state.uid, proc)
@@ -1495,7 +1583,7 @@ function (ets::FireTaskSpec)()
     chan = ets.return_chan
     pid = Dagger.root_worker_id(proc)
 
-    @maybelog ctx timespan_start(ctx, :fire, (;uid, worker=pid), nothing)
+    @logstart ctx LogFire LogFireId(uid, pid) nothing
     try
         if pid == myid()
             do_tasks(proc, chan, tasks)
@@ -1510,7 +1598,7 @@ function (ets::FireTaskSpec)()
             put!(chan, TaskResult(pid, proc, thunk_id, CapturedException(err, bt), nothing))
         end
     finally
-        @maybelog ctx timespan_finish(ctx, :fire, (;uid, worker=pid), nothing)
+        @logfinish ctx LogFire LogFireId(uid, pid) nothing
     end
     return
 end
@@ -1724,12 +1812,12 @@ function start_processor_runner!(istate::ProcessorInternalState, uid::UInt64, re
             # Wait for new tasks
             if !work_to_do
                 @dagdebug nothing :processor "Waiting for tasks"
-                @maybelog ctx timespan_start(ctx, :proc_run_wait, (;uid, worker=wid, processor=to_proc), nothing)
+                @logstart ctx LogProcRunWait LogProcRunWaitId(uid, wid, to_proc) nothing
                 wait(istate.reschedule)
                 @static if VERSION >= v"1.9"
                     reset(istate.reschedule)
                 end
-                @maybelog ctx timespan_finish(ctx, :proc_run_wait, (;uid, worker=wid, processor=to_proc), nothing)
+                @logfinish ctx LogProcRunWait LogProcRunWaitId(uid, wid, to_proc) nothing
                 if istate.done[]
                     return
                 end
@@ -1737,7 +1825,7 @@ function start_processor_runner!(istate::ProcessorInternalState, uid::UInt64, re
 
             # Fetch a new task to execute
             @dagdebug nothing :processor "Trying to dequeue"
-            @maybelog ctx timespan_start(ctx, :proc_run_fetch, (;uid, worker=wid, processor=to_proc), nothing)
+            @logstart ctx LogProcRunFetch LogProcRunFetchId(uid, wid, to_proc) nothing
             # N.B. Results are returned from the locked block rather than
             # assigned to captured outer locals (which would Core.Box them on
             # every wakeup)
@@ -1757,7 +1845,7 @@ function start_processor_runner!(istate::ProcessorInternalState, uid::UInt64, re
                 return (queue_result, length(queue) > 0)
             end
             if task_and_occupancy === nothing
-                @maybelog ctx timespan_finish(ctx, :proc_run_fetch, (;uid, worker=wid, processor=to_proc), nothing)
+                @logfinish ctx LogProcRunFetch LogProcRunFetchId(uid, wid, to_proc) nothing
 
                 @dagdebug nothing :processor "Failed to dequeue"
 
@@ -1827,7 +1915,7 @@ function start_processor_runner!(istate::ProcessorInternalState, uid::UInt64, re
             task, task_occupancy = task_and_occupancy
             thunk_id = task.thunk_id
             time_util = task.est_time_util
-            @maybelog ctx timespan_finish(ctx, :proc_run_fetch, (;uid, worker=wid, processor=to_proc), (;thunk_id, proc_occupancy=proc_occupancy[], task_occupancy))
+            @logfinish ctx LogProcRunFetch LogProcRunFetchId(uid, wid, to_proc) (;thunk_id, proc_occupancy=proc_occupancy[], task_occupancy)
             @dagdebug thunk_id :processor "Dequeued task"
 
             # Skip tasks cancelled by the fallback (which may have fired
@@ -1971,6 +2059,10 @@ function (dts::DoTaskSpec)()
                     if haskey(istate.tasks, tid)
                         delete!(istate.tasks, tid)
                         delete!(istate.task_specs, tid)
+                        # Registered with `task_specs`, so dropped with it: a
+                        # token left behind looks like a not-yet-started task
+                        # to `cancel!`, which would "cancel" it again
+                        delete!(istate.cancel_tokens, tid)
                         if !(tid in istate.cancelled)
                             istate.proc_occupancy[] -= task.est_occupancy
                             istate.time_pressure[] -= task.est_time_util
@@ -1978,7 +2070,6 @@ function (dts::DoTaskSpec)()
                             # Task was cancelled, so occupancy and pressure are
                             # already reduced
                             pop!(istate.cancelled, tid)
-                            delete!(istate.cancel_tokens, tid)
                             was_cancelled = true
                         end
                         return true
@@ -2099,7 +2190,7 @@ function do_tasks(to_proc, return_queue, tasks)
         for task in tasks
             thunk_id = task.thunk_id
             occupancy = task.est_occupancy
-            @maybelog ctx timespan_start(ctx, :enqueue, (;uid, processor=to_proc, thunk_id), nothing)
+            @logstart ctx LogEnqueue LogEnqueueId(uid, to_proc, thunk_id) nothing
 
             # Skip tasks cancelled by the fallback before do_tasks ran.
             # The fallback marks thunk IDs in states.pre_cancelled so we don't
@@ -2128,7 +2219,7 @@ function do_tasks(to_proc, return_queue, tasks)
             end
             should_launch || continue
             push!(queue, task => occupancy)
-            @maybelog ctx timespan_finish(ctx, :enqueue, (;uid, processor=to_proc, thunk_id), nothing)
+            @logfinish ctx LogEnqueue LogEnqueueId(uid, to_proc, thunk_id) nothing
             @dagdebug thunk_id :processor "Enqueued task"
         end
     end
@@ -2141,6 +2232,11 @@ function do_tasks(to_proc, return_queue, tasks)
         if other_istate.proc === to_proc
             continue
         end
+        # A kick only makes the runner try to steal (see `start_processor_runner!`);
+        # one that may not steal wakes up to do nothing. Under MPI that is every
+        # processor of every rank, so each enqueued task would otherwise wake
+        # `ranks x threads` runners on every rank.
+        stealing_permitted(other_istate.proc) || continue
         notify(other_istate.reschedule)
     end
     @dagdebug nothing :processor "Kicked processors"
@@ -2191,7 +2287,7 @@ function move_one_argument!(arg, mctx::MoveCtx)
     f = mctx.f
     value = Dagger.value(arg)
     position = arg.pos
-    @maybelog ctx timespan_start(ctx, :move, (;thunk_id, position, processor=to_proc), (;f, data=value))
+    @logstart ctx LogMove LogMoveId(thunk_id, position, to_proc, nothing) value
             #= FIXME: This isn't valid if x is written to (formerly used transfer_time/transfer_size stats)
             x = if x isa Chunk
                 value = lock(TASK_SYNC) do
@@ -2247,7 +2343,7 @@ function move_one_argument!(arg, mctx::MoveCtx)
         @dagdebug thunk_id :move "Moved argument @ $position to $to_proc: $(typeof(value)) -> $(typeof(bound))"
     end
     arg.value = bound
-    @maybelog ctx timespan_finish(ctx, :move, (;thunk_id, position, processor=to_proc), (;f, data=Dagger.value(arg)); tasks=[Base.current_task()])
+    @logfinish ctx LogMove LogMoveId(thunk_id, position, to_proc, nothing) Dagger.value(arg)
     return
 end
 
@@ -2392,7 +2488,7 @@ Executes a single task specified by `task` on `to_proc`.
     =#
 
     real_time_util[] += est_time_util
-    @maybelog ctx timespan_start(ctx, :compute, (;thunk_id, processor=to_proc), (;f))
+    @logstart ctx LogCompute LogComputeId(thunk_id, to_proc) f
 
     # Start counting time and GC allocations
     threadtime_start = cputhreadtime()
@@ -2455,7 +2551,7 @@ Executes a single task specified by `task` on `to_proc`.
     threadtime = cputhreadtime() - threadtime_start
     # FIXME: This is not a realistic measure of max. required memory
     #gc_allocd = min(max(UInt64(Base.gc_num().allocd) - UInt64(gcnum_start.allocd), UInt64(0)), UInt64(1024^4))
-    @maybelog ctx timespan_finish(ctx, :compute, (;thunk_id, processor=to_proc), (;f, result=result_meta))
+    @logfinish ctx LogCompute LogComputeId(thunk_id, to_proc) (;f, result=result_meta)
 
     lock(TASK_SYNC) do
         real_time_util[] -= est_time_util

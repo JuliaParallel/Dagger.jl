@@ -28,6 +28,7 @@ function handle_fault(ctx, state, deadproc, ready_out::Vector{Thunk})
             if v isa Chunk && v.handle isa DRef && v.handle.owner == deadproc.pid
                 push!(deadlist, t)
                 clear_result!(state, t)
+                t.cancel_pending = false
             end
         end
     end
