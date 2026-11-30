@@ -1217,3 +1217,12 @@ this section verbatim). Each entry is one bullet starting with `- `.
     the protocol alone is not enough for them. Test with a remote reader
     *and* a remote writer, in both orders: in one process every slot is the
     argument itself, so none of this is visible.
+
+110. **Cache invalidation must also reject in-flight publications.** Clearing
+     compatible-processor caches does not stop a computation that read the old
+     processor hierarchy from storing its answer afterwards. Carry a hierarchy
+     generation through computation and check it before publishing into every
+     cache layer; a second fast cache can otherwise restore what the first
+     cache correctly invalidated. Check the generation on fast hits too. A
+     deterministic test pauses the compatible-set computation with Events,
+     invalidates, then releases it and checks that the computation retries.
