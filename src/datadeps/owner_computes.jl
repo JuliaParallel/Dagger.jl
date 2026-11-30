@@ -337,6 +337,9 @@ function owner_computes_region!(queue)::Bool
             put!(t.future, result)
         end
     end
+    # These tasks bypass the enclosing WaitAllQueue, including its accelerator
+    # counter cleanup. No lowered task can generate further result IDs now.
+    cleanup_tasks_accel!(accel, (c.call.task for c in plan.calls))
     # The tasks were never enqueued into the surrounding `wait_all`, so nobody else reports their failures: do what it does, in task order
     for c in plan.calls
         fetch(c.call.task; move_value=false, unwrap=false)

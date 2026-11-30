@@ -77,6 +77,9 @@ Dagger.owner_computes_kernel_safe(::typeof(mpi_region_copy!)) = true
         @test Dagger.with_options(acceleration=Dagger.DistributedAcceleration()) do
             fetch(ts[end]) == 2.0 * 16 * 16
         end
+        @test lock(MPIExt._MPIREF_TID) do counters
+            all(t -> !haskey(counters, Int(t.uid)), ts)
+        end
         @test all(t -> fetch(t; raw=true) isa Dagger.Chunk, ts)
         @test all(t -> Dagger.chunktype(fetch(t; raw=true)) == Float64, ts)
         vals = [fetch(t) for t in ts]
