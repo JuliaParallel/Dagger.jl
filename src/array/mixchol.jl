@@ -1,8 +1,7 @@
 @inline function mixedtrsm!(side, uplo, trans, diag, alpha, A, B, StoragePrecision)
     T = StoragePrecision
-    if T == Float16
-        T = Float32
-    end
+    T === Float16 && (T = Float32)
+    T === Complex{Float16} && (T = ComplexF32)
     m, n = size(B)
     if typeof(B) != Matrix{T}
         if typeof(A) != Matrix{T}
@@ -44,6 +43,8 @@ end
 end
 @inline function mixedsyrk!(uplo, trans, alpha, A, beta, C, StoragePrecision)
     T = StoragePrecision
+    T === Float16 && (T = Float32)
+    T === Complex{Float16} && (T = ComplexF32)
     m, n = size(C)
     if typeof(C) != Matrix{T}
         if typeof(A) != Matrix{T}
@@ -61,6 +62,8 @@ end
 end
 @inline function mixedherk!(uplo, trans, alpha, A, beta, C, StoragePrecision)
     T = StoragePrecision
+    T === Float16 && (T = Float32)
+    T === Complex{Float16} && (T = ComplexF32)
     if typeof(C) != Matrix{T}
         if typeof(A) != Matrix{T}
             Acopy = convert(Matrix{T}, A)
@@ -68,7 +71,7 @@ end
             Acopy = A
         end
         Ccopy = convert(Matrix{T}, C)
-        BLAS.herk!(uplo, trans, T(alpha), Acopy, T(beta), Ccopy)
+        BLAS.herk!(uplo, trans, real(T)(alpha), Acopy, real(T)(beta), Ccopy)
         copyto!(C, Ccopy)
         return C
     end

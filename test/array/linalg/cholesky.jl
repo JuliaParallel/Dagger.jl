@@ -85,3 +85,21 @@ end
         @test factor isa Uplo
     end
 end
+
+@testset "Selected real and complex Cholesky precisions" begin
+    for T in (Float32,Float64,ComplexF32,ComplexF64), Uplo in (LowerTriangular,UpperTriangular), n in (4,5)
+        R = real(T)
+        G = reshape(T.(1:n^2),n,n) ./ R(n^2)
+        T <: Complex && (G .+= im .* reverse(G;dims=1))
+        A = G*G' + R(n)*I
+        low = T <: Complex ? (R === Float32 ? Complex{Float16} : ComplexF32) : (T === Float32 ? Float16 : Float32)
+        for P in (T,low)
+            DA = Dagger.distribute(A,Dagger.Blocks(2,2))
+            factor,info=Dagger.MixedPrecisionChol!(DA,Uplo,fill(P,size(DA.chunks)))
+            @test info == 0
+            F=Uplo(collect(parent(factor)))
+            reconstructed=Uplo === LowerTriangular ? F*F' : F'*F
+            @test isapprox(reconstructed,A;rtol=max(sqrt(eps(real(T))), 5eps(real(P))))
+        end
+    end
+end
