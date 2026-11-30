@@ -1242,3 +1242,14 @@ this section verbatim). Each entry is one bullet starting with `- `.
      then appear in Distributed's list while exact Dagger scopes naming them
      fail to schedule. Launch and load Dagger on the workers first, or use
      `Dagger.addprocs!(ctx, workers)` to extend an existing context.
+
+111. **Work stealing must repeat function and argument compatibility checks.**
+     A processor being inside a task's scope says nothing about whether it can
+     execute that function. CPU runners used to steal Python tasks from their
+     correctly selected PythonProcessor queue, bypassing PythonExt's CPU
+     exclusion and invoking CPython without its GIL. Excluding interactive
+     threads made this much more likely by removing the protected main-thread
+     runner. Check function and argument types before removing a queued task,
+     and enter the latest world for those hooks: a runner may predate the
+     extension. Test a restricted callable and a restricted argument separately;
+     a scope-only test cannot detect this violation.
