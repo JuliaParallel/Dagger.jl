@@ -3,6 +3,13 @@
 hog_busy(seconds::Float64) = (t0 = time(); while time() - t0 < seconds; end; 1)   # does not yield
 free_quick(x::Int) = x + 1
 free_where() = Threads.threadid()
+free_reported_where() = (Threads.threadid(), Dagger.task_processor().innerProc.tid)
+
+@testset "MPI CPU processor reports the executing thread" begin
+    tasks = [Dagger.@spawn free_reported_where() for _ in 1:32]
+    @test all(pair -> first(pair) == last(pair), fetch.(tasks))
+end
+
 
 @testset "Free MPI threads" begin
     if Threads.nthreads() >= 3

@@ -2465,6 +2465,11 @@ function mpi_execute_bcast_plan(f, args, proc::MPIProcessor)
 end
 
 # --- Running a task on a free thread of its rank --------------------------------------
+
+function Dagger.task_processor(proc::MPIProcessor{ThreadProc})
+    inner = ThreadProc(proc.innerProc.owner, Threads.threadid())
+    return MPIProcessor(inner, proc.comm, proc.rank)
+end
 #
 # `execute!(::ThreadProc)` binds the function to the processor's thread, so an MPI task
 # waits behind anything that occupies that thread without yielding (a long kernel, a
