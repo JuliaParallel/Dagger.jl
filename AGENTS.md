@@ -1252,3 +1252,11 @@ this section verbatim). Each entry is one bullet starting with `- `.
     restore and leaves later DTask futures unfilled. Retain the drained error,
     finish the physical transfers and result/failure publication, and throw
     only after every recorded task has a completed future.
+
+114. **Bypassing enqueue also bypasses its policies and cleanup.** An inner
+    region can have an enclosing sequential, lazy or custom task queue. A
+    backend that executes the region directly must preserve those callbacks
+    or retain ordinary planning; passive `WaitAllQueue` wrappers are the only
+    safe wrappers around the default queue here. Lowered tasks also bypass
+    WaitAll's accelerator counter cleanup, so reclaim those counters after
+    all physical work and result publication finish.
