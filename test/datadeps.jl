@@ -1477,7 +1477,7 @@ end
                 for idx in 1:length(_logs[:core])
                     core_log = _logs[:core][idx]
                     if core_log.category == :add_thunk && core_log.kind == :start &&
-                       _logs[:taskfuncnames][idx] == "unsafe_free!"
+                       _logs[:taskfuncnames][idx] in ("unsafe_free!", "free_unkeyed_copy!")
                         push!(free_tids, _logs[:id][idx].thunk_id::Int)
                     end
                 end
@@ -1591,7 +1591,7 @@ function count_free_tasks(logs)
         for idx in 1:length(_logs[:core])
             core_log = _logs[:core][idx]
             if core_log.category == :add_thunk && core_log.kind == :start &&
-               _logs[:taskfuncnames][idx] == "unsafe_free!"
+               _logs[:taskfuncnames][idx] in ("unsafe_free!", "free_unkeyed_copy!")
                 n += 1
             end
         end
