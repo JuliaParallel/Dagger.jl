@@ -4,8 +4,11 @@ abstract type AbstractScope end
 
 "Widest scope that contains all processors."
 struct AnyScope <: AbstractScope end
+proc_in_scope(::Processor, ::AnyScope) = true
 
 abstract type AbstractScopeTaint end
+proc_in_scope(proc::Processor, scope::AbstractScope) =
+    !isa(constrain(scope, ExactScope(proc)), InvalidScope)
 
 "Taints a scope for later evaluation."
 struct TaintScope <: AbstractScope
@@ -20,8 +23,11 @@ Base.:(==)(ts1::TaintScope, ts2::TaintScope) =
 struct DefaultEnabledTaint <: AbstractScopeTaint end
 
 "Default scope that contains the set of `default_enabled` processors."
-DefaultScope() = TaintScope(AnyScope(),
-                            Set{AbstractScopeTaint}([DefaultEnabledTaint()]))
+# Singleton: `TaintScope` and its taint set are never mutated, so all callers
+# can share one instance instead of allocating a fresh Set per call.
+const DEFAULT_SCOPE_INSTANCE = TaintScope(AnyScope(),
+                                          Set{AbstractScopeTaint}([DefaultEnabledTaint()]))
+DefaultScope() = DEFAULT_SCOPE_INSTANCE
 
 "Union of two or more scopes."
 struct UnionScope <: AbstractScope
@@ -37,6 +43,9 @@ struct UnionScope <: AbstractScope
                 push!(scope_set, scope)
             end
         end
+        if isempty(scope_set)
+            throw(ArgumentError("Cannot construct UnionScope with no inner scopes"))
+        end
         return new((collect(scope_set)...,))
     end
 end
@@ -44,13 +53,14 @@ UnionScope(scopes...) = UnionScope((scopes...,))
 UnionScope(scopes::Vector{<:AbstractScope}) = UnionScope((scopes...,))
 UnionScope(s::AbstractScope) = UnionScope((s,))
 UnionScope() = UnionScope(())
+proc_in_scope(proc::Processor, scope::UnionScope) =
+    any(subscope->proc_in_scope(proc, subscope), scope.scopes)
 
 function Base.:(==)(us1::UnionScope, us2::UnionScope)
     if length(us1.scopes) != length(us2.scopes)
         return false
     end
-    scopes = Set{AbstractScope}()
-    for scope in us2.scopes
+    for scope in us1.scopes
         if !(scope in us2.scopes)
             return false
         end
@@ -78,6 +88,8 @@ function ProcessScope(wid::Integer)
 end
 ProcessScope(p::OSProc) = ProcessScope(p.pid)
 ProcessScope() = ProcessScope(myid())
+proc_in_scope(proc::Processor, scope::ProcessScope) =
+    root_worker_id(proc) == scope.wid
 
 struct ProcessorTypeTaint{T} <: AbstractScopeTaint end
 
@@ -91,13 +103,15 @@ struct ExactScope <: AbstractScope
     parent::ProcessScope
     processor::Processor
 end
-ExactScope(proc) = ExactScope(ProcessScope(get_parent(proc).pid), proc)
+ExactScope(proc) = ExactScope(ProcessScope(root_worker_id(get_parent(proc))), proc)
+proc_in_scope(proc::Processor, scope::ExactScope) = proc == scope.processor
 
 "Indicates that the applied scopes `x` and `y` are incompatible."
 struct InvalidScope <: AbstractScope
     x::AbstractScope
     y::AbstractScope
 end
+proc_in_scope(::Processor, ::InvalidScope) = false
 
 # Show methods
 
@@ -423,6 +437,62 @@ to_scope(::Val{key}, sc::NamedTuple) where key =
 
 # Base case for all Dagger-owned keys
 scope_key_precedence(::Val) = 0
+
+### GPU scope helpers
+#
+# Shared by each GPU extension's `to_scope(::Val{:xxx_gpus}, sc)` handler (e.g.
+# `cuda_gpus`, `rocm_gpus`, ...). A single `gpu_scope` name is extended per
+# acceleration kind (multiple dispatch on a trailing `Val{kind}` argument,
+# `kind` being whatever `accel_kind`/`accelerate!` use, e.g. `:distributed`/
+# `:mpi`), so adding a new SPMD-style backend (UCX, LCI, ...) just means
+# adding one more `gpu_scope(..., ::Val{:their_kind})` method — no new
+# per-backend function name, and no reaching into extensions, required here.
+
+"""
+    gpu_scope(DeviceProc::Type{<:Processor}, dev_id::Function, dev_ids, sc::NamedTuple) -> AbstractScope
+
+Constructs a scope containing every `DeviceProc` processor whose device index
+(`dev_id(proc)`) is in `dev_ids` (or all of them, if `dev_ids == Colon()`).
+
+- If `worker`/`workers` is present in `sc`, always constructs a Distributed-specific scope
+  (restricted to those workers).
+- Else if `mpi_rank`/`mpi_ranks` is present in `sc`, always constructs an MPI-specific scope
+  (restricted to those ranks), even if `current_acceleration()` hasn't been
+  switched to MPI yet.
+- Otherwise, dispatches on `accel_kind(current_acceleration())`.
+"""
+function gpu_scope(DeviceProc::Type{<:Processor}, dev_id::Function, dev_ids, sc::NamedTuple)
+    if haskey(sc, :worker) || haskey(sc, :workers)
+        return gpu_scope(DeviceProc, dev_id, dev_ids, sc, Val(:distributed))
+    elseif haskey(sc, :mpi_rank) || haskey(sc, :mpi_ranks)
+        return gpu_scope(DeviceProc, dev_id, dev_ids, sc, Val(:mpi))
+    else
+        return gpu_scope(DeviceProc, dev_id, dev_ids, sc, Val(accel_kind(current_acceleration())))
+    end
+end
+
+function gpu_scope(DeviceProc::Type{<:Processor}, dev_id::Function, dev_ids, sc::NamedTuple, ::Val{:distributed})
+    workers = if haskey(sc, :worker)
+        Int[sc.worker]
+    elseif haskey(sc, :workers) && sc.workers != Colon()
+        Int[sc.workers...]
+    else
+        map(gproc->gproc.pid, procs(Dagger.Sch.eager_context()))
+    end
+    scopes = ExactScope[]
+    for worker in workers
+        for proc in get_processors(OSProc(worker))
+            proc isa DeviceProc || continue
+            if dev_ids == Colon() || dev_id(proc) in dev_ids
+                push!(scopes, ExactScope(proc))
+            end
+        end
+    end
+    return UnionScope(scopes)
+end
+
+gpu_scope(::Type{<:Processor}, ::Function, dev_ids, ::NamedTuple, ::Val{kind}) where kind =
+    throw(ArgumentError("No GPU scope construction registered for acceleration kind: $(repr(kind)) (is the relevant package loaded?)"))
 
 ### Scope comparison helpers
 

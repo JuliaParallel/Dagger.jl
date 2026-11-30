@@ -22,12 +22,16 @@ add_processor_callback!(func, name::String) =
 function add_processor_callback!(func, name::Symbol)
     Dagger.PROCESSOR_CALLBACKS[name] = func
     @safe_lock1 OSPROC_PROCESSOR_CACHE cache delete!(cache, myid())
+    @safe_lock1 CPU_SPACE_PROCESSORS_CACHE cache delete!(cache, myid())
+    Sch.invalidate_compat_procs_cache!()
 end
 delete_processor_callback!(name::String) =
     delete_processor_callback!(Symbol(name))
 function delete_processor_callback!(name::Symbol)
     delete!(Dagger.PROCESSOR_CALLBACKS, name)
     @safe_lock1 OSPROC_PROCESSOR_CACHE cache delete!(cache, myid())
+    @safe_lock1 CPU_SPACE_PROCESSORS_CACHE cache delete!(cache, myid())
+    Sch.invalidate_compat_procs_cache!()
 end
 
 """
@@ -116,8 +120,13 @@ struct OSProc <: Processor
     end
 end
 get_parent(proc::OSProc) = proc
-get_processors(proc::OSProc) = @safe_lock1 OSPROC_PROCESSOR_CACHE cache begin
-    get(cache, proc.pid, Set{Processor}())
+function get_processors(proc::OSProc)
+    @safe_lock1 OSPROC_PROCESSOR_CACHE cache begin
+        if !haskey(cache, proc.pid)
+            cache[proc.pid] = remotecall_fetch(get_processor_hierarchy, proc.pid)
+        end
+        cache[proc.pid]
+    end
 end
 children(proc::OSProc) = get_processors(proc)
 function get_processor_hierarchy()
@@ -150,3 +159,9 @@ iscompatible_arg(proc::OSProc, opts, args...) =
 "Returns a very brief `String` representation of `proc`."
 short_name(proc::Processor) = string(proc)
 short_name(p::OSProc) = "W: $(p.pid)"
+
+"Returns true if the processor is on the local worker (for MPI/ordering)."
+is_local_processor(proc::Processor) = (root_worker_id(proc) == myid())
+
+"Ordering key for task firing (used by MPI to avoid deadlock)."
+fire_order_key(proc::Processor) = (root_worker_id(proc), 0)
