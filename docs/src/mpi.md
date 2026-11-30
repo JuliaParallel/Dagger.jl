@@ -380,6 +380,8 @@ julia --project=test/cudaenv test/mpi/run.jl 2 2 test/mpi/cuda.jl
 
 ## Rank-local task graphs
 
+Rank-local graphs require an MPI tag limit of at least `2^22 - 1`.
+
 Under SPMD every rank plans every task. When a phase of a program has a
 data-dependent amount of work that differs per rank (building a local tree, say), the
 shared graph forces all ranks to plan all of it, and the task counts have to agree.
@@ -429,8 +431,9 @@ freeing `comm`) to stop it and free the duplicate; a chunk of a freed group cann
 any more (an error). A group costs a communicator and a relay task, so a group graph is worth
 it when many ranks would otherwise plan each other's tasks, not for a few ranks. The ids of a
 group's task and generic reference ids are limited to at most `2^22 - 1` per group,
-because transmitted tags retain 22 bits. An MPI implementation with a lower tag limit
-also reserves its top two tags. Exhaustion is an error; free the group and start a new one.
+because transmitted tags retain 22 bits. Group graphs also require an MPI tag limit
+of at least `2^22 - 1`; the counter stops below `MPI.tag_ub() - 1` to reserve the
+top two tags for framework agreement and setup. Exhaustion is an error; free the group and start a new one.
 The first use of a communicator exchanges a small message with
 every member on the tag `MPI.tag_ub() - 1` of `comm`; the application must not use that tag on it.
 Uniformity checks are off inside groups, and a task of the world cannot read a group chunk.
