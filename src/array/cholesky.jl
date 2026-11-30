@@ -114,3 +114,5 @@ function LinearAlgebra._chol!(A::DArray{T,2}, ::Type{LowerTriangular}) where T
 
     return LowerTriangular(A), owner_computes_agree_info(info[1])
 end
+
+owner_computes_kernel_safe(::typeof(potrf_checked!)) = true

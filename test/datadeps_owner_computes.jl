@@ -4,8 +4,11 @@ using Dagger, LinearAlgebra, Random, Test
 
 # Only in-place (`!`) functions are lowered (`Dagger._region_inplace`): any other task may produce a block or value that the rest of Dagger needs as a Chunk.
 tf_sum!(x) = sum(x)
+Dagger.owner_computes_kernel_safe(::typeof(tf_sum!)) = true
 tf_boom!(x) = error("boom")
+Dagger.owner_computes_kernel_safe(::typeof(tf_boom!)) = true
 tf_noop!(x, y) = nothing
+Dagger.owner_computes_kernel_safe(::typeof(tf_noop!)) = true
 
 # The bridge handles the tiles of ONE process. With workers added (the Distributed suite runs with -p 3) a tile may live on another process and the region
 # then falls back to the ordinary planner, depending on where the arrays happened to be placed: the counter is asserted only when there is one process.
@@ -136,7 +139,9 @@ end
 end
 
 tf_fill!(x, v) = (x .= v; nothing)
+Dagger.owner_computes_kernel_safe(::typeof(tf_fill!)) = true
 tf_boom_if!(x, bad) = (bad && error("boom"); x .= 1.0; nothing)
+Dagger.owner_computes_kernel_safe(::typeof(tf_boom_if!)) = true
 
 # Every wait in these tests is bounded: a hang in the code under test must show up as a failed test, not as a stuck run.
 function tf_bounded(f; seconds=60)
@@ -234,6 +239,27 @@ end
             end
             Dagger.owner_computes_linalg!(false)
         end
+    finally
+        Dagger.owner_computes_regions!(old)
+    end
+end
+
+# Naming a function with ! alone does not establish that it can bypass scheduler
+# services. This ordinary task API must keep working with the switch enabled.
+tf_task_identity!(array) = (id = Dagger.task_id(); array[1] = id; id)
+@testset "Unknown scheduler-aware kernels retain ordinary task semantics" begin
+    old = Dagger.OWNER_COMPUTES_REGIONS[]
+    try
+        Dagger.owner_computes_regions!(true)
+        values = zeros(Int, 1)
+        task = nothing
+        before = Dagger.OWNER_COMPUTES_REGION_RUNS[]
+        Dagger.spawn_datadeps() do
+            task = Dagger.@spawn tf_task_identity!(Dagger.InOut(values))
+        end
+        @test Dagger.OWNER_COMPUTES_REGION_RUNS[] == before
+        @test task.stub === nothing
+        @test values[1] == fetch(task) == Int(task.uid)
     finally
         Dagger.owner_computes_regions!(old)
     end

@@ -2,8 +2,11 @@
 # results equal the Datadeps path, the region counter proves the layer ran, failures are agreed on every rank, and the contract holds.
 # Only in-place (`!`) functions are lowered (`Dagger._region_inplace`)
 mpi_region_sum!(x) = sum(x)
+Dagger.owner_computes_kernel_safe(::typeof(mpi_region_sum!)) = true
 mpi_region_boom!(x) = (x[1] = 1.0; error("boom"))
+Dagger.owner_computes_kernel_safe(::typeof(mpi_region_boom!)) = true
 mpi_region_copy!(dst, src) = (copyto!(dst, src); nothing)
+Dagger.owner_computes_kernel_safe(::typeof(mpi_region_copy!)) = true
 
 @testset "Owner-computes regions (MPI)" begin
     old = Dagger.OWNER_COMPUTES_REGIONS[]
@@ -110,7 +113,9 @@ mpi_region_copy!(dst, src) = (copyto!(dst, src); nothing)
 end
 
 mpi_region_fill!(x, v) = (x .= v; nothing)
+Dagger.owner_computes_kernel_safe(::typeof(mpi_region_fill!)) = true
 mpi_region_boom_if!(x, bad) = (bad && error("boom"); x .= 1.0; nothing)
+Dagger.owner_computes_kernel_safe(::typeof(mpi_region_boom_if!)) = true
 
 # Every section is bounded: the work runs on the calling task (chunks must be made there, and the acceleration is task-local), and a watchdog on the
 # interactive thread ends the process with a failure if it has not finished in time, so a hang in the code under test cannot go unnoticed.

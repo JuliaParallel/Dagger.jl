@@ -8,7 +8,9 @@
 # Anything else (views and sub-ranges, scopes and other options, results of tasks, a task without a tile) sends the region to the unchanged planner.
 # The decision reads replicated metadata only, so every rank takes the same path.
 #
-# What changes for the user of a lowered region: nothing but speed. Its tasks have no Thunk (`DTask.stub` is a `TileStub`), so `fetch` is the collective it
+# Unknown kernels retain the ordinary planner. Registered kernels explicitly
+# promise that they do not need scheduler identity or nested submission services.
+# A lowered region's tasks have no Thunk (`DTask.stub` is a `TileStub`), so `fetch` is the collective it
 # is under MPI anyway - the rank that ran the task broadcasts the value - and a task used as an argument of a later task is replaced by that value.
 # A failing task raises `DTaskFailedException` from the region on every rank.
 
@@ -20,6 +22,17 @@ function owner_computes_regions!(on::Bool)
     owner_computes_agree_switch(:owner_computes_regions!, on)      # collective under MPI: a mismatch throws on every rank instead of hanging later
     return OWNER_COMPUTES_REGIONS[] = on
 end
+
+"""
+    owner_computes_kernel_safe(f) -> Bool
+
+Whether `f` can run as an owner-computes region kernel without scheduler task
+identity, nested Dagger submission, cancellation, or scheduler-handle services.
+The default is `false`; supported built-in tile kernels opt in. An application
+may extend this hook for a kernel that obeys that contract. Other kernels keep
+the ordinary Datadeps execution path when owner-computes regions are enabled.
+"""
+owner_computes_kernel_safe(f) = false
 
 const _REGION_OK_OPTIONS = (:name, :acceleration, :return_type)
 # Which option fields must be unset for a task to qualify: all but a few, generated from `Options` itself so a new field is covered automatically.
@@ -63,6 +76,8 @@ function (c::RegionCall)(arrs...)
     catch e
         isready(c.task.future) || put!(c.task.future, region_failure(c, e); error=true)
         rethrow()
+    finally
+        DTASK_TLS[] = nothing
     end
 end
 
@@ -165,7 +180,8 @@ function _region_plan(queue, tr, np::Int, accel)
         a1 = first(fa)
         (ispositional(a1) && a1.pos.idx == 0) || return _region_no("unexpected function position")
         fn = value(a1)
-        _region_inplace(fn) || return _region_no("task function $(fn) is not an in-place (!) function: its result may be used as a block or a value")
+        (_region_inplace(fn) && owner_computes_kernel_safe(fn)) ||
+            return _region_no("task kernel is not registered for owner-computes execution")
         template = Any[]; kwargs = Pair{Symbol,Any}[]; slots = Tuple{Int,Bool}[]
         last = 0                              # positions need only ascend (a typed spec starts at 2, an untyped one at 1)
         hasdep = false                        # a task declares a dependency (In/Out/InOut/Deps) on a tile, or it is not about data flow at all

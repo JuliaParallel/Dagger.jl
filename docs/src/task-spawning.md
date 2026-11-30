@@ -525,3 +525,18 @@ A `DTask` may `wait` or `fetch` a light task: while it waits it hands its
 processor back, as `wait` on a `DTask` does, so the tasks the light task depends
 on can run on it. `Dagger.light_to_dtask` is the other direction: it waits for
 the light task in the calling task and then creates a `DTask` holding its value.
+
+## Owner-computes regions
+
+`Dagger.owner_computes_regions!(true)` enables an optional execution path for
+regions of supported whole dense CPU tiles. It is off by default. Views,
+unsupported options and unknown kernels use the ordinary Datadeps planner.
+Under MPI, every rank must set the switch and issue regions in the same order.
+
+A trailing `!` in a function name is not sufficient to lower an application
+kernel. `Dagger.owner_computes_kernel_safe(f)` defaults to `false`. Built-in tile
+kernels opt in; an application may extend the hook for a kernel that needs no
+scheduler task identity, nested Dagger submission, cancellation or scheduler
+handle. Leave the hook false for kernels using those services so they retain
+ordinary task execution. `Dagger.owner_computes_linalg!(true)` separately enables
+the supported dense Cholesky implementation, with other layouts falling back.

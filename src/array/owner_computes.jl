@@ -120,3 +120,10 @@ function owner_computes_chol!(A::DArray{T,2}, uplo::Char) where T
     inf = tile_allreduce_max(plan.tr, info[])
     return (uplo == 'L' ? LowerTriangular(A) : UpperTriangular(A)), inf
 end
+
+# Known CPU tile kernels use only their arguments and supported processor/accel
+# queries. Unknown application kernels must opt in explicitly.
+for kernel in (BLAS.gemm!, BLAS.gemv!, BLAS.trsm!, BLAS.trsv!, BLAS.syrk!, BLAS.herk!,
+               LinearAlgebra.generic_lufact!, matmatmul!, matvecmul!, copytile!, copydiagtile!, copyto!)
+    @eval owner_computes_kernel_safe(::typeof($kernel)) = true
+end

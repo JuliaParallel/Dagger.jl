@@ -93,3 +93,8 @@ Sch.exec!
 Sch.halt!
 Sch.get_dag_ids
 ```
+
+## Owner-computes kernel eligibility
+```@docs
+owner_computes_kernel_safe
+```
