@@ -1,0 +1,13 @@
+diff --git a/src/utils/logging.jl b/src/utils/logging.jl
+index 7b0022f..f2a42d5 100644
+--- a/src/utils/logging.jl
++++ b/src/utils/logging.jl
+@@ -131,7 +131,7 @@ function _install_log_sink!(sink, capture_gc::Bool, mempool_fine::Bool=false)
+     end
+     # `nworkers() == 1` with no extra workers, and `workers() == [1]`. A
+     # remotecall to self deadlocks (the Distributed waiter never runs).
+-    if myid() == 1 && length(procs()) > 1
++    if myid() == 1 && Distributed.nworkers() > 1
+         @sync for w in workers()
+             @async remotecall_wait(_install_log_sink!, w, sink, capture_gc, mempool_fine)
+         end

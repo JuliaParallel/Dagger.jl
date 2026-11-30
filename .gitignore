@@ -8,3 +8,9 @@ Manifest.toml
 *.jls
 *.dot
 docs/build
+.vscode
+.CondaPkg
+CondaPkg.toml
+LocalPreferences.toml
+benchmark_results
+results_*.json

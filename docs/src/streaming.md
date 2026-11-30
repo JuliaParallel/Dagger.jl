@@ -1,4 +1,4 @@
-# Streaming Tasks
+# Streaming
 
 Dagger tasks have a limited lifetime - they are created, execute, finish, and
 are eventually destroyed when they're no longer needed. Thus, if one wants
@@ -17,7 +17,7 @@ out.
 
 Thankfully, if you have a problem which is best modeled as a streaming system
 of tasks, Dagger has you covered! Building on its support for
-["Task Queues"](@ref), Dagger provides a means to convert an entire DAG of
+[Task Queues](@ref), Dagger provides a means to convert an entire DAG of
 tasks into a streaming DAG, where data flows into and out of each task
 asynchronously, using the `spawn_streaming` function:
 
@@ -78,11 +78,12 @@ Dagger.spawn_streaming() do
 end
 ```
 
-To close a streaming task's output stream, call
-`Dagger.cancel_stream!(all_vals[1])` (or another task in the region).
+If you want to stop the streaming DAG and tear it all down, you can call
+`Dagger.cancel!(all_vals[1])` (or with any other task in the streaming DAG) to
+terminate all streaming tasks.
 
 Alternatively, tasks can stop themselves from the inside with
-`finish_stream`, optionally returning a result that can be `fetch`'d. Let's
+`finish_stream`, optionally returning a value that can be `fetch`'d. Let's
 do this when our randomly-drawn number falls within some arbitrary range:
 
 ```julia
@@ -101,4 +102,26 @@ fetch(vals)
 
 In this example, the call to `fetch` will hang (while random numbers continue
 to be drawn), until a drawn number is less than 0.001; at that point, `fetch`
-will return with "Finished!", and the task `vals` will have terminated.
+will return with `"Finished!"`, and the task `vals` will have terminated.
+
+
+## Measuring throughput
+
+`Dagger.throughput_monitor(counter, source)` forwards a streaming task's values
+and periodically prints their byte rate. Use a shared mutable byte counter
+initialized to zero; the forwarding task adds the size of each materialized
+payload, so different payload sizes are counted separately. The counter must
+be shared by both monitoring tasks. For a process-local counter, keep the
+streaming region on that process:
+
+```julia
+counter = Threads.Atomic{Int}(0)
+counted = Dagger.with_options(scope=Dagger.scope(worker=1)) do
+    Dagger.spawn_streaming() do
+        source = Dagger.@spawn rand(UInt8, 1024)
+        Dagger.throughput_monitor(counter, source)
+    end
+end
+# Later, stop the region:
+Dagger.cancel!(counted)
+```
