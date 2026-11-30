@@ -1217,3 +1217,11 @@ this section verbatim). Each entry is one bullet starting with `- `.
     the protocol alone is not enough for them. Test with a remote reader
     *and* a remote writer, in both orders: in one process every slot is the
     argument itself, so none of this is visible.
+
+109. **Publishing `running` does not pin a pooled thunk for launch.** A
+     cancellation fallback can complete a running thunk before its processor
+     has registered the launch. If its DTask is then released, completion can
+     recycle its inputs and options. Build the execution spec under the same
+     scheduler lock that protects cancellation completion, or introduce an
+     explicit lifetime pin before dropping that lock; an ordinary Julia
+     reference keeps the object alive but does not prevent pool recycling.
