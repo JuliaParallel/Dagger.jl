@@ -396,7 +396,11 @@ end
 [`Dagger.per_rank`](@ref)`(f, T)` hands the result over to the shared graph: every
 rank runs `f()` as a rank-local graph and gets a vector with one shared chunk per
 rank, owned by that rank. `T` is the element type of the result and must be given
-by the caller; it is checked against what the task returned.
+by the caller; it is checked against the actual local value. The returned chunks
+retain each owner's concrete type, domain, processor, memory space and scope.
+Every rank receives the same error if any producer fails or returns an invalid result;
+all producer reports are drained before shared planning can resume. Returning a chunk
+from another communicator directly is invalid: return a result of the rank-local graph.
 
 Rules for data crossing the two graphs:
 

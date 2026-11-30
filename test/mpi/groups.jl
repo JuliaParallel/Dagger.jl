@@ -304,6 +304,9 @@ within(300, "group graphs") do
         @test allequal(MPI.Allgather(Int(t.uid), comm))
     end
 
+    within(120, "group handoff failures") do
+        test_mpi_handoff((f, T) -> Dagger.per_group(f, stage1, T), stage1)
+    end
     Dagger.free_group!(stage1)
     Dagger.free_group!(stage2)
     MPI.Barrier(comm)

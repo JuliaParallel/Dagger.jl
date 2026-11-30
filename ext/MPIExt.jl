@@ -3041,44 +3041,81 @@ function Dagger.free_group!(comm::MPI.Comm)
     return
 end
 
-# A chunk of this rank's rank-local graph, relabelled as a chunk of the world owned by this rank
-# (same data, no copy); `id` is the world id that every rank reserved for it.
-function mpi_adopt_chunk(c::Chunk, id::MPIRefID, ::Type{T}, comm::MPI.Comm=MPI.COMM_WORLD) where {T}
-    h = c.handle::MPIRef
-    me = MPI.Comm_rank(comm)
-    ref = MPIRef(comm, me, h.size, h.innerRef, id)
-    proc = MPIProcessor(c.processor.innerProc, comm, me)
-    space = MPIMemorySpace(c.space.innerSpace, comm, me)
-    return Chunk{T,typeof(ref),typeof(proc),typeof(c.scope),typeof(space)}(T, c.domain, ref, proc, c.scope, space)
+# Handoff metadata must come from each owner, including its concrete value type.
+# Encode communicator-bearing scopes separately: MPI handles are process-local and must
+# be reconstructed using the destination communicator on every receiving rank.
+mpi_handoff_scope(s::Dagger.AbstractScope) = (:scope, s)
+function mpi_handoff_scope(s::Dagger.ExactScope)
+    p = s.processor
+    return p isa MPIProcessor && p.comm == MPI.COMM_SELF ? (:exact, p.innerProc) : (:scope, s)
+end
+mpi_handoff_scope(s::MPIProcessScope) = s.comm == MPI.COMM_SELF ? (:process,) : (:scope, s)
+mpi_handoff_scope(s::Dagger.UnionScope) = (:union, map(mpi_handoff_scope, s.scopes))
+mpi_handoff_scope(s::Dagger.TaintScope) = (:taint, mpi_handoff_scope(s.scope), s.taints)
+function mpi_handoff_scope(meta::Tuple, comm::MPI.Comm, rank::Int)
+    kind = meta[1]
+    kind === :exact && return Dagger.ExactScope(MPIProcessor(meta[2], comm, rank))
+    kind === :process && return MPIProcessScope(comm, rank)
+    kind === :union && return Dagger.UnionScope(map(s -> mpi_handoff_scope(s, comm, rank), meta[2]))
+    kind === :taint && return Dagger.TaintScope(mpi_handoff_scope(meta[2], comm, rank), meta[3])
+    return meta[2]
 end
 
-# What every other rank holds for rank `r`'s chunk: type and identity, no data
-function mpi_placeholder_chunk(proto::Chunk, r::Int, id::MPIRefID, ::Type{T}, comm::MPI.Comm=MPI.COMM_WORLD) where {T}
-    ref = MPIRef(comm, r, 0, nothing, id)
-    proc = MPIProcessor(proto.processor.innerProc, comm, r)
-    space = MPIMemorySpace(proto.space.innerSpace, comm, r)
-    return Chunk{T,typeof(ref),typeof(proc),typeof(proto.scope),typeof(space)}(T, Dagger.domain(nothing), ref, proc, proto.scope, space)
+function mpi_handoff_metadata(c, ::Type{T}) where {T}
+    c isa Chunk && c.handle isa MPIRef &&
+        c.handle.comm == MPI.COMM_SELF && c.handle.rank == 0 && c.handle.innerRef !== nothing &&
+        c.processor isa MPIProcessor && c.processor.comm == MPI.COMM_SELF && c.processor.rank == 0 &&
+        c.space isa MPIMemorySpace && c.space.comm == MPI.COMM_SELF && c.space.rank == 0 ||
+        error("`per_rank`/`per_group` expects a task or chunk owned by the rank-local graph")
+    value = poolget(c.handle.innerRef)
+    value isa T || error("`per_rank`/`per_group` was told the result type $T, but the rank-local value has type $(typeof(value))")
+    return (:ok, typeof(value), c.domain, c.processor.innerProc, c.space.innerSpace,
+            mpi_handoff_scope(c.scope), c.handle.size)
+end
+
+function mpi_handoff_chunk(meta, inner_ref, id::MPIRefID, comm::MPI.Comm, rank::Int)
+    _, T, domain, inner_proc, inner_space, scope_meta, size = meta
+    ref = MPIRef(comm, rank, size, inner_ref, id)
+    proc = MPIProcessor(inner_proc, comm, rank)
+    space = MPIMemorySpace(inner_space, comm, rank)
+    scope = mpi_handoff_scope(scope_meta, comm, rank)
+    return Chunk{T,typeof(ref),typeof(proc),typeof(scope),typeof(space)}(T, domain, ref, proc, scope, space)
+end
+
+# Every producer reports a status, even if its function, result validation or metadata
+# serialization failed. Drain every report before throwing so all ranks leave the handoff
+# together, with the same error, rather than letting peers resume shared planning.
+function mpi_handoff(f, ::Type{T}, comm::MPI.Comm, ids) where {T}
+    me, P = MPI.Comm_rank(comm), MPI.Comm_size(comm)
+    local_chunk = nothing
+    packet = try
+        local_chunk = Dagger.with_rank_local() do
+            r = f()
+            r isa Chunk ? r : fetch(r isa Dagger.DTask ? r : Dagger.@spawn(identity(r)); raw=true)
+        end
+        metadata = mpi_handoff_metadata(local_chunk, T)
+        bcast_serialize(metadata) # Fail locally before entering the exchange if metadata cannot travel.
+        metadata
+    catch err
+        (:error, sprint(showerror, CapturedException(err, catch_backtrace())))
+    end
+    packets = Vector{Any}(undef, P)
+    for r in 0:P-1
+        packets[r+1] = bcast_yield(comm, r, to_tag(ids[r+1]), r == me ? packet : nothing)
+    end
+    for r in 0:P-1
+        meta = packets[r+1]
+        meta[1] === :error && error("MPI handoff producer rank $r failed: $(meta[2])")
+    end
+    return [mpi_handoff_chunk(packets[r+1], r == me ? local_chunk.handle.innerRef : nothing,
+                              ids[r+1], comm, r) for r in 0:P-1]
 end
 
 function Dagger.per_group(f, comm::MPI.Comm, ::Type{T}) where {T}
-    me = MPI.Comm_rank(comm)
-    P = MPI.Comm_size(comm)
-    # One id of the group per member, taken identically by every member before anything member-specific
-    # happens (for the world: one world id per rank)
     ids = Dagger.with_group(comm) do
-        [take_ref_id!() for _ in 1:P]
+        [take_ref_id!() for _ in 1:MPI.Comm_size(comm)]
     end
-    local_chunk = Dagger.with_rank_local() do
-        r = f()
-        r isa Chunk ? r :
-            fetch(r isa Dagger.DTask ? r : Dagger.@spawn(identity(r)); raw=true)
-    end
-    local_chunk isa Chunk && local_chunk.handle isa MPIRef ||
-        error("`per_rank`/`per_group` expects the function to return a task or chunk of the rank-local graph")
-    ct = Dagger.chunktype(local_chunk)
-    (ct <: T || T <: ct) ||
-        error("`per_rank`/`per_group` was told the element type $T, but the rank-local result has type $ct")
-    return [r == me ? mpi_adopt_chunk(local_chunk, ids[r+1], T, comm) : mpi_placeholder_chunk(local_chunk, r, ids[r+1], T, comm) for r in 0:P-1]
+    return mpi_handoff(f, T, comm, ids)
 end
 Dagger.per_rank(f, ::Type{T}) where {T} = Dagger.per_group(f, MPI.COMM_WORLD, T)
 
