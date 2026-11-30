@@ -64,8 +64,8 @@ try
 
         if CImGui.Begin("DaggerImGuiDash")
             inner_gui(r)
-            CImGui.End()
         end
+        CImGui.End()
 
         # rendering
         CImGui.Render()
