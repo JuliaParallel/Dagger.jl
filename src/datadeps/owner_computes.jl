@@ -290,6 +290,10 @@ function _exchange_dims!(tr, tiles::Vector{RegionTile})
     return true
 end
 
+owner_computes_queue_safe(::AbstractTaskQueue) = false
+owner_computes_queue_safe(::DefaultTaskQueue) = true
+owner_computes_queue_safe(queue::WaitAllQueue) = owner_computes_queue_safe(queue.upper_queue)
+
 """
     owner_computes_region!(queue) -> Bool
 
@@ -297,6 +301,7 @@ Run the recorded region on the owner-computes layer when it qualifies (see the f
 """
 function owner_computes_region!(queue)::Bool
     OWNER_COMPUTES_REGIONS[] || return false
+    owner_computes_queue_safe(queue.upper_queue) || return false
     accel = current_acceleration()
     owner_computes_results_supported(accel) || return false
     tr = tile_transport(accel)

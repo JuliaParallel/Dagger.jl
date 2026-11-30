@@ -315,3 +315,23 @@ end
         Dagger.owner_computes_regions!(old)
     end
 end
+
+@testset "Enclosing sequential queues retain ordinary submission" begin
+    old = Dagger.OWNER_COMPUTES_REGIONS[]
+    try
+        Dagger.owner_computes_regions!(true)
+        data = zeros(4)
+        output = zeros(4)
+        before = Dagger.OWNER_COMPUTES_REGION_RUNS[]
+        Dagger.spawn_sequential() do
+            Dagger.@spawn tf_alias_write!(data)
+            Dagger.spawn_datadeps() do
+                Dagger.@spawn copyto!(Dagger.Out(output), Dagger.In(data))
+            end
+        end
+        @test Dagger.OWNER_COMPUTES_REGION_RUNS[] == before
+        @test output == ones(4)
+    finally
+        Dagger.owner_computes_regions!(old)
+    end
+end
