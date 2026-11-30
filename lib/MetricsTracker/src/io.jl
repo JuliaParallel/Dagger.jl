@@ -115,7 +115,18 @@ function write_base_snapshot(path::String, contexts::Dict{ContextKey, AbstractCo
     return
 end
 
-const JOURNALS = Base.Lockable(WeakKeyDict{MetricsCache, MetricsJournal}())
+# Base.Lockable is unavailable on Julia 1.10, which Dagger still supports.
+# Keep the dictionary and its lock together without depending on that type.
+struct JournalRegistry
+    data::WeakKeyDict{MetricsCache, MetricsJournal}
+    lock::ReentrantLock
+end
+function Base.lock(f, registry::JournalRegistry)
+    return lock(registry.lock) do
+        f(registry.data)
+    end
+end
+const JOURNALS = JournalRegistry(WeakKeyDict{MetricsCache, MetricsJournal}(), ReentrantLock())
 
 function attach_journal!(cache::MetricsCache, path::String;
                          compact_threshold::UInt64=UInt64(1024))
