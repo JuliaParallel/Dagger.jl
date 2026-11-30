@@ -650,12 +650,12 @@ end
     chunk = DA.chunks[1,1]
 
     @testset "Valid Slices" begin
-        @test view(chunk, :, :)     isa ChunkSlice && view(chunk, 1:8, 1:8)   isa ChunkSlice
-        @test view(chunk, 1:2:7, :) isa ChunkSlice && view(chunk, :, 2:2:8)   isa ChunkSlice
-        @test view(chunk, 1, :)     isa ChunkSlice && view(chunk, :, 1)       isa ChunkSlice
-        @test view(chunk, 3:3, 5:5) isa ChunkSlice && view(chunk, 5:7, 1:2:4) isa ChunkSlice
-        @test view(chunk, 8, 8)     isa ChunkSlice
-        @test view(chunk, 1:0, :)   isa ChunkSlice
+        @test view(chunk, :, :)     isa Dagger.ChunkView && view(chunk, 1:8, 1:8)   isa Dagger.ChunkView
+        @test view(chunk, 1:2:7, :) isa Dagger.ChunkView && view(chunk, :, 2:2:8)   isa Dagger.ChunkView
+        @test view(chunk, 1, :)     isa Dagger.ChunkView && view(chunk, :, 1)       isa Dagger.ChunkView
+        @test view(chunk, 3:3, 5:5) isa Dagger.ChunkView && view(chunk, 5:7, 1:2:4) isa Dagger.ChunkView
+        @test view(chunk, 8, 8)     isa Dagger.ChunkView
+        @test view(chunk, 1:0, :)   isa Dagger.ChunkView
     end
 
     @testset "Dimension Mismatch" begin
