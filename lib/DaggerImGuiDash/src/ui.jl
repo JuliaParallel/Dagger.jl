@@ -21,6 +21,7 @@ function render_saturation!(logs, key::Symbol)
     end
 end
 function inner_gui(r::Renderer)
+    lock(r.lock) do
     # Render event saturation
     render_saturation!(r.logs, :esat)
 
@@ -38,4 +39,17 @@ function inner_gui(r::Renderer)
             CImGui.Separator()
         end
     end
+    end
+end
+
+# Kept separate from native window creation so lifecycle behavior can be tested
+# without a display server or an OpenGL context.
+function render_window!(r::Renderer)
+    visible = CImGui.Begin("DaggerImGuiDash")
+    try
+        visible && inner_gui(r)
+    finally
+        CImGui.End()
+    end
+    return
 end

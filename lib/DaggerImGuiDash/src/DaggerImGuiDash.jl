@@ -62,10 +62,7 @@ try
         ImGuiGLFWBackend.new_frame(glfw_ctx) #ImGui_ImplGlfw_NewFrame()
         CImGui.NewFrame()
 
-        if CImGui.Begin("DaggerImGuiDash")
-            inner_gui(r)
-        end
-        CImGui.End()
+        render_window!(r)
 
         # rendering
         CImGui.Render()
