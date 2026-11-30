@@ -524,6 +524,8 @@ def bind(out_dir: str, final: dict, rebind: tuple[str, ...] = (), *, record: boo
             old = json.load(fh)
     numbers = finding_numbers(final)
     findings = final.get("findings") or []
+    by_id = {f["id"]: f for f in findings}
+    by_number = {number: by_id[ident] for ident, number in numbers.items()}
     loaded = {"change": load_changes(out_dir), "hold": load_holds(out_dir)}
     # Which record each entry is tied to. An entry without a tag (new, or bound before tags existed) gets
     # one, and takes over the record its ordinal key had; so does the second of two entries with one tag
@@ -574,6 +576,7 @@ def bind(out_dir: str, final: dict, rebind: tuple[str, ...] = (), *, record: boo
             if e["finding"] is None:
                 continue
             ref = e["finding"]
+            f = (by_number if isinstance(ref, int) else by_id).get(ref)
             snap = prior if prior is not None else old.get(key)
             if snap is not None and snap.get("ref", ref) != ref:
                 snap = None                           # `finding` was edited: the entry is re-pointed
@@ -588,22 +591,20 @@ def bind(out_dir: str, final: dict, rebind: tuple[str, ...] = (), *, record: boo
                                f"recorded as finding {snap['number']} ({snap['id']}); the brief now shows it as "
                                f"finding {n} ({match['id']})")
                     continue
-                if not (kind in rebind and lookup(final, ref) is not None):
+                if not (kind in rebind and f is not None):
                     new[key] = {**snap, "ref": ref}
-                    now = lookup(final, ref)
                     row.update(state="stale", previous_title=snap["title"],
-                               current_title=now["title"] if now else None, message=(
+                               current_title=f["title"] if f else None, message=(
                         f"`finding = {json.dumps(ref)}` was recorded for finding {snap['number']} ({snap['id']}) "
                         f"\"{snap['title']}\", which is no longer in the brief: the review was re-run and that "
                         "finding was withdrawn, regrouped or retitled. "
-                        + (f"Finding {json.dumps(ref)} is now \"{now['title']}\"." if now else
+                        + (f"Finding {json.dumps(ref)} is now \"{f['title']}\"." if f else
                            f"There is no finding {json.dumps(ref)} now.")
                         + " Ask the maintainer which finding the entry means now: they re-point it by editing its "
                           "`finding` in answers.toml or, if the finding now under that reference is the one they "
                           f"meant, by running `{'changes' if kind == 'change' else 'holds'} --rebind` (which re-binds "
                           f"every stale [[{kind}]], and nothing else)."))
                     continue
-            f = lookup(final, ref)
             if f is None:
                 row.update(state="missing", message=(
                     f"`finding = {json.dumps(ref)}`: the brief has no such finding (numbers 1-{len(numbers)}, "
