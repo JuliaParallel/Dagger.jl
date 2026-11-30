@@ -6,11 +6,28 @@ metric_type(::TimeMetric) = UInt64
 start_metric(::TimeMetric) = time_ns()
 stop_metric(::TimeMetric, last::UInt64) = time_ns() - last
 
+# Match Dagger's clock semantics without requiring Dagger from its metric library.
+@static if Sys.islinux()
+    struct ThreadTimeSpec
+        seconds::Clong
+        nanoseconds::Clong
+    end
+    function metric_thread_time()
+        ts = Ref{ThreadTimeSpec}()
+        status = ccall(:clock_gettime, Cint, (Cint, Ref{ThreadTimeSpec}), 3, ts)
+        Base.systemerror("clock_gettime", status != 0)
+        return UInt64(ts[].seconds) * UInt64(1_000_000_000) + UInt64(ts[].nanoseconds)
+    end
+else
+    # Dagger uses elapsed time on platforms without its per-thread CPU clock.
+    metric_thread_time() = time_ns()
+end
+
 struct ThreadTimeMetric <: AbstractMetric end
 metric_applies(::ThreadTimeMetric, _) = true
 metric_type(::ThreadTimeMetric) = UInt64
-start_metric(::ThreadTimeMetric) = cputhreadtime()
-stop_metric(::ThreadTimeMetric, last::UInt64) = cputhreadtime() - last
+start_metric(::ThreadTimeMetric) = metric_thread_time()
+stop_metric(::ThreadTimeMetric, last::UInt64) = metric_thread_time() - last
 
 struct CompileTimeMetric <: AbstractMetric end
 metric_applies(::CompileTimeMetric, _) = true

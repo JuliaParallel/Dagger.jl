@@ -17,3 +17,9 @@ end
     @test MT.with_metrics(()->42,(MT.TimeMetric(),),Main,:probe,:tuple,MT.SyncInto(cache))==42
     @test MT.cache_lookup(cache,Main,:probe,:tuple,MT.TimeMetric()) isa UInt64
 end
+
+@testset "Standalone thread clock" begin
+    first = MT.start_metric(MT.ThreadTimeMetric())
+    @test first isa UInt64
+    @test MT.stop_metric(MT.ThreadTimeMetric(), first) isa UInt64
+end
