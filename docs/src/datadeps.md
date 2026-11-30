@@ -298,3 +298,28 @@ julia> Dagger.spawn_datadeps() do
 julia> println("Row sums: ", row_sums)
 Row sums: [499.8765, 500.1234, ..., 499.9876]
 ```
+
+## Processor-local state with Shards
+
+A `Shard` selects the piece for the task's processor, or the closest stored
+ancestor in its processor hierarchy. Datadeps resolves that piece after choosing
+the processor and tracks the selected piece's ordinary `In`/`Out`/`InOut`
+dependencies. Pin tasks that must access the same piece:
+
+```julia
+owner = Dagger.OSProc()
+proc = first(Dagger.get_processors(owner))
+state = Dagger.shard(() -> zeros(4); procs=[owner])
+result = Dagger.spawn_datadeps(; scheduler=:roundrobin) do
+    Dagger.@spawn scope=Dagger.ExactScope(proc) fill!(InOut(state), 3.0)
+    Dagger.@spawn scope=Dagger.ExactScope(proc) sum(In(state))
+end
+fetch(result) # 12.0
+```
+
+Both tasks above use the piece stored on `owner`, since the selected thread
+processor has no exact piece of its own. Its reader follows the write through
+the same dependency rules as ordinary mutable data. Tasks selecting different
+pieces operate on different storage; sharing a `Shard` handle does not make
+those pieces one buffer. Asking for a processor with no piece or stored ancestor
+raises `KeyError`.
