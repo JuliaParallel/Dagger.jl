@@ -20,6 +20,10 @@ Base.:(==)(ts1::TaintScope, ts2::TaintScope) =
     length(ts1.taints) == length(ts2.taints) &&
     all(collect(ts1.taints) .== collect(ts2.taints))
 
+# Equality compares taint contents; the backing Set's identity is immaterial.
+Base.hash(scope::TaintScope, h::UInt) =
+    hash(scope.taints, hash(scope.scope, hash(TaintScope, h)))
+
 struct DefaultEnabledTaint <: AbstractScopeTaint end
 
 "Default scope that contains the set of `default_enabled` processors."

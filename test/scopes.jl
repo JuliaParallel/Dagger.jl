@@ -289,3 +289,14 @@
 
     rmprocs([wid1, wid2])
 end
+
+@testset "Equal taint scopes have equal hashes" begin
+    for original in (Dagger.DefaultScope(), Dagger.ProcessorTypeScope(Dagger.ThreadProc))
+        io = IOBuffer(); Dagger.Serialization.serialize(io, original); seekstart(io)
+        received = Dagger.Serialization.deserialize(io)
+        @test original == received
+        @test hash(original) == hash(received)
+        @test Dict(original => true)[received]
+    end
+end
+
