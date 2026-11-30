@@ -124,7 +124,7 @@ comes back as a vector in the same position. `moves` then lists the index of the
 The old chunks are not freed by the call: their memory is released by the garbage collector
 once nothing refers to them. The application must schedule the tasks bound to a chunk on its new owner, e.g.
 `Dagger.scope(mpi_rank=Dagger.owner_rank(chunk))`, and drop its references to the old chunks so their memory can be reclaimed.
-`costs`, `speeds`, `move_cost` and `horizon` must be equal on all ranks: this is checked on every call and throws an `ArgumentError` on every rank.
+`costs` and every planning option (`tolerance`, `max_moves`, `speeds`, `move_cost`, `horizon`) must be equal on all ranks: this is checked on every call and throws an `ArgumentError` on every rank.
 The graph must be the one of the whole job. Other accelerations throw.
 """
 rebalance(chunks::AbstractVector, costs::AbstractVector; kwargs...) = rebalance(current_acceleration(), chunks, costs; kwargs...)

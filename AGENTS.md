@@ -1023,3 +1023,9 @@ lesson.
     and MPI paths. When diagnosing MPI uniformity errors, check for an earlier
     task failure that left ranks on different operations. Compare the actual
     Julia versions behind rolling CI labels such as `pre`.
+
+99. **Collective planners must compare every input before scheduling.** A
+    rank-local `tolerance` or `max_moves` can make one rank return while another
+    launches migration tasks that require all ranks, hanging the job. Compare
+    owners and every planning option together in an unconditional handshake;
+    optional inputs must not change how many handshakes each rank enters.

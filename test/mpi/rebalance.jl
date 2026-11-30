@@ -72,6 +72,13 @@ MPI.Barrier(comm)
             Dagger.check_uniformity!(uniformity)
             @test_throws ArgumentError Dagger.rebalance(chunks, fill(1.0 + MPI.Comm_rank(comm), P))
             MPI.Barrier(comm)
+            @test_throws ArgumentError Dagger.rebalance(chunks, ones(P);
+                tolerance=MPI.Comm_rank(comm) == 0 ? 100.0 : 1.05)
+            @test_throws ArgumentError Dagger.rebalance(chunks, ones(P);
+                max_moves=MPI.Comm_rank(comm) == 0 ? 0 : P)
+            @test_throws ArgumentError Dagger.rebalance(chunks, ones(P);
+                speeds=MPI.Comm_rank(comm) == 0 ? nothing : ones(nr))
+            MPI.Barrier(comm)
         end
         Dagger.check_uniformity!(true)
         again, moves3 = Dagger.rebalance(chunks, ones(P))
