@@ -96,6 +96,12 @@
 #   starts `numprocs` Distributed workers *inside the benchmark worker process*,
 #   each with `numthreads` threads. Defaults to no extra workers (everything
 #   runs on the worker process, which uses the orchestrator's thread count).
+#   On Distributed CPU, the array and linalg suites also run addition into a
+#   cyclic destination and LU! on a fresh cyclic workspace. Their matching
+#   allocating leaves retain the scheduler's placement choices. Run the
+#   optional `benchmark/placement_probe.jl` with the benchmark environment
+#   and `julia -p 3 -t 1` to inspect per-tile owners and allocations across
+#   processes separately from BenchmarkTools' driver-only allocation metrics.
 # - BENCHMARK_REMOTES: Remote hosts on which to start workers, in the format
 #   accepted by `Distributed.addprocs` (colon-separated). Optional.
 # - BENCHMARK_MPI_RANKS: When set to a positive integer, runs the benchmark
