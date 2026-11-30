@@ -61,3 +61,17 @@ end
     @test length(renderer.logs[:esat]) == 250
     @test length(renderer.logs[:psat]) == 250
 end
+
+# Enable under a real display (or xvfb-run) to verify dependency/backend APIs.
+if get(ENV, "DAGGER_IMGUI_NATIVE_TEST", "false") == "true"
+    using DaggerImGuiDash
+    @testset "Native window, plots and callbacks" begin
+        renderer = DaggerImGuiDash.Renderer()
+        Dash.TimespanLogging.Events.creation_hook(renderer,
+            Dict(:esat => (work=0.5,), :psat => (cpu=0.25,)))
+        frames = Ref(0)
+        push!(renderer, logs -> (frames[] += 1))
+        DaggerImGuiDash._run_gui(renderer, 3)
+        @test frames[] == 3
+    end
+end

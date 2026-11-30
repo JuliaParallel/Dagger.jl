@@ -6,29 +6,41 @@ include("logging.jl")
 include("ui.jl")
 
 using CImGui
-import CSyntax: @c
-import CSyntax.CStatic: @cstatic
-import CImGui: ImGuiGLFWBackend
-if CImGui.opengl_major_version == 2
-import CImGui: ImGuiOpenGL2Backend
-const OpenGLBackend = ImGuiOpenGL2Backend
-elseif CImGui.opengl_major_version >= 3
-import CImGui: ImGuiOpenGLBackend
-const OpenGLBackend = ImGuiOpenGLBackend
-end
 using ModernGL
 using GLFW
-#using ImPlot
 
-"""
-    run_gui(renderer::Renderer)
+@static if isdefined(CImGui, :set_backend)
+function _run_gui(r::Renderer, frame_limit)
+    CImGui.set_backend(:GlfwOpenGL3)
+    context = CImGui.CreateContext()
+    CImGui.StyleColorsDark()
+    frames = Ref(0)
+    result = CImGui.render(context; window_title="DaggerImGuiDash") do
+        render_window!(r)
+        yield()
+        frames[] += 1
+        if frame_limit !== nothing && frames[] >= frame_limit
+            return :imgui_exit_loop
+        end
+        return nothing
+    end
+    # Some backend versions offer an asynchronous render loop. Preserve the
+    # public function's existing blocking behavior and propagate loop failures.
+    result isa Task && fetch(result)
+    return
+end
+else
+import CImGui: ImGuiGLFWBackend
+if CImGui.opengl_major_version == 2
+    import CImGui: ImGuiOpenGL2Backend
+    const OpenGLBackend = ImGuiOpenGL2Backend
+else
+    import CImGui: ImGuiOpenGLBackend
+    const OpenGLBackend = ImGuiOpenGLBackend
+end
+function _run_gui(r::Renderer, frame_limit)
 
-Open a native dashboard window and draw the renderer until the window closes.
-Call this from the application's GUI task; it requires an available display and
-OpenGL context. Saturation event producers may update the renderer concurrently.
-"""
-function run_gui(r::Renderer)
-
+frames = 0
 CLEAR_COLOR = Cfloat[0.45, 0.55, 0.60, 1.00]
 
 glsl_version = 130
@@ -87,6 +99,8 @@ try
 
         # Let background tasks run
         yield()
+        frames += 1
+        frame_limit !== nothing && frames >= frame_limit && break
     end
 catch e
     @error "Error in renderloop!" exception=e
@@ -99,5 +113,16 @@ finally
 end
 
 end # function run_gui()
+
+end
+
+"""
+    run_gui(renderer::Renderer)
+
+Open a native dashboard window and draw the renderer until the window closes.
+Call this from the application's GUI task; it requires an available display and
+OpenGL context. Saturation event producers may update the renderer concurrently.
+"""
+run_gui(r::Renderer) = _run_gui(r, nothing)
 
 end # module DaggerImGuiDash

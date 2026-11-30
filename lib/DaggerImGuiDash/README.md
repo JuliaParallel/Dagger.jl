@@ -34,3 +34,9 @@ callbacks should draw from the supplied logs without waiting for event producers
 The bounded tests in `test/runtests.jl` exercise log retention, concurrent hooks,
 and window lifecycle using a small ImGui mock. They do not require a display or
 create an OpenGL context.
+
+Native backend compatibility is tested with CImGui 1.89 on Julia 1.11 and
+CImGui 10 on Julia 1.13. CImGui 10 uses its maintained GLFW/OpenGL3 render
+backend; 1.x retains the original backend integration. TimespanLogging 0.1
+and 0.2 are supported. Set `DAGGER_IMGUI_NATIVE_TEST=true` under a display
+(or `xvfb-run`) to run the bounded native window and saturation-plot smoke.
