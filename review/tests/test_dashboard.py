@@ -35,6 +35,34 @@ class DashboardTest(unittest.TestCase):
         self.remote["state"] = "MERGED"
         self.assertEqual(self.row()["queue"], "archived")
 
+    def test_github_refresh_updates_checks_and_marks_a_new_head_stale(self):
+        head = self.metadata["head"]
+        (self.folder / "report.validated.json").write_text(json.dumps({"repo": {"head": head}}))
+        (self.folder / "brief.md").write_text("# Review")
+        output = dashboard.ReviewOutput(self.tree, self.folder, self.metadata, {})
+
+        def refresh(remote_head, state):
+            pr = {"state": "OPEN", "headRefOid": remote_head, "isDraft": False,
+                  "mergeable": "MERGEABLE", "commits": {"nodes": [
+                      {"commit": {"oid": remote_head, "statusCheckRollup": {"state": state}}},
+                  ]}}
+            response = mock.Mock(stdout=json.dumps({"data": {"r0": {"p1": pr}}}))
+            with mock.patch.object(dashboard.subprocess, "run", return_value=response) as run:
+                statuses = dashboard.github_status([output.key])
+            command = run.call_args.args[0]
+            self.assertEqual(command[:3], ["gh", "api", "graphql"])
+            self.assertIn("p1: pullRequest(number: 1)", command[-1])
+            return dashboard.status_row(output, statuses[output.key], fresh=True)
+
+        self.assertEqual(dashboard.merge_order(refresh(head, "SUCCESS"))[0], 0)
+        failing = refresh(head, "FAILURE")
+        self.assertEqual(failing["ci"], "FAILURE")
+        self.assertEqual(failing["action"], "Inspect failed GitHub checks")
+        superseded = refresh("b" * 40, "SUCCESS")
+        self.assertTrue(superseded["stale"])
+        self.assertEqual(superseded["action"], "Refresh and review the new head")
+        self.assertIsNone(superseded["finding_score"])
+
     def test_merge_order_uses_weighted_findings_after_ready_candidates(self):
         (self.folder / "brief.md").write_text("# Branch brief")
 
