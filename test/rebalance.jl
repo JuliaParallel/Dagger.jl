@@ -138,6 +138,8 @@ end
     @test Dagger.rebalance_plan(own, cost, 2; move_cost=0.9) == [1 => 1]        # saves 1, costs 0.9: made
     @test isempty(Dagger.rebalance_plan(own, cost, 2; move_cost=1.1))           # saves 1, costs 1.1: not made
     @test isempty(Dagger.rebalance_plan(own, cost, 2; move_cost=1.0))           # exactly break even: not made
+    @test isempty(Dagger.rebalance_plan(own, cost, 2; move_cost=1.0, horizon=BigFloat(1) - eps(BigFloat(1))))
+    @test Dagger.rebalance_plan(own, cost, 2; move_cost=1.0, horizon=BigFloat(1) + eps(BigFloat(1))) == [1 => 1]
     # the saving counts for every step the placement lasts
     @test Dagger.rebalance_plan(own, cost, 2; move_cost=1.1, horizon=2) == [1 => 1]   # 2 > 1.1
     @test isempty(Dagger.rebalance_plan(own, cost, 2; move_cost=2.0, horizon=2))      # 2 > 2 is false

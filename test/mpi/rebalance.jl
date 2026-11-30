@@ -168,6 +168,11 @@ MPI.Barrier(comm)
         MPI.Barrier(comm)
         @test_throws ArgumentError Dagger.rebalance(chunks, ones(P); horizon=1.0 + MPI.Comm_rank(comm))
         MPI.Barrier(comm)
+        # These horizons round to the same Float64, but straddle the exact
+        # break-even threshold used by the planner and can produce different moves.
+        horizon = BigFloat(1) + (MPI.Comm_rank(comm) == 0 ? -eps(BigFloat(1)) : eps(BigFloat(1)))
+        @test_throws ArgumentError Dagger.rebalance(chunks, ones(P); horizon, move_cost=1.0)
+        MPI.Barrier(comm)
         again, moves2 = Dagger.rebalance(chunks, ones(P); speeds=spd)      # still works afterwards
         @test moves2 == moves
     end

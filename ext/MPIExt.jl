@@ -2753,7 +2753,7 @@ function Dagger.rebalance(accel::MPIAcceleration, chunks::AbstractVector, costs:
     # that its peers wait for; optional speeds must not change the handshake count.
     inputs = (owners, Float64[x for x in costs], tolerance, max_moves,
               speeds === nothing ? nothing : Float64[x for x in speeds],
-              Float64[x for x in (move_cost isa Real ? (move_cost,) : move_cost)], Float64(horizon))
+              Float64[x for x in (move_cost isa Real ? (move_cost,) : move_cost)], horizon)
     compare_all(hash(inputs), comm) || throw(ArgumentError(
         "`Dagger.rebalance`: owners, costs or planning options differ between ranks"))
     plan = Dagger.rebalance_plan(owners, costs, MPI.Comm_size(comm); tolerance, max_moves, speeds, move_cost, horizon)

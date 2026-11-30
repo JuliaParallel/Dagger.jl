@@ -1223,3 +1223,9 @@ this section verbatim). Each entry is one bullet starting with `- `.
     launches migration tasks that require all ranks, hanging the job. Compare
     owners and every planning option together in an unconditional handshake;
     optional inputs must not change how many handshakes each rank enters.
+
+110. **Uniformity checks must preserve the precision the planner uses.**
+    Converting `horizon::Real` to Float64 before hashing made distinct BigFloat
+    horizons compare equal while they chose different sides of a move's
+    break-even threshold. Compare the original value when the planner uses
+    it unchanged; normalize only inputs that the planner itself normalizes.
