@@ -46,3 +46,11 @@ for (kind, AT, scope) in ALL_SCOPES
         end
     end
 end
+@testset "Nonzero pivots remain nonsingular at small scales" begin
+    for T in (Float64, ComplexF64)
+        pivot = zeros(Int, 1)
+        @test_nowarn Dagger.update_ipiv!(pivot, [1], T[1e-30], 1, 4)
+        @test pivot[1] == 1
+        @test_throws SingularException Dagger.update_ipiv!(pivot, [1], T[0], 1, 4)
+    end
+end
