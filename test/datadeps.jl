@@ -1,6 +1,36 @@
 import Dagger: ChunkView, Chunk, AbstractAliasing, MemorySpace, ArgumentWrapper
 import Dagger: aliasing, memory_space
 using LinearAlgebra, Graphs
+using SparseArrays
+
+@testset "Dependency memo stores a single variant without a vector" begin
+    state = Dagger.DataDepsState()
+    A = Dagger.tochunk(zeros(8, 8))
+    task = Dagger.spawn(() -> nothing)
+    fetch(task)
+    deps = state.scratch_deps
+    function populate_dep!(dep)
+        empty!(state.scratch_args)
+        empty!(deps)
+        Dagger._populate_arg_deps!(state, state.scratch_args, deps, A,
+                                   Dagger.ArgPosition(true, 1, :NULL), (dep,), task)
+        return only(deps)
+    end
+    read_dep = (identity, true, false)
+    first_dep = populate_dep!(read_dep)
+    @test state.dep_memo[A] === first_dep
+    @test populate_dep!(read_dep) === first_dep
+    write_dep = populate_dep!((identity, false, true))
+    @test state.dep_memo[A] == [first_dep, write_dep]
+    @test populate_dep!(read_dep) === first_dep
+    for n in 1:7
+        dep_mod = tile -> view(tile, 1:n, :)
+        dep = populate_dep!((dep_mod, true, false))
+        @test dep.arg_w.dep_mod === dep_mod
+    end
+    @test length(state.dep_memo[A]) == Dagger.DEP_MEMO_MAX
+    @test populate_dep!(read_dep) === first_dep
+end
 
 @testset "Hierarchical timing gates" begin
     # Exercise both the identity slot and the general move_rewrap path. Timing
@@ -96,6 +126,50 @@ end
     @test s isa Dagger.ObjectAliasing
     @test s.ptr.addr == UInt(pointer_from_objref(r))
     @test s.sz == sizeof(3)
+end
+
+@testset "merge_history! keeps write order" begin
+    # `compute_remainder_for_arg!` walks an argument's history newest-first.
+    # Here `A` is written (write 2), then `view(A, ...)` is written (write 4),
+    # which resets the view's history to that one write. The view's aliasing
+    # is then populated in a new space, which merges `A`'s history into it.
+    # The older write must land before the view's own write, not after it.
+    # Otherwise the view's write-back is sourced from, and waits on, the
+    # older writer (the MPI x CUDA "GPU SubArray + dep_mod dataflow" race).
+    A = zeros(8, 8)
+    vA = view(A, 3:6, 3:6)
+    space = memory_space(A)
+    A_w = ArgumentWrapper(A, identity)
+    vA_w = ArgumentWrapper(vA, identity)
+    A_ainfo = Dagger.AliasingWrapper(aliasing(A))
+    vA_ainfo = Dagger.AliasingWrapper(aliasing(vA))
+    t_A = Dagger.@spawn identity(1)
+    t_vA = Dagger.@spawn identity(2)
+    t_up = Dagger.@spawn identity(3)
+    wait(t_A); wait(t_vA); wait(t_up)
+
+    state = Dagger.DataDepsState()
+    state.arg_history[A_w] = [Dagger.HistoryEntry(A_ainfo, space, 2, t_A),
+                              Dagger.HistoryEntry(vA_ainfo, space, 4, t_vA)]
+    state.arg_history[vA_w] = [Dagger.HistoryEntry(vA_ainfo, space, 4, t_vA)]
+    Dagger.merge_history!(state, vA_w, A_w)
+    history = state.arg_history[vA_w]
+    @test [entry.write_num for entry in history] == [2, 4]
+    @test last(history).task === t_vA
+
+    # Merging the same history again adds nothing
+    Dagger.merge_history!(state, vA_w, A_w)
+    @test [entry.write_num for entry in state.arg_history[vA_w]] == [2, 4]
+
+    # A newer entry still goes at the end, and an entry sharing a write
+    # number goes before the existing ones with that number
+    insert!(state.arg_history[A_w], 3, Dagger.HistoryEntry(A_ainfo, space, 4, t_up))
+    push!(state.arg_history[A_w], Dagger.HistoryEntry(A_ainfo, space, 6, t_up))
+    Dagger.merge_history!(state, vA_w, A_w)
+    history = state.arg_history[vA_w]
+    @test [entry.write_num for entry in history] == [2, 4, 4, 6]
+    @test history[2].task === t_up
+    @test history[3].task === t_vA
 end
 
 @testset "ChunkView" begin
@@ -1250,9 +1324,10 @@ include("noaliasing_defs.jl")
             proc = first(Dagger.processors(other))
             y = Dagger.aliased_object!(_->Dagger.tochunk(Dagger.unwrap(x), proc, other), other_cache, x)
             @test Dagger.unwrap(y) === Dagger.unwrap(x)
-            @test store.unkeyed === nothing
+            @test isempty(store.keys)
             y = Dagger.aliased_object!(_->Dagger.tochunk(noalias_val(1), proc, other), other_cache, x)
-            @test store.unkeyed == [y]
+            @test only(store.keys) isa Dagger.CopyKey
+            @test store.values[other][only(store.keys)] === y
         end
     end
 end
@@ -1406,6 +1481,305 @@ end
             for tid in free_tids
                 @test !isempty(taskdeps_for_task(logs, tid))
             end
+        end
+    end
+end
+
+# A memory space and processor defined outside Dagger, as the processor docs
+# invite. It relies on the default `move`, which is the identity, so a slot made
+# in this space for an argument from host memory is the argument itself.
+@everywhere begin
+    struct IdentityMoveSpace <: Dagger.MemorySpace
+        owner::Int
+    end
+    struct IdentityMoveProc <: Dagger.Processor
+        owner::Int
+    end
+    Dagger.get_parent(proc::IdentityMoveProc) = Dagger.OSProc(proc.owner)
+    Dagger.root_worker_id(space::IdentityMoveSpace) = space.owner
+    Dagger.memory_spaces(proc::IdentityMoveProc) = Set([IdentityMoveSpace(proc.owner)])
+    Dagger.processors(space::IdentityMoveSpace) = Set([IdentityMoveProc(space.owner)])
+    Dagger.iscompatible_func(::IdentityMoveProc, opts, f) = true
+    Dagger.iscompatible_arg(::IdentityMoveProc, opts, x) = true
+    Dagger.default_enabled(::IdentityMoveProc) = true
+    Dagger.execute!(::IdentityMoveProc, f, args...) = f(args...)
+end
+
+@testset "Datadeps never frees the user's own object" begin
+    # Datadeps frees only slots it allocated itself. Each case below makes a
+    # slot that is the user's object (or holds its payload), in a space other
+    # than the one its aliasing was first registered in, and checks that the
+    # cache records it as an original -- which the region-end free loop skips --
+    # rather than as a Datadeps-allocated copy.
+    accel = Dagger.current_acceleration()
+    here = Dagger.CPURAMMemorySpace(myid())
+    there = IdentityMoveSpace(myid())
+    proc = IdentityMoveProc(myid())
+    new_cache(space) = (backing = Dagger.tochunk(Dagger.AliasedObjectCacheStore(accel));
+                        (Dagger.AliasedObjectCache(accel, space, backing), Dagger.unwrap(backing)))
+
+    @testset "a move that hands back the argument's payload" begin
+        x = rand(4)
+        key = Dagger.aliasing(accel, x, identity)
+        cache, store = new_cache(there)
+        y = Dagger.aliased_object!(_->Dagger.tochunk(x, proc, there), cache, x)
+        @test Dagger.unwrap(y) === x
+        @test Dagger.is_original(store, there, key)
+
+        # A real copy is still Datadeps' to free
+        cache, store = new_cache(there)
+        Dagger.aliased_object!(_->Dagger.tochunk(copy(x), proc, there), cache, x)
+        @test !Dagger.is_original(store, there, key)
+    end
+
+    @testset "a slot that is the argument itself" begin
+        # Two arguments with the same aliasing, labelled in different spaces of
+        # one process (as `transpose(X)`, which defaults to the host space, and
+        # a device array `X` are). The second one's in-place slot is itself.
+        x = rand(4)
+        x_there = Dagger.tochunk(x, proc, there)
+        x_here = Dagger.tochunk(x)
+        key = Dagger.aliasing(accel, x_here, identity)
+        backing = Dagger.tochunk(Dagger.AliasedObjectCacheStore(accel))
+        store = Dagger.unwrap(backing)
+        Dagger.aliased_object!(Returns(x_there), Dagger.AliasedObjectCache(accel, there, backing), x_there)
+        y = Dagger.aliased_object!(Returns(x_here), Dagger.AliasedObjectCache(accel, here, backing), x_here)
+        @test y === x_here
+        @test Dagger.is_original(store, here, key)
+    end
+
+    @testset "end to end, with a user-defined processor" begin
+        # A Libc-backed array is the one host array `unsafe_free!` releases, and
+        # `libc_backed` passes it through `move_rewrap` unchanged.
+        Dagger.add_processor_callback!(()->IdentityMoveProc(myid()), :identity_move_proc)
+        try
+            A = Dagger.alloc_libc_array(Float64, 4)
+            fill!(A, 1.0)
+            Dagger.spawn_datadeps() do
+                Dagger.@spawn scope=Dagger.ExactScope(proc) (x->(x[1] = 2.0; nothing))(InOut(A))
+            end
+            @test Dagger.is_libc_allocated(A)
+            @test A == [2.0, 1.0, 1.0, 1.0]
+            Dagger.unsafe_free!(A)
+        finally
+            Dagger.delete_processor_callback!(:identity_move_proc)
+        end
+    end
+end
+
+# Values whose aliasing carries no identity must get a slot of their own per
+# value, and the copies made for another worker must be freed at region end.
+@everywhere begin
+import Dagger
+struct IdlessBuf; part::Int; v::Vector{Float64}; end
+Dagger.aliasing(::IdlessBuf) = Dagger.NoAliasing()
+Dagger.move!(dep_mod, to_space::Dagger.MemorySpace, from_space::Dagger.MemorySpace, to::IdlessBuf, from::IdlessBuf) = (copyto!(to.v, from.v); nothing)
+struct IdlessOuter; x::IdlessBuf; end
+Dagger.move!(dep_mod, to_space::Dagger.MemorySpace, from_space::Dagger.MemorySpace, to::IdlessOuter, from::IdlessOuter) = (copyto!(to.x.v, from.x.v); nothing)
+idless_check!(out::Vector{Float64}, x::IdlessBuf, expect::Int) = (out[1] = x.part == expect ? 0.0 : 1.0; out[2] = x.part; nothing)
+idless_check!(out::Vector{Float64}, x::IdlessOuter, expect::Int) = idless_check!(out, x.x, expect)
+end
+function count_free_tasks(logs)
+    n = 0
+    for wl in keys(logs)
+        _logs = logs[wl]
+        for idx in 1:length(_logs[:core])
+            core_log = _logs[:core][idx]
+            if core_log.category == :add_thunk && core_log.kind == :start &&
+               _logs[:taskfuncnames][idx] == "unsafe_free!"
+                n += 1
+            end
+        end
+    end
+    return n
+end
+@testset "Identity-less aliasing: own slot per value, copies freed" begin
+    @test !Dagger.aliasing_has_identity(Dagger.NoAliasing())
+    @test !Dagger.aliasing_has_identity(Dagger.AliasingWrapper(Dagger.NoAliasing()))
+    @test !Dagger.aliasing_has_identity(Dagger.aliasing(IdlessOuter(IdlessBuf(1, zeros(1)))))
+    @test Dagger.aliasing_has_identity(Dagger.aliasing(zeros(2)))
+    if nprocs() >= 2
+        w = workers()[1]
+        for mk in (IdlessBuf, p -> IdlessOuter(IdlessBuf(p, fill(Float64(p), 4))))
+            mkv = mk === IdlessBuf ? (p -> IdlessBuf(p, fill(Float64(p), 4))) : mk
+            P = 3
+            # Built on the driver so every value has to cross to the worker.
+            vals = [Dagger.@spawn(scope=Dagger.scope(worker=1), mkv(i)) for i in 1:P]
+            outs = [zeros(2) for _ in 1:P]
+            logs = with_logs() do
+                Dagger.spawn_datadeps() do
+                    for i in 1:P
+                        Dagger.@spawn scope=Dagger.scope(worker=w) idless_check!(Dagger.InOut(outs[i]), vals[i], i)
+                    end
+                end
+            end
+            @test all(o -> o[1] == 0.0, outs)
+            @test [Int(o[2]) for o in outs] == collect(1:P)
+            # One free per distinct argument copy, plus one per `outs` copy.
+            @test count_free_tasks(logs) == 2P
+        end
+    end
+end
+
+# The payloads above have a do-nothing `unsafe_free!`, so counting free tasks
+# cannot tell whether a free waited for the tasks reading the copy. An isbits
+# `Vector` declared `NoAliasing` gets a Libc-backed copy on another worker, which
+# `unsafe_free!` really frees, so a slow reader sees an early free.
+@everywhere begin
+struct IdlessTile; a::Float64; b::Int; end
+Dagger.aliasing(::Vector{IdlessTile}) = Dagger.NoAliasing()
+idless_tiles(n::Int) = [IdlessTile(i, i) for i in 1:n]
+# Slots the readers were given, to check after the region that they were freed.
+const IDLESS_SEEN = Vector{Any}()
+const IDLESS_SEEN_LOCK = ReentrantLock()
+# Whether the slot was still allocated after a deliberately slow read.
+function idless_slow_read(x::Vector{IdlessTile})
+    @lock IDLESS_SEEN_LOCK push!(IDLESS_SEEN, x)
+    Dagger.is_libc_allocated(x) || return false
+    sleep(0.5)
+    return Dagger.is_libc_allocated(x)
+end
+function idless_seen_freed()
+    @lock IDLESS_SEEN_LOCK begin
+        freed = !isempty(IDLESS_SEEN) && !any(Dagger.is_libc_allocated, IDLESS_SEEN)
+        empty!(IDLESS_SEEN)
+        return freed
+    end
+end
+end
+@testset "Identity-less copies are freed after their readers, hierarchical=$hierarchical" for hierarchical in (false, true)
+    if nprocs() >= 2
+        w = workers()[1]
+        dst = Dagger.scope(worker=w)
+        for rep in 1:3
+            # Built on the driver so the value has to cross to the worker.
+            v = Dagger.@spawn scope=Dagger.scope(worker=1) idless_tiles(8)
+            readers = Vector{Dagger.DTask}(undef, 2)
+            Dagger.spawn_datadeps(; hierarchical) do
+                for i in 1:2
+                    readers[i] = Dagger.@spawn scope=dst idless_slow_read(Dagger.In(v))
+                end
+            end
+            # Each reader's copy was still allocated when it finished...
+            @test all(fetch, readers)
+            # ...and freed once the region ended.
+            @test fetch(Dagger.@spawn scope=dst idless_seen_freed())
+        end
+    end
+end
+
+@testset "Identity-less slots only record their own copies" begin
+    accel = Dagger.current_acceleration()
+    there = IdentityMoveSpace(myid())
+    proc = IdentityMoveProc(myid())
+    x = IdlessBuf(1, rand(4))
+    backing = Dagger.tochunk(Dagger.AliasedObjectCacheStore(accel))
+    store = Dagger.unwrap(backing)
+    cache = Dagger.AliasedObjectCache(accel, there, backing)
+
+    y = Dagger.aliased_object!(_ -> Dagger.tochunk(x, proc, there), cache, x)
+    @test Dagger.unwrap(y) === x
+    @test isempty(store.keys)
+
+    copy_x = IdlessBuf(x.part, copy(x.v))
+    copied = Dagger.aliased_object!(_ -> Dagger.tochunk(copy_x, proc, there), cache, x)
+    @test Dagger.unwrap(copied) === copy_x
+    @test only(store.keys) isa Dagger.CopyKey
+end
+
+@everywhere wrapper_bump!(x, idx...) = (x[idx...] += 10; nothing)
+@everywhere wrapper_snapshot(x) = (typeof(x), collect(x))
+@everywhere wrapper_sparse_update!(D::Dagger.DSparseArray) = (D.mat = 2 * D.mat; nothing)
+@everywhere wrapper_sparse_update!(W) = wrapper_bump!(W, 1, 2)
+@testset "Wrappers share their parent's slot" begin
+    # `transpose(A)` has exactly `A`'s aliasing, and a `PermutedDimsArray` or
+    # `ReshapedArray` is described by its parent's memory. Datadeps must give
+    # each such argument a slot of its own type, built around the *same* copy
+    # of the parent's memory as every other argument touching it, so a write
+    # through one is seen through the other. Each case runs a sequence of
+    # reads and writes, through the wrapper and its parent, and compares every
+    # read and the final array against running the same sequence serially.
+    # (On master, a remote `InOut(A)` after `In(transpose(A))` wrote `A[2,1]`.)
+    if nprocs() >= 2
+        w = workers()[1]
+        P = A -> A
+        Vs = A -> view(A, 1:2, 1:2)
+        wrappers = [
+            ("Transpose", A -> transpose(A), (2, 1), Float64),
+            ("Adjoint", A -> adjoint(A), (2, 1), Float64),
+            ("Adjoint (complex)", A -> adjoint(A), (2, 1), ComplexF64),
+            ("PermutedDimsArray", A -> PermutedDimsArray(A, (2, 1)), (2, 1), Float64),
+            ("ReshapedArray", A -> reshape(view(A, 1:3, 1:2), 6), (4,), Float64),
+            ("Transpose of a SubArray", A -> transpose(view(A, 1:3, 1:3)), (2, 1), Float64),
+            ("SubArray", A -> view(A, 1:2, 1:3), (1, 2), Float64),
+        ]
+        for hierarchical in (true, false)
+            @testset "$name (hierarchical=$hierarchical)" for (name, Wr, widx, T) in wrappers
+                sequences = [
+                    "read wrapper, write parent" => [(Wr, :R, (), w), (P, :W, (1, 2), w)],
+                    "write parent, read wrapper" => [(P, :W, (1, 2), w), (Wr, :R, (), w)],
+                    "write wrapper, read parent" => [(Wr, :W, widx, w), (P, :R, (), w)],
+                    "read parent, write wrapper" => [(P, :R, (), w), (Wr, :W, widx, w)],
+                    "write parent remotely, read wrapper locally" => [(P, :W, (1, 2), w), (Wr, :R, (), 1)],
+                    "write part remotely, read wrapper" => [(Vs, :W, (1, 2), w), (Wr, :R, (), w)],
+                ]
+                @testset "$seq_name" for (seq_name, ops) in sequences
+                    A = reshape(T <: Complex ? T.(1:9, 1:9) : T.(1:9), 3, 3)
+                    B = copy(A)
+                    expected = Any[]
+                    for (mk, mode, idx, _) in ops
+                        mode == :W ? wrapper_bump!(mk(B), idx...) : push!(expected, wrapper_snapshot(mk(B)))
+                    end
+                    reads = DTask[]
+                    Dagger.spawn_datadeps(; hierarchical) do
+                        for (mk, mode, idx, wid) in ops
+                            scope = Dagger.scope(worker=wid)
+                            if mode == :W
+                                Dagger.@spawn scope=scope wrapper_bump!(InOut(mk(A)), idx...)
+                            else
+                                push!(reads, Dagger.@spawn scope=scope wrapper_snapshot(In(mk(A))))
+                            end
+                        end
+                    end
+                    for (r, e) in zip(map(fetch, reads), expected)
+                        @test r[1] == e[1]
+                        @test r[2] == e[2]
+                    end
+                    @test A == B
+                end
+            end
+        end
+    end
+end
+
+@testset "Wrappers share the complete sparse container" begin
+    if nprocs() >= 2
+        write_scope = Dagger.scope(worker=first(workers()))
+        read_scope = Dagger.scope(worker=last(workers()))
+        wrappers = [("transpose", transpose), ("view", D -> view(D, 1:2, 1:2))]
+        @testset "$name (hierarchical=$hierarchical, write_parent=$write_parent, write_first=$write_first)" for
+            (name, wrap) in wrappers, hierarchical in (false, true),
+            write_parent in (false, true), write_first in (false, true)
+            D = Dagger.DSparseArray(sparse([1.0 0 2; 0 3 0; 4 0 5]))
+            reference = Dagger.DSparseArray(copy(D.mat))
+            writer, reader = write_parent ? (D, wrap(D)) : (wrap(D), D)
+            ref_writer, ref_reader = write_parent ? (reference, wrap(reference)) : (wrap(reference), reference)
+            write_first && wrapper_sparse_update!(ref_writer)
+            expected = collect(ref_reader)
+            write_first || wrapper_sparse_update!(ref_writer)
+
+            local result
+            Dagger.spawn_datadeps(; hierarchical) do
+                if write_first
+                    Dagger.@spawn scope=write_scope wrapper_sparse_update!(InOut(writer))
+                end
+                result = Dagger.@spawn scope=read_scope collect(In(reader))
+                if !write_first
+                    Dagger.@spawn scope=write_scope wrapper_sparse_update!(InOut(writer))
+                end
+            end
+            @test fetch(result) == expected
+            @test D.mat == reference.mat
         end
     end
 end
