@@ -1219,10 +1219,18 @@ this section verbatim). Each entry is one bullet starting with `- `.
     argument itself, so none of this is visible.
 
 
-47. **A collective handoff must exchange owner metadata and failures together.**
+109. **A collective handoff must exchange owner metadata and failures together.**
     Never construct remote placeholders from the caller's local result: result types,
     domains, processor kinds, memory spaces and scopes can differ by rank. Validate the
     actual owned value and its source communicator locally, serialize a status even on
     failure, and drain every producer's report before any rank returns or throws. Encode
     communicator-bearing scopes without process-local MPI handles and rebuild them on
     the destination communicator.
+
+
+110. **Localize both sides of a scope constraint and recurse through taints.**
+     Rank-local scopes must map own-rank WORLD processors to COMM_SELF before
+     matching. ProcessorTypeScope carries its inner scope in TaintScope, and
+     result_scope is constrained against the compute scope: leaving either
+     wrapper or result side unchanged rejects the same physical processors.
+     Preserve the taint set and return unchanged scopes directly on the common path.
