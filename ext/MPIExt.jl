@@ -65,7 +65,26 @@ function check_uniform(value::Integer, original=value)
         Core.print("[$rank] value=$value, original=$original\n")
         throw(ArgumentError("Non-uniform value"))
     end
-    MPI.Barrier(comm)
+    # N.B. No `MPI.Barrier` here. `compare_all` above already *is* an arrival
+    # barrier -- it cannot return until every other rank has entered it and
+    # sent -- so a barrier afterwards synchronizes nothing extra, while a
+    # blocking one is actively harmful under Dagger's multithreaded runtime:
+    #
+    #  * `MPI.Barrier` is a blocking `ccall`, so it parks the calling OS thread
+    #    inside MPI until every rank arrives. That thread runs no other Julia
+    #    task meanwhile -- in particular not `bcast_relay_loop`, the progress
+    #    engine other ranks depend on to have a broadcast forwarded.
+    #  * Julia cannot see into a plain `ccall`, so the parked thread never
+    #    reaches a GC safepoint: any other thread that requests a collection
+    #    stalls there until the barrier returns, which takes the relay down with
+    #    it even when a second thread was free to run it.
+    #
+    #    Those two close a real cross-rank cycle. Rank r parks here waiting for
+    #    rank s; rank s is waiting on a broadcast whose next hop is r's relay,
+    #    which cannot run; so s never reaches this barrier and r never leaves
+    #    it. `MPI.Barrier` has no deadlock detection either, so it surfaces as a
+    #    CI job silently exhausting its timeout. The P2P inside `compare_all` is
+    #    covered by `mpi_deadlock_detect` and yields, so it has neither problem.
     return matched
 end
 
@@ -86,10 +105,22 @@ compare_all_mpi_tag() = UInt32(MPI.tag_ub())
 function compare_all(value, comm)
     rank = MPI.Comm_rank(comm)
     size = MPI.Comm_size(comm)
+    size == 1 && return true
     tag = compare_all_mpi_tag()
+    # Integer checks dominate replicated planning. Every peer receives the
+    # exact same serialized value, so build its payload once rather than have
+    # MPI.isend serialize it anew for each peer. Keep the general transport for
+    # values which may use the raw-parts protocol (e.g. arrays).
+    serialized = value isa Integer ? MPI.serialize(value) : nothing
     for i in 0:(size-1)
         if i != rank
-            send_yield(value, comm, i, tag)
+            if serialized === nothing
+                send_yield(value, comm, i, tag)
+            else
+                @opcounter :send_yield_serialized
+                req = MPI.Isend(serialized, comm; dest=i, tag)
+                __wait_for_request(req, comm, rank, i, tag, "send_yield", "send")
+            end
         end
     end
     match = true
@@ -140,32 +171,153 @@ struct MPIAcceleration <: Dagger.Acceleration
 end
 MPIAcceleration() = MPIAcceleration(MPI.COMM_WORLD)
 
-function aliasing(accel::MPIAcceleration, x::Chunk, T)
-    handle = x.handle
-    # Chunks created under a temporary DistributedAcceleration (or a worker
-    # thread that did not inherit MPI TLS) carry a DRef; fall back to the
-    # Distributed unwrap path rather than hard-failing the typeassert.
-    if !(handle isa MPIRef)
+aliasing(accel::MPIAcceleration, x::Chunk, T) =
+    Dagger.memoized_chunk_aliasing(() -> _aliasing_bcast(accel, x, T), x, T)
+
+"""
+    mpi_ainfo_owner(x) -> Int
+
+The rank whose copy of `x` is the one that can be inspected to derive its
+aliasing info, or `-1` when every rank can answer for itself.
+
+`-1` covers data that no single rank owns: a plain value, or a `Chunk` created
+under a temporary `DistributedAcceleration` (or on a worker thread that did not
+inherit the MPI TLS) and therefore carrying a `DRef` rather than an `MPIRef`.
+"""
+mpi_ainfo_owner(x::Chunk) = x.handle isa MPIRef ? x.handle.rank : -1
+mpi_ainfo_owner(@nospecialize(x)) = -1
+
+# `x`'s aliasing info as its owner sees it, stamped with the owning rank so that
+# spans from different ranks -- whose SPMD heaps have very similar address
+# layouts -- can never appear to alias each other.
+function mpi_owner_ainfo(@nospecialize(x), dep_mod, owner::Int)
+    ainfo = _with_default_acceleration() do
+        mpi_raw_aliasing(x, dep_mod)
+    end
+    return owner < 0 ? ainfo : mpi_remap_ainfo(ainfo, owner)
+end
+
+# How to read the local aliasing info out of each kind of handle. Runs under the
+# default acceleration (see `mpi_owner_ainfo`), on the owning rank only.
+mpi_raw_aliasing(@nospecialize(x), dep_mod) = aliasing(x, dep_mod)
+
+"""
+    _aliasing_bcast(accel::MPIAcceleration, x, dep_mod)
+
+The owner computes `x`'s aliasing info and broadcasts it; every other rank
+receives it. All ranks must call this at the same logical point, since it is a
+collective.
+
+Prefer letting Phase 1 resolve a whole region's arguments in one exchange
+(`batch_aliasing`) and reading the results back out of the region memo; this
+per-argument form is the fallback for arguments the batch did not cover.
+"""
+function _aliasing_bcast(accel::MPIAcceleration, @nospecialize(x), dep_mod)
+    owner = mpi_ainfo_owner(x)
+    if owner < 0
         return _with_default_acceleration() do
-            aliasing(x, T)
+            mpi_raw_aliasing(x, dep_mod)
         end
     end
-    @assert accel.comm == handle.comm "MPIAcceleration comm mismatch"
     tag = to_tag()
     check_uniform(tag)
     rank = MPI.Comm_rank(accel.comm)
-    if handle.rank == rank
-        ainfo = _with_default_acceleration() do
-            aliasing(x, T)
-        end
-        ainfo = mpi_remap_ainfo(ainfo, handle.rank)
+    ainfo = if owner == rank
         @opcounter :aliasing_bcast_send_yield
-        ainfo = bcast_yield(accel.comm, handle.rank, tag, ainfo)
+        bcast_yield(accel.comm, owner, tag, mpi_owner_ainfo(x, dep_mod, owner))
     else
-        ainfo = bcast_yield(accel.comm, handle.rank, tag)
+        bcast_yield(accel.comm, owner, tag)
     end
     check_uniform(ainfo)
     return ainfo
+end
+
+"""
+    batch_aliasing(accel::MPIAcceleration, arg_ws)
+
+Resolve a whole batch of arguments' aliasing info in one exchange per owning
+rank, instead of one broadcast per argument.
+
+Replicated planning makes every per-argument `aliasing` call a rendezvous: a rank
+that reaches argument `i` waits there until all its peers do, so a region's
+planning becomes a chain of `nargs` round-trips whose length grows with both the
+region and the rank count. The batch is a *uniform* list -- every rank walks the
+same arguments in the same order -- so an index into it names the same argument
+everywhere, which is all that is needed to exchange the answers wholesale: each
+owning rank broadcasts the ainfos for its own arguments keyed by index.
+
+The results also seed the region's aliasing memo, so the rest of planning (slot
+generation, remainder computation, the write-back epilogue) finds them already
+answered and communicates no further.
+"""
+function Dagger.batch_aliasing(accel::MPIAcceleration, arg_ws::Vector{Dagger.ArgumentWrapper})
+    n = length(arg_ws)
+    n == 0 && return Pair{Dagger.ArgumentWrapper,Dagger.AliasingWrapper}[]
+    objs = Any[arg_w.arg for arg_w in arg_ws]
+    dep_mods = Any[arg_w.dep_mod for arg_w in arg_ws]
+    ainfos = Dagger.batch_ainfos(accel, objs, dep_mods)
+    return Pair{Dagger.ArgumentWrapper,Dagger.AliasingWrapper}[
+        arg_ws[i] => Dagger.AliasingWrapper(ainfos[i]) for i in 1:n]
+end
+
+"""
+    batch_ainfos(accel::MPIAcceleration, objs, dep_mods)
+
+One exchange per owning rank for a whole batch of objects, instead of one
+broadcast each. See `batch_aliasing` above for why this shape matters.
+"""
+function Dagger.batch_ainfos(accel::MPIAcceleration, objs::Vector, dep_mods::Vector)
+    n = length(objs)
+    n == 0 && return AbstractAliasing[]
+    comm = accel.comm
+    rank = MPI.Comm_rank(comm)
+    check_uniform(UInt64(n))
+    timing = Dagger.HIER_TIMING[]
+    t0 = timing ? time_ns() : UInt64(0)
+
+    owners = Vector{Int}(undef, n)
+    ainfos = Vector{Union{Nothing,AbstractAliasing}}(nothing, n)
+    mine = Dict{Int,AbstractAliasing}()
+    for i in 1:n
+        owner = mpi_ainfo_owner(objs[i])
+        owners[i] = owner
+        if owner < 0
+            # Answerable on every rank, so nothing to exchange
+            ainfos[i] = mpi_owner_ainfo(objs[i], dep_mods[i], owner)
+        elseif owner == rank
+            mine[i] = mpi_owner_ainfo(objs[i], dep_mods[i], owner)
+        end
+    end
+
+    # `owners` is itself uniform, so every rank knows which ranks have something
+    # to say and skips the rest: one broadcast per *contributing* rank.
+    roots = sort!(unique!(filter(>=(0), copy(owners))))
+    for root in roots
+        tag = to_tag()
+        check_uniform(tag)
+        received = if root == rank
+            @opcounter :aliasing_bcast_send_yield
+            bcast_yield(comm, root, tag, mine)
+        else
+            bcast_yield(comm, root, tag)
+        end::Dict{Int,AbstractAliasing}
+        for (i, ainfo) in received
+            ainfos[i] = ainfo
+        end
+    end
+
+    results = Vector{AbstractAliasing}(undef, n)
+    for i in 1:n
+        ainfo = ainfos[i]
+        if ainfo === nothing
+            error("batch_ainfos: rank $rank received no aliasing info for object $i (owner $(owners[i]))")
+        end
+        # Take back whatever the memo now holds, so this batch and every later
+        # lookup of the same object agree even if an entry was already there.
+        results[i] = Dagger.memoize_ainfo!(Dagger.ainfo_memo_key(objs[i], dep_mods[i]), ainfo)
+    end
+    timing && Dagger.hier_log!(Dagger.LogHierAinfo, 0x01, Dagger.LogHierAinfoId(), (time_ns() - t0, n))
+    return results
 end
 
 default_processor(accel::MPIAcceleration) = MPIOSProc(accel.comm, 0)
@@ -422,6 +574,8 @@ Dagger.Sch.stealing_permitted(::MPIProcessor) = false
 
 default_enabled(proc::MPIProcessor) = default_enabled(proc.innerProc)
 
+Dagger.supports_lapack_panel(proc::MPIProcessor) = Dagger.supports_lapack_panel(proc.innerProc)
+
 # `@stencil`'s inner kernel dispatches on concrete processor types (ThreadProc,
 # GPU procs); MPIProcessor is a rank-local wrapper around one of those, so
 # forward to whatever it wraps rather than adding an MPI-specific sweep.
@@ -500,8 +654,12 @@ function Base.:(==)(a::MPIMemorySpace, b::MPIMemorySpace)
            a.comm == b.comm &&
            a.rank == b.rank
 end
+# N.B. Not `space.comm.val`: that is the raw MPI handle, which is a small integer in MPICH
+# but a pointer in Open MPI, so it differs from process to process and made every
+# uniformity check on a collection of spaces (hash of a Vector{MemorySpace}) report
+# divergence between ranks that agree. `==` still distinguishes communicators.
 Base.hash(space::MPIMemorySpace, h::UInt=UInt(0)) =
-    hash(space.innerSpace, hash(space.comm.val, hash(space.rank, hash(MPIMemorySpace, h))))
+    hash(space.innerSpace, hash(space.rank, hash(MPIMemorySpace, h)))
 
 function check_uniform(space::MPIMemorySpace, original=space)
     return check_uniform(space.rank, original) &&
@@ -631,9 +789,6 @@ end
 
 # An MPIRef's data is only inspectable on the rank that owns it; other ranks
 # must not attempt to `unwrap`/`aliasing` it during (rank-uniform) planning.
-Dagger.aliasing_available(x::Chunk{<:Any,<:MPIRef}) =
-    x.handle.rank == MPI.Comm_rank(x.handle.comm)
-
 to_tag(ref::MPIRef) = to_tag(ref.id)
 
 move(from_proc::Processor, to_proc::Processor, x::MPIRef) =
@@ -727,9 +882,87 @@ function tochunk_pset(x, space::MPIMemorySpace; device=nothing, force_nonlocal=f
 end
 
 const DEADLOCK_DETECT = TaskLocalValue{Bool}(()->true)
-const DEADLOCK_WARN_PERIOD = TaskLocalValue{Float64}(()->10.0)
-const DEADLOCK_TIMEOUT_PERIOD = TaskLocalValue{Float64}(()->120.0)
-const RECV_WAITING = LockedObject(Dict{Tuple{MPI.Comm, Int, Int}, Base.Event}())
+
+const DEADLOCK_WARN_PERIOD = TaskLocalValue{Float64}(()->parse(Float64, get(ENV, "JULIA_DAGGER_MPI_WARN_PERIOD", "10.0")))
+const DEADLOCK_TIMEOUT_PERIOD = TaskLocalValue{Float64}(()->parse(Float64, get(ENV, "JULIA_DAGGER_MPI_TIMEOUT_PERIOD", "120.0")))
+# Off by default: a full stacktrace buries the one-line diagnosis (which call
+# site is waiting) in noise. Opt in with JULIA_DAGGER_MPI_WARN_BACKTRACE=1 when
+# that call site itself is the thing in question.
+const DEADLOCK_WARN_BACKTRACE = TaskLocalValue{Bool}(()->parse(Bool, get(ENV, "JULIA_DAGGER_MPI_WARN_BACKTRACE", "0")))
+
+# Monotonic count of cross-rank operations this rank has *completed*: every
+# finished `Isend`/`Irecv` request and every broadcast payload the relay hands
+# to a slot. Only the volume matters, never the value, so relaxed increments
+# from any thread are fine.
+#
+# This is what lets a wait tell "the job is moving and I am behind a peer" from
+# "nothing is moving anywhere". A per-wait stopwatch cannot: how long one rank
+# waits for another is bounded by the peer's *backlog*, not by any property of
+# the wait itself, and datadeps deliberately lets that backlog grow (a region's
+# tasks are submitted in one burst, so a non-owner can reach a task's metadata
+# wait long before the owner starts it). Add a first-call JIT of the task body
+# -- minutes, for a wide `@stencil` -- and a single legitimate wait runs well
+# past any fixed timeout. Timing that wait alone reports a deadlock that is not
+# there; timing it against this counter reports one only when the rank has
+# genuinely stopped doing cross-rank work.
+const MPI_PROGRESS = Threads.Atomic{UInt64}(0)
+@inline note_mpi_progress!() = (Threads.atomic_add!(MPI_PROGRESS, UInt64(1)); nothing)
+
+"""
+    DeadlockTimer()
+
+The stopwatch one cross-rank wait carries, rebuilt (not mutated) on each poll so
+it stays isbits and costs no allocation on the wait loops.
+
+`warn_period` is the live threshold and goes to `typemax` once this wait has
+warned, so it warns at most once; `base_warn` is the value to restore when the
+clock is reset. `last_progress` is the `MPI_PROGRESS` reading this wait was last
+judged against. See `mpi_deadlock_detect`.
+"""
+struct DeadlockTimer
+    detect::Bool
+    time_start::UInt64
+    warn_period::UInt64
+    base_warn::UInt64
+    timeout_period::UInt64
+    last_progress::UInt64
+end
+function DeadlockTimer()
+    warn_period = round(UInt64, DEADLOCK_WARN_PERIOD[] * 1e9)
+    return DeadlockTimer(DEADLOCK_DETECT[], time_ns(), warn_period, warn_period,
+                         round(UInt64, DEADLOCK_TIMEOUT_PERIOD[] * 1e9),
+                         MPI_PROGRESS[])
+end
+# A present key with `nothing` denotes an active receiver with no competitors.
+# Allocate an event only when a second receiver actually needs to wait.
+const RECV_WAITING = LockedObject(Dict{Tuple{MPI.Comm, Int, Int}, Union{Base.Event,Nothing}}())
+
+function acquire_recv!(key::Tuple{MPI.Comm,Int,Int})
+    while true
+        local other_event
+        @lock RECV_WAITING begin
+            waiting = Dagger.payload(RECV_WAITING)
+            if !haskey(waiting, key)
+                waiting[key] = nothing
+                return
+            end
+            other_event = waiting[key]
+            if other_event === nothing
+                other_event = Base.Event()
+                waiting[key] = other_event
+            end
+        end
+        wait(other_event::Base.Event)
+    end
+end
+
+function release_recv!(key::Tuple{MPI.Comm,Int,Int})
+    @lock RECV_WAITING begin
+        other_event = pop!(Dagger.payload(RECV_WAITING), key)
+        other_event === nothing || notify(other_event)
+    end
+    return
+end
 
 # Envelope for the out-of-place raw-bytes MPI path: serialize a small
 # descriptor, then send contiguous bitstype buffers. Types register via
@@ -753,6 +986,17 @@ function Dagger.inplace_mpi_alloc(::Type{T}, shape::Tuple) where {T<:DenseArray}
     return (Array{eltype(T)}(undef, shape),)
 end
 Dagger.inplace_mpi_build(::Type{<:DenseArray}, (A,), ::Tuple) = A
+
+# Host buffers for a Datadeps slot received into CPU memory. Datadeps frees its
+# slot copies eagerly at region end, which only releases memory that is
+# Libc-backed (see `libc_backed`), so a dense isbits payload is received
+# straight into Libc memory: making it freeable afterwards would cost a second,
+# GC-managed buffer of the same size plus a copy. Anything else is allocated as
+# usual. Not the default allocator: an ordinary received value (a task result,
+# a fetch) is never freed eagerly, and malloc'd memory exerts no GC pressure.
+mpi_slot_alloc(::Type{T}, shape::Dims) where {T<:DenseArray} =
+    isbitstype(eltype(T)) ? (Dagger.alloc_libc_array(eltype(T), shape),) : inplace_mpi_alloc(T, shape)
+mpi_slot_alloc(::Type{T}, header) where {T} = inplace_mpi_alloc(T, header)
 
 function supports_inplace_mpi(value)
     if value isa DenseArray && isbitstype(eltype(value))
@@ -827,68 +1071,32 @@ function recv_yield!(buffer, comm, src, tag)
     end
     #Core.println("[rank $(MPI.Comm_rank(comm))][tag $tag] Starting recv! from [$src]")
 
-    # Ensure no other receiver is waiting
-    our_event = Base.Event()
-    @label retry
-    other_event = lock(RECV_WAITING) do waiting
-        if haskey(waiting, (comm, src, tag))
-            waiting[(comm, src, tag)]
-        else
-            waiting[(comm, src, tag)] = our_event
-            nothing
-        end
+    key = (comm, Int(src), Int(tag))
+    acquire_recv!(key)
+    try
+        return recv_yield_inplace!(buffer, comm, rank, src, tag), true
+    finally
+        release_recv!(key)
     end
-    if other_event !== nothing
-        #Core.println("[rank $(MPI.Comm_rank(comm))][tag $tag] Waiting for other receiver...")
-        wait(other_event)
-        @goto retry
-    end
-
-    buffer = recv_yield_inplace!(buffer, comm, rank, src, tag)
-
-    lock(RECV_WAITING) do waiting
-        delete!(waiting, (comm, src, tag))
-        notify(our_event)
-    end
-
-    return buffer, true
-
 end
 
-function recv_yield(comm, src, tag)
+# `alloc(T, header)` supplies the buffers a raw-bytes (`InplaceInfo`) payload is
+# received into; see `mpi_slot_alloc` for why a caller would pick another one.
+function recv_yield(comm, src, tag, alloc=inplace_mpi_alloc)
     rank = MPI.Comm_rank(comm)
     #Core.println("[rank $(MPI.Comm_rank(comm))][tag $tag] Starting recv from [$src]")
 
-    # Ensure no other receiver is waiting
-    our_event = Base.Event()
-    @label retry
-    other_event = lock(RECV_WAITING) do waiting
-        if haskey(waiting, (comm, src, tag))
-            waiting[(comm, src, tag)]
-        else
-            waiting[(comm, src, tag)] = our_event
-            nothing
+    key = (comm, Int(src), Int(tag))
+    acquire_recv!(key)
+    try
+        value = recv_yield_serialized(comm, rank, src, tag)
+        if value isa InplaceInfo
+            return recv_yield_inplace(value, comm, rank, src, tag, alloc)
         end
+        return value
+    finally
+        release_recv!(key)
     end
-    if other_event !== nothing
-        #Core.println("[rank $(MPI.Comm_rank(comm))][tag $tag] Waiting for other receiver...")
-        wait(other_event)
-        @goto retry
-    end
-    #Core.println("[rank $(MPI.Comm_rank(comm))][tag $tag] Receiving...")
-
-    type = nothing
-    @label receive
-    value = recv_yield_serialized(comm, rank, src, tag)
-    if value isa InplaceInfo
-        value = recv_yield_inplace(value, comm, rank, src, tag)
-    end
-
-    lock(RECV_WAITING) do waiting
-        delete!(waiting, (comm, src, tag))
-        notify(our_event)
-    end
-    return value
 end
 
 # Device-resident dense array: receive directly when the MPI library is
@@ -915,10 +1123,7 @@ end
 recv_yield_inplace!(array::Array, comm, my_rank, their_rank, tag) =
     _recv_yield_inplace_raw!(array, comm, my_rank, their_rank, tag)
 function _recv_yield_inplace_raw!(array, comm, my_rank, their_rank, tag)
-    time_start = time_ns()
-    detect = DEADLOCK_DETECT[]
-    warn_period = round(UInt64, DEADLOCK_WARN_PERIOD[] * 1e9)
-    timeout_period = round(UInt64, DEADLOCK_TIMEOUT_PERIOD[] * 1e9)
+    timer = DeadlockTimer()
 
     while true
         (got, msg, stat) = MPI.Improbe(their_rank, tag, comm, MPI.Status)
@@ -933,23 +1138,20 @@ function _recv_yield_inplace_raw!(array, comm, my_rank, their_rank, tag)
             __wait_for_request(req, comm, my_rank, their_rank, tag, "recv_yield", "recv")
             return array
         end
-        warn_period = mpi_deadlock_detect(detect, time_start, warn_period, timeout_period, my_rank, tag, "recv", their_rank)
+        timer = mpi_deadlock_detect(timer, my_rank, tag, "recv", their_rank)
         yield()
     end
 end
 
-function recv_yield_inplace(_value::InplaceInfo, comm, my_rank, their_rank, tag)
+function recv_yield_inplace(_value::InplaceInfo, comm, my_rank, their_rank, tag, alloc=inplace_mpi_alloc)
     T = _value.type
-    parts = inplace_mpi_alloc(T, _value.header)
+    parts = alloc(T, _value.header)
     parts = map(p -> recv_yield_inplace!(p, comm, my_rank, their_rank, tag), parts)
     return inplace_mpi_build(T, parts, _value.header)
 end
 
 function recv_yield_serialized(comm, my_rank, their_rank, tag)
-    time_start = time_ns()
-    detect = DEADLOCK_DETECT[]
-    warn_period = round(UInt64, DEADLOCK_WARN_PERIOD[] * 1e9)
-    timeout_period = round(UInt64, DEADLOCK_TIMEOUT_PERIOD[] * 1e9)
+    timer = DeadlockTimer()
 
     while true
         (got, msg, stat) = MPI.Improbe(their_rank, tag, comm, MPI.Status)
@@ -963,7 +1165,7 @@ function recv_yield_serialized(comm, my_rank, their_rank, tag)
             __wait_for_request(req, comm, my_rank, their_rank, tag, "recv_yield", "recv")
             return MPI.deserialize(buf)
         end
-        warn_period = mpi_deadlock_detect(detect, time_start, warn_period, timeout_period, my_rank, tag, "recv", their_rank)
+        timer = mpi_deadlock_detect(timer, my_rank, tag, "recv", their_rank)
         yield()
     end
 end
@@ -1044,19 +1246,19 @@ function send_yield_serialized(value, comm, my_rank, their_rank, tag)
 end
 
 function __wait_for_request(req, comm, my_rank, their_rank, tag, fn::String, kind::String)
-    time_start = time_ns()
-    detect = DEADLOCK_DETECT[]
-    warn_period = round(UInt64, DEADLOCK_WARN_PERIOD[] * 1e9)
-    timeout_period = round(UInt64, DEADLOCK_TIMEOUT_PERIOD[] * 1e9)
+    timer = DeadlockTimer()
     while true
         finish, status = MPI.Test(req, MPI.Status)
         if finish
             if MPI.Get_error(status) != MPI.SUCCESS
                 error("$fn failed with error $(MPI.Get_error(status))")
             end
+            # Every completed request is this rank's proof of life for the
+            # waits running concurrently with it (see `MPI_PROGRESS`).
+            note_mpi_progress!()
             return
         end
-        warn_period = mpi_deadlock_detect(detect, time_start, warn_period, timeout_period, my_rank, tag, kind, their_rank)
+        timer = mpi_deadlock_detect(timer, my_rank, tag, kind, their_rank)
         yield()
     end
 end
@@ -1101,16 +1303,39 @@ function bcast_yield(comm, root::Integer, tag, value=nothing)
     return value
 end
 
-function mpi_deadlock_detect(detect, time_start, warn_period, timeout_period, rank, tag, kind, srcdest)
-    time_elapsed = (time_ns() - time_start)
-    if detect && time_elapsed > warn_period
-        @warn "[rank $rank][tag $tag] Hit probable hang on $kind (dest: $srcdest)"
-        return typemax(UInt64)
+# Escalate a wait only while this rank is doing no cross-rank work at all.
+#
+# Waiting a long time is not evidence of a deadlock (see `MPI_PROGRESS`): it is
+# the normal cost of being behind a peer. What *is* evidence is waiting while
+# nothing else on this rank completes, so every poll that sees the counter move
+# restarts the clock, and the warn/timeout thresholds then measure a stall
+# rather than a wait. A real cycle still trips them, just once the work that
+# does not depend on it has drained.
+function mpi_deadlock_detect(timer::DeadlockTimer, rank, tag, kind, srcdest)
+    timer.detect || return timer
+    progress = MPI_PROGRESS[]
+    if progress != timer.last_progress
+        return DeadlockTimer(true, time_ns(), timer.base_warn, timer.base_warn,
+                             timer.timeout_period, progress)
     end
-    if detect && time_elapsed > timeout_period
+    time_elapsed = (time_ns() - timer.time_start)
+    if time_elapsed > timer.warn_period
+        # A hang here is a wait cycle across ranks, so which call site is waiting
+        # (and on whose behalf) is the whole diagnosis; a bare tag is not enough.
+        # The backtrace that pins down the call site is off by default, though --
+        # see DEADLOCK_WARN_BACKTRACE.
+        if DEADLOCK_WARN_BACKTRACE[]
+            @warn "[rank $rank][tag $tag] Hit probable hang on $kind (dest: $srcdest)" stacktrace=sprint(Base.show_backtrace, stacktrace())
+        else
+            @warn "[rank $rank][tag $tag] Hit probable hang on $kind (dest: $srcdest)"
+        end
+        return DeadlockTimer(true, timer.time_start, typemax(UInt64), timer.base_warn,
+                             timer.timeout_period, progress)
+    end
+    if time_elapsed > timer.timeout_period
         error("[rank $rank][tag $tag] Hit hang on $kind (dest: $srcdest)")
     end
-    return warn_period
+    return timer
 end
 
 # ---------------------------------------------------------------------------
@@ -1155,18 +1380,37 @@ function bcast_tree_children(rank::Int, root::Int, sz::Int)
     return children
 end
 
-# One-shot promise for a delivered broadcast payload (one per tag).
+# Delivered broadcast payloads for one (root, tag) pair, in arrival order.
+#
+# N.B. A FIFO, not a one-shot promise, because a tag does NOT identify a single
+# broadcast. `to_tag()` returns the planning task's thunk id, so every
+# `move_rewrap` header broadcast issued while generating that task's slots
+# shares one tag -- including one per level of a nested wrapper, and one per
+# argument. A one-shot slot keeps only the last of those: the earlier payload is
+# overwritten before its consumer reads it, the consumer then takes the wrong
+# value and the next consumer waits forever on a delivery that already happened.
+# That is a silent hang, since nothing downstream of the relay is covered by
+# `mpi_deadlock_detect`.
+#
+# Queue order matches sender intent: MPI's non-overtaking guarantee delivers
+# same-(source, tag) messages in send order, each relay forwards in that same
+# order, and SPMD planning issues and consumes them in one rank-uniform order.
+# Keying on the root as well as the tag keeps two roots that happen to share a
+# tag from interleaving into a single queue, where no ordering rule applies.
 mutable struct BcastSlot
-    ev::Base.Event
-    value::Any
-    done::Bool
-    BcastSlot() = new(Base.Event(), nothing, false)
+    values::Vector{Any}
+    cond::Union{Threads.Condition,Nothing}
+    waiters::Int
+    BcastSlot() = new(Any[], nothing, 0)
 end
 
 mutable struct BcastState
     bcast_comm::MPI.Comm
-    slots::Dict{UInt32,BcastSlot}
-    lock::Threads.ReentrantLock
+    slots::Dict{Tuple{Int,UInt32},BcastSlot}
+    # Guards `slots`; each slot's condition shares this lock but has its own
+    # wait queue. A delivery must only wake that (root, tag)'s consumers, not
+    # every task blocked on an unrelated broadcast in the region.
+    cond::Threads.Condition
     running::Threads.Atomic{Bool}
     relay::Union{Task,Nothing}
 end
@@ -1184,29 +1428,113 @@ bcast_state_for(comm::MPI.Comm) =
 
 bcast_serialize(x) = (io = IOBuffer(); Serialization.serialize(io, x); take!(io))
 
-function bcast_deliver!(state::BcastState, tag::UInt32, value)
-    slot = lock(state.lock) do
-        get!(BcastSlot, state.slots, tag)
+function bcast_slot!(state::BcastState, key::Tuple{Int,UInt32})
+    slot = get(state.slots, key, nothing)
+    if slot === nothing
+        slot = BcastSlot()
+        state.slots[key] = slot
     end
-    slot.value = value
-    slot.done = true
-    notify(slot.ev)
+    return slot
+end
+
+function bcast_deliver!(state::BcastState, root::Int, tag::UInt32, value)
+    # `@lock`, not `lock(...) do`: the `do` block is a closure over `state`,
+    # `root`, `tag` and `value`, which boxes them and allocates on a path the
+    # relay runs for every delivered payload.
+    @lock state.cond begin
+        slot = bcast_slot!(state, (root, tag))
+        push!(slot.values, value)
+        cond = slot.cond
+        cond === nothing || notify(cond)
+    end
+    # A delivered payload is cross-rank progress even when it is not the one a
+    # given consumer is waiting for (see `MPI_PROGRESS`).
+    note_mpi_progress!()
     return
 end
 
-function bcast_slot_wait(state::BcastState, tag::UInt32)
-    slot = lock(state.lock) do
-        get!(BcastSlot, state.slots, tag)
+# Wake every consumer so each can re-check its own elapsed time. Called by the
+# relay while it is idle, which makes the relay the heartbeat that drives
+# deadlock detection -- no `Timer` involved, and so nothing that depends on a
+# thread reaching the scheduler's idle loop to service libuv.
+function bcast_heartbeat!(state::BcastState)
+    @lock state.cond begin
+        for slot in values(state.slots)
+            cond = slot.cond
+            cond === nothing || notify(cond)
+        end
     end
-    # `Base.Event` latches: a `notify` that already fired makes `wait` return
-    # immediately, so relay-before-consumer and consumer-before-relay both work.
-    wait(slot.ev)
-    value = slot.value
-    lock(state.lock) do
-        delete!(state.slots, tag)
-    end
-    return value
+    return
 end
+
+function bcast_slot_wait(state::BcastState, root::Int, tag::UInt32)
+    key = (root, tag)
+    # Enqueueing under the same lock means relay-before-consumer and
+    # consumer-before-relay both work: a payload that arrived first is simply
+    # already queued when we first look.
+    #
+    # The wait is routed through `mpi_deadlock_detect` like every other
+    # cross-rank wait in this extension. Before, this was a bare `wait` on a
+    # one-shot `Event`, so a delivery that was lost (see `BcastSlot`) stalled
+    # here forever with nothing to report -- a CI job exhausting its timeout
+    # with no error to point at. Re-checks are driven by `bcast_heartbeat!`
+    # rather than by polling, so a blocked consumer costs no CPU.
+    timer = DeadlockTimer()
+    rank = MPI.Comm_rank(state.bcast_comm)
+    # `@lock`, not `lock(...) do`: the loop closes over enough of the enclosing
+    # frame (`key`, the deadlock-timer state, `rank`) that the closure boxes
+    # them, and `timer` -- reassigned across iterations and captured -- becomes
+    # a heap `Box`. Inlining the body keeps all of it on the stack; the `return`
+    # below still releases the lock, via `@lock`'s `finally`.
+    @lock state.cond begin
+        slot = bcast_slot!(state, key)
+        slot.waiters += 1
+        try
+            while true
+                if !isempty(slot.values)
+                    return popfirst!(slot.values)
+                end
+                # A heartbeat/delivery may have already woken this consumer
+                # when teardown runs, leaving it outside the notified queues.
+                state.running[] || throw(ConcurrencyViolationError("MPI broadcast relay stopped while a consumer was waiting"))
+                timer = mpi_deadlock_detect(timer, rank, tag, "bcast_meta delivery", root)
+                # Already-delivered payloads need no condition allocation.
+                if slot.cond === nothing
+                    slot.cond = Threads.Condition(state.cond.lock)
+                end
+                wait(slot.cond::Threads.Condition)
+            end
+        finally
+            slot.waiters -= 1
+            # A woken consumer may not have reacquired the lock yet. Retain
+            # its slot even if another consumer drains the last payload, or
+            # the next delivery would notify a different condition.
+            isempty(slot.values) && slot.waiters == 0 && delete!(state.slots, key)
+        end
+    end
+end
+
+# How many consecutive empty probes to spin through before the relay starts
+# sleeping between them, and how long it then sleeps.
+#
+# A bare `Improbe`/`yield()` loop never blocks, so it keeps a whole OS thread at
+# 100% forever: a profile of a 4-rank run spent 107 of one thread's 127 samples
+# inside `MPI_Improbe`. With one relay per rank that burns one core per rank,
+# which is survivable on a workstation but not on a 4-vCPU CI runner hosting 4
+# ranks -- there the relays alone claim the entire machine and the threads doing
+# real work are left to fight over what is left. The cost scales with rank
+# count, so it hits the 4-rank job far harder than the 2-rank one.
+#
+# Broadcast traffic is bursty -- planning issues them in clusters -- so spin hot
+# first and only back off once the burst is clearly over. That keeps the added
+# latency off the messages inside a burst and pays it at most once, on the first
+# message of the next one.
+const BCAST_RELAY_SPIN_ITERS = 4096
+const BCAST_RELAY_IDLE_SLEEP = 1e-4
+# Heartbeat cadence once idle, counted in backoff iterations: at ~150us apiece
+# this wakes blocked consumers roughly every 150ms, which is fine granularity
+# for a 10s warn / 120s error timer and costs nothing when nobody is waiting.
+const BCAST_RELAY_HEARTBEAT_ITERS = 1000
 
 # Always-running per-rank progress engine: receive a broadcast on `bcast_comm`,
 # forward the raw bytes to this rank's tree children, then deliver the payload.
@@ -1216,14 +1544,41 @@ function bcast_relay_loop(state::BcastState)
     comm = state.bcast_comm
     rank = MPI.Comm_rank(comm)
     sz = MPI.Comm_size(comm)
+    idle = 0
+    # Backing off means blocking the OS thread, which only gives time back to
+    # anyone else if this rank has another thread to run them on. On a
+    # single-threaded rank it would instead starve the very tasks the relay
+    # exists to serve, so there we keep the pure `yield()` loop.
+    may_backoff = Threads.nthreads() > 1
     while state.running[]
         try
             MPI.Finalized() && break
             got, msg, stat = MPI.Improbe(MPI.ANY_SOURCE, MPI.ANY_TAG, comm, MPI.Status)
             if !got
-                yield()
+                idle += 1
+                if idle <= BCAST_RELAY_SPIN_ITERS || !may_backoff
+                    yield()
+                else
+                    # N.B. `Libc.systemsleep`, not `sleep`: `sleep` parks the
+                    # task on a libuv timer, which only fires when some thread
+                    # reaches the scheduler's idle loop. A rank whose other
+                    # thread is inside a blocking `ccall` has no such thread, so
+                    # the relay could stay asleep exactly when it is needed
+                    # most. Sleeping the thread outright cannot be starved that
+                    # way, and 100us is short enough that the GC-unsafe window
+                    # it opens is irrelevant.
+                    Libc.systemsleep(BCAST_RELAY_IDLE_SLEEP)
+                    yield()
+                end
+                # Nothing is arriving, which is exactly when a stalled consumer
+                # needs its deadlock timer re-checked -- and the relay is the
+                # one thing guaranteed to still be running to do it.
+                if idle % BCAST_RELAY_HEARTBEAT_ITERS == 0
+                    bcast_heartbeat!(state)
+                end
                 continue
             end
+            idle = 0
             src = MPI.Get_source(stat)
             tag = UInt32(MPI.Get_tag(stat))
             count = MPI.Get_count(stat, UInt8)
@@ -1235,7 +1590,7 @@ function bcast_relay_loop(state::BcastState)
                 sreq = MPI.Isend(buf, comm; dest=child, tag=tag)
                 __wait_for_request(sreq, comm, rank, child, tag, "bcast_relay", "send")
             end
-            bcast_deliver!(state, tag, value)
+            bcast_deliver!(state, Int(root), tag, value)
         catch err
             # Comm torn down (disable/finalize) races the loop: stop quietly.
             # A genuine mid-session fault surfaces via errormonitor.
@@ -1248,8 +1603,8 @@ end
 
 function start_bcast_relay!(accel_comm::MPI.Comm)
     bcast_comm = MPI.Comm_dup(accel_comm)
-    state = BcastState(bcast_comm, Dict{UInt32,BcastSlot}(),
-                       Threads.ReentrantLock(), Threads.Atomic{Bool}(true), nothing)
+    state = BcastState(bcast_comm, Dict{Tuple{Int,UInt32},BcastSlot}(),
+                       Threads.Condition(), Threads.Atomic{Bool}(true), nothing)
     lock(BCAST_STATES) do states
         states[accel_comm] = state
     end
@@ -1283,6 +1638,20 @@ function stop_bcast_relay!(accel_comm::MPI.Comm)
         catch
         end
     end
+    # The relay is the heartbeat that lets a blocked consumer re-check its
+    # deadlock timer, so once it is gone nothing would ever wake a consumer
+    # still waiting on a payload that is now never coming. Fail them instead of
+    # letting teardown hang.
+    @lock state.cond begin
+        for slot in values(state.slots)
+            cond = slot.cond
+            if cond !== nothing
+                notify(cond,
+                       ConcurrencyViolationError("MPI broadcast relay stopped while a consumer was waiting");
+                       error=true)
+            end
+        end
+    end
     return nothing
 end
 
@@ -1304,7 +1673,7 @@ function bcast_meta_yield(comm::MPI.Comm, root::Integer, tag, value=nothing)
         end
         return value
     else
-        return bcast_slot_wait(state, utag)
+        return bcast_slot_wait(state, Int(root), utag)
     end
 end
 
@@ -1337,7 +1706,8 @@ function move!(dep_mod, to_space::MPIMemorySpace, from_space::MPIMemorySpace, to
         # source handle's tag outside of task context
         tag = Dagger.in_task() ? to_tag() : to_tag(from.handle)
         @dagdebug nothing :mpi "[$local_rank][$tag] Moving from  $(from_space.rank)  to  $(to_space.rank)\n"
-        if dep_mod === identity
+        # A whole-object wrapper transports its aliasing root as a full value.
+        if dep_mod === identity || dep_mod === Dagger.aliasing_root
             # Below the crossover, handle+ack overhead makes host staging
             # competitive; each side checks its own (equal-sized) buffer
             local_nbytes = local_rank == from_space.rank ? from.handle.size :
@@ -1354,15 +1724,16 @@ function move!(dep_mod, to_space::MPIMemorySpace, from_space::MPIMemorySpace, to
                 end
             # Full copy: receive directly into the destination buffer when possible
             elseif local_rank == from_space.rank
-                send_yield!(poolget(from.handle; uniform=false), to_space.comm, to_space.rank, tag)
+                from_val = dep_mod(poolget(from.handle; uniform=false))
+                send_yield!(from_val, to_space.comm, to_space.rank, tag)
             elseif local_rank == to_space.rank
-                to_val = poolget(to.handle; uniform=false)
+                to_val = dep_mod(poolget(to.handle; uniform=false))
                 val, inplace = recv_yield!(to_val, from_space.comm, from_space.rank, tag)
                 if !inplace
                     # Dense payloads may arrive host-staged; materialize in
                     # dest storage so inner move! sees matching spaces
                     val = mpi_localize(to_space.innerSpace, val)
-                    move!(dep_mod, to_space.innerSpace, from_space.innerSpace, to_val, val)
+                    move!(identity, to_space.innerSpace, from_space.innerSpace, to_val, val)
                 end
             end
         else
@@ -1476,8 +1847,8 @@ function move!(dep_mod::Dagger.RemainderAliasing{<:MPIMemorySpace}, to_space::MP
             mpi_device_sync(to_space.innerSpace)
             stage_release!(kind, stage_buf)
 
-            # Ensure that the data is visible
-            Core.Intrinsics.atomic_fence(:release)
+            # Publish the scattered data with a fence across supported Julia versions.
+            Base.Threads.atomic_fence()
         end
     end
 
@@ -1520,7 +1891,15 @@ end
 struct MPIWireValue{T}
     value::Union{Some{T},Nothing}
     space::MPIMemorySpace
+    # Aliasing-memo identity of the `Chunk` this value stands in for, or 0 for a
+    # sub-value produced by wrapper recursion (which has no chunk of its own).
+    # Asking for a wire value's aliasing info means broadcasting from the owner --
+    # a global synchronization point during planning -- so when the answer is
+    # already memoized for the originating chunk, reuse it (`Dagger.memoized_ainfo`).
+    origin_key::UInt
 end
+MPIWireValue{T}(value::Union{Some{T},Nothing}, space::MPIMemorySpace) where T =
+    MPIWireValue{T}(value, space, UInt(0))
 wire_type(::MPIWireValue{T}) where T = T
 has_value(w::MPIWireValue) = w.value !== nothing
 wire_value(w::MPIWireValue) = something(w.value)
@@ -1529,9 +1908,12 @@ memory_space(w::MPIWireValue) = w.space
 default_memory_space(accel::MPIAcceleration, w::MPIWireValue) = w.space
 
 function check_uniform(w::MPIWireValue{T}, original=w) where T
-    # Compare logical metadata only: the value itself is rank-local
+    # Compare logical metadata only: the value itself is rank-local. The origin
+    # key gates a collective (see `MPIWireValue`), so a rank disagreeing on it
+    # would hang in `aliasing` rather than fail loudly.
     return check_uniform(hash(T), original) &&
-           check_uniform(w.space, original)
+           check_uniform(w.space, original) &&
+           check_uniform(w.origin_key, original)
 end
 
 function tochunk(w::MPIWireValue{T}, proc::P, scope::S=Dagger.AnyScope(); kwargs...) where {T,P<:Processor,S}
@@ -1577,25 +1959,16 @@ mpi_remap_ainfo(a::Dagger.AliasingWrapper, owner::Int) =
     Dagger.AliasingWrapper(mpi_remap_ainfo(a.inner, owner))
 mpi_remap_ainfo(a::Dagger.AbstractAliasing, owner::Int) = a
 
-# Owner computes the aliasing info for its local value and broadcasts it;
-# all ranks must call this collectively at the same logical point.
+# A wire value stands in for the chunk it was unwrapped from, so its aliasing
+# info is the chunk's: reuse the memo entry rather than repeating the collective.
 function Dagger.aliasing(accel::MPIAcceleration, w::MPIWireValue, dep_mod)
-    tag = to_tag()
-    check_uniform(tag)
-    rank = MPI.Comm_rank(accel.comm)
-    if w.space.rank == rank
-        ainfo = Dagger._with_default_acceleration() do
-            Dagger.aliasing(wire_value(w), dep_mod)
-        end
-        ainfo = mpi_remap_ainfo(ainfo, w.space.rank)
-        @opcounter :aliasing_bcast_send_yield
-        ainfo = bcast_yield(accel.comm, w.space.rank, tag, ainfo)
-    else
-        ainfo = bcast_yield(accel.comm, w.space.rank, tag)
-    end
-    check_uniform(ainfo)
-    return ainfo
+    w.origin_key == 0 && return _aliasing_bcast(accel, w, dep_mod)
+    return Dagger.memoized_ainfo(() -> _aliasing_bcast(accel, w, dep_mod),
+                                 Dagger.ainfo_memo_key(w.origin_key, dep_mod))
 end
+
+mpi_ainfo_owner(w::MPIWireValue) = w.space.rank
+mpi_raw_aliasing(w::MPIWireValue, dep_mod) = Dagger.aliasing(wire_value(w), dep_mod)
 
 # All ranks enter collectively; the owner unwraps its local value, all other
 # ranks construct a wire proxy carrying only type and origin space. The
@@ -1603,10 +1976,13 @@ end
 function remotecall_endpoint_toplevel(f, accel::MPIAcceleration, cache::AliasedObjectCache, from_proc, to_proc, from_space, to_space, data::Chunk)
     local_rank = MPI.Comm_rank(accel.comm)
     T = chunktype(data)
+    # The chunk's identity alone: `aliasing` combines it with the `dep_mod` to
+    # form the same memo key `ainfo_memo_key` would.
+    origin_key = Dagger._identity_hash(data)
     w = if local_rank == from_space.rank
-        MPIWireValue{T}(Some{T}(unwrap(data)), from_space)
+        MPIWireValue{T}(Some{T}(unwrap(data)), from_space, origin_key)
     else
-        MPIWireValue{T}(nothing, from_space)
+        MPIWireValue{T}(nothing, from_space, origin_key)
     end
     return f(accel, cache, from_proc, to_proc, from_space, to_space, w)::Chunk
 end
@@ -1670,6 +2046,15 @@ end
 # uniform Chunk (real payload on the destination, placeholder elsewhere).
 # Both ranks run move: owner does egress before send, dest does ingress after
 # recv. Chunk type is computed uniformly on every rank via move_type.
+#
+# The result is a Datadeps slot copy, which Datadeps frees at region end. Like
+# the generic leaf (`tochunk(libc_backed(move(...)))`), the payload is made
+# Libc-backed so that free actually releases it; this has to happen here, on
+# the rank holding the payload, because the Chunk returned to every rank is
+# only a handle (`libc_backed` passes a Chunk through unchanged). Only the
+# destination rank's local storage is affected, never the Chunk's type or the
+# messages exchanged, so the ranks stay uniform. `libc_backed` leaves anything
+# but a CPU isbits `Array` alone, so device payloads are unaffected.
 function mpi_endpoint_transfer(accel::MPIAcceleration, from_proc, to_proc, from_space, to_space, w::MPIWireValue{T}) where T
     local_rank = MPI.Comm_rank(accel.comm)
     from_mpi = as_mpi_proc(from_proc, from_space)
@@ -1682,6 +2067,11 @@ function mpi_endpoint_transfer(accel::MPIAcceleration, from_proc, to_proc, from_
         # converting between inner spaces (e.g. CPU -> GPU) when they differ
         if local_rank == from_space.rank
             value = move(from_mpi, to_mpi, wire_value(w))
+            # Within one space `move` is the identity: the "copy" is the value
+            # itself, which must be neither duplicated nor ever freed.
+            if from_space != to_space
+                value = Dagger.libc_backed(value)
+            end
             return tochunk(value, to_proc, to_space; type=T_new)
         else
             return tochunk(nothing, to_proc, to_space; type=T_new)
@@ -1708,12 +2098,65 @@ function mpi_endpoint_transfer(accel::MPIAcceleration, from_proc, to_proc, from_
         send_yield(value, accel.comm, to_space.rank, tag)
         return tochunk(nothing, to_proc, to_space; type=T_new)
     elseif local_rank == to_space.rank
-        value = recv_yield(accel.comm, from_space.rank, tag)
-        # Dest: ingress move into this space's native storage
+        # Dest: receive a CPU slot's dense payload straight into Libc memory
+        # (see `mpi_slot_alloc`); a device slot's host staging stays ordinary
+        alloc = to_space.innerSpace isa CPURAMMemorySpace ? mpi_slot_alloc : inplace_mpi_alloc
+        value = recv_yield(accel.comm, from_space.rank, tag, alloc)
+        # Ingress move into this space's native storage
         value = move(from_mpi, to_mpi, value)
+        # A no-op for a payload received into Libc memory; covers any other
+        value = Dagger.libc_backed(value)
         return tochunk(value, to_proc, to_space; type=T_new)
     else
         return tochunk(nothing, to_proc, to_space; type=T_new)
+    end
+end
+
+# Uninitialized slot allocation is a property of the rank-local storage, so
+# defer to the inner space. Rank identity is already handled by `!=` on the
+# spaces themselves (`MPIMemorySpace` compares innerSpace/comm/rank).
+Dagger.can_alloc_uninit(space::MPIMemorySpace, ::Type{T}) where {T} =
+    Dagger.can_alloc_uninit(space.innerSpace, T)
+Dagger.alloc_uninit(space::MPIMemorySpace, ::Type{T}, header) where {T} =
+    Dagger.alloc_uninit(space.innerSpace, T, header)
+
+# Allocate the slot on the destination rank without shipping the payload. Only
+# the `alloc_header` travels -- dimensions, for an array -- which is the entire
+# saving: the buffer's contents are established later by Datadeps' copy-to
+# phase. The header is whatever the value type declares, so a type whose shape
+# is not its `size` participates without special-casing here.
+#
+# N.B. Point-to-point, deliberately *not* `bcast_yield`, even though the payload
+# is header-sized. Only the destination rank needs the dimensions, so this keeps
+# exactly the communication pattern of the `mpi_endpoint_transfer` it replaces:
+# one message between the same two ranks. Broadcasting instead makes every rank
+# a participant, and an intermediate rank cannot forward while it is blocked
+# inside a task awaiting dispatch -- the cross-rank wait cycle described above
+# `bcast_tree_children`, seen as a hang on Julia 1.10/1.11.
+function mpi_endpoint_alloc(accel::MPIAcceleration, to_proc, to_space, ::Type{T_dest}, w::MPIWireValue) where T_dest
+    local_rank = MPI.Comm_rank(accel.comm)
+    from_rank = w.space.rank
+    if from_rank == to_space.rank
+        # Same rank (e.g. CPU -> GPU on one rank): nothing to communicate
+        if local_rank == to_space.rank
+            value = Dagger.alloc_uninit(to_space, T_dest, Dagger.alloc_header(wire_value(w)))
+            return tochunk(value, to_proc, to_space; type=T_dest)
+        end
+        return tochunk(nothing, to_proc, to_space; type=T_dest)
+    end
+    # Every rank takes a tag so the sequence stays rank-uniform, exactly as
+    # `mpi_endpoint_transfer` does before its own send/recv.
+    tag = to_tag()
+    if local_rank == from_rank
+        send_yield(Dagger.alloc_header(wire_value(w)), accel.comm, to_space.rank, tag)
+        return tochunk(nothing, to_proc, to_space; type=T_dest)
+    elseif local_rank == to_space.rank
+        # Typed from `T_dest` alone: the receiving rank holds no value to derive
+        # it from, and a type-level answer is rank-uniform by construction.
+        header = recv_yield(accel.comm, from_rank, tag)::Dagger.alloc_header_type(T_dest)
+        return tochunk(Dagger.alloc_uninit(to_space, T_dest, header), to_proc, to_space; type=T_dest)
+    else
+        return tochunk(nothing, to_proc, to_space; type=T_dest)
     end
 end
 
@@ -1721,9 +2164,25 @@ end
 function move_rewrap(accel::MPIAcceleration, cache::AliasedObjectCache, from_proc::Processor, to_proc::Processor, from_space::MemorySpace, to_space::MemorySpace, w::MPIWireValue{T}) where T
     child_types = move_rewrap_child_types(T)
     if child_types === nothing
-        # Leaf: transfer to the destination, sharing via the aliased-object cache
+        # Leaf: materialize the slot on the destination rank, sharing via the
+        # aliased-object cache. A dense isbits payload crossing a rank boundary
+        # need not be sent at all -- Datadeps' copy-to phase fills the slot, and
+        # for a wrapper (e.g. a ChunkView) it sends only the wrapper's own spans
+        # instead of the entire backing array. See `slot_may_be_uninit`.
+        #
+        # N.B. The predicate depends only on the two spaces and the destination
+        # type, all rank-uniform, so every rank takes the same branch and the
+        # collectives below stay matched.
+        T_dest = move_type(mpi_inner_proc(as_mpi_proc(from_proc, from_space)),
+                           mpi_inner_proc(as_mpi_proc(to_proc, to_space)), T)
+        if Dagger.slot_may_be_uninit(from_space, to_space, T_dest)
+            return aliased_object!(cache, w) do w
+                return mpi_endpoint_alloc(accel, to_proc, to_space, T_dest, w)
+            end
+        end
+        # The transfer makes its payload freeable on the destination rank
         return aliased_object!(cache, w) do w
-            return Dagger.libc_backed(mpi_endpoint_transfer(accel, from_proc, to_proc, from_space, to_space, w))
+            return mpi_endpoint_transfer(accel, from_proc, to_proc, from_space, to_space, w)
         end
     end
 
@@ -1749,11 +2208,20 @@ function move_rewrap(accel::MPIAcceleration, cache::AliasedObjectCache, from_pro
     mode = move_rewrap_header_mode(T)
     header = if mode === :broadcast
         tag = to_tag()
+        # `move_rewrap` is reached from `generate_slot!` inside the per-task
+        # planning loop, and each task is handed to `eager_launch!` (and so
+        # begins executing, concurrently, on this same rank) before the loop
+        # moves on to plan the next task. That means this broadcast is NOT at
+        # a "sequential, non-overlapping point" the way the doc comment above
+        # `bcast_meta_yield` assumes -- it can race an already-dispatched
+        # task's own `execute!`/`poolget` activity on this or another rank.
+        # Use the dispatch-decoupled relay so a rank busy running a task's
+        # `execute!` still forwards this header on message arrival.
         if local_rank == w.space.rank
             _, hdr = move_rewrap_parts(wire_value(w))
-            bcast_yield(accel.comm, w.space.rank, tag, hdr)
+            bcast_meta_yield(accel.comm, w.space.rank, tag, hdr)
         else
-            bcast_yield(accel.comm, w.space.rank, tag)
+            bcast_meta_yield(accel.comm, w.space.rank, tag)
         end
     elseif mode === :none
         nothing
@@ -1802,34 +2270,23 @@ function move_rewrap(accel::MPIAcceleration, cache::AliasedObjectCache, from_pro
 end
 
 # Owner computes the view's aliasing info locally and broadcasts it
-function aliasing(accel::MPIAcceleration, x::ChunkView, dep_mod)
+aliasing(accel::MPIAcceleration, x::ChunkView, dep_mod) =
+    Dagger.memoized_chunk_aliasing(() -> _aliasing_bcast(accel, x, dep_mod), x, dep_mod)
+
+mpi_ainfo_owner(x::ChunkView) = mpi_ainfo_owner(x.chunk)
+function mpi_raw_aliasing(x::ChunkView, dep_mod)
     @assert dep_mod === identity "Dependency modifiers not yet supported for ChunkView: $dep_mod"
-    handle = x.chunk.handle::MPIRef
-    tag = to_tag()
-    check_uniform(tag)
-    rank = MPI.Comm_rank(accel.comm)
-    if handle.rank == rank
-        ainfo = _with_default_acceleration() do
-            v = view(unwrap(x.chunk), x.slices...)
-            # Resolve whole-object containers (e.g. `DSparseArray`) where `v`
-            # lives; see `aliasing_unwrapped`.
-            aliasing_unwrapped(v, dep_mod)
-        end
-        ainfo = mpi_remap_ainfo(ainfo, handle.rank)
-        @opcounter :aliasing_bcast_send_yield
-        ainfo = bcast_yield(accel.comm, handle.rank, tag, ainfo)
-    else
-        ainfo = bcast_yield(accel.comm, handle.rank, tag)
-    end
-    check_uniform(ainfo)
-    return ainfo
+    v = view(unwrap(x.chunk), x.slices...)
+    # Resolve whole-object containers (e.g. `DSparseArray`) where `v`
+    # lives; see `aliasing_unwrapped`.
+    return aliasing_unwrapped(v, dep_mod)
 end
 
 # The aliased-object cache is a per-rank replicated store; every rank updates
 # its own copy at the same logical point during SPMD planning, so no
 # cross-rank communication is required here.
-function set_stored!(accel::MPIAcceleration, cache::AliasedObjectCache, value::Chunk, ainfo::AbstractAliasing)
-    set_stored!(unwrap(cache.chunk)::AliasedObjectCacheStore, cache.space, value, ainfo)
+function set_stored!(accel::MPIAcceleration, cache::AliasedObjectCache, value::Chunk, ainfo::AbstractAliasing, original::Bool=false)
+    set_stored!(unwrap(cache.chunk)::AliasedObjectCacheStore, cache.space, value, ainfo, original)
     return
 end
 function set_key_stored!(accel::MPIAcceleration, cache::AliasedObjectCache, space::MemorySpace, ainfo::AbstractAliasing, value::Chunk)
@@ -1978,13 +2435,20 @@ mpi_result_space(result, proc::MPIProcessor) =
 #
 # Device processors (CUDA/ROCm/…) adapt values (e.g. Matrix→CuArray), so
 # promote_op on chunktypes is not a safe SPMD stamp; keep full broadcast there.
+#
+# N.B. Both inference queries go through Dagger's memos: this runs per task on
+# every rank, and an uncached compiler invocation per dispatch costs far more than
+# the task bodies it is deciding about.
 function mpi_execute_bcast_plan(f, args, proc::MPIProcessor)
+    arg_types = map(chunktype, args)
+    # One key for both memo lookups: building it splats `arg_types` into a
+    # `Type` and allocates, and this runs per task on every rank.
+    key = Dagger.call_signature_key(f, arg_types)
     if !(proc.innerProc isa ThreadProc)
-        inferred = Base.promote_op(f, map(chunktype, args)...)
+        inferred = Dagger.cached_return_type(key, f, arg_types)
         return (; need_type_bcast=true, nothrow=false, inferred)
     end
-    arg_types = map(chunktype, args)
-    inferred = Base.promote_op(f, arg_types...)
+    inferred = Dagger.cached_return_type(key, f, arg_types)
     # `Nothing` is a concrete type and is deliberately NOT forced onto the
     # broadcast path: a `nothing` return (the common in-place / mutating task)
     # is fully known on every rank (all ranks stamp `Chunk{Nothing}` and
@@ -1996,12 +2460,30 @@ function mpi_execute_bcast_plan(f, args, proc::MPIProcessor)
     if need_type_bcast
         return (; need_type_bcast=true, nothrow=false, inferred)
     end
-    effects = Base.infer_effects(f, Tuple{arg_types...})
-    nothrow = Core.Compiler.is_nothrow(effects)
+    nothrow = Dagger.cached_nothrow(key, f, arg_types)
     return (; need_type_bcast=false, nothrow, inferred)
 end
 
+# A task that is not part of a Datadeps region (no tag option) generates ref ids only while it
+# is moved to and executed on its processor, never during planning, so once `execute!` returns
+# nobody takes another id for its thunk id and its sub-counter is dead. Without this the table
+# grew by one entry per task until the next Datadeps `wait_all`, which a program that only uses
+# `@spawn` never reaches. Datadeps tasks (tagged) keep the later cleanup: their planning shares
+# the key with their execution, and reclaiming between the two would collide on sub-ids.
 function execute!(proc::MPIProcessor, f, args...; kwargs...)
+    opts = Dagger.get_tls().task_spec.options
+    if opts !== nothing && opts.tag === nothing
+        tid = sch_handle().thunk_id.id
+        try
+            return mpi_execute_body(proc, f, args...; kwargs...)
+        finally
+            mpi_cleanup_tid(tid)
+        end
+    end
+    return mpi_execute_body(proc, f, args...; kwargs...)
+end
+
+function mpi_execute_body(proc::MPIProcessor, f, args...; kwargs...)
     local_rank = MPI.Comm_rank(proc.comm)
     islocal = local_rank == proc.rank
     inplace_move = f === move!

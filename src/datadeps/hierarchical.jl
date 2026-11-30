@@ -20,28 +20,59 @@
 # serialized via `LockedEnqueueQueue`, but the (expensive) per-task
 # `distribute_task!` preparation runs concurrently across partitions.
 #
+# ### Where planning time actually goes
+#
+# Measured with `HIER_TIMING`; Phase 4 dominates in every configuration, so the
+# notes below are about it. Two configurations behave quite differently:
+#
+# * Distributed. Per-task planning is pure local CPU work on the calling
+#   process: ~55 us/task for a trivial region (256 independent `InOut` tasks over
+#   4 workers). Roughly 40% of that was the scheduler round-trip of submitting
+#   the task, which `AsyncEnqueueQueue` now overlaps with planning; the rest is
+#   `distribute_task!`'s own bookkeeping, of which `populate_task_info!` (its
+#   aliasing lookups and slot generation) is the largest part. Slot *transfers*
+#   are usually free here -- `slot_is_already_in_place` keeps them at zero for a
+#   stencil sweep -- so there is little latency left to hide, and the remaining
+#   cost is CPU that a coarse lock would simply re-serialize (see 2).
+#
+# * MPI. Per-task planning is an order of magnitude more expensive (~1 ms/task
+#   for a 2-rank stencil sweep, 8 args and 14 slots per task) and it is dominated
+#   by *collectives*, not CPU: about 70% of `distribute_task!` is slot
+#   generation, and that splits roughly evenly between the point-to-point
+#   transfer of the data and a second collective that broadcasts the resulting
+#   destination chunk's aliasing info to every rank (needed because the object
+#   cache is replicated and keyed by pointer spans, which only the destination
+#   rank can compute). So MPI planning cost tracks the number of *new slot
+#   chunks* a region creates, at ~2 rendezvous each.
+#
 # ### Not-yet-parallelized work (performance only; results are unaffected)
 #
 # These are the known gaps between what this pipeline does and what it could do.
 # Each is marked with a `# PERF(hier-N)` comment at the relevant site.
 #
-# 1. MPI plans entirely sequentially. Uniform execution needs rank-identical
-#    ordering for tag / `MPIRefID` allocation, and aliasing may run collectives
-#    that must be ordered identically everywhere, so Phase 1 uses `nchunks == 1`,
-#    `_compute_aliasing_batch` refuses to thread, and Phase 4 uses
-#    `schedule_partitions_sequential!`. Under MPI this pipeline therefore buys
-#    rank affinity but *not* parallel planning. Lifting this needs a
-#    deterministic parallel order (e.g. pre-allocating tag ranges per partition)
-#    rather than simply enabling the threaded paths.
+# 1. MPI plans entirely sequentially, and every rank plans every task. Uniform
+#    execution needs rank-identical ordering for tag / `MPIRefID` allocation, and
+#    aliasing may run collectives that must be ordered identically everywhere, so
+#    Phase 1 uses `nchunks == 1`, `_compute_aliasing_batch` refuses to thread,
+#    and Phase 4 uses `schedule_partitions_sequential!`. Replication makes
+#    per-rank planning O(all tasks) while execution is O(tasks/rank), so planning
+#    grows linearly with rank count: a 4096^2 stencil sweep plans in 0.4 ms at 1
+#    rank, 2.5 ms at 2, and 5.6 ms at 4. Lifting this needs tags every rank can
+#    compute independently and deterministically (e.g. hashed from the region id
+#    plus the vertex and argument index) instead of a shared counter; only then
+#    can a rank skip preparing a task it neither runs nor sources data for.
 # 2. Multi-owner regions plan Phase 4 sequentially, not just MPI ones. Partitions
 #    still carry worker/rank affinity, but they are planned in global topological
 #    order on one shared `DataDepsState` (`use_shared_state` below). The parallel
 #    per-partition path is correct only when every partition shares one memory
 #    space, because `DataDepsState` keys its slot / ownership / currency
 #    bookkeeping by memory *space* and cannot represent two partitions' distinct
-#    slots for one chunk. Fixing that -- tracking slot identity rather than space
-#    -- is what would re-enable parallel planning across workers, and is the
-#    single highest-value follow-up here.
+#    slots for one chunk. Note that simply sharing one state behind one lock
+#    would fix the correctness half and buy almost nothing: the measurements
+#    above show this path's per-task cost is state bookkeeping, so a coarse lock
+#    re-serializes exactly what it was meant to spread. Making it pay needs
+#    either per-argument striped locking of the state, or the transfers to be the
+#    thing being overlapped (which is the case for regions that do move data).
 # 3. Planning is centralized on the calling process. Phase 1's aliasing is
 #    genuinely distributed (`remotecall` per worker), but Phase 4 runs every
 #    partition's `distribute_task!` locally. Workers never plan their own
@@ -50,6 +81,16 @@
 #    order-dependent (interval-tree insertion; sequential owner/reader state),
 #    so they resist naive parallelization. Cheap relative to Phases 1 and 4
 #    today, but they become the ceiling once those scale.
+# 5. A region's slots are allocated and freed every time it runs. An iterative
+#    workload (a stencil loop, a solver) re-creates the same per-space buffers
+#    each sweep, paying allocation, a populating transfer, an aliasing collective
+#    under MPI, and a free task per buffer -- all for data whose contents the
+#    region overwrites anyway (`generate_slot!` deliberately does not sync with
+#    the owner). Reusing a slot across regions is safe for that reason, and would
+#    remove most of MPI's planning cost for iterative code. It needs a cache
+#    keyed on (origin chunk identity, destination space) whose entries die with
+#    the origin chunk, plus an epilogue that does not free what it did not
+#    allocate this time round.
 
 struct HierarchicalTaskInfo
     arg_w::ArgumentWrapper
@@ -104,8 +145,260 @@ function flush_batch!(beq::BatchedEnqueueQueue)
     return
 end
 
-"Maximum number of tasks a hierarchical partition buffers before submitting."
+"""
+    AsyncEnqueueQueue(inner, lock; limit=DATADEPS_ASYNC_BATCH_LIMIT[])
+
+`BatchedEnqueueQueue` that hands each full batch to a submitter task rather than
+submitting it on the caller's thread.
+
+Submission is about 40% of a region's per-task planning cost, and none of it
+touches the planning state: it turns already-prepared specs into scheduler
+thunks. Running it inline makes planning stop dead every `limit` tasks for work
+that has nothing left to learn from the planner. Handing the batch off lets the
+next batch be prepared while the previous one is submitted, which is worth
+roughly that 40% whenever the caller has a spare thread.
+
+Ordering is preserved (one submitter, FIFO channel), which the syncdeps
+recorded during planning rely on. `flush_batch!` is a *synchronous* drain, so
+the points that genuinely need a task to exist -- a value dependency's `fetch`,
+and the end of the region -- still get it.
+
+Not used under uniform execution: an MPI rank's submission runs collectives, and
+overlapping those with planning's own collectives makes the message order
+rank-dependent.
+"""
+mutable struct AsyncEnqueueQueue <: AbstractTaskQueue
+    const inner::AbstractTaskQueue
+    const lock::ReentrantLock
+    const pending::Vector{DTaskPair}
+    const limit::Int
+    # `Event`s are drain barriers: the submitter notifies one once everything
+    # queued ahead of it has been submitted.
+    const chan::Channel{Union{Vector{DTaskPair},Base.Event}}
+    submitter::Union{Task,Nothing}
+    # Set by the submitter, re-thrown on the planning task so a submission
+    # failure surfaces as the region's error rather than a silent hang.
+    failure::Any
+end
+function AsyncEnqueueQueue(inner::AbstractTaskQueue, lock::ReentrantLock;
+                           limit::Int=DATADEPS_ASYNC_BATCH_LIMIT[])
+    chan = Channel{Union{Vector{DTaskPair},Base.Event}}(Inf)
+    queue = AsyncEnqueueQueue(inner, lock, DTaskPair[], limit, chan, nothing, nothing)
+    queue.submitter = Threads.@spawn _async_submit_loop(queue)
+    return queue
+end
+function _async_submit_loop(queue::AsyncEnqueueQueue)
+    for item in queue.chan
+        # Nothing in here may escape: this task is the only thing that notifies
+        # the drain barriers, so dying on an error would hang the planner instead
+        # of reporting to it. Record the failure and keep draining; whoever waits
+        # next re-throws it.
+        try
+            if item isa Base.Event
+                notify(item)
+            else
+                @lock queue.lock enqueue!(queue.inner, item)
+            end
+        catch err
+            queue.failure === nothing && (queue.failure = err)
+            item isa Base.Event && notify(item)
+        end
+    end
+    return
+end
+_async_check_failure(queue::AsyncEnqueueQueue) =
+    queue.failure === nothing || throw(queue.failure)
+function enqueue!(aeq::AsyncEnqueueQueue, pair::DTaskPair)
+    push!(aeq.pending, pair)
+    length(aeq.pending) >= aeq.limit && _async_hand_off!(aeq)
+    return
+end
+function enqueue!(aeq::AsyncEnqueueQueue, pairs::Vector{DTaskPair})
+    append!(aeq.pending, pairs)
+    length(aeq.pending) >= aeq.limit && _async_hand_off!(aeq)
+    return
+end
+function _async_hand_off!(aeq::AsyncEnqueueQueue)
+    _async_check_failure(aeq)
+    isempty(aeq.pending) && return
+    # A fresh vector, since the submitter reads this one after we return.
+    put!(aeq.chan, copy(aeq.pending))
+    empty!(aeq.pending)
+    return
+end
+function flush_batch!(aeq::AsyncEnqueueQueue)
+    _async_hand_off!(aeq)
+    drained = Base.Event()
+    put!(aeq.chan, drained)
+    wait(drained)
+    _async_check_failure(aeq)
+    return
+end
+"Stop the submitter task and wait for it to finish draining."
+function close_submitter!(aeq::AsyncEnqueueQueue)
+    try
+        flush_batch!(aeq)
+    finally
+        close(aeq.chan)
+        wait(aeq.submitter)
+    end
+    _async_check_failure(aeq)
+    return
+end
+close_submitter!(::AbstractTaskQueue) = nothing
+
+"`flush_batch!` for queues that may or may not batch."
+maybe_flush_batch!(beq::BatchedEnqueueQueue) = flush_batch!(beq)
+maybe_flush_batch!(aeq::AsyncEnqueueQueue) = flush_batch!(aeq)
+maybe_flush_batch!(::AbstractTaskQueue) = nothing
+
+"""Maximum tasks buffered by a synchronous submitter.
+
+Keep this small enough to start short regions before planning reaches their
+end; Krylov's vector operations are commonly only one or two batches long.
+Submission blocks planning here, so a large batch serializes planning against
+execution."""
 const DATADEPS_BATCH_LIMIT = Ref(4)
+
+"""Maximum tasks buffered by an asynchronous submitter.
+
+Submitting one task at a time makes the scheduler round-trip about 40% of this
+path's per-task planning cost; batching measurably stops paying off past ~16 (a
+256-task region over 4 workers plans at 69 us/task unbatched, 55 at 16, 53.5
+unbounded). The submitter overlaps that cost with planning, so it can use the
+larger batch without serializing planning against execution."""
+const DATADEPS_ASYNC_BATCH_LIMIT = Ref(16)
+
+"""
+Whether uniform (SPMD) planning withholds a region's tasks until it has finished
+planning them (see `schedule_partitions_sequential!`). For A/B measurement; the
+unbuffered behaviour serializes execution across ranks.
+"""
+const DATADEPS_UNIFORM_DEFER = Ref(true)
+
+### Planning instrumentation ###
+#
+# Where a region's planning time went, per phase, printed once per region when
+# `JULIA_DAGGER_HIER_TIMING=1` (or `Dagger.HIER_TIMING[] = true`). Planning cost
+# is the thing that limits datadeps at scale -- especially under MPI, where every
+# rank replays the whole plan -- and it is hard to attribute from a profile,
+# because the expensive parts are blocking waits inside communication rather than
+# hot loops.
+#
+# Built on TimespanLogging's typed categories (`LogHierPhase`/`LogHierSlot`/
+# `LogHierAinfo` in `logging-categories.jl`) for their lock-free per-thread
+# storage, which is what makes leaving this on cheap -- but gated by
+# `HIER_TIMING` rather than the shared `enable!`/`enable_logging!` bits:
+# planning cost is a standing question independent of whatever else logging is
+# on for, and `Dagger.disable_logging!()` should not silently turn it off.
+# `TimespanLogging.steal_typed` drains exactly the events produced since the
+# last steal, which is exactly this region's as long as one region plans at a
+# time (true today -- `distribute_tasks_hierarchical!` runs synchronously on
+# its caller); concurrent regions would interleave into one report.
+
+const HIER_TIMING = Ref(false)
+"Whether `HIER_TIMING` also logs each region's report (vs. only recording it)."
+const HIER_TIMING_REPORT = Ref(true)
+
+"Record `id`/`data` under category `C` when `HIER_TIMING[]` is set."
+@inline function hier_log!(::Type{C}, phase::UInt8, id, data) where C <: TimespanLogging.LogCategory
+    HIER_TIMING[] || return nothing
+    TimespanLogging._emit(C, phase, id, data)
+    return nothing
+end
+
+"Time `ex` as phase `field` of the enclosing region's `HIER_TIMING` report."
+macro hier_phase(field, ex)
+    id = :(LogHierPhaseId($(QuoteNode(field))))
+    quote
+        hier_log!(LogHierPhase, 0x00, $id, nothing)
+        local _res = $(esc(ex))
+        hier_log!(LogHierPhase, 0x01, $id, nothing)
+        _res
+    end
+end
+
+"Pair up `LogHierPhase` start/finish events (one region, single-threaded) into total ns per phase."
+function _hier_phase_ns(events)
+    open = Dict{Symbol,UInt64}()
+    ns = Dict{Symbol,UInt64}()
+    for ev in events
+        phase = ev.id.phase
+        if ev.phase == 0x00
+            open[phase] = ev.timestamp
+        else
+            ns[phase] = get(ns, phase, UInt64(0)) + (ev.timestamp - get(open, phase, ev.timestamp))
+        end
+    end
+    return ns
+end
+
+"Stats for the most recently planned region, for programmatic inspection."
+const LAST_HIER_STATS = Ref{Union{NamedTuple,Nothing}}(nothing)
+
+"""
+    report_hier_stats(ntasks, nargs, npartitions)
+
+Steal this region's `LogHier*` events (recorded only when `HIER_TIMING[]`),
+print a breakdown (unless `HIER_TIMING_REPORT[]` is false), and record it in
+`LAST_HIER_STATS[]` for programmatic inspection. No-op unless `HIER_TIMING[]`.
+"""
+function report_hier_stats(ntasks::Int, nargs::Int, npartitions::Int)
+    HIER_TIMING[] || return nothing
+
+    phase_ns = _hier_phase_ns(TimespanLogging.steal_typed(LogHierPhase))
+    ns(phase) = get(phase_ns, phase, UInt64(0))
+
+    slot_ns = UInt64(0); slot_count = 0
+    moved_ns = UInt64(0); moved_count = 0
+    samespace_ns = UInt64(0); samespace_count = 0
+    # Per-event durations (ns), for distribution rather than just totals.
+    slot_samples = Dict{Symbol,Vector{UInt64}}()
+    for ev in TimespanLogging.steal_typed(LogHierSlot)
+        kind, d = ev.id.kind, ev.data
+        push!(get!(Vector{UInt64}, slot_samples, kind), d)
+        if kind === :total
+            slot_ns += d; slot_count += 1
+        elseif kind === :moved
+            moved_ns += d; moved_count += 1
+        elseif kind === :samespace
+            samespace_ns += d; samespace_count += 1
+        end
+    end
+
+    ainfo_ns = UInt64(0); ainfo_count = 0
+    ainfo_samples = UInt64[]
+    for ev in TimespanLogging.steal_typed(LogHierAinfo)
+        this_ns, this_count = ev.data
+        ainfo_ns += this_ns; ainfo_count += this_count
+        push!(ainfo_samples, this_ns)
+    end
+    slot_samples[:ainfo] = ainfo_samples
+
+    stats = (;ntasks, nargs, npartitions,
+             prescan_ns=ns(:prescan), aliasing_ns=ns(:aliasing), dag_ns=ns(:dag),
+             partition_ns=ns(:partition), schedule_ns=ns(:schedule), epilogue_ns=ns(:epilogue),
+             slot_ns, slot_count, moved_ns, moved_count, samespace_ns, samespace_count,
+             ainfo_ns, ainfo_count, samples=slot_samples)
+    LAST_HIER_STATS[] = stats
+    HIER_TIMING_REPORT[] && _print_hier_stats(stats)
+    return stats
+end
+
+function _print_hier_stats(stats)
+    total = stats.prescan_ns + stats.aliasing_ns + stats.dag_ns +
+            stats.partition_ns + stats.schedule_ns + stats.epilogue_ns
+    ms(x) = round(x / 1e6; digits=2)
+    @info """
+    datadeps plan: $(stats.ntasks) tasks, $(stats.nargs) args, $(stats.npartitions) partitions, $(ms(total)) ms total
+      phase 1 prescan   $(ms(stats.prescan_ns)) ms
+      phase 1 aliasing  $(ms(stats.aliasing_ns)) ms  ($(stats.ainfo_count) ainfos, $(ms(stats.ainfo_ns)) ms in aliasing())
+      phase 2 dag       $(ms(stats.dag_ns)) ms
+      phase 3 partition $(ms(stats.partition_ns)) ms
+      phase 4 schedule  $(ms(stats.schedule_ns)) ms  ($(stats.slot_count) slots, $(ms(stats.slot_ns)) ms, of which $(stats.moved_count) moved data in $(ms(stats.moved_ns)) ms, $(stats.samespace_count) of those within one space in $(ms(stats.samespace_ns)) ms)
+      epilogue          $(ms(stats.epilogue_ns)) ms"""
+    return nothing
+end
 
 struct HierarchicalTaskMeta
     pair::DTaskPair
@@ -140,7 +433,33 @@ end
 # space-keyed currency tracking (`arg_current` / `arg_owner` / per-space slots),
 # which is what actually breaks. It also keys on the argument object, so a
 # `ChunkView` and the `Chunk` it views are tracked separately and their sharing
-# is missed. Anyone reviving this must fix both before flipping the gate.
+# is missed.
+#
+# A third area needs re-checking, in the free loop rather than in planning.
+# `_hierarchical_copy_from_and_free!` walks one partition's object cache at a
+# time and derives each buffer's free syncdeps from *that* partition's
+# `ainfos_owner` / `ainfos_readers` / `ainfos_lookup`. That is exact today only
+# because a buffer is reachable solely from the partition whose cache allocated
+# it: every partition builds its own slots through its own
+# `AliasedObjectCacheStore`, and the one mechanism that hands a slot across a
+# partition boundary is `_sync_incoming_ownership!` below, which never runs.
+# Re-enable it and a consumer partition's boundary copy-to reads `owner_slot`, a
+# buffer living in the *producer's* cache and absent from the consumer's, so
+# per-partition tracking alone cannot see that reader. (The `freed` dedup does
+# not help: the buffer is in exactly one cache, so there is nothing to
+# deduplicate.)
+#
+# The free loop already anticipates this by also syncing on `entry.owner_task`,
+# the chunk's final global writer, which transitively covers every reader that
+# is an ancestor of it -- each cross-partition hand-off makes the consumer's
+# copy-to wait on the producer, and the next writer waits on that copy. What
+# that argument does not obviously reach is a consumer partition that only
+# *reads* the chunk and never commits ownership: its boundary copy-to is not an
+# ancestor of the final writer, so nothing orders it against the free. Confirm
+# that case (or extend the syncdeps to every partition the registry entry
+# names) before flipping the gate.
+#
+# Anyone reviving this must settle all three before flipping the gate.
 #
 # Each partition schedules with its own `DataDepsState`, so `arg_owner` /
 # `arg_history` / physical slots are per-partition. When a backing chunk is
@@ -406,79 +725,113 @@ function _collect_aliased_args_range!(task_metas::Vector{HierarchicalTaskMeta},
                                       task_to_idx::IdDict{DTask,Int})
     for task_idx in range
         pair = seen_tasks[task_idx]
-        spec = pair.spec
-        task = pair.task
-        fargs = spec.fargs
-
-        all_deps = HierarchicalTaskInfo[]
-        value_deps = Int[]
-        first_chunk = nothing
-        task_may_alias = false
-        task_inplace = false
-
-        for arg_idx in (is_typed(spec) ? (1:length(fargs)) : eachindex(fargs))
-            _arg = fargs[arg_idx]
-            _arg_with_deps = value(_arg)
-
-            arg_pre_unwrap, deps = unwrap_inout(_arg_with_deps)
-
-            # An unlaunched `DTask` argument cannot be `fetch`ed here -- that is
-            # what `distribute_task!` does later, once the producer has actually
-            # been submitted. For a *same-region* producer we record a value
-            # dependency, which `build_dependency_dag` turns into a hard edge;
-            # aliasing of its result is picked up in `distribute_task!`.
-            #
-            # N.B. An unlaunched producer from *outside* the region (`pred_idx ==
-            # 0`, reachable when the region is nested inside a `spawn_bulk` that
-            # has not flushed) is skipped entirely: no value dep and no aliasing
-            # entry. `distribute_task!` still fetches and tracks it, so the task
-            # itself is correct, but it contributes no DAG edges -- so if another
-            # in-region task aliases the same underlying data, the dependency
-            # between them is missed. Handling this needs the pre-scan to be able
-            # to wait on out-of-region producers.
-            if arg_pre_unwrap isa DTask && !istaskstarted(arg_pre_unwrap)
-                pred_idx = get(task_to_idx, arg_pre_unwrap, 0)
-                if pred_idx != 0 && pred_idx != task_idx
-                    push!(value_deps, pred_idx)
-                end
-                continue
-            end
-
-            arg = arg_pre_unwrap isa DTask ? fetch(arg_pre_unwrap; raw=true) : arg_pre_unwrap
-
-            may_alias = type_may_alias(typeof(arg))
-            inplace_move = may_alias && _cached_get!(supports_cache, cache_lock, arg) do
-                supports_inplace_move(arg)
-            end
-
-            if !may_alias || !inplace_move
-                continue
-            end
-
-            arg_chunk = _cached_get!(raw_arg_cache, cache_lock, arg) do
-                # Match `populate_task_info!`: acceleration-aware wrap (MPIRef
-                # under MPI) rather than a bare `tochunk` that can produce a
-                # rank-local DRef when TLS acceleration is unset.
-                arg isa Chunk ? arg : datadeps_arg_wrap(arg)
-            end
-
-            if first_chunk === nothing
-                first_chunk = arg_chunk
-                task_may_alias = true
-                task_inplace = true
-            end
-
-            for (dep_mod, readdep, writedep) in deps
-                arg_w = ArgumentWrapper(arg_chunk, dep_mod)
-                unique_arg_ws[arg_w] = arg_w
-                push!(all_deps, HierarchicalTaskInfo(arg_w, readdep, writedep))
-            end
-        end
-
-        task_metas[task_idx] = HierarchicalTaskMeta(
-            pair, first_chunk, task_may_alias, task_inplace, all_deps, value_deps
-        )
+        # One dispatch onto the concrete spec type per task (see `eager_launch!`)
+        task_metas[task_idx] = _collect_task_meta!(
+            pair.spec, pair, task_idx, unique_arg_ws, supports_cache, raw_arg_cache,
+            cache_lock, task_to_idx)
     end
+end
+function _collect_task_meta!(spec::DTaskSpec, pair::DTaskPair, task_idx::Int,
+                             unique_arg_ws::Dict{ArgumentWrapper,ArgumentWrapper},
+                             supports_cache::IdDict{Any,Bool},
+                             raw_arg_cache::IdDict{Any,Any},
+                             cache_lock::Union{ReentrantLock,Nothing},
+                             task_to_idx::IdDict{DTask,Int})
+    task = pair.task
+    fargs = spec.fargs
+
+    all_deps = HierarchicalTaskInfo[]
+    value_deps = Int[]
+    first_chunk = nothing
+    task_may_alias = false
+    task_inplace = false
+
+    for arg_idx in (is_typed(spec) ? (1:length(fargs)) : eachindex(fargs))
+        # N.B. Function barrier: `fargs[arg_idx]` is abstract here, and the
+        # fetched argument below is `Any`, so processing them inline makes
+        # `type_may_alias`, `unwrap_inout`'s result, the cache closures and
+        # `ArgumentWrapper` dynamic dispatches -- once per argument per
+        # task, on the serial (MPI) pre-pass. See `_populate_one_arg!`.
+        arg_chunk = _collect_arg_meta!(all_deps, value_deps, unique_arg_ws,
+                                       supports_cache, raw_arg_cache, cache_lock,
+                                       task_to_idx, task_idx, fargs[arg_idx])
+        if arg_chunk !== nothing && first_chunk === nothing
+            first_chunk = arg_chunk
+            task_may_alias = true
+            task_inplace = true
+        end
+    end
+
+    return HierarchicalTaskMeta(
+        pair, first_chunk, task_may_alias, task_inplace, all_deps, value_deps
+    )
+end
+
+# Per-argument body of `_collect_task_meta!`. Returns the argument's `Chunk` (or
+# raw handle) when it aliases and supports in-place move, else `nothing`.
+function _collect_arg_meta!(all_deps::Vector{HierarchicalTaskInfo}, value_deps::Vector{Int},
+                            unique_arg_ws::Dict{ArgumentWrapper,ArgumentWrapper},
+                            supports_cache::IdDict{Any,Bool}, raw_arg_cache::IdDict{Any,Any},
+                            cache_lock::Union{ReentrantLock,Nothing},
+                            task_to_idx::IdDict{DTask,Int}, task_idx::Int, _arg)
+    _arg_with_deps = value(_arg)
+    arg_pre_unwrap, deps = unwrap_inout(_arg_with_deps)
+
+    # An unlaunched `DTask` argument cannot be `fetch`ed here -- that is what
+    # `distribute_task!` does later, once the producer has actually been
+    # submitted. For a *same-region* producer we record a value dependency,
+    # which `build_dependency_dag` turns into a hard edge; aliasing of its
+    # result is picked up in `distribute_task!`.
+    #
+    # N.B. An unlaunched producer from *outside* the region (`pred_idx == 0`,
+    # reachable when the region is nested inside a `spawn_bulk` that has not
+    # flushed) is skipped entirely: no value dep and no aliasing entry.
+    # `distribute_task!` still fetches and tracks it, so the task itself is
+    # correct, but it contributes no DAG edges -- so if another in-region task
+    # aliases the same underlying data, the dependency between them is missed.
+    # Handling this needs the pre-scan to be able to wait on out-of-region
+    # producers.
+    if arg_pre_unwrap isa DTask
+        if !istaskstarted(arg_pre_unwrap)
+            pred_idx = get(task_to_idx, arg_pre_unwrap, 0)
+            if pred_idx != 0 && pred_idx != task_idx
+                push!(value_deps, pred_idx)
+            end
+            return nothing
+        end
+        # The fetched value's type is unknown; the barrier below specializes on it.
+        return _collect_arg_value!(all_deps, unique_arg_ws, supports_cache, raw_arg_cache,
+                                   cache_lock, fetch(arg_pre_unwrap; raw=true), deps)
+    end
+    return _collect_arg_value!(all_deps, unique_arg_ws, supports_cache, raw_arg_cache,
+                               cache_lock, arg_pre_unwrap, deps)
+end
+function _collect_arg_value!(all_deps::Vector{HierarchicalTaskInfo},
+                             unique_arg_ws::Dict{ArgumentWrapper,ArgumentWrapper},
+                             supports_cache::IdDict{Any,Bool}, raw_arg_cache::IdDict{Any,Any},
+                             cache_lock::Union{ReentrantLock,Nothing}, arg, deps)
+    may_alias = type_may_alias(typeof(arg))
+    inplace_move = may_alias && _cached_get!(supports_cache, cache_lock, arg) do
+        supports_inplace_move(arg)
+    end
+
+    if !may_alias || !inplace_move
+        return nothing
+    end
+
+    arg_chunk = _cached_get!(raw_arg_cache, cache_lock, arg) do
+        # Match `populate_task_info!`: acceleration-aware wrap (MPIRef under
+        # MPI) rather than a bare `tochunk` that can produce a rank-local DRef
+        # when TLS acceleration is unset.
+        arg isa Chunk ? arg : datadeps_arg_wrap(arg)
+    end
+
+    for (dep_mod, readdep, writedep) in deps
+        arg_w = ArgumentWrapper(arg_chunk, dep_mod)
+        unique_arg_ws[arg_w] = arg_w
+        push!(all_deps, HierarchicalTaskInfo(arg_w, readdep, writedep))
+    end
+    return arg_chunk
 end
 
 """
@@ -510,17 +863,9 @@ function build_aliasing_parallel(unique_arg_ws::Dict{ArgumentWrapper, ArgumentWr
         # `_compute_aliasing_batch` still uses threads internally when there
         # are enough args to make it worthwhile.
         wid, worker_args = only(by_worker)
-        results = wid == myid() ? _compute_aliasing_batch(worker_args) :
+        results = wid == myid() ? batch_aliasing(current_acceleration(), worker_args) :
                                    remotecall_fetch(_compute_aliasing_batch, wid, worker_args)
-        # Key by the *local* `arg_w`, not the pair's: for a remote worker the
-        # returned `ArgumentWrapper` is a deserialized copy that need not be
-        # identity/hash-equal to the entry in `arg_ws_vec` we later look up
-        # (which would raise a `KeyError`). `_compute_aliasing_batch` preserves
-        # input order, so pair by index.
-        @assert length(results) == length(worker_args) "build_aliasing_parallel: _compute_aliasing_batch returned $(length(results)) results for $(length(worker_args)) args (wid=$wid)"
-        for i in eachindex(worker_args)
-            arg_to_ainfo[worker_args[i]] = results[i].second
-        end
+        _record_aliasing_batch!(arg_to_ainfo, worker_args, results, wid)
     else
         all_results_lock = ReentrantLock()
         @sync for (wid, worker_args) in by_worker
@@ -536,18 +881,12 @@ function build_aliasing_parallel(unique_arg_ws::Dict{ArgumentWrapper, ArgumentWr
                 # insidiously, as silently wrong aliasing when it is longer).
                 local results
                 results = if wid == myid()
-                    _compute_aliasing_batch(worker_args)
+                    batch_aliasing(current_acceleration(), worker_args)
                 else
                     remotecall_fetch(_compute_aliasing_batch, wid, worker_args)
                 end
-                # Key by the *local* `arg_w` (see single-worker note above): a
-                # remote worker returns deserialized `ArgumentWrapper` copies
-                # that may not compare equal to our `arg_ws_vec` lookup keys.
-                @assert length(results) == length(worker_args) "build_aliasing_parallel: _compute_aliasing_batch returned $(length(results)) results for $(length(worker_args)) args (wid=$wid)"
                 @lock all_results_lock begin
-                    for i in eachindex(worker_args)
-                        arg_to_ainfo[worker_args[i]] = results[i].second
-                    end
+                    _record_aliasing_batch!(arg_to_ainfo, worker_args, results, wid)
                 end
             end
         end
@@ -576,13 +915,78 @@ function build_aliasing_parallel(unique_arg_ws::Dict{ArgumentWrapper, ArgumentWr
     return lookup, ainfos_overlaps, arg_to_ainfo
 end
 
+function _record_aliasing_batch!(arg_to_ainfo::Dict{ArgumentWrapper,AliasingWrapper},
+                                 worker_args::Vector{ArgumentWrapper},
+                                 results::Vector{Pair{ArgumentWrapper,AliasingWrapper}},
+                                 wid::Int)
+    @assert length(results) == length(worker_args) "build_aliasing_parallel: _compute_aliasing_batch returned $(length(results)) results for $(length(worker_args)) args (wid=$wid)"
+    # Pair with the local arguments by index: the returned wrappers have crossed
+    # serialization and need not be identity/hash-equal to the caller's keys.
+    # This barrier also restores the known batch type after remotecall_fetch.
+    for i in eachindex(worker_args)
+        arg_w = worker_args[i]
+        ainfo = results[i].second
+        arg_to_ainfo[arg_w] = ainfo
+        # Remote calls do not inherit the driver's ScopedValues memo. Phase 1
+        # already got the owner's answer, so retain it rather than asking again
+        # in Phase 4. Local batches (including MPI's override) seed it themselves.
+        if wid != myid() && (arg_w.arg isa Chunk || arg_w.arg isa ChunkView)
+            memoize_ainfo!(ainfo_memo_key(arg_w.arg, arg_w.dep_mod), ainfo.inner)
+        end
+    end
+    return
+end
+
+"""
+    batch_aliasing(accel, arg_ws) -> Vector{Pair{ArgumentWrapper,AliasingWrapper}}
+
+Phase 1's aliasing computation for a whole batch of arguments, in input order.
+
+The default walks the batch one argument at a time. An acceleration that has to
+*communicate* to answer (MPI, where the answer is the owner's and every rank
+needs it) should override this to exchange the batch in one go: per-argument
+collectives make a region's planning a chain of `nargs` rendezvous, which is
+latency the batch shape can pay once instead.
+
+Distributed does not need its own override for this reason: `aliasing` there
+is a plain `remotecall_fetch` to one owning worker rather than a collective, so
+there is no per-argument rendezvous *chain* to collapse in the first place --
+only a rendezvous *count*, and `build_aliasing_parallel` already collapses that
+by grouping `arg_ws` by owning worker before calling this function once per
+worker (see its `by_worker` grouping). Overriding this function too would just
+re-batch already-grouped, single-worker input; the default's own
+`Threads.@threads` split (`_compute_aliasing_batch`) is what actually
+parallelizes each worker's share once its data has landed.
+"""
+batch_aliasing(::Acceleration, arg_ws::Vector{ArgumentWrapper}) =
+    _compute_aliasing_batch(arg_ws)
+
+"""
+    batch_ainfos(accel, objs, dep_mods) -> Vector{AbstractAliasing}
+
+`aliasing(accel, objs[i], dep_mods[i])` for a whole uniform list at once, in
+input order.
+
+The list is what `batch_aliasing` exchanges underneath, exposed separately for
+the other places that end up holding a batch of objects needing ainfos --
+notably `resolve_pending!`, which is resolving copies rather than the region's
+arguments. Same reasoning: an acceleration that must communicate to answer
+should override this and pay one rendezvous rather than `length(objs)`.
+"""
+batch_ainfos(accel::Acceleration, objs::Vector, dep_mods::Vector) =
+    AbstractAliasing[aliasing(accel, objs[i], dep_mods[i]) for i in eachindex(objs)]
+
 # Below this many args, the fixed cost of forking/joining `Threads.@threads`
 # outweighs the benefit of parallelizing the (typically cheap) `aliasing()` calls.
 const COMPUTE_ALIASING_BATCH_MIN_PARALLEL = 8
 
 function _compute_aliasing_batch(arg_ws::Vector{ArgumentWrapper})
     n = length(arg_ws)
-    results = Vector{Pair{ArgumentWrapper, AliasingWrapper}}(undef, n)
+    # Task-local: safe to reuse across calls because the result is fully
+    # consumed by the caller (copied into `arg_to_ainfo`) before this task
+    # could re-enter this function for another region.
+    results = @reusable_vector :compute_aliasing_batch_results Pair{ArgumentWrapper,AliasingWrapper} nothing 32
+    resize!(results, n)
     accel = current_acceleration()
     # Under uniform execution (MPI), aliasing may perform collectives that must
     # run in the same sequential order on every rank -- never Threads.@threads.
@@ -602,7 +1006,10 @@ function _compute_aliasing_batch(arg_ws::Vector{ArgumentWrapper})
     else
         for i in 1:n
             arg_w = arg_ws[i]
+            timing = HIER_TIMING[]
+            t0 = timing ? time_ns() : UInt64(0)
             ainfo = AliasingWrapper(aliasing(accel, arg_w.arg, arg_w.dep_mod))
+            timing && hier_log!(LogHierAinfo, 0x01, LogHierAinfoId(), (time_ns() - t0, 1))
             results[i] = arg_w => ainfo
         end
     end
@@ -784,9 +1191,14 @@ function partition_dag(dag::SimpleDiGraph, task_metas::Vector{HierarchicalTaskMe
     if multi_owner
         owner_to_partition = Dict(o => i for (i, o) in enumerate(owners))
         default_scope = DefaultScope()
+        # Hoisted out of the per-vertex loop and refilled: these are scratch,
+        # dead across iterations, and allocating them per task put two arrays
+        # per task on the planning path.
+        write_affinity = zeros(Int, n_owners)
+        read_affinity = zeros(Int, n_owners)
         for v in 1:n
             meta = task_metas[v]
-            task_scope = @something(meta.pair.spec.options.compute_scope, meta.pair.spec.options.scope, default_scope)
+            task_scope = @something(getfield(getfield(meta.pair.spec, :options), :compute_scope), getfield(getfield(meta.pair.spec, :options), :scope), default_scope)
 
             # Owners whose processors are eligible under this task's scope.
             # A non-default scope that spans multiple owners must still spread
@@ -813,24 +1225,42 @@ function partition_dag(dag::SimpleDiGraph, task_metas::Vector{HierarchicalTaskMe
                 continue
             end
 
-            affinity = zeros(Int, n_owners)
+            # Owners are ranked by (written args, read args) rather than by one
+            # combined count, because a written argument is worth strictly more
+            # than any number of read ones: running away from it copies it in
+            # *and* back out again at region end, while a read argument only
+            # copies in. Counting them together lets a task with many small
+            # read-only arguments (a stencil's halo neighbors, say) be dragged
+            # away from the chunk it writes, so every sweep ships the output
+            # chunk both ways.
+            #
+            # N.B. Argument *counts*, not byte counts: `datasize` of a chunk is
+            # only known on its owning rank (see `datasize(::MPIRef)`), and this
+            # decision must come out identical on every rank under SPMD.
+            fill!(write_affinity, 0)
+            fill!(read_affinity, 0)
             for dep in meta.deps
                 arg_space = memory_space(dep.arg_w.arg)
                 arg_oid = partition_affinity_id(arg_space)
                 idx = get(owner_to_partition, arg_oid, 0)
                 if idx > 0 && idx in matching
-                    affinity[idx] += 1
+                    if dep.writedep
+                        write_affinity[idx] += 1
+                    else
+                        read_affinity[idx] += 1
+                    end
                 end
             end
             best_pid = matching[1]
-            best_aff = -1
+            best_aff = (-1, -1)
             for pid in matching
-                if affinity[pid] > best_aff
-                    best_aff = affinity[pid]
+                aff = (write_affinity[pid], read_affinity[pid])
+                if aff > best_aff
+                    best_aff = aff
                     best_pid = pid
                 end
             end
-            if best_aff <= 0
+            if best_aff == (0, 0)
                 vertex_to_partition[v] = matching[mod1(v, length(matching))]
             else
                 vertex_to_partition[v] = best_pid
@@ -847,7 +1277,7 @@ function partition_dag(dag::SimpleDiGraph, task_metas::Vector{HierarchicalTaskMe
         partition_load = zeros(Int, n_partitions)
         for v in topo
             meta = task_metas[v]
-            task_scope = @something(meta.pair.spec.options.compute_scope, meta.pair.spec.options.scope, default_scope)
+            task_scope = @something(getfield(getfield(meta.pair.spec, :options), :compute_scope), getfield(getfield(meta.pair.spec, :options), :scope), default_scope)
 
             if task_scope != default_scope
                 assigned = false
@@ -919,13 +1349,16 @@ function _schedule_vertex!(v::Int, partition_id::Int,
     spec = pair.spec
     task = pair.task
 
-    if spec.options.syncdeps === nothing
-        spec.options.syncdeps = Set{ThunkSyncdep}()
+    # N.B. `spec` is abstractly typed here (`DTaskPair.spec`); read `options` with
+    # `getfield` rather than the dispatching `spec.options` (see `eager_launch!`)
+    opts = getfield(spec, :options)
+    if opts.syncdeps === nothing
+        opts.syncdeps = Set{ThunkSyncdep}()
     end
     for pred_v in inneighbors(dag, v)
         if vertex_to_partition[pred_v] != partition_id
             pred_task = seen_tasks[pred_v].task
-            push!(spec.options.syncdeps, ThunkSyncdep(pred_task))
+            push!(opts.syncdeps, ThunkSyncdep(pred_task))
         end
     end
 
@@ -1089,13 +1522,47 @@ function schedule_partitions_sequential!(queue::DataDepsTaskQueue,
                                          partition_procs::Vector{<:Vector{<:Processor}},
                                          vertex_to_partition::Vector{Int},
                                          registry::Union{SharedChunkRegistry,Nothing},
-                                         wait_all_queue)
+                                         wait_all_queue,
+                                         value_dep_verts::Set{Int})
     n_partitions = length(partitions)
     temp_queues = Vector{DataDepsTaskQueue}(undef, n_partitions)
     local_scopes = Vector{AbstractScope}(undef, n_partitions)
     proc_to_scope_lfus = [BasicLFUCache{Processor,AbstractScope}(1024) for _ in 1:n_partitions]
     shared_state = DataDepsState()
     write_num = 1
+
+    # Uniform execution inverts `BatchedEnqueueQueue`'s latency/throughput
+    # tradeoff, so there we buffer the whole region rather than a few tasks.
+    #
+    # Planning is SPMD: every rank replays it, and its slot transfers are
+    # rendezvous points that all ranks must reach. Letting a task start as soon
+    # as it is submitted means a rank that picks one up stops planning for the
+    # length of that task (planning and execution share the thread), and every
+    # other rank waits in the next slot transfer for it. The ranks then advance
+    # in lockstep through one task at a time, and the region costs the *sum* of
+    # its tasks instead of the maximum -- measurably so: a 4-rank stencil sweep
+    # spent 66 of 74 ms of planning parked in slot transfers, exactly the time
+    # its peers were computing.
+    #
+    # Withholding submission until planning is done keeps every rank computing
+    # nothing while it plans, so the rendezvous chain runs at metadata speed and
+    # the tasks then execute concurrently across ranks.
+    submit_queue = if uniform_execution() && DATADEPS_UNIFORM_DEFER[]
+        BatchedEnqueueQueue(wait_all_queue, queue_lock; limit=typemax(Int))
+    else
+        # Non-uniform (Distributed) still wants its tasks running while the rest
+        # of the region is planned, so it keeps a small batch rather than
+        # withholding everything, and submits each batch off the planning thread
+        # when there is a thread to submit on (submission is otherwise the single
+        # largest item in this path's per-task cost, and it needs nothing from the
+        # planner). With one thread the handoff has nowhere to run and only adds
+        # a reschedule per batch, so batch in place instead.
+        if Threads.nthreads() > 1
+            AsyncEnqueueQueue(wait_all_queue, queue_lock)
+        else
+            BatchedEnqueueQueue(wait_all_queue, queue_lock)
+        end
+    end
     # Shared state already tracks global ownership/history like flat
     # `distribute_tasks!`. Do not pass `registry` as `ownership`: sync/commit
     # would fight the single-state history, and the epilogue must then ignore
@@ -1111,8 +1578,7 @@ function schedule_partitions_sequential!(queue::DataDepsTaskQueue,
         end
         local_scope = UnionScope(map(ExactScope, local_procs))
         local_scopes[pid] = local_scope
-        locked_queue = LockedEnqueueQueue(wait_all_queue, queue_lock)
-        temp_queues[pid] = DataDepsTaskQueue(locked_queue; scheduler=similar(queue.scheduler))
+        temp_queues[pid] = DataDepsTaskQueue(submit_queue; scheduler=similar(queue.scheduler))
     end
 
     topo = try
@@ -1121,15 +1587,26 @@ function schedule_partitions_sequential!(queue::DataDepsTaskQueue,
         collect(vertices(dag))
     end
 
-    with_options(; task_queue=LockedEnqueueQueue(wait_all_queue, queue_lock)) do
-        for v in topo
-            pid = vertex_to_partition[v]
-            local_procs = partition_procs[pid]
-            isempty(local_procs) && continue
-            write_num = _schedule_vertex!(
-                v, pid, temp_queues[pid], shared_state, local_procs,
-                local_scopes[pid], dag, seen_tasks, vertex_to_partition,
-                proc_to_scope_lfus[pid], write_num, ownership)
+    # Copy tasks spawned from within `distribute_task!` go through the same queue
+    # as the tasks they serve, so that they are held (or not) alongside them.
+    with_options(; task_queue=submit_queue) do
+        try
+            for v in topo
+                pid = vertex_to_partition[v]
+                local_procs = partition_procs[pid]
+                isempty(local_procs) && continue
+                # A task taking an in-region task's *value* as an argument has
+                # `distribute_task!` `fetch` that producer, so it must really
+                # have been submitted; its own turn is topologically earlier.
+                v in value_dep_verts && maybe_flush_batch!(submit_queue)
+                write_num = _schedule_vertex!(
+                    v, pid, temp_queues[pid], shared_state, local_procs,
+                    local_scopes[pid], dag, seen_tasks, vertex_to_partition,
+                    proc_to_scope_lfus[pid], write_num, ownership)
+            end
+        finally
+            maybe_flush_batch!(submit_queue)
+            close_submitter!(submit_queue)
         end
     end
 
@@ -1220,16 +1697,24 @@ function distribute_tasks_hierarchical!(queue::DataDepsTaskQueue)
         return distribute_tasks!(queue)
     end
 
+    return _distribute_tasks_hierarchical!(queue, seen_tasks, accel, all_procs)
+end
+
+function _distribute_tasks_hierarchical!(queue::DataDepsTaskQueue,
+                                         seen_tasks::Vector{DTaskPair},
+                                         accel::Acceleration,
+                                         all_procs::Vector{<:Processor})
     # Phase 1: Collect arguments and compute aliasing in parallel
-    task_metas, unique_arg_ws = collect_aliased_args(seen_tasks)
-    _lookup, ainfos_overlaps, arg_to_ainfo = build_aliasing_parallel(unique_arg_ws)
+    task_metas, unique_arg_ws = @hier_phase prescan collect_aliased_args(seen_tasks)
+    _lookup, ainfos_overlaps, arg_to_ainfo =
+        @hier_phase aliasing build_aliasing_parallel(unique_arg_ws)
 
     # Phase 2: Build dependency DAG
-    dag = build_dependency_dag(task_metas, arg_to_ainfo, ainfos_overlaps)
+    dag = @hier_phase dag build_dependency_dag(task_metas, arg_to_ainfo, ainfos_overlaps)
 
     # Phase 3: Partition the DAG
     vertex_to_partition, n_partitions, partition_procs, multi_owner =
-        partition_dag(dag, task_metas, all_procs)
+        @hier_phase partition partition_dag(dag, task_metas, all_procs)
 
     # Detect backing chunks shared across partitions in different memory spaces.
     # These need runtime ownership transfer to avoid split-brain concurrent
@@ -1301,12 +1786,12 @@ function distribute_tasks_hierarchical!(queue::DataDepsTaskQueue)
     # See PERF(hier-2)/(hier-3).
     exec_spaces = unique(Iterators.flatten(memory_spaces(proc) for proc in all_procs))
     use_shared_state = uniform_execution(accel) || length(exec_spaces) > 1
-    partition_states = try
+    partition_states = @hier_phase schedule try
         if use_shared_state
             schedule_partitions_sequential!(
                 queue, queue_lock, partitions, dag, seen_tasks,
                 partition_procs, vertex_to_partition, registry,
-                wait_all_queue)
+                wait_all_queue, value_dep_verts)
         else
             states = Vector{DataDepsState}(undef, n_partitions)
             @sync for pid in 1:n_partitions
@@ -1343,7 +1828,10 @@ function distribute_tasks_hierarchical!(queue::DataDepsTaskQueue)
     # Distributed keeps per-partition states and needs the registry for coherent
     # cross-partition write-back.
     epilogue_registry = use_shared_state ? nothing : registry
-    _hierarchical_copy_from_and_free!(partition_states, length(partition_states), epilogue_registry)
+    @hier_phase epilogue _hierarchical_copy_from_and_free!(
+        partition_states, length(partition_states), epilogue_registry)
+    report_hier_stats(length(seen_tasks), length(unique_arg_ws), n_partitions)
+    return
 end
 
 function _hierarchical_max_write_num(state::DataDepsState, arg_w::ArgumentWrapper)
@@ -1381,7 +1869,7 @@ function _hierarchical_copy_from!(state::DataDepsState, arg_w::ArgumentWrapper, 
         enqueue_remainder_copy_from!(state, origin_space, arg_w, remainder, origin_scope, write_num)
     elseif remainder isa FullCopy
         origin_scope = UnionScope(map(ExactScope, collect(processors(origin_space)))...)
-        enqueue_copy_from!(state, origin_space, arg_w, origin_scope, write_num)
+        enqueue_copy_from!(state, origin_space, arg_w, remainder, origin_scope, write_num)
     else
         @assert remainder isa NoAliasing "Expected NoAliasing, got $(typeof(remainder))"
         # Emit the same elision event as flat `distribute_tasks!`. Consumers of
@@ -1391,9 +1879,11 @@ function _hierarchical_copy_from!(state::DataDepsState, arg_w::ArgumentWrapper, 
         @dagdebug nothing :spawn_datadeps "Skipped copy-from (up-to-date): $origin_space"
         arg = arg_w.arg
         ctx = Sch.eager_context()
-        id = rand(UInt)
-        @maybelog ctx timespan_start(ctx, :datadeps_copy_skip, (;id), (;))
-        @maybelog ctx timespan_finish(ctx, :datadeps_copy_skip, (;id), (;thunk_id=0, from_space=origin_space, to_space=origin_space, arg_w, from_arg=arg, to_arg=arg))
+        if !(ctx.log_sink isa TimespanLogging.NoOpLog)
+            id = rand(UInt)
+            @logstart ctx LogDatadepsCopySkip LogDatadepsCopySkipId(id) nothing
+            @logfinish ctx LogDatadepsCopySkip LogDatadepsCopySkipId(id) (;thunk_id=0, from_space=origin_space, to_space=origin_space, arg_w, from_arg=arg, to_arg=arg)
+        end
     end
     return
 end
@@ -1463,6 +1953,13 @@ function _hierarchical_copy_from_and_free!(partition_states::Vector{DataDepsStat
     # several ainfos, or recorded in more than one partition's object cache, must
     # be freed exactly once. A double `unsafe_free!` is harmless on CPU (refcount
     # decrement) but releases device memory twice on GPU backends.
+    #
+    # N.B. The per-partition syncdep derivation below is exact only while a
+    # buffer is reachable from the single partition whose cache allocated it,
+    # which holds because `_sync_incoming_ownership!` (the only cross-partition
+    # slot hand-off) is currently dead code. See the constraint recorded with
+    # `SharedChunkRegistry` above before re-enabling parallel planning across
+    # memory spaces.
     freed = IdDict{Any,Nothing}()
     for pid in 1:n_partitions
         state = partition_states[pid]
@@ -1470,13 +1967,14 @@ function _hierarchical_copy_from_and_free!(partition_states::Vector{DataDepsStat
         write_num = typemax(Int) - 1
 
         # Map each tracked slot chunk to its ainfos, exactly as flat
-        # `distribute_tasks!` does. A slot's object-cache *key* ainfo is computed
-        # from the source object, so it is frequently absent from `ainfo_arg`
-        # (which is keyed by destination-space ainfos). Keying the syncdep lookup
-        # on the key ainfo alone therefore yields an empty syncdep set, and the
-        # resulting `unsafe_free!` races the very tasks still reading that slot
-        # -- freeing e.g. the copy-in buffer for an `In(::DTask)` argument out
-        # from under its consumer.
+        # `distribute_tasks!` does. A buffer that is not itself a tracked slot
+        # is not covered by this map, and its object-cache *key* ainfo cannot
+        # stand in for it (that ainfo describes the source object, in the source
+        # space); `gather_free_syncdeps!` handles those from the buffer's own
+        # recorded destination-space aliasing instead. Getting this wrong yields
+        # an empty syncdep set, and an `unsafe_free!` that races the very tasks
+        # still reading that slot -- freeing e.g. the copy-in buffer for an
+        # `In(::DTask)` argument out from under its consumer.
         chunk_to_ainfos = IdDict{Any,Vector{AliasingWrapper}}()
         for (ainfo, remote_arg_ws) in state.ainfo_arg
             for remote_arg_w in remote_arg_ws
@@ -1495,8 +1993,12 @@ function _hierarchical_copy_from_and_free!(partition_states::Vector{DataDepsStat
                 haskey(freed, remote_arg) && continue
                 freed[remote_arg] = nothing
                 free_syncdeps = Set{ThunkSyncdep}()
-                gather_free_syncdeps!(state, remote_space, ainfo, remote_arg,
+                buf_ainfo = stored_value_ainfo(obj_cache, remote_space, ainfo)
+                gather_free_syncdeps!(state, remote_space, buf_ainfo, remote_arg,
                                       write_num, chunk_to_ainfos, free_syncdeps)
+                # Dependency tracking orders nothing on an identity-less copy,
+                # so wait for every task that used its slot instead.
+                ainfo isa CopyKey && push_copy_users_syncdeps!(state, ainfo, free_syncdeps)
                 if registry !== nothing
                     orig = get(state.remote_arg_to_original, remote_arg, nothing)
                     if orig !== nothing

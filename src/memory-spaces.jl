@@ -53,6 +53,118 @@ function processors(space::CPURAMMemorySpace)
     end
 end
 
+"""
+    memory_space_scope(space::MemorySpace) -> AbstractScope
+
+A scope restricting execution to `space`, for tasks that must run where their data
+already lives. Picks a single processor, like Datadeps does for its copy and free
+tasks: under uniform (SPMD) execution every rank must pick the same one, and
+`processors` is ordered deterministically while a `UnionScope` of all of them
+would not be.
+
+Memoized per space so the returned scope is *identity*-stable, not merely equal.
+`Sch.compatible_processors_cached` keys on `objectid(scope)` and only takes a hit
+when the stored scope is `===` the query, so handing out a fresh `ExactScope` per
+call would miss that cache on every spawn, pay a full `compatible_processors`
+scan, and evict live entries from its fixed-size LFU. Datadeps' exec scopes are
+identity-stable for exactly this reason; callers here (e.g. `stencil_halo`
+spawns) need the same property.
+"""
+const MEMORY_SPACE_SCOPE_CACHE = LockedObject(Dict{MemorySpace,ExactScope}())
+function memory_space_scope(space::MemorySpace)
+    @safe_lock1 MEMORY_SPACE_SCOPE_CACHE cache begin
+        value = get(cache, space, nothing)
+        if value === nothing
+            value = ExactScope(first(processors(space)))
+            cache[space] = value
+        end
+        return value
+    end
+end
+
+### Uninitialized slot allocation
+
+"""
+    can_alloc_uninit(space::MemorySpace, ::Type{T}) -> Bool
+
+Whether a value of type `T` can be conjured in `space` without moving any bytes
+into it. Only dense, `isbits`-element arrays qualify: a pointer-ful element type
+would leave the buffer holding garbage references rather than merely garbage
+numbers, and a non-dense type is not described by its dimensions alone.
+
+Must depend only on `space` and `T`, both of which are rank-uniform under SPMD
+execution, because the decision is taken before any collective (see
+`slot_may_be_uninit`).
+"""
+can_alloc_uninit(::MemorySpace, ::Type) = false
+can_alloc_uninit(::CPURAMMemorySpace, ::Type{<:Array{T}}) where {T} = isbitstype(T)
+
+"""
+    alloc_header(x) -> header
+
+The value-derived metadata [`alloc_uninit`](@ref) needs in order to conjure an
+uninitialized stand-in for `x`. For a dense array that is its `size`; a type
+whose shape is not described by dimensions alone supplies whatever its own
+`alloc_uninit` method consumes.
+
+Kept distinct from `alloc_uninit` because the two run in different places: the
+header is derived where the *value* lives, while the allocation happens in the
+destination space. Under SPMD execution that separation is the point -- the
+header is exactly what crosses the wire, so it should be as small as the type
+allows (see `mpi_endpoint_alloc` in `ext/MPIExt.jl`).
+"""
+alloc_header(x::DenseArray) = size(x)
+
+"""
+    alloc_header_type(::Type{T}) -> Type
+
+The type of `alloc_header(::T)`. Needed wherever the header is obtained before
+any value of `T` exists locally -- the MPI slot path types its `recv` with it --
+so it must follow from `T` alone, which also makes it rank-uniform.
+"""
+alloc_header_type(::Type{<:DenseArray{T,N}}) where {T,N} = Dims{N}
+
+"""
+    alloc_uninit(space::MemorySpace, ::Type{T}, header) -> T
+
+Allocate an uninitialized `T` in `space`, shaped by `header` (see
+[`alloc_header`](@ref)). Only called when [`can_alloc_uninit`](@ref) returned
+`true` for the same `space`/`T`.
+
+The CPU allocation is Libc-backed from the start rather than allocated and then
+copied into Libc memory (what `libc_backed` would do), since there is nothing to
+copy: the buffer's contents are established later by Datadeps' copy-to phase.
+"""
+alloc_uninit(::CPURAMMemorySpace, ::Type{<:Array{T,N}}, dims::Dims{N}) where {T,N} =
+    alloc_libc_array(T, dims)
+
+"""
+    slot_may_be_uninit(from_space, to_space, ::Type{T}) -> Bool
+
+Whether a Datadeps slot of type `T` being created in `to_space` for data living
+in `from_space` may be left uninitialized, skipping the transfer entirely.
+
+This is sound because a slot's contents are never assumed to be current.
+`generate_slot!` explicitly does not sync with the owner, and
+`compute_remainder_for_arg!` decides what to copy purely from `arg_history` /
+`arg_owner` — never from the buffer. A slot in a space that does not yet appear
+in the argument's history is therefore always filled by a copy-to (`FullCopy`,
+or a span-exact `MultiRemainderAliasing` once part of it is current) before any
+task can read it.
+
+`from_space != to_space` is the load-bearing guard. When the two coincide,
+`move_rewrap`'s leaf transfer is the identity, so the "slot" *is* the original
+data, and `compute_remainder_for_arg!` returns `NoAliasing()` (owner space ==
+target space, empty history) — no copy is scheduled, and handing back a fresh
+buffer there would silently discard the argument's contents.
+
+What may be conjured is decided entirely by `can_alloc_uninit`, so a type opts
+in by defining that plus [`alloc_header`](@ref) / [`alloc_uninit`](@ref) — there
+is deliberately no `DenseArray` bound here to be extended around.
+"""
+slot_may_be_uninit(from_space::MemorySpace, to_space::MemorySpace, ::Type{T}) where {T} =
+    from_space != to_space && can_alloc_uninit(to_space, T)
+
 ### In-place Data Movement
 
 unwrap(x::Chunk) = unwrap(x.handle)
@@ -68,11 +180,26 @@ function move!(dep_mod, to_space::MemorySpace, from_space::MemorySpace, to::Chun
         to_raw = unwrap(to)
         from_w = root_worker_id(from_space)
         # TODO: Use dep_mod to fetch with less memory usage
-        from_raw = to_w == from_w ? unwrap(from) : remotecall_fetch(unwrap, from_w, from)
-        move!(dep_mod, to_space, from_space, to_raw, from_raw)
+        from_raw = to_w == from_w ? unwrap(from) : fetch_copy_source(from, to)
+        if dep_mod === aliasing_root
+            move!(identity, to_space, from_space, aliasing_root(to_raw), aliasing_root(from_raw))
+        else
+            move!(dep_mod, to_space, from_space, to_raw, from_raw)
+        end
     end
     return
 end
+
+# Device backends track copy tasks separately from user kernels so a completed
+# transfer does not acquire dependencies on unrelated compute-stream work.
+is_move_task(f) = f === move!
+
+fetch_copy_source(from::Chunk, to::Chunk) =
+    remotecall_fetch(unwrap, root_worker_id(from), from)
+# GPU allocations must travel through the backend's transport, which stages
+# or imports them on the receiving worker without serializing device handles.
+fetch_copy_source(from::Chunk{<:GPUArraysCore.AbstractGPUArray}, to::Chunk) =
+    move(to.processor, from)
 function move!(dep_mod, to_space::MemorySpace, from_space::MemorySpace, to::Base.RefValue{T}, from::Base.RefValue{T}) where {T}
     to[] = from[]
     return
@@ -549,34 +676,24 @@ aliasing_unwrapped(x) = aliasing(aliasing_root(x))
 aliasing_unwrapped(x, dep_mod) = aliasing(aliasing_root(x), dep_mod)
 
 function aliasing(x::Chunk, T)
-    # Under uniform execution (MPI), `root_worker_id` is always `myid()` and is
-    # not a valid owner key -- defer to the acceleration so non-owning ranks
-    # take the owner-broadcast path instead of a local unwrap.
-    accel = current_acceleration()
-    if uniform_execution(accel)
-        return aliasing(accel, x, T)
-    end
-    if root_worker_id(x.processor) == myid()
-        return aliasing_unwrapped(unwrap(x), T)
-    end
-    @assert x.handle isa DRef
-    return remotecall_fetch(root_worker_id(x.processor), x, T) do x, T
-        aliasing_unwrapped(unwrap(x), T)
-    end
-end
-function aliasing(x::Chunk)
-    accel = current_acceleration()
-    if uniform_execution(accel)
-        return aliasing(accel, x, identity)
-    end
-    if root_worker_id(x.processor) == myid()
-        return aliasing_unwrapped(unwrap(x))
-    end
-    @assert x.handle isa DRef
-    return remotecall_fetch(root_worker_id(x.processor), x) do x
-        aliasing_unwrapped(unwrap(x))
+    return memoized_chunk_aliasing(x, T) do
+        # Under uniform execution (MPI), `root_worker_id` is always `myid()` and is
+        # not a valid owner key -- defer to the acceleration so non-owning ranks
+        # take the owner-broadcast path instead of a local unwrap.
+        accel = current_acceleration()
+        if uniform_execution(accel)
+            return aliasing(accel, x, T)
+        end
+        if root_worker_id(x.processor) == myid()
+            return aliasing_unwrapped(unwrap(x), T)
+        end
+        @assert x.handle isa DRef
+        return remotecall_fetch(root_worker_id(x.processor), x, T) do x, T
+            aliasing_unwrapped(unwrap(x), T)
+        end
     end
 end
+aliasing(x::Chunk) = aliasing(x, identity)
 aliasing(x::DTask, T) = aliasing(fetch(x; move_value=false, unwrap=false), T)
 aliasing(x::DTask) = aliasing(fetch(x; move_value=false, unwrap=false))
 
@@ -642,16 +759,30 @@ function _memory_spans(a::StridedAliasing{T,N,S}, spans, ptr, dim) where {T,N,S}
 
     return spans
 end
+"""
+    data_address(x::DenseArray) -> UInt64
+
+The address of `x`'s first element, for aliasing analysis. Defaults to
+`pointer(x)`; GPU extensions override it where `pointer` has side effects
+(CUDA.jl's and AMDGPU.jl's take stream ownership for the *active* stream, and
+CUDA.jl's throws when that device cannot reach `x` without peer access), or
+where it differs from the address their `aliasing` reports (Metal).
+"""
+data_address(x) = UInt64(pointer(x))
+
 function aliasing(x::SubArray{T,N}) where {T,N}
     if isbitstype(T)
         p = parent(x)
         space = memory_space(p)
         S = typeof(space)
-        parent_ptr = RemotePtr{Cvoid}(UInt64(pointer(p)), space)
-        ptr = RemotePtr{Cvoid}(UInt64(pointer(x)), space)
+        base = data_address(p)
+        parent_ptr = RemotePtr{Cvoid}(base, space)
         NA = ndims(p)
         raw_inds = parentindices(x)
         inds = ntuple(i->raw_inds[i] isa Integer ? (raw_inds[i]:raw_inds[i]) : UnitRange(raw_inds[i]), NA)
+        # The view's first element, located from the parent's address
+        first_offset = isempty(x) ? 0 : sum(ntuple(i->(first(inds[i]) - 1) * stride(p, i), NA))
+        ptr = RemotePtr{Cvoid}(base + UInt64(first_offset * sizeof(T)), space)
         sz = ntuple(i->length(inds[i]), NA)
         return StridedAliasing{T,NA,S}(parent_ptr,
                                        ptr,
@@ -758,8 +889,20 @@ end
 # FIXME: Tridiagonal
 
 function will_alias(x, y)
-    x isa NoAliasing || y isa NoAliasing && return false
-    x isa UnknownAliasing || y isa UnknownAliasing && return true
+    # N.B. The parentheses are load-bearing: `&&` binds tighter than `||`, so
+    # `x isa NoAliasing || y isa NoAliasing && return false` parses as
+    # `x isa NoAliasing || (y isa NoAliasing && return false)` and falls
+    # through without returning whenever `x` is the special ainfo. Today that
+    # still yields the right answer for `NoAliasing` (its `memory_spans` is
+    # empty, so the span loop below is vacuous) and `UnknownAliasing` is
+    # unreachable (every site that would return it throws
+    # `error_unknown_aliasing` first) -- but the `UnknownAliasing` fallthrough
+    # would answer `false` for operands in different memory spaces, since
+    # `may_alias` rejects those, and "cannot determine aliasing" must be
+    # conservative (`true`), never an under-approximation that drops a
+    # dependency.
+    (x isa NoAliasing || y isa NoAliasing) && return false
+    (x isa UnknownAliasing || y isa UnknownAliasing) && return true
     # FIXME: Support mixed-space span sets (for nested data structures)
     x_spans = memory_spans(x)::Vector{<:MemorySpan}
     y_spans = memory_spans(y)::Vector{<:MemorySpan}
