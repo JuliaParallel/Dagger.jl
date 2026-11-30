@@ -185,7 +185,7 @@ function distribute_tasks!(queue::DataDepsTaskQueue)
             enqueue_remainder_copy_from!(state, origin_space, arg_w, remainder, origin_scope, write_num)
         elseif remainder isa FullCopy
             origin_scope = UnionScope(map(ExactScope, collect(processors(origin_space)))...)
-            enqueue_copy_from!(state, origin_space, arg_w, origin_scope, write_num)
+            enqueue_copy_from!(state, origin_space, arg_w, remainder, origin_scope, write_num)
         else
             @assert remainder isa NoAliasing "Expected NoAliasing, got $(typeof(remainder))"
             @dagdebug nothing :spawn_datadeps "Skipped copy-from (up-to-date): $origin_space"
@@ -378,7 +378,7 @@ function distribute_task!(queue::DataDepsTaskQueue, state::DataDepsState, all_pr
             if remainder isa MultiRemainderAliasing
                 enqueue_remainder_copy_to!(state, our_space, arg_w, remainder, value(f), idx, our_scope, task, write_num)
             elseif remainder isa FullCopy
-                enqueue_copy_to!(state, our_space, arg_w, value(f), idx, our_scope, task, write_num)
+                enqueue_copy_to!(state, our_space, arg_w, remainder, value(f), idx, our_scope, task, write_num)
             else
                 @assert remainder isa NoAliasing "Expected NoAliasing, got $(typeof(remainder))"
                 @dagdebug tid :spawn_datadeps "($(repr(value(f))))[$(idx-1)][$dep_mod] Skipped copy-to (up-to-date): $our_space"

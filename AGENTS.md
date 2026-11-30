@@ -1182,9 +1182,38 @@ this section verbatim). Each entry is one bullet starting with `- `.
     seen, so a region using both `transpose(X)` and `X` registers `X`'s memory
     as a host original, and the device slot for `X` -- `X` itself -- was
     recorded as a Datadeps copy and freed at region end. The same key sharing
-    also hands one argument the other's slot, which is still open: a task
+    also handed one argument the other's slot before lesson 108's fix: a task
     asking for `InOut(A)` on another worker, after one reading
-    `In(transpose(A))`, receives a `Transpose`, and its write lands
+    `In(transpose(A))`, received a `Transpose`, and its write landed
     transposed in `A`. Never assume one object has one key in one space, and
     never assume a slot `f` returns is not the user's own object; check
     `slot_holds_value` before recording it for freeing.
+
+108. **A wrapper reaches the aliased-object cache only through its leaf, and
+    two arguments can share one aliasing exactly.** `transpose(A)`'s
+    `aliasing` *is* `A`'s, and three places assumed one argument per aliasing
+    key. `move_rewrap` cached unregistered wrappers as leaves, so `Transpose`
+    and `A` shared a cache entry and one received the other's slot: a remote
+    `InOut(A)` after `In(transpose(A))` got a `Transpose`, and its
+    `x[1,2] += 10` landed in `A[2,1]`. `generate_slot!`'s in-place path
+    returned the cache's value rather than the argument, so a copy's
+    origin-space source could be the *other* argument, and the data arrived
+    transposed. And `populate_ainfo!` links arguments only when an ainfo is
+    new, so a second argument with an *equal* ainfo had no history and was
+    "refreshed" from its stale origin over a write. Wrappers that use the
+    generic struct `aliasing` (`PermutedDimsArray`, `ReshapedArray`) fail the
+    opposite way: their key differs from the parent's, so as leaves each got
+    a private copy of the parent's memory in a space that must hold only one.
+    Any wrapper whose memory is its parent's needs the `move_rewrap` protocol
+    and remainder forwarding; the cache holds only leaves. For a whole-object
+    container such as `DSparseArray`, use the latest overlapping history entry
+    to find the source space. Copy the aliasing root itself: a view's copy
+    would update only part of the destination while marking the entire
+    container current. Two gaps remain:
+    `reshape(A::Array, n)` is a second *leaf* over `A`'s memory with a
+    different shape, which the cache cannot tell apart without per-hit shape
+    information (a collective under MPI); and `Symmetric`/`Hermitian` claim
+    the whole parent while `copyto!` between them copies one triangle, so
+    the protocol alone is not enough for them. Test with a remote reader
+    *and* a remote writer, in both orders: in one process every slot is the
+    argument itself, so none of this is visible.
