@@ -76,3 +76,12 @@ end
         @test Uplo === LowerTriangular ? F * F' ≈ A : F' * F ≈ A
     end
 end
+
+@testset "Mixed Cholesky preserves factorization failure status" begin
+    for Uplo in (LowerTriangular, UpperTriangular)
+        DA = Dagger.distribute(-Matrix{Float64}(I,4,4), Dagger.Blocks(2,2))
+        factor, info = Dagger.MixedPrecisionChol!(DA,Uplo,fill(Float64,size(DA.chunks)))
+        @test info == 1
+        @test factor isa Uplo
+    end
+end
