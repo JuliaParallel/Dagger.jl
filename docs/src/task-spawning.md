@@ -530,8 +530,12 @@ the light task in the calling task and then creates a `DTask` holding its value.
 
 `Dagger.owner_computes_regions!(true)` enables an optional execution path for
 regions of supported whole dense CPU tiles. It is off by default. Views,
-unsupported options and unknown kernels use the ordinary Datadeps planner.
+unsupported options, overlapping tile descriptors and unknown kernels use the
+ordinary Datadeps planner.
 Under MPI, every rank must set the switch and issue regions in the same order.
+Region lowering currently requires `MPI.COMM_WORLD`, matching ordinary MPI
+result storage support. Lowered tasks publish ordinary result Chunks, so raw
+fetches and later task arguments retain type, domain and owner metadata.
 
 A trailing `!` in a function name is not sufficient to lower an application
 kernel. `Dagger.owner_computes_kernel_safe(f)` defaults to `false`. Built-in tile

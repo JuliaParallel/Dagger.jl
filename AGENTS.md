@@ -1232,3 +1232,23 @@ this section verbatim). Each entry is one bullet starting with `- `.
     asynchronous API's result, spawn `Returns(result)` with no arguments.
     Test a failed returned task too: conversion must return its handle without
     fetching it or inheriting its failure.
+
+111. **Distinct tile descriptors do not prove disjoint storage.** A `Chunk` and
+    its original dense `Array`, or two separately created Chunks, can refer to
+    the same bytes. An identity-keyed tile graph then misses a write/read edge
+    that ordinary Datadeps alias analysis preserves. Check owned dense storage
+    spans and agree fallback across ranks before using that graph; never let a
+    rank-local alias observation split a collective execution decision.
+
+112. **Collective tag sequences belong to their matching context.** A global
+    counter advances on only the ranks participating in a subgroup operation.
+    The next parent-communicator operation then chooses different tags on its
+    ranks and hangs. Number operations on each transport communicator itself,
+    and keep concurrent tile spaces on distinct matching contexts.
+
+113. **An internal resource drain must still finalize every recorded task.**
+    Transfer-tag reuse can require a synchronization while a region is still
+    submitting its recorded tasks. Throwing a kernel error there skips final
+    restore and leaves later DTask futures unfilled. Retain the drained error,
+    finish the physical transfers and result/failure publication, and throw
+    only after every recorded task has a completed future.
