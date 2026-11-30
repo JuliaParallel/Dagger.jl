@@ -65,20 +65,25 @@ end
 
 function fast_compat_entry(accel, scope, procs::Vector{<:Processor})
     key = (objectid(accel), scope_key(scope))
-    entry = get(@atomic(FAST_INDEX.dict), key, nothing)
-    if entry !== nothing && entry.scope === scope && entry.procs == procs
-        return entry::CompatEntry
-    end
-    entry = compat_entry(accel, scope, procs)
-    lock(FAST_INDEX_LOCK) do
-        dict = @atomic FAST_INDEX.dict
-        if haskey(dict, key) || length(dict) < FAST_INDEX_MAX
-            dict = copy(dict)
-            dict[key] = entry
-            @atomic FAST_INDEX.dict = dict
+    while true
+        entry = get(@atomic(FAST_INDEX.dict), key, nothing)
+        if entry !== nothing && entry.generation == COMPAT_PROCS_GENERATION[] &&
+           entry.scope === scope && entry.procs == procs
+            return entry::CompatEntry
         end
+        entry = compat_entry(accel, scope, procs)
+        published = lock(FAST_INDEX_LOCK) do
+            entry.generation == COMPAT_PROCS_GENERATION[] || return false
+            dict = @atomic FAST_INDEX.dict
+            if haskey(dict, key) || length(dict) < FAST_INDEX_MAX
+                dict = copy(dict)
+                dict[key] = entry
+                @atomic FAST_INDEX.dict = dict
+            end
+            return true
+        end
+        published && return entry
     end
-    return entry
 end
 
 # `entry.fast` is `missing` until first asked

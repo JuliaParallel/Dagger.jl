@@ -12,6 +12,7 @@ import Dagger.Sch: COMPAT_PROCS_CACHE
     Dagger.iscompatible_func(::Dagger.ThreadProc, opts, ::Type{NoThreadFn}) = false
     FP_TINY(x) = x + 1
     struct NoThreadArg end
+    FP_TINY(::NoThreadArg) = :kernel_would_accept_this_argument
     Dagger.iscompatible_arg(::Dagger.ThreadProc, opts, ::Type{NoThreadArg}) = false
     struct FirstThreadFn end
     (::FirstThreadFn)() = Dagger.task_processor()
@@ -19,6 +20,44 @@ import Dagger.Sch: COMPAT_PROCS_CACHE
     struct FirstThreadArg end
     Dagger.iscompatible_arg(proc::ThreadProc, opts, ::Type{FirstThreadArg}) = proc.tid == 1
     fp_proc() = (sleep(0.002); Dagger.task_processor())
+end
+
+# A compatible-set computation paused across a simulated hierarchy change.
+mutable struct PausedCompatScope <: Dagger.AbstractScope
+    current::Vector{Processor}
+    entered::Base.Event
+    release::Base.Event
+    pause::Bool
+end
+function Dagger.compatible_processors(::Dagger.DistributedAcceleration, scope::PausedCompatScope,
+                                      ::Vector{<:Processor})
+    result = Set{Processor}(scope.current)
+    if scope.pause
+        scope.pause = false
+        notify(scope.entered)
+        wait(scope.release)
+    end
+    return result
+end
+
+@testset "In-flight compatible sets cannot survive invalidation" begin
+    accel = Dagger.DistributedAcceleration()
+    old_proc = ThreadProc(myid(), 1)
+    new_proc = ThreadProc(myid(), 2)
+    scope = PausedCompatScope(Processor[old_proc], Base.Event(), Base.Event(), true)
+    procs = Processor[Dagger.OSProc(myid())]
+    Dagger.Sch.invalidate_compat_procs_cache!()
+    lookup = Threads.@spawn Dagger.Sch.fast_compat_entry(accel, scope, procs)
+    @test timedwait(() -> scope.entered.set, 30) == :ok
+    scope.current = Processor[new_proc]
+    Dagger.Sch.invalidate_compat_procs_cache!()
+    notify(scope.release)
+    @test timedwait(() -> istaskdone(lookup), 30) == :ok
+    if istaskdone(lookup)
+        @test fetch(lookup).compat == Set{Processor}([new_proc])
+        @test Dagger.Sch.fast_compat_entry(accel, scope, procs).compat == Set{Processor}([new_proc])
+    end
+    Dagger.Sch.invalidate_compat_procs_cache!()
 end
 
 # The fast path's view of every cached compatible set that qualified
@@ -96,7 +135,7 @@ end
 
         @testset "a thread that refuses an argument type is respected" begin
             t = Dagger.@spawn FP_TINY(NoThreadArg())
-            @test_throws Exception fetch(t)
+            @test_throws_unwrap (Dagger.DTaskFailedException, Dagger.Sch.SchedulingException) reason="No processors available" fetch(t)
         end
 
         @testset "a thread that refuses the function is respected" begin

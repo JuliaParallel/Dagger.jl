@@ -103,6 +103,7 @@ completion handler (via `schedule_dependents!`) so there is no central ready que
 # filled without the cache lock, so it is atomic: the release store publishes the
 # fully built vector to a thread that reads it with an acquire load.
 mutable struct CompatEntry
+    const generation::UInt
     const scope::Any
     const procs::Vector{Processor}
     const compat::Set{Processor}
@@ -110,6 +111,7 @@ mutable struct CompatEntry
     # The local fast path's view of this set (`missing` until first asked; see fastpath.jl)
     @atomic fast::Any
 end
+const COMPAT_PROCS_GENERATION = Threads.Atomic{UInt}(0)
 const COMPAT_PROCS_CACHE = LockedObject(Dagger.BasicLFUCache{Tuple{UInt,UInt},CompatEntry}(256))
 # Drop all cached compatible-processor sets. Called whenever the processor
 # hierarchy changes (add/delete_processor_callback!) — a callback change alters
@@ -120,7 +122,10 @@ const COMPAT_PROCS_CACHE = LockedObject(Dagger.BasicLFUCache{Tuple{UInt,UInt},Co
 # precompile workload (both cache-key objectids are content-stable across
 # sessions): `__init__`'s per-thread callback registrations trigger it.
 function invalidate_compat_procs_cache!()
-    @safe_lock_spin1 COMPAT_PROCS_CACHE cache empty!(cache)
+    @safe_lock_spin1 COMPAT_PROCS_CACHE cache begin
+        Threads.atomic_add!(COMPAT_PROCS_GENERATION, UInt(1))
+        empty!(cache)
+    end
     invalidate_fast_index!()
     return
 end
@@ -142,36 +147,33 @@ function scope_key(scope::Dagger.UnionScope)
 end
 function compat_entry(accel, scope, procs::Vector{<:Processor})
     key = (objectid(accel), scope_key(scope))
-    cached = @safe_lock_spin1 COMPAT_PROCS_CACHE cache begin
-        entry = get(cache.cache, key, nothing)
-        if entry !== nothing && entry.scope === scope && entry.procs == procs
-            cache.freq[key] += 1
-            entry
-        else
-            nothing
+    while true
+        generation, cached = @safe_lock_spin1 COMPAT_PROCS_CACHE cache begin
+            generation = COMPAT_PROCS_GENERATION[]
+            entry = get(cache.cache, key, nothing)
+            if entry !== nothing && entry.scope === scope && entry.procs == procs
+                cache.freq[key] += 1
+                (generation, entry)
+            else
+                (generation, nothing)
+            end
         end
+        cached !== nothing && return cached::CompatEntry
+        compat = Dagger.compatible_processors(accel, scope, procs)
+        entry = CompatEntry(generation, scope, Vector{Processor}(procs), compat, nothing, missing)
+        published = @safe_lock_spin1 COMPAT_PROCS_CACHE cache begin
+            # Invalidation may have run while compatible_processors computed.
+            # Never put its pre-invalidation answer back into either cache.
+            if generation != COMPAT_PROCS_GENERATION[]
+                nothing
+            elseif haskey(cache.cache, key)
+                cache.cache[key] = entry
+            else
+                get!(()->entry, cache, key)
+            end
+        end
+        published !== nothing && return published::CompatEntry
     end
-    cached !== nothing && return cached::CompatEntry
-    compat = Dagger.compatible_processors(accel, scope, procs)
-    # N.B. `Vector{Processor}`, not `copy(procs)`: the cache's value type is
-    # `CompatEntry`, whose `procs` field is a `Vector{Processor}`, and `copy`
-    # preserves the caller's concrete element type (`Vector{OSProc}` from a
-    # `Context`'s procs, `Vector{MPIProcessor{...}}` under MPI), which fails
-    # the field conversion. Only on a *miss*, so it stays hidden until some run
-    # happens not to have this (accel, scope) pair cached already -- see the
-    # sibling fix in generic `compatible_processors`, which had the same defect
-    # with `Set(gen)`.
-    entry = CompatEntry(scope, Vector{Processor}(procs), compat, nothing, missing)
-    return @safe_lock_spin1 COMPAT_PROCS_CACHE cache begin
-        # N.B. `get!` would keep a *stale* entry for this key (one whose `procs` no longer
-        # matches, because the processor list changed without a cache flush) and hand it
-        # back, so every later call would miss again and recompute the set
-        if haskey(cache.cache, key)
-            cache.cache[key] = entry
-        else
-            get!(()->entry, cache, key)
-        end
-    end::CompatEntry
 end
 compatible_processors_cached(accel, scope, procs::Vector{<:Processor}) =
     compat_entry(accel, scope, procs).compat
