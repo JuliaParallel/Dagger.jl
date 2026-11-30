@@ -529,11 +529,12 @@ def bind(out_dir: str, final: dict, rebind: tuple[str, ...] = (), *, record: boo
     # one, and takes over the record its ordinal key had; so does the second of two entries with one tag
     # (an entry copied with its tag), which takes the record over only if it still names the same finding.
     keys: dict[str, list[str | None]] = {}
+    legacy_keys: dict[str, list[str | None]] = {}
     inherited: dict[str, list[dict | None]] = {}
     planned: dict[tuple[str, int], str] = {}
     used = {e["binding"] for es in loaded.values() for e in es if e["binding"]}
     for kind, entries in loaded.items():
-        legacy = _legacy_keys(entries, kind)
+        legacy = legacy_keys[kind] = _legacy_keys(entries, kind)
         ks, inh, mine = [], [], set()
         for i, (e, lkey) in enumerate(zip(entries, legacy)):
             tag = e["binding"]
@@ -548,15 +549,18 @@ def bind(out_dir: str, final: dict, rebind: tuple[str, ...] = (), *, record: boo
                 prior = old.get(lkey) if tag is None else old.get(f"{kind}@{tag}")
                 if prior is not None and tag is None:
                     prior = {**prior, "ref": e["finding"]}
-                fresh = new_tag(used)
-                used.add(fresh)
-                planned[(kind, i)] = fresh
-                ks.append(f"{kind}@{fresh}")
+                if record:
+                    fresh = new_tag(used)
+                    used.add(fresh)
+                    planned[(kind, i)] = fresh
+                    ks.append(f"{kind}@{fresh}")
+                else:
+                    ks.append(lkey)
                 inh.append(prior)
         keys[kind], inherited[kind] = ks, inh
-    if planned and (not record or not _write_tags(out_dir, planned)):
+    if planned and not _write_tags(out_dir, planned):
         for (kind, i) in planned:                     # untaggable: the entry keeps the ordinal key
-            keys[kind][i] = _legacy_keys(loaded[kind], kind)[i]
+            keys[kind][i] = legacy_keys[kind][i]
         planned = {}
     for (kind, i), tag in planned.items():
         loaded[kind][i]["binding"] = tag

@@ -125,7 +125,9 @@ class DashboardTest(unittest.TestCase):
         (self.folder / "report.validated.json").write_text(json.dumps(report))
         request = self.folder / "answers.toml"
         request.write_text("[[change]]\nfinding = 1\n")
-        self.assertEqual(self.row()["changes"], 1)
+        with mock.patch.object(answers, "new_tag") as new_tag:
+            self.assertEqual(self.row()["changes"], 1)
+        new_tag.assert_not_called()
         self.assertNotIn("binding", request.read_text())
         self.assertFalse((self.folder / "bindings.json").exists())
 
