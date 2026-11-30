@@ -38,3 +38,16 @@
     # Singular Values
     @test_throws LinearAlgebra.SingularException lu(ones(Blocks(64,64), T, 128, 128)) # FIXME: NoPivot needs to handle info
 end
+@testset "Later-panel pivot singularity" begin
+    for T in (Float32, Float64, ComplexF32, ComplexF64)
+        ipiv = zeros(Int, 1)
+        info = Ref(0)
+        Dagger.update_ipiv!(ipiv, info, [1, 1], T[0, 2], 2, 2, 1)
+        @test info[] == 0
+        @test ipiv[1] == 3
+        info[] = 0
+        Dagger.update_ipiv!(ipiv, info, [1, 1], T[2, 0], 2, 2, 1)
+        @test info[] == 2
+        @test ipiv[1] == 3
+    end
+end
