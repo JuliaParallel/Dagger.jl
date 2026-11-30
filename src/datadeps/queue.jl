@@ -572,11 +572,11 @@ function written_positions(task_arg_ws, deps_vec)
         ispositional(arg_ws.pos) || continue
         npos += 1
         if any(di->deps_vec[di].writedep, arg_deps_range(arg_ws))
-            writes = something(writes, Int[])
+            writes === nothing && (writes = Int[])
             push!(writes, npos)
         end
     end
-    return something(writes, Int[])
+    return writes === nothing ? Int[] : writes
 end
 
 function distribute_task!(queue::DataDepsTaskQueue, state::DataDepsState, all_procs, all_scope, spec::DTaskSpec{typed}, task::DTask, fargs, proc_to_scope_lfu, write_num::Int; proc::Union{Processor,Nothing}=nothing, ownership=nothing) where typed
