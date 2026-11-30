@@ -246,6 +246,9 @@ end
         # init, empty range, a DTask argument, a failure
         @test Dagger.dynamic_reduce(i -> i, +, 100; init=1000) == 1000 + 5050
         @test Dagger.dynamic_reduce(i -> i, +, 0; init=7) == 7
+        @test Dagger.dynamic_reduce(identity, +, 0; init=nothing) === nothing
+        keep_init(a, b) = a === nothing ? (:nothing, b) : (a, b)
+        @test Dagger.dynamic_reduce(identity, keep_init, 2; init=nothing, chunk=1) == ((:nothing, 1), 2)
         @test_throws ArgumentError Dagger.dynamic_reduce(i -> i, +, 0)
         slow_range(n) = (sleep(0.2); collect(1:n))
         v = Dagger.@spawn slow_range(100)

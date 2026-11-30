@@ -160,6 +160,8 @@ function _dynamic_reduce_worker(next::Threads.Atomic{Int}, parts::Vector{Any}, f
     return nothing
 end
 
+struct NoLoopInit end
+
 """
     dynamic_reduce_async(f, op, n::Integer, args...; init, chunk=nothing, workers=Threads.nthreads(), scope=nothing) -> DTask
 
@@ -172,13 +174,13 @@ run (and on every rank that computes it). It does depend on `chunk`, as any redu
 when states are compared byte for byte. `op` need not be commutative; `n == 0` returns `init` (an `ArgumentError`
 without one). `f` must be thread-safe.
 """
-function dynamic_reduce_async(f, op, n::Integer, args...; init=nothing, chunk::Union{Nothing,Integer}=nothing,
+function dynamic_reduce_async(f, op, n::Integer, args...; init=NoLoopInit(), chunk::Union{Nothing,Integer}=nothing,
                               workers::Integer=Threads.nthreads(), scope=nothing)
     n = max(Int(n), 0)
     workers >= 1 || throw(ArgumentError("workers must be positive"))
     chunk === nothing || chunk >= 1 || throw(ArgumentError("chunk must be positive"))
     if n == 0
-        init === nothing && throw(ArgumentError("dynamic_reduce of an empty range needs `init`"))
+        init isa NoLoopInit && throw(ArgumentError("dynamic_reduce of an empty range needs `init`"))
         return Dagger.@spawn identity(init)
     end
     chunk = Int(something(chunk, max(1, cld(n, 64))))
@@ -193,7 +195,7 @@ function dynamic_reduce_async(f, op, n::Integer, args...; init=nothing, chunk::U
 end
 # The tasks are arguments only to order this after them
 function _dynamic_reduce_finish(op, parts::Vector{Any}, init, _workers...)
-    acc = init === nothing ? parts[1] : op(init, parts[1])
+    acc = init isa NoLoopInit ? parts[1] : op(init, parts[1])
     for c in 2:length(parts)
         acc = op(acc, parts[c])
     end
