@@ -264,3 +264,27 @@ tf_task_identity!(array) = (id = Dagger.task_id(); array[1] = id; id)
         Dagger.owner_computes_regions!(old)
     end
 end
+
+tf_alias_write!(x) = (sleep(0.05); fill!(x, 1); nothing)
+Dagger.owner_computes_kernel_safe(::typeof(tf_alias_write!)) = true
+@testset "Aliased tile descriptors retain ordinary dependency analysis" begin
+    old = Dagger.OWNER_COMPUTES_REGIONS[]
+    try
+        Dagger.owner_computes_regions!(true)
+        for separate_chunk in (false, true)
+            data = zeros(4)
+            chunk = Dagger.tochunk(data)
+            source = separate_chunk ? Dagger.tochunk(data) : data
+            out = zeros(4)
+            before = Dagger.OWNER_COMPUTES_REGION_RUNS[]
+            Dagger.spawn_datadeps() do
+                Dagger.@spawn tf_alias_write!(Dagger.InOut(chunk))
+                Dagger.@spawn copyto!(Dagger.Out(out), Dagger.In(source))
+            end
+            @test Dagger.OWNER_COMPUTES_REGION_RUNS[] == before
+            @test out == ones(4)
+        end
+    finally
+        Dagger.owner_computes_regions!(old)
+    end
+end
