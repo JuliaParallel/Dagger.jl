@@ -1254,3 +1254,21 @@ this section verbatim). Each entry is one bullet starting with `- `.
    empty range avoids the check and lets normal task transport pass the
    argument through. Both planners passed a two-rank probe with plain values
    and upstream task results produced on the opposite rank.
+
+112. **Julia's internal mutability does not identify Datadeps metadata.**
+   `DataType` is mutable internally, but `Type` values are read-only, by-value
+   Datadeps arguments. Treating every mutable field as interchangeable backing
+   storage therefore lets `Box(Float64, v)` reuse `Box(Int, v)`'s header. Compare
+   `Type` and `Symbol` values by identity and other nonaliasing metadata by
+   value before skipping mutable payload contents. Register storage-sharing
+   wrapper headers through the existing `move_rewrap` protocol.
+
+113. **A span-presence question must not materialize span vectors.**
+   `memory_spans` constructs vectors for core aliasing shapes, and combined
+   aliasing also copies child lists and concatenates their spans. Calling it
+   solely for `isempty` on every dynamic-field argument doubled a measured
+   1000-call `value_may_alias` probe from 3000 allocations / 112000 bytes to
+   6000 / 224000. Recurse through core shapes with `aliasing_has_memory`, while
+   retaining `memory_spans` as the extension fallback. Preserve its exact
+   emptiness semantics: a zero-length contiguous span is still one span, but
+   a strided view with an empty outer dimension has none.
