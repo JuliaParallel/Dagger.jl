@@ -779,8 +779,9 @@ const PLACEMENT_SELECT = 4
 # The scheduler tries candidates in order and nearly always takes the first, so a
 # full shuffle plus a full sort (O(np log np) per task, growing with the thread
 # count) is more than it needs. Rotate by a random offset (fair for equal costs)
-# and select only the cheapest few into the front; the tail keeps rotation order,
-# and the first minimum in rotation order wins ties, so ties stay random.
+# and select only the cheapest few into the front; the tail keeps rotation order.
+# Reservoir sampling gives each tied minimum equal probability even when the
+# minima are separated by different numbers of higher-cost candidates.
 # N.B. A plain function: inside the `@reusable` block `best`/`bc` were captured
 # and reassigned, i.e. boxed, and every comparison became a dynamic dispatch.
 function order_candidates!(P::Vector{Int}, cost_vec::Vector{Float64}, all_equal::Bool)
@@ -794,11 +795,16 @@ function order_candidates!(P::Vector{Int}, cost_vec::Vector{Float64}, all_equal:
     @inbounds for j in 1:min(np - 1, PLACEMENT_SELECT)
         best = j
         bc = cost_vec[P[j]]
+        ties = 1
         for k in (j+1):np
             ck = cost_vec[P[k]]
             if ck < bc
                 best = k
                 bc = ck
+                ties = 1
+            elseif ck == bc
+                ties += 1
+                rand(1:ties) == 1 && (best = k)
             end
         end
         P[j], P[best] = P[best], P[j]

@@ -930,6 +930,17 @@ end
         end
         @test length(firsts) == (all_equal ? np : count(==(minimum(cost)), cost))
     end
+    # Rotation alone weights a tied minimum by the gap preceding it. These
+    # minima have unequal gaps, but must still receive equal first-choice weight.
+    cost = [0.0, 1, 0, 1, 1, 1, 1, 1]
+    firsts = zeros(Int, length(cost))
+    P = zeros(Int, length(cost))
+    for _ in 1:2000
+        order!(P, cost, false)
+        firsts[P[1]] += 1
+    end
+    @test 800 <= firsts[1] <= 1200
+    @test 800 <= firsts[3] <= 1200
     @inferred order!(zeros(Int, 8), rand(8), false)
 end
 
