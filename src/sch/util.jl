@@ -3,57 +3,46 @@ function errormonitor_tracked(name::String, t::Task)
     errormonitor(t)
     @safe_lock_spin1 ERRORMONITOR_TRACKED tracked begin
         push!(tracked, name => t)
+        if length(tracked) >= ERRORMONITOR_SWEEP_AT[]
+            sweep_finished_tasks!(tracked)
+            ERRORMONITOR_SWEEP_AT[] = max(ERRORMONITOR_SWEEP_MIN, 2 * length(tracked))
+        end
     end
-    ensure_errormonitor_reaper!()
     return t
 end
 
-# Finished entries are swept out of `ERRORMONITOR_TRACKED` by a single shared
-# reaper task, rather than spawning one dedicated monitor task per tracked task
-# purely to delete its entry on completion. That per-call spawn fired for every
-# Dagger task's lifecycle and was a top per-task allocation source; this lazy
-# reaper removes it. `ERRORMONITOR_TRACKED` is only consulted by
-# precompile for cleanliness, and that check tolerates finished entries
-# lingering between sweeps, so eventual (not immediate) removal is sufficient.
-const ERRORMONITOR_REAPER_INTERVAL = Ref{Float64}(1.0)
-const ERRORMONITOR_REAPER_RUNNING = Threads.Atomic{Bool}(false)
-
-function ensure_errormonitor_reaper!()
-    ERRORMONITOR_REAPER_RUNNING[] && return
-    # Win the start race exactly once; concurrent losers no-op. The reaper sets
-    # this back to `false` (under the list lock) only after observing an empty
-    # list, and a subsequent push restarts it — so a live reaper always covers
-    # any not-yet-finished entry.
-    if !Threads.atomic_or!(ERRORMONITOR_REAPER_RUNNING, true)
-        errormonitor(Threads.@spawn errormonitor_reaper_loop())
+# Removes finished entries in place. Not `filter!`: on a `Vector` it also
+# shrinks the capacity (`sizehint!`), so every sweep would be followed by the
+# list reallocating its way back up to the sweep threshold.
+function sweep_finished_tasks!(tracked::Vector{Pair{String,Task}})
+    j = 0
+    for i in eachindex(tracked)
+        entry = tracked[i]
+        istaskdone(last(entry)) && continue
+        j += 1
+        tracked[j] = entry
     end
-    return
+    resize!(tracked, j)
+    return tracked
 end
 
-function errormonitor_reaper_loop()
-    while true
-        try
-            sleep(ERRORMONITOR_REAPER_INTERVAL[])
-        catch err
-            # The timer is closed out from under us when the process tears
-            # down. That's a normal exit for this loop, not a failure — but
-            # `errormonitor` would print it as an unhandled task error after
-            # the testsuite has already reported success.
-            err isa EOFError && break
-            rethrow()
-        end
-        stood_down = lock(ERRORMONITOR_TRACKED) do tracked
-            filter!(o -> !istaskdone(last(o)), tracked)
-            if isempty(tracked)
-                ERRORMONITOR_REAPER_RUNNING[] = false
-                return true
-            end
-            return false
-        end
-        stood_down && break
-    end
-    return
-end
+# Finished entries are swept out of `ERRORMONITOR_TRACKED` by the push that
+# finds the list has doubled since the previous sweep. That is amortized O(1)
+# per push, keeps the list within twice its live size (or the minimum), and
+# needs no task of its own. Failures are still reported by the `errormonitor`
+# attached to each task; the list only records which tasks to interrupt and
+# drop when Dagger's precompile workload ends.
+#
+# Do not replace this with a periodic reaper task. Its `sleep` timer keeps
+# libuv's event loop alive, and Julia writes a package image only once that
+# loop is idle (`jl_task_wait_empty`). A precompile workload that runs any
+# Dagger task (Dagger's own, or a downstream package's) leaves the eager
+# scheduler's tasks tracked, so such a reaper never stops and precompilation
+# waits forever, printing "waiting for IO to finish" (Julia 1.10-1.12) or
+# "Waiting for background task / IO / timer to finish" (1.13 and later).
+const ERRORMONITOR_SWEEP_MIN = 64
+const ERRORMONITOR_SWEEP_AT = Ref{Int}(ERRORMONITOR_SWEEP_MIN)
+
 function errormonitor_tracked_set!(name::String, t::Task)
     lock(ERRORMONITOR_TRACKED) do tracked
         for idx in 1:length(tracked)
