@@ -385,7 +385,7 @@ function finalize_streaming!(tasks::Vector{Pair{EagerTaskSpec,EagerThunk}}, self
                     input_stream = Stream{input_buffer}(other_stream, input_buffer_amount)
 
                     # Replace the EagerThunk with the input Stream
-                    spec.args[idx] = pos => other_stream
+                    spec.args[idx] = pos => input_stream
 
                     # Add this task as a waiter for the associated output Stream
                     changes = get!(stream_waiter_changes, arg.uid) do
