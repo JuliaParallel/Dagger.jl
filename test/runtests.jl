@@ -203,11 +203,26 @@ else
     @info "Running all tests"
 end
 
+# Resolve backends before loading Dagger or starting workers. Optional GPU
+# packages may change LLVM/Atomix versions, which a loaded process cannot switch.
+if USE_GPU
+    using Pkg
+    optional_packages = String[]
+    USE_CUDA && push!(optional_packages, "CUDA")
+    USE_ROCM && push!(optional_packages, "AMDGPU")
+    USE_ONEAPI && push!(optional_packages, "oneAPI")
+    USE_METAL && push!(optional_packages, "Metal")
+    USE_OPENCL && append!(optional_packages, ["OpenCL", "pocl_jll"])
+    Pkg.add(optional_packages)
+end
+
 using Distributed
 if additional_workers > 0
     # We put this inside a branch because addprocs() takes a minimum of 1s to
     # complete even if doing nothing, which is annoying.
-    addprocs(additional_workers; exeflags=`--project=$(joinpath(@__DIR__, "..")) -t $worker_threads`)
+    # Pkg.test uses a temporary environment. GPU setup above can change its
+    # dependency versions, so workers must use that resolved environment too.
+    addprocs(additional_workers; exeflags=`--project=$(dirname(Base.active_project())) -t $worker_threads`)
 end
 
 include("imports.jl")
