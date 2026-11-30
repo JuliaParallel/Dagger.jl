@@ -6,7 +6,7 @@ import Colors, GraphViz, DataFrames, Plots, JSON3
     logs = Timespan[]
     upstream = Thunk(identity, Dagger.Argument(1, [1, 2]))
     task = Thunk(identity, Dagger.Argument(1, upstream))
-    for args in ((logs,), (task,))
+    for args in ((logs,), (task,), (task, logs))
         io = IOBuffer()
         Dagger.show_logs(io, args..., :graphviz_simple)
         output = String(take!(io))

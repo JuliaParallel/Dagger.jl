@@ -368,7 +368,7 @@ function _show_plan(io::IO, t::Union{Thunk,DTask}, logs::Vector{Timespan}; times
     println(io, """strict digraph {
     graph [layout=dot,rankdir=LR];""")
     write_dag(io, logs, t; times_digits)
-    println(io, "}/")
+    println(io, "}")
 end
 
 Dagger.show_logs(io::IO, t::Union{Thunk,DTask}, ::Val{:graphviz_simple}) = _show_plan(io, t)
