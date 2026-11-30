@@ -2705,3 +2705,32 @@ end
 end
 
 Dagger.DATADEPS_SCHEDULE_CACHE_FULL_SPECS[] = false
+
+struct CapturePlanQueue <: Dagger.AbstractTaskQueue
+    tasks::Vector{Dagger.DTaskPair}
+end
+Dagger.enqueue!(q::CapturePlanQueue,p::Dagger.DTaskPair)=(push!(q.tasks,p);nothing)
+struct AvailabilityPlanner <: Dagger.DataDepsScheduler
+    cache::Vector{Pair{Dagger.DAGSpec,Dagger.DAGSpecSchedule}}
+end
+Dagger.datadeps_uses_aot(::AvailabilityPlanner)=true
+Dagger.datadeps_schedule_cache(s::AvailabilityPlanner)=s.cache
+function Dagger.datadeps_schedule_dag_aot!(::AvailabilityPlanner,schedule,dag,procs,scope)
+    for task in values(dag.id_to_task)
+        schedule[task]=first(procs)
+    end
+end
+
+@testset "AOT cache respects available processors" begin
+    q=CapturePlanQueue(Dagger.DTaskPair[])
+    Dagger.with_options(task_queue=q) do
+        Dagger.@spawn identity(1)
+    end
+    sched=AvailabilityPlanner(Pair{Dagger.DAGSpec,Dagger.DAGSpecSchedule}[])
+    p1=Dagger.ThreadProc(1,1);p2=Dagger.ThreadProc(1,2)
+    _,first_plan=Dagger.datadeps_build_schedule!(sched,q.tasks,Dagger.Processor[p1],Dagger.ExactScope(p1))
+    @test only(values(first_plan))==p1
+    _,second_plan=Dagger.datadeps_build_schedule!(sched,q.tasks,Dagger.Processor[p2],Dagger.ExactScope(p2))
+    @test only(values(second_plan))==p2
+    @test length(sched.cache)==1
+end
