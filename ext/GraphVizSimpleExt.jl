@@ -219,16 +219,27 @@ function write_node(io, ts::Timespan, c, ctx; times_digits::Integer=3)
     c
 end
 
+function move_source(ts::Timespan)
+    id = ts.id.id
+    id isa Integer && return id
+    # Current move events identify the argument position, and carry the value
+    # in `timeline.data`; legacy logs identify an upstream task or -argidx.
+    pos = ts.id.position
+    return Dagger.ispositional(pos) ? -pos.idx : pos.kw
+end
+is_input_move(ts::Timespan) = (id = move_source(ts); id isa Symbol || id < 0)
+is_task_move(ts::Timespan) = (id = move_source(ts); id isa Integer && id > 0)
+move_argument(ts::Timespan) = hasproperty(ts.timeline, :data) ? ts.timeline.data : ts.timeline[2]
+
 function write_edge(io, ts_move::Timespan, logs, ctx, inputname=nothing, inputarg=nothing; times_digits::Integer=3)
-    (;thunk_id, id) = ts_move.id
-    (;f,) = ts_move.timeline
+    thunk_id = ts_move.id.thunk_id
+    id = move_source(ts_move)
     t_move = pretty_time(ts_move; digits=times_digits)
-    if id > 0
+    if id isa Integer && id > 0
         print(io, "$(node_name(id)) -> $(node_name(thunk_id)) [label=\"Move: $t_move")
         color_src = _proc_color(ctx, id)
     else
         @assert inputname !== nothing
-        @assert inputarg !== nothing
         print(io, "$(node_name(inputname)) -> $(node_name(thunk_id)) [label=\"Move: $t_move")
         proc = node_proc(inputarg)
         color_src = _proc_color(ctx, proc)
@@ -251,7 +262,8 @@ function getargs!(d, t::Thunk)
     # The first input is the function; the remaining slots hold Argument
     # wrappers and may contain weak references to upstream tasks.
     raw_inputs = map(arg -> unwrap_weak(Dagger.value(arg)), t.inputs[2:end])
-    d[t.id] = [filter(x->!istask(x[2]), collect(enumerate(raw_inputs)))...,]
+    d[t.id] = [(Dagger.raw_position(arg), raw_inputs[i])
+               for (i, arg) in enumerate(t.inputs[2:end]) if !istask(raw_inputs[i])]
     foreach(i->getargs!(d, i), raw_inputs)
 end
 
@@ -301,7 +313,7 @@ function write_dag(io, logs::Vector, t::Union{Thunk, DTask, Nothing}=nothing; ti
                 # Arg-to-compute edges
                 for ts in filter(x->x.category==:move &&
                                     x.id.thunk_id==id &&
-                                    x.id.id==-argidx, logs)
+                                    move_source(x)==(argidx isa Integer ? -argidx : argidx), logs)
                     write_edge(io, ts, logs, ctx, name, arg; times_digits=times_digits)
                 end
                 arg_c += 1
@@ -309,10 +321,12 @@ function write_dag(io, logs::Vector, t::Union{Thunk, DTask, Nothing}=nothing; ti
             argnodemap[id] = nodes
         end
     else # Rely on the logs only
-        for ts in filter(x->x.category==:move && x.id.id < 0, logs)
-            (;thunk_id, id) = ts.id
-            arg = ts.timeline[2]
-            name = "arg_$(-id)_to_$(thunk_id)"
+        for ts in filter(x->x.category==:move && is_input_move(x), logs)
+            thunk_id = ts.id.thunk_id
+            id = move_source(ts)
+            arg = move_argument(ts)
+            position = id isa Integer ? -id : id
+            name = "arg_$(position)_to_$(thunk_id)"
             if !isimmutable(arg)
                 if arg in keys(argids)
                     name = argids[arg]
@@ -330,7 +344,7 @@ function write_dag(io, logs::Vector, t::Union{Thunk, DTask, Nothing}=nothing; ti
     end
            
     # Move edges
-    for ts in filter(x->x.category==:move && x.id.id>0, logs)
+    for ts in filter(x->x.category==:move && is_task_move(x), logs)
         write_edge(io, ts, logs, ctx; times_digits=times_digits)
     end
     #= FIXME: Legend (currently it's laid out horizontally)
