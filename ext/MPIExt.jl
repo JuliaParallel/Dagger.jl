@@ -2729,7 +2729,11 @@ accel_matches_proc(accel::MPIAcceleration, proc) = false
 struct MPITileTransport <: Dagger.TileTransport
     source_comm::MPI.Comm
     comm::MPI.Comm
+    collective_seq::Threads.Atomic{Int}
 end
+MPITileTransport(source::MPI.Comm, comm::MPI.Comm) =
+    MPITileTransport(source, comm, Threads.Atomic{Int}(0))
+Dagger.tile_next_collective!(tr::MPITileTransport) = Threads.atomic_add!(tr.collective_seq, 1)
 # Cache by the MPI handle and retain its source wrapper. Neither wrapper identity
 # nor rank-local garbage collection may decide entry into collective duplication.
 const TILE_TRANSPORTS_LOCK = ReentrantLock()

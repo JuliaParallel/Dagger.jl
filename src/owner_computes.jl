@@ -284,7 +284,8 @@ function tile_allgather_ints(tr::TileTransport, v::Vector{Int})
     return out
 end
 
-const TILE_COLL_SEQ = Threads.Atomic{Int}(0)     # numbers the collectives below; every rank calls them in the same order
+const TILE_COLL_SEQ = Threads.Atomic{Int}(0)
+tile_next_collective!(::TileTransport) = Threads.atomic_add!(TILE_COLL_SEQ, 1)
 
 """
     tile_bcast_value(tr, root, value) -> value
@@ -296,7 +297,7 @@ function tile_bcast_value(tr::TileTransport, root::Int, value)
     np = tile_nranks(tr)
     np == 1 && return value
     me = tile_rank(tr)
-    tag = TAG_MOD + 3000 + 2 * (Threads.atomic_add!(TILE_COLL_SEQ, 1) % 1000)
+    tag = TAG_MOD + 3000 + 2 * (tile_next_collective!(tr) % 1000)
     if me == root
         io = IOBuffer(); Serialization.serialize(io, value); bytes = take!(io)
         len = Int[length(bytes)]
