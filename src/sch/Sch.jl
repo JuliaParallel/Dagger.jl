@@ -2172,6 +2172,9 @@ end
 
 # Rotates where `do_tasks` starts looking for a runner to wake, so that the same runners are not always the thieves
 const KICK_CURSOR = Threads.Atomic{Int}(0)
+# Bound eligibility probes per batch. Larger cross-products use the ordinary
+# broad wakeup, so a batch cannot spend runners × tasks time filtering wakeups.
+const MAX_KICK_SCOPE_CHECKS = 64
 
 # Test hook: called by `do_tasks` right after it enqueued a batch, i.e. from the moment on at which another runner may take, run and
 # recycle the specs. Tests set it to a sleep to make that window wide; `nothing` (the default) costs one load and compare per batch.
@@ -2264,9 +2267,11 @@ function do_tasks(to_proc, return_queue, tasks)
                 end
             end
             should_launch || continue
-            push!(kick_scopes, task.scope::Dagger.AbstractScope)
-            push!(kick_accels, something((task.options::Options).acceleration, Dagger.DistributedAcceleration()))
-            push!(kick_occupancies, occupancy)
+            if !(task.scope isa Dagger.ExactScope)
+                push!(kick_scopes, task.scope::Dagger.AbstractScope)
+                push!(kick_accels, something((task.options::Options).acceleration, Dagger.DistributedAcceleration()))
+                push!(kick_occupancies, occupancy)
+            end
             push!(queue, task => occupancy)
             @logfinish ctx LogEnqueue LogEnqueueId(uid, to_proc, thunk_id) nothing
             @dagdebug thunk_id :processor "Enqueued task"
@@ -2284,17 +2289,7 @@ function do_tasks(to_proc, return_queue, tasks)
     # a runner that then scans the queues of all the others, so with T threads each enqueued task
     # cost O(T) wake-ups and O(T^2) queue probes: pinned tasks went from ~8000 to ~5500 tasks/s
     # between 32 and 64 threads.
-    all_pinned = true
-    for scope in kick_scopes
-        if !(scope isa Dagger.ExactScope)
-            all_pinned = false
-            break
-        end
-    end
-    if all_pinned
-        empty!(kick_scopes); empty!(kick_accels); empty!(kick_occupancies)
-        return nothing
-    end
+    isempty(kick_scopes) && return nothing
     # Wake the runners that could take one of these tasks, at most one per task. Waking every
     # processor made each enqueued task cost T wake-ups, each followed by a scan that locks the
     # queues of all T processors: O(T^2) lock operations per task, which collapsed the throughput
@@ -2305,6 +2300,7 @@ function do_tasks(to_proc, return_queue, tasks)
     nstates = length(states_vec)
     nkick = 0
     maxkick = length(kick_scopes)
+    broad_kick = nstates > div(MAX_KICK_SCOPE_CHECKS, maxkick)
     start_idx = nstates <= 1 ? 1 : mod1(Threads.atomic_add!(KICK_CURSOR, 1), nstates)
     for state_offset in 0:(nstates-1)
         state_idx = start_idx + state_offset
@@ -2317,7 +2313,13 @@ function do_tasks(to_proc, return_queue, tasks)
         # `ranks x threads` runners on every rank.
         stealing_permitted(other_istate.proc) || continue
         other_istate.parked[] || continue
-        free = typemax(UInt32) - other_istate.proc_occupancy[]
+        if broad_kick
+            notify(other_istate.reschedule)
+            continue
+        end
+        free = lock(other_istate.queue) do _
+            typemax(UInt32) - other_istate.proc_occupancy[]
+        end
         for idx in eachindex(kick_scopes)
             scope = @inbounds kick_scopes[idx]
             accel = @inbounds kick_accels[idx]
