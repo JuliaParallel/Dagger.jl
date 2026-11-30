@@ -128,6 +128,31 @@ function make_slot(cache, src_rank, dst_rank, obj)
                                                src_space, dst_space, obj)
 end
 
+# An isbits element type that declines uninitialized slots, so that its
+# cross-rank slots are transferred copies rather than fresh allocations.
+struct XferElt
+    x::Float64
+end
+Dagger.can_alloc_uninit(::Dagger.CPURAMMemorySpace, ::Type{<:Array{XferElt}}) = false
+xfer_tile(n) = [XferElt(i) for i in 1:n]
+# Readers keep the slot they were given (only to ask about it later, never to
+# read it again) and report whether it was still allocated when they finished.
+const XFER_SEEN = Any[]
+const XFER_SEEN_LOCK = ReentrantLock()
+function xfer_keep!(x)
+    sleep(0.25)
+    total = sum(e -> e.x, x)
+    @lock XFER_SEEN_LOCK push!(XFER_SEEN, x)
+    return (total, Dagger.is_libc_allocated(x))
+end
+function xfer_seen_freed()
+    @lock XFER_SEEN_LOCK begin
+        result = (length(XFER_SEEN), !any(Dagger.is_libc_allocated, XFER_SEEN))
+        empty!(XFER_SEEN)
+        return result
+    end
+end
+
 @testset "MPI" begin
 
 @testset "accelerate! idempotency and switch" begin
@@ -200,6 +225,26 @@ end
     @test_throws ArgumentError Dagger.check_uniform(rank)
     # The compare stream stays aligned after a detected failure
     @test Dagger.check_uniform(7)
+end
+
+@testset "Dependency checks ignore local chunk wrapper identity" begin
+    if nranks > 1
+        chunk = Dagger.tochunk(zeros(4), proc_for_rank(0), space_for_rank(0))
+        # Both uses name the same handle. Only rank 0 reuses the wrapper.
+        second_chunk = if rank == 0
+            chunk
+        else
+            typeof(chunk)(chunk.chunktype, chunk.domain, chunk.handle,
+                          chunk.processor, chunk.scope, chunk.space)
+        end
+        state = Dagger.DataDepsState()
+        task = Dagger.DTask(UInt(0), Dagger.ThunkFuture(), Dagger.DTaskMetadata(Nothing))
+        for arg in (chunk, second_chunk)
+            Dagger._populate_arg_deps!(state, state.scratch_args, state.scratch_deps,
+                                       arg, Dagger.ArgPosition(), ((identity, true, false),), task)
+        end
+        @test Dagger.check_uniform(7)
+    end
 end
 
 @testset "Non-Chunk argument wrapping" begin
@@ -456,6 +501,95 @@ end
     end
 end
 
+# A wrapper whose memory is its parent's (`transpose(A)` has exactly `A`'s
+# aliasing) must get a slot of its own type around the *one* copy of the
+# parent per rank. Mirrors the Distributed "Wrappers share their parent's
+# slot" testset, through the MPIWireValue `move_rewrap` path.
+wrapper_bump!(x, idx...) = (x[idx...] += 10; nothing)
+wrapper_snap!(dst, x) = (dst .= x; nothing)
+@testset "Cross-rank wrapper dataflow" begin
+    r1 = min(1, nranks-1)
+    r2 = min(2, nranks-1)
+    P = A -> A
+    wrappers = [
+        ("Transpose", A -> transpose(A), (2, 1)),
+        ("Adjoint", A -> adjoint(A), (2, 1)),
+        ("PermutedDimsArray", A -> PermutedDimsArray(A, (2, 1)), (2, 1)),
+        ("ReshapedArray", A -> reshape(view(A, 1:3, 1:2), 6), (4,)),
+    ]
+    @testset "$name" for (name, Wr, widx) in wrappers
+        sequences = [
+            [(Wr, :R, (), r1), (P, :W, (1, 2), r1)],
+            [(P, :W, (1, 2), r1), (Wr, :R, (), r1)],
+            [(Wr, :W, widx, r1), (P, :R, (), r2)],
+            [(P, :W, (1, 2), r1), (Wr, :R, (), 0)],
+        ]
+        for ops in sequences
+            A = reshape(collect(1.0:9.0), 3, 3)
+            B = copy(A)
+            expected = Any[]
+            outs = Any[]
+            for (mk, mode, idx, _) in ops
+                if mode == :W
+                    wrapper_bump!(mk(B), idx...)
+                else
+                    push!(expected, collect(mk(B)))
+                    push!(outs, zeros(size(mk(B))))
+                end
+            end
+            Dagger.spawn_datadeps() do
+                i = 0
+                for (mk, mode, idx, r) in ops
+                    if mode == :W
+                        Dagger.@spawn scope=rank_scope(r) wrapper_bump!(InOut(mk(A)), idx...)
+                    else
+                        i += 1
+                        Dagger.@spawn scope=rank_scope(r) wrapper_snap!(Out(outs[i]), In(mk(A)))
+                    end
+                end
+            end
+            # Rank 0 owns the original arguments and receives the write-backs
+            if rank == 0
+                @test A == B
+                @test outs == expected
+            end
+        end
+    end
+end
+
+wrapper_sparse_update!(D::Dagger.DSparseArray) = (D.mat = 2 * D.mat; nothing)
+wrapper_sparse_update!(W) = wrapper_bump!(W, 1, 2)
+@testset "Cross-rank whole-object wrapper dataflow" begin
+    write_scope = rank_scope(min(1, nranks-1))
+    read_scope = rank_scope(min(2, nranks-1))
+    wrappers = [("transpose", transpose), ("view", D -> view(D, 1:2, 1:2))]
+    @testset "$name (write_parent=$write_parent, write_first=$write_first)" for
+        (name, wrap) in wrappers, write_parent in (false, true), write_first in (false, true)
+        D = Dagger.DSparseArray(sparse([1.0 0 2; 0 3 0; 4 0 5]))
+        reference = Dagger.DSparseArray(copy(D.mat))
+        writer, reader = write_parent ? (D, wrap(D)) : (wrap(D), D)
+        ref_writer, ref_reader = write_parent ? (reference, wrap(reference)) : (wrap(reference), reference)
+        write_first && wrapper_sparse_update!(ref_writer)
+        expected = collect(ref_reader)
+        write_first || wrapper_sparse_update!(ref_writer)
+
+        result = zeros(size(reader))
+        Dagger.spawn_datadeps() do
+            if write_first
+                Dagger.@spawn scope=write_scope wrapper_sparse_update!(InOut(writer))
+            end
+            Dagger.@spawn scope=read_scope wrapper_snap!(Out(result), In(reader))
+            if !write_first
+                Dagger.@spawn scope=write_scope wrapper_sparse_update!(InOut(writer))
+            end
+        end
+        if rank == 0
+            @test result == expected
+            @test D.mat == reference.mat
+        end
+    end
+end
+
 @testset "ChunkView dataflow" begin
     # Views over a DArray block as datadeps arguments, mixed with whole-chunk
     # access (exercises cross-rank remainder copies through the shared backing
@@ -522,6 +656,44 @@ end
     @test !Dagger.slot_may_be_uninit(s0, s1, Matrix{String})
     if nranks > 1
         @test Dagger.slot_may_be_uninit(s0, s1, Matrix{Float64})
+    end
+end
+
+@testset "Transferred cross-rank slots" begin
+    # A slot that cannot be left uninitialized is a transferred copy. As on the
+    # generic path, its payload must be Libc-backed on the receiving rank, or
+    # Datadeps' free at region end releases nothing and the copy lives until
+    # GC. Making the returned Chunk "Libc-backed" is not enough: `libc_backed`
+    # passes a Chunk through unchanged.
+    A = xfer_tile(16)
+    for (src, dst) in rank_pairs
+        src == dst && continue
+        @test !Dagger.slot_may_be_uninit(space_for_rank(src), space_for_rank(dst), typeof(A))
+        obj = Dagger.tochunk(A, proc_for_rank(src), space_for_rank(src))
+        slot = make_slot(fresh_cache(space_for_rank(dst)), src, dst, obj)
+        if rank == dst
+            val = Dagger.unwrap(slot)
+            @test val == A
+            @test Dagger.is_libc_allocated(val)
+        end
+    end
+
+    if nranks > 1
+        @testset "freed at region end, after its readers (hierarchical=$hierarchical)" for hierarchical in (false, true)
+            n, nreaders = 1000, 2
+            v = Dagger.@spawn scope=rank_scope(0) xfer_tile(n)
+            kept = Vector{Dagger.DTask}(undef, nreaders)
+            Dagger.spawn_datadeps(; hierarchical) do
+                for i in 1:nreaders
+                    kept[i] = Dagger.@spawn scope=rank_scope(1) xfer_keep!(In(v))
+                end
+            end
+            # Every reader saw the whole payload, in a copy that was still
+            # allocated when it finished...
+            @test all(i -> fetch(kept[i]) == (n * (n + 1) / 2, true), 1:nreaders)
+            # ...and which the region freed once they were done.
+            @test fetch(Dagger.@spawn scope=rank_scope(1) xfer_seen_freed()) == (nreaders, true)
+        end
     end
 end
 
@@ -832,6 +1004,19 @@ end # @testset "Datadeps"
     recon = norm(U_dist' * U_dist - B) / norm(B)
     @test err < 1e-12
     @test recon < 1e-12
+
+    # Not positive definite: every rank must report the same nonzero `info`
+    # (only the owner of `info` sees the failing potrf! write it).
+    Random.seed!(7)
+    N = rand(Float64, 64, 64); N = N + N'
+    for W in (LowerTriangular, UpperTriangular)
+        DN = zeros(Blocks(16, 16), Float64, 64, 64)
+        copyto!(DN, N)
+        _, info = LinearAlgebra._chol!(DN, W)
+        @test info > 0
+        infos = MPI.Allgather(Int(info), comm)
+        @test all(==(infos[1]), infos)
+    end
 end
 
 include("lu.jl")
