@@ -45,3 +45,39 @@ end
         end
     end
 end
+
+@testset "Monitor owns all its work" begin
+    cpu=first(p for p in Dagger.get_processors(Dagger.OSProc(1)) if p isa Dagger.ThreadProc)
+    for mode in (:complete,:cancel)
+        tasks=Dagger.DTask[]
+        produced=Ref(0)
+        try
+            source,counted,sink=Dagger.with_options(scope=Dagger.ExactScope(cpu)) do
+                Dagger.spawn_streaming(;teardown=false) do
+                    source=Dagger.@spawn (() -> begin
+                        produced[]+=1
+                        produced[]> (mode==:complete ? 3 : 100) && return Dagger.finish_stream()
+                        mode==:cancel && sleep(0.02)
+                        fill(UInt8(1),16)
+                    end)()
+                    counted=Dagger.throughput_monitor(Threads.Atomic{Int}(0),source)
+                    sink=Dagger.@spawn identity(counted)
+                    append!(tasks,(pair.task for pair in Dagger.get_options(:task_queue).tasks))
+                    (source,counted,sink)
+                end
+            end
+            if mode==:cancel
+                sleep(0.15)
+                for t in (source,counted,sink)
+                    Dagger.cancel!(t;graceful=false,warn=false)
+                end
+            end
+            @test timedwait(()->all(isready,(source,counted,sink)),10.0)==:ok
+            @test count(!isready,tasks)==0
+        finally
+            for t in tasks
+                Dagger.cancel!(t;graceful=false,warn=false)
+            end
+        end
+    end
+end

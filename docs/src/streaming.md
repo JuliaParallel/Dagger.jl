@@ -108,10 +108,10 @@ will return with `"Finished!"`, and the task `vals` will have terminated.
 ## Measuring throughput
 
 `Dagger.throughput_monitor(counter, source)` forwards a streaming task's values
-and periodically prints their byte rate. Use a shared mutable byte counter
+and prints their byte rate at most every 0.1 seconds as values arrive. Use a shared mutable byte counter
 initialized to zero; the forwarding task adds the size of each materialized
 payload, so different payload sizes are counted separately. The counter must
-be shared by both monitoring tasks. For a process-local counter, keep the
+be accessible to the forwarding task. For a process-local counter, keep the
 streaming region on that process:
 
 ```julia
