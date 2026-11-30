@@ -1,41 +1,66 @@
+export DTask
+
+# N.B. Backed by `MemPool.DFuture` rather than `Distributed.Future`, when available.
+# The latter is unsafe under concurrent multithreaded access within a single process (every
+# `put!`/`fetch`/`wait` mutates process-global Distributed tables and `fetch`
+# auto-deletes the backing ref, which races and can block a waiter forever).
+# `DFuture` signals readiness via a thread-safe `Base.Event` on the owner and
+# manages lifetime via MemPool's `DRef` refcounting. See `MemPool/src/devent.jl`.
+
+const DFuture = @static if isdefined(MemPool, :DFuture)
+    MemPool.DFuture
+else
+    Distributed.Future
+end
+
 "A future holding the result of a `Thunk`."
 struct ThunkFuture
-    future::Future
+    future::DFuture
 end
-ThunkFuture(x::Integer) = ThunkFuture(Future(x))
-ThunkFuture() = ThunkFuture(Future())
+ThunkFuture(x::Integer) = ThunkFuture(DFuture(x))
+ThunkFuture() = ThunkFuture(DFuture())
 Base.isready(t::ThunkFuture) = isready(t.future)
 Base.wait(t::ThunkFuture) = Dagger.Sch.thunk_yield() do
     wait(t.future)
     return
 end
-function Base.fetch(t::ThunkFuture; proc=OSProc(), raw=false)
-    error, value = Dagger.Sch.thunk_yield() do
-        fetch(t.future)
+# N.B. `proc` defaults to `nothing` and is only materialized as `OSProc()` when a
+# `move` is actually performed: constructing an `OSProc` takes a lock and toggles
+# finalizers (see `OSProc(pid)`), which is pure overhead for the common
+# `move_value=false` fetches. `unwrap` is accepted (callers pass it) but unused.
+# N.B. `uniform` is accepted (callers pass it) but unused; its default must not
+# be `uniform_execution()`, which costs a task-local lookup + dynamic dispatch
+# per fetch.
+function Base.fetch(t::ThunkFuture; proc=nothing, raw=false, move_value=!raw, unwrap=!raw, uniform=false)
+    # N.B. `thunk_yield(f)` is exactly `f()` outside of a Dagger task, so skip it
+    # (and the closure it would heap-allocate) when not running in one.
+    error, value = if Dagger.in_task()
+        Dagger.Sch.thunk_yield() do
+            fetch(t.future)
+        end::Tuple{Bool,Any}
+    else
+        fetch(t.future)::Tuple{Bool,Any}
     end
     if error
         throw(value)
     end
-    if raw
+    if !move_value
         return value
     else
-        return move(proc, value)
+        return move(@something(proc, OSProc()), value)
     end
 end
 Base.put!(t::ThunkFuture, x; error=false) = put!(t.future, (error, x))
 
 """
-    Options(::NamedTuple)
-    Options(; kwargs...)
+    DTaskMetadata
 
-Options for thunks and the scheduler. See [Task Spawning](@ref) for more
-information.
+Represents some useful metadata pertaining to a `DTask`:
+- `return_type::Type` - The inferred return type of the task
 """
-struct Options
-    options::NamedTuple
+mutable struct DTaskMetadata
+    return_type::Type
 end
-Options(;options...) = Options((;options...))
-Options(options...) = Options((;options...))
 
 """
     DTask
@@ -48,9 +73,10 @@ more details.
 mutable struct DTask
     uid::UInt
     future::ThunkFuture
-    finalizer_ref::DRef
+    metadata::DTaskMetadata
     thunk_ref::DRef
-    DTask(uid, future, finalizer_ref) = new(uid, future, finalizer_ref)
+
+    DTask(uid, future, metadata) = new(uid, future, metadata)
 end
 
 const EagerThunk = DTask
@@ -65,11 +91,45 @@ function Base.wait(t::DTask)
     wait(t.future)
     return
 end
-function Base.fetch(t::DTask; raw=false)
+function Base.fetch(t::DTask; raw=false, move_value=!raw, unwrap=!raw, uniform=false)
     if !istaskstarted(t)
         throw(ConcurrencyViolationError("Cannot `fetch` an unlaunched `DTask`"))
     end
-    return fetch(t.future; raw)
+    return fetch(t.future; move_value, unwrap, uniform)
+end
+function waitany(tasks::Vector{DTask})
+    if isempty(tasks)
+        return
+    end
+    cond = Threads.Condition()
+    done = Ref(false)
+    for task in tasks
+        Sch.errormonitor_tracked("waitany listener", Threads.@spawn begin
+            wait(task)
+            @lock cond begin
+                done[] = true
+                notify(cond)
+            end
+        end)
+    end
+    @lock cond begin
+        while !done[]
+            wait(cond)
+        end
+    end
+    return
+end
+function waitall(tasks::Vector{DTask})
+    if isempty(tasks)
+        return
+    end
+    @sync for task in tasks
+        Threads.@spawn begin
+            wait(task)
+            @lock cond notify(cond)
+        end
+    end
+    return
 end
 function Base.show(io::IO, t::DTask)
     status = if istaskstarted(t)
@@ -80,22 +140,15 @@ function Base.show(io::IO, t::DTask)
     print(io, "DTask ($status)")
 end
 istask(t::DTask) = true
-
-"When finalized, cleans-up the associated `DTask`."
-mutable struct DTaskFinalizer
-    uid::UInt
-    function DTaskFinalizer(uid)
-        x = new(uid)
-        finalizer(Sch.eager_cleanup, x)
-        x
-    end
+function Base.convert(::Type{ThunkSyncdep}, task::Dagger.DTask)
+    return ThunkSyncdep(ThunkID(task.uid, isdefined(task, :thunk_ref) ? task.thunk_ref : nothing))
 end
+ThunkSyncdep(task::DTask) = convert(ThunkSyncdep, task)
 
-const EAGER_ID_COUNTER = Threads.Atomic{UInt64}(1)
 function eager_next_id()
     if myid() == 1
-        Threads.atomic_add!(EAGER_ID_COUNTER, one(UInt64))
+        return UInt64(next_id())
     else
-        remotecall_fetch(eager_next_id, 1)
+        return remotecall_fetch(eager_next_id, 1)::UInt64
     end
 end

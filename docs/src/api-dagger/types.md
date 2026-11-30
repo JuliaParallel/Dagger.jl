@@ -16,7 +16,6 @@ DTask
 ## Task Options Types
 ```@docs
 Options
-Sch.ThunkOptions
 Sch.SchedulerOptions
 ```
 
@@ -24,6 +23,14 @@ Sch.SchedulerOptions
 ```@docs
 Chunk
 Shard
+```
+
+## Data Dependencies Types
+```@docs
+In
+Out
+InOut
+Deps
 ```
 
 ## Processor Types
@@ -62,4 +69,7 @@ UnitDomain
 Events.BytesAllocd
 Events.ProcessorSaturation
 Events.WorkerSaturation
+Events.GCStats
+Events.LockContentionMetrics
+Events.CompileTimeMetrics
 ```

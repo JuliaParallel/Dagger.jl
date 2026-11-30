@@ -1,5 +1,5 @@
 @testset "Chunk Scopes" begin
-    wid1, wid2 = addprocs(2, exeflags=["-t 2"])
+    wid1, wid2 = addprocs(2, exeflags=["-t2", "--project=$(Base.active_project())"])
     @everywhere [wid1,wid2] using Dagger
     Dagger.addprocs!(Dagger.Sch.eager_context(), [wid1,wid2])
     fetch(Dagger.@spawn 1+1) # Force scheduler to pick up new workers
@@ -56,7 +56,7 @@
 
         # Different nodes
         for (ch1, ch2) in [(ns1_ch, ns2_ch), (ns2_ch, ns1_ch)]
-            @test_throws_unwrap Dagger.ThunkFailedException ex.reason<"Scopes are not compatible:" fetch(Dagger.@spawn ch1 + ch2)
+            @test_throws_unwrap (Dagger.DTaskFailedException, Dagger.Sch.SchedulingException) reason<"Current scope and argument Chunk scope are not compatible:" fetch(Dagger.@spawn ch1 + ch2)
         end
     end
     @testset "Process Scope" begin
@@ -75,7 +75,7 @@
 
         # Different process
         for (ch1, ch2) in [(ps1_ch, ps2_ch), (ps2_ch, ps1_ch)]
-            @test_throws_unwrap Dagger.ThunkFailedException ex.reason<"Scopes are not compatible:" fetch(Dagger.@spawn ch1 + ch2)
+            @test_throws_unwrap (Dagger.DTaskFailedException, Dagger.Sch.SchedulingException) reason<"Current scope and argument Chunk scope are not compatible:" fetch(Dagger.@spawn ch1 + ch2)
         end
 
         # Same process and node
@@ -83,11 +83,11 @@
 
         # Different process and node
         for (ch1, ch2) in [(ps1_ch, ns2_ch), (ns2_ch, ps1_ch)]
-            @test_throws_unwrap Dagger.ThunkFailedException ex.reason<"Scopes are not compatible:" fetch(Dagger.@spawn ch1 + ch2)
+            @test_throws_unwrap (Dagger.DTaskFailedException, Dagger.Sch.SchedulingException) reason<"Current scope and argument Chunk scope are not compatible:" fetch(Dagger.@spawn ch1 + ch2)
         end
     end
     @testset "Exact Scope" begin
-        @everywhere exact_scope_test(ch...) = Dagger.thunk_processor()
+        @everywhere exact_scope_test(ch...) = Dagger.task_processor()
         @test es1.parent.wid == wid1
         @test es1.parent.parent.uuid == Dagger.system_uuid(wid1)
         @test es2.parent.wid == wid2
@@ -104,14 +104,14 @@
 
         # Different process, different processor
         for (ch1, ch2) in [(es1_ch, es2_ch), (es2_ch, es1_ch)]
-            @test_throws_unwrap Dagger.ThunkFailedException ex.reason<"Scopes are not compatible:" fetch(Dagger.@spawn ch1 + ch2)
+            @test_throws_unwrap (Dagger.DTaskFailedException, Dagger.Sch.SchedulingException) reason<"Current scope and argument Chunk scope are not compatible:" fetch(Dagger.@spawn ch1 + ch2)
         end
 
         # Same process, different processor
         es1_2 = ExactScope(Dagger.ThreadProc(wid1, 2))
         es1_2_ch = Dagger.tochunk(nothing, OSProc(), es1_2)
         for (ch1, ch2) in [(es1_ch, es1_2_ch), (es1_2_ch, es1_ch)]
-            @test_throws_unwrap Dagger.ThunkFailedException ex.reason<"Scopes are not compatible:" fetch(Dagger.@spawn ch1 + ch2)
+            @test_throws_unwrap (Dagger.DTaskFailedException, Dagger.Sch.SchedulingException) reason<"Current scope and argument Chunk scope are not compatible:" fetch(Dagger.@spawn ch1 + ch2)
         end
     end
     @testset "Union Scope" begin
@@ -123,8 +123,8 @@
         us_es1_multi_ch = Dagger.tochunk(nothing, OSProc(), UnionScope(es1, es1))
         @test fetch(Dagger.@spawn exact_scope_test(us_es1_multi_ch)) == es1.processor
 
-        # No inner scopes
-        @test UnionScope() isa UnionScope
+        # No inner scopes (disallowed)
+        @test_throws ArgumentError UnionScope()
 
         # Same inner scope
         @test fetch(Dagger.@spawn exact_scope_test(us_es1_ch, us_es1_ch)) == es1.processor
@@ -165,20 +165,24 @@
         @test Dagger.scope(:any) isa AnyScope
         @test Dagger.scope(:default) == DefaultScope()
         @test_throws ArgumentError Dagger.scope(:blah)
-        @test Dagger.scope(()) == UnionScope()
+        @test_throws ArgumentError Dagger.scope(())
 
         @test Dagger.scope(worker=wid1) ==
-              Dagger.scope(workers=[wid1]) ==
-              ProcessScope(wid1)
-        @test Dagger.scope(workers=[wid1,wid2]) == UnionScope([ProcessScope(wid1),
-                                                               ProcessScope(wid2)])
-        @test Dagger.scope(workers=[]) == UnionScope()
+              Dagger.scope(workers=[wid1])
+        # N.B. `workers=` scopes are tainted to ThreadProcs; the old expected
+        # literal (plain ProcessScopes) only matched via a broken UnionScope ==
+        # that considered any equal-length UnionScopes equal
+        thread_taint = Set{Dagger.AbstractScopeTaint}([Dagger.ProcessorTypeTaint{Dagger.ThreadProc}()])
+        @test Dagger.scope(workers=[wid1,wid2]) ==
+              UnionScope([Dagger.TaintScope(ProcessScope(wid1), thread_taint),
+                          Dagger.TaintScope(ProcessScope(wid2), thread_taint)])
+        @test_throws ArgumentError Dagger.scope(workers=[])
 
         @test Dagger.scope(thread=1) ==
               Dagger.scope(threads=[1]) ==
               UnionScope([ExactScope(Dagger.ThreadProc(w,1)) for w in procs()])
         @test Dagger.scope(threads=[1,2]) == UnionScope([ExactScope(Dagger.ThreadProc(w,t)) for t in [1,2] for w in procs()])
-        @test Dagger.scope(threads=[]) == UnionScope()
+        @test_throws ArgumentError Dagger.scope(threads=[])
 
         @test Dagger.scope(worker=wid1,thread=1) ==
               Dagger.scope(thread=1,worker=wid1) ==
@@ -200,6 +204,12 @@
                           ExactScope(Dagger.ThreadProc(wid1, 2))])
         @test_throws ArgumentError Dagger.scope((;blah=1))
         @test_throws ArgumentError Dagger.scope((thread=1, blah=1))
+
+        @test Dagger.scope(workers=:) == UnionScope([Dagger.ProcessScope(w) for w in procs()])
+        @test Dagger.scope(threads=:) == Dagger.ProcessorTypeScope(Dagger.ThreadProc)
+        @test Dagger.scope(worker=1, threads=:) == Dagger.ProcessorTypeScope(Dagger.ThreadProc, Dagger.ProcessScope(1))
+        @test Dagger.scope(workers=:, thread=1) == UnionScope([ExactScope(Dagger.ThreadProc(w, 1)) for w in procs()]...)
+        @test Dagger.scope(workers=:, threads=:) == Dagger.ProcessorTypeScope(Dagger.ThreadProc)
 
         @testset "custom handler" begin
             @eval begin
@@ -239,12 +249,6 @@
     end
 
     @testset "compatible_processors" begin
-        scope = Dagger.scope(workers=[])
-        comp_procs = Dagger.compatible_processors(scope)
-        @test Dagger.num_processors(scope) == length(comp_procs)
-        @test !any(proc->proc in comp_procs, Dagger.get_processors(OSProc(wid1)))
-        @test !any(proc->proc in comp_procs, Dagger.get_processors(OSProc(wid2)))
-
         scope = Dagger.scope(worker=wid1)
         comp_procs = Dagger.compatible_processors(scope)
         @test Dagger.num_processors(scope) == length(comp_procs)
@@ -267,6 +271,17 @@
 
         comp_procs = Dagger.compatible_processors()
         @test Dagger.num_processors() == length(comp_procs)
+    end
+
+    @testset "scope comparison" begin
+        scope1 = Dagger.scope(worker=wid1)
+        scope2 = Dagger.scope(worker=wid1, thread=1)
+        @test issubset(scope2, scope1)
+        @test !issubset(scope1, scope2)
+        @test issetequal(scope1, scope1)
+        @test issetequal(scope2, scope2)
+        @test !issetequal(scope1, scope2)
+        @test !issetequal(scope2, scope1)
     end
 
     rmprocs([wid1, wid2])

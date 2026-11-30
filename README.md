@@ -1,4 +1,4 @@
-<img src="docs/logo.jpg" alt="Dagger.jl">
+<img src="docs/src/assets/logo-with-text.jpg" alt="Dagger.jl">
 
 -----
 
@@ -13,7 +13,10 @@
 [build-img]: https://badge.buildkite.com/d8f020afb67a5920709c2b0a29111cf596f3f052099b5b656f.svg?branch=master
 [build-url]: https://buildkite.com/julialang/dagger-dot-jl
 
-At the core of Dagger.jl is a scheduler heavily inspired by [Dask](https://docs.dask.org/en/latest/). It can run computations represented as [directed-acyclic-graphs](https://en.wikipedia.org/wiki/Directed_acyclic_graph) (DAGs) efficiently on many Julia worker processes and threads, as well as GPUs via [DaggerGPU.jl](https://github.com/JuliaGPU/DaggerGPU.jl).
+## What is Dagger?
+Dagger.jl automatically speeds up your Julia code by running tasks in parallel across all your CPU cores, GPUs, and even multiple computers, without you having to manage the complex coordination yourself. Just wrap your function calls with `Dagger.@spawn` (similar to `@async`), and Dagger figures out the optimal way to distribute the work and move data around, making it especially powerful for nested loops, large datasets, and GPU acceleration that would otherwise require extensive manual parallelization.
+
+At the core of Dagger.jl is a scheduler heavily inspired by [Dask](https://docs.dask.org/en/latest/). It can run computations represented as [directed-acyclic-graphs](https://en.wikipedia.org/wiki/Directed_acyclic_graph) (DAGs) efficiently on many Julia worker processes (via Distributed.jl or MPI) and threads, as well as GPUs.
 
 *The **DTable** has been moved out of this repository. You can now find it [here](https://github.com/JuliaParallel/DTables.jl).*
 
@@ -68,11 +71,18 @@ more examples in the docs, and more use cases examples are welcome (just file
 an issue or PR).
 
 ## Contributing Guide
+
+Please see the roadmap for missing features or known bugs:
+
+[Dagger Features and Roadmap](FEATURES_ROADMAP.md)
+
+Other resources:
+
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg?style=flat-square)](http://makeapullrequest.com)
 [![GitHub issues](https://img.shields.io/github/issues/JuliaParallel/Dagger.jl)](https://github.com/JuliaParallel/Dagger.jl/issues)
 [![GitHub contributors](https://img.shields.io/github/contributors/JuliaParallel/Dagger.jl)](https://github.com/JuliaParallel/Dagger.jl/graphs/contributors)
 
-Contributions are encouraged. 
+Contributions are encouraged.
 
 There are several ways to contribute to our project:
 
@@ -83,6 +93,7 @@ There are several ways to contribute to our project:
 Additional examples and documentation improvements are also very welcome.
 
 ## Resources
+
 List of recommended Dagger.jl resources:
 - Docs [![][docs-master-img]][docs-master-url]
 - Videos
@@ -95,6 +106,26 @@ List of recommended Dagger.jl resources:
 For help and discussion, we suggest asking in the following places:
 
 [Julia Discourse](https://discourse.julialang.org/c/domain/parallel/34) and on the [Julia Slack](https://julialang.org/slack/) in the `#dagger` channel.
+
+## References
+```bibtex
+@inproceedings{alomairy2024dynamic,
+  title={Dynamic Task Scheduling with Data Dependency Awareness Using Julia},
+  author={Alomairy, Rabab and Tome, Felipe and Samaroo, Julian and Edelman, Alan},
+  booktitle={2024 IEEE High Performance Extreme Computing Conference (HPEC)},
+  pages={1--7},
+  year={2024},
+  organization={IEEE}
+}
+```
+```bibtex
+@article{dagger2,
+  title={Efficient Dynamic Task Scheduling in Heterogeneous Environments with Julia},
+  author={Samaroo, Julian and Alomairy, Rabab and  and Giordano, Mose and Edelman, Alan},
+  year={2024},
+  publisher={MIT Open Access Articles}
+}
+```
 
 ## Acknowledgements
 
