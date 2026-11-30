@@ -399,7 +399,7 @@ function eager_process_elem_submission_to_local!(arg::Argument)
         task = v
         if task.stub isa TileStub
             # Lowered region results have no scheduler thunk to reference.
-            arg.value = fetch(task)
+            arg.value = fetch(task; raw=true)
         elseif istaskstarted(task)
             #=FIXME:UNIQUE=#
             arg.value = Sch.ThunkID(Int(task.uid), task.thunk_ref)
@@ -411,7 +411,7 @@ function eager_process_elem_submission_to_local(arg::TypedArgument{T}) where T
     if T <: DTask
         task = value(arg)::DTask
         if task.stub isa TileStub
-            return TypedArgument(arg.pos, fetch(task))
+            return TypedArgument(arg.pos, fetch(task; raw=true))
         elseif istaskstarted(task)
             #=FIXME:UNIQUE=#
             tid = Sch.ThunkID(Int(task.uid), task.thunk_ref)

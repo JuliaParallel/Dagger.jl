@@ -2874,6 +2874,16 @@ Dagger.tile_chunk_array(c::Dagger.Chunk{<:Any,<:MPIRef}) = c.handle.rank == MPI.
 function Dagger.tile_chunk_transport_ok(t::MPITileTransport, c::Dagger.Chunk{<:Any,<:MPIRef})
     return c.handle.comm == t.source_comm
 end
+function Dagger.owner_computes_result(accel::MPIAcceleration, rank, value, metadata, uid)
+    T, dom = metadata
+    proc = MPIProcessor(ThreadProc(myid(), Threads.threadpoolsize(:interactive) + 1), accel.comm, rank)
+    space = MPIMemorySpace(CPURAMMemorySpace(myid()), accel.comm, rank)
+    result = Dagger.with(Dagger.DATADEPS_THUNK_ID => Int64(uid)) do
+        tochunk(value, proc, space; type=T)
+    end
+    result.domain = dom
+    return result
+end
 # An exact processor restriction cannot be represented by a migratable light
 # task. Rank-only scopes are safe only when they admit the entire default CPU
 # pool; a thread subset or any device restriction retains ordinary scheduling.

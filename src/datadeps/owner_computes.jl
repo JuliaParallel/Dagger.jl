@@ -10,8 +10,8 @@
 #
 # Unknown kernels retain the ordinary planner. Registered kernels explicitly
 # promise that they do not need scheduler identity or nested submission services.
-# A lowered region's tasks have no Thunk (`DTask.stub` is a `TileStub`), so `fetch` is the collective it
-# is under MPI anyway - the rank that ran the task broadcasts the value - and a task used as an argument of a later task is replaced by that value.
+# A lowered region's tasks have no Thunk (`DTask.stub` is a `TileStub`); their
+# futures carry ordinary result Chunks, including MPI owner and domain metadata.
 # A failing task raises `DTaskFailedException` from the region on every rank.
 
 const OWNER_COMPUTES_REGIONS = Ref(false)
@@ -53,13 +53,14 @@ struct RegionSlot
     k::Int                                  # which of the tile arrays handed to the kernel
 end
 
-struct RegionCall
+mutable struct RegionCall
     f::Any
     template::Vector{Any}                   # positional arguments: constants and RegionSlots
     kwargs::Vector{Pair{Symbol,Any}}
     task::DTask
     spec::Any                               # for the failure summary
     accel::Any                              # the acceleration the region was recorded under
+    result::Any                             # published after the light task finishes
 end
 function region_failure(c::RegionCall, e)
     s = ThunkSummary(Int(c.task.uid), Argument[Argument(ArgPosition(a.pos), a.value) for a in c.spec.fargs])
@@ -71,7 +72,7 @@ function (c::RegionCall)(arrs...)
     set_tls!(ThreadProc(myid(), Threads.threadid()), typemax(UInt64), nothing, [], CancelToken(), false, c.accel)
     try
         v = isempty(c.kwargs) ? c.f(args...) : c.f(args...; c.kwargs...)
-        put!(c.task.future, v)
+        c.result = v
         return nothing
     catch e
         isready(c.task.future) || put!(c.task.future, region_failure(c, e); error=true)
@@ -136,8 +137,8 @@ end
 end
 
 # Only in-place functions (`gemm!`, `potrf_checked!`, `copyto!`, ...) are lowered: what they do is the effect on their arguments, and their result is read, if at
-# all, with `fetch`. Any other task may produce a block or a value that the rest of Dagger passes around as an ordinary `Chunk` with a location (the copies
-# a DArray operation makes, `adjoint(chunk)`, ...), which a lowered task does not give: it would hand `TileRemoteResult` to the next task.
+# all, with `fetch`. Other tasks retain ordinary execution; this backend is
+# intended for explicit in-place data flow.
 const REGION_INPLACE = Dict{DataType,Bool}()
 const REGION_INPLACE_LOCK = ReentrantLock()
 function _region_inplace(fn)::Bool
@@ -224,12 +225,12 @@ function _region_plan(queue, tr, np::Int, accel)
         end
         isempty(slots) && return _region_no("a task without a tile argument")
         # A task whose tile arguments are all bare produces a block or a value for others to use (the tasks that make the blocks of a DArray are of this
-        # kind): its result must stay an ordinary `Chunk` with a location, which a lowered task does not give. Only data flow is lowered.
+        # kind). Only explicit data flow is lowered.
         hasdep || return _region_no("a task without a declared dependency (In/Out/InOut) on a tile")
         w = findfirst(s -> s[2], slots)
         rank = scope_rank !== nothing ? scope_rank : tiles[(w === nothing ? slots[1] : slots[w])[1]].owner
         (0 <= rank < np) || return _region_no("a scope names rank $rank, outside the transport")
-        push!(calls, (; call=RegionCall(fn, template, kwargs, task, spec, accel), slots, rank))
+        push!(calls, (; call=RegionCall(fn, template, kwargs, task, spec, accel, nothing), slots, rank))
     end
     return (; tiles, calls)
 end
@@ -260,6 +261,10 @@ function _region_storage_overlaps(tr, tiles)
     end
     return tile_allreduce_max(tr, Int(overlap)) != 0
 end
+
+# Publish the same ordinary result representation as scheduler execution.
+# MPI specializes this to create an owner chunk and matching remote placeholders.
+owner_computes_result(::Acceleration, rank, value, metadata, uid) = tochunk(value)
 
 # Every rank needs the dimensions of every tile (to allocate receive buffers), but a chunk of another rank is only a placeholder. Each rank sends the
 # dimensions of the tiles it owns to all others (at most 3 dimensions); a tile whose owner could not tell makes every rank fall back. Returns false then.
@@ -306,20 +311,26 @@ function owner_computes_region!(queue)::Bool
                    types = id -> tiles[id].T, initial = mask, homes = mask, transport = tr)
     Threads.atomic_add!(OWNER_COMPUTES_REGION_RUNS, 1)
     for c in plan.calls
-        c.call.task.stub = TileStub(c.rank, sp.tr)
+        c.call.task.stub = TileStub(c.rank)
         tile_spawn!(sp, c.call, [w ? TileRW(id) : TileIn(id) for (id, w) in c.slots]...; at=c.rank)
     end
     err, anyfail = tile_restore!(sp; throw_errors=false)
-    # every future gets filled: the value (already done by the kernel on its rank), a marker where the task ran elsewhere, a failure where it did not run
+    # Every successful future gets an ordinary Chunk, including uniform type
+    # and domain metadata on remote ranks. Kernels retain their result until all
+    # physical producers finish; no future exposes a transient remote marker.
     failure = err === nothing ? ErrorException("a task of the region failed on another rank") : err
     for c in plan.calls
         t = c.call.task
-        isready(t.future) && continue
         if anyfail != 0 || err !== nothing
+            isready(t.future) && continue
             fe = failure isa DTaskFailedException ? failure : region_failure(c.call, failure)
             put!(t.future, fe; error=true)
         else
-            put!(t.future, TileRemoteResult(c.rank))
+            value = c.call.result
+            metadata = tile_bcast_value(sp.tr, c.rank,
+                me == c.rank ? (typeof(value), domain(value)) : nothing)
+            result = owner_computes_result(accel, c.rank, value, metadata, t.uid)
+            put!(t.future, result)
         end
     end
     # The tasks were never enqueued into the surrounding `wait_all`, so nobody else reports their failures: do what it does, in task order

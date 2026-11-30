@@ -77,6 +77,8 @@ Dagger.owner_computes_kernel_safe(::typeof(mpi_region_copy!)) = true
         @test Dagger.with_options(acceleration=Dagger.DistributedAcceleration()) do
             fetch(ts[end]) == 2.0 * 16 * 16
         end
+        @test all(t -> fetch(t; raw=true) isa Dagger.Chunk, ts)
+        @test all(t -> Dagger.chunktype(fetch(t; raw=true)) == Float64, ts)
         vals = [fetch(t) for t in ts]
         @test all(==(2.0 * 16 * 16), vals)                                  # the same value on every rank, whichever rank ran the task
         @test fetch(Dagger.@spawn (x -> x + 1)(ts[end])) == 2.0 * 16 * 16 + 1

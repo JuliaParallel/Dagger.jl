@@ -288,3 +288,30 @@ Dagger.owner_computes_kernel_safe(::typeof(tf_alias_write!)) = true
         Dagger.owner_computes_regions!(old)
     end
 end
+
+@testset "Lowered task results preserve Chunk metadata" begin
+    old = Dagger.OWNER_COMPUTES_REGIONS[]
+    try
+        Dagger.owner_computes_regions!(true)
+        data = ones(4)
+        result = nothing
+        Dagger.spawn_datadeps() do
+            result = Dagger.@spawn tf_sum!(Dagger.In(data))
+        end
+        raw = fetch(result; raw=true)
+        @test raw isa Dagger.Chunk
+        @test Dagger.chunktype(raw) == Float64
+        @test fetch(result) == 4.0
+        output = zeros(4)
+        Dagger.spawn_datadeps() do
+            result = Dagger.@spawn copyto!(Dagger.Out(output), Dagger.In(data))
+        end
+        raw = fetch(result; raw=true)
+        @test raw isa Dagger.Chunk
+        @test Dagger.chunktype(raw) == Vector{Float64}
+        @test Dagger.domain(raw) == Dagger.domain(output)
+        @test fetch(Dagger.@spawn sum(result)) == 4.0
+    finally
+        Dagger.owner_computes_regions!(old)
+    end
+end
