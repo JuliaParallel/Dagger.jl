@@ -19,13 +19,15 @@ end
         @test transport.comm != comm
         @test transport === Dagger.tile_transport(Dagger.current_acceleration())
         # Borrowed equivalent wrappers must share the hit even after rank-local GC.
-        borrowed = MPI.Comm(comm.val)
-        @test MPIExt.MPITileTransport(borrowed) === transport
-        source_ref = WeakRef(transport.source_comm)
+        owned = MPI.Comm_dup(comm)
+        borrowed = MPI.Comm(owned.val)
+        borrowed_transport = MPIExt.MPITileTransport(borrowed)
+        source_ref = WeakRef(borrowed)
         borrowed = nothing
         rank == 0 && GC.gc()
         @test source_ref.value isa MPI.Comm
-        @test MPIExt.MPITileTransport(MPI.Comm(comm.val)) === transport
+        @test MPIExt.MPITileTransport(owned) === borrowed_transport
+        MPI.free(owned)
         first_space = Dagger.TileSpace(1, _ -> 0, _ -> (1,), _ -> [1.0]; transport)
         second_space = Dagger.TileSpace(1, _ -> 0, _ -> (1,), _ -> [2.0]; transport)
         @test first_space.tr.comm != transport.comm
