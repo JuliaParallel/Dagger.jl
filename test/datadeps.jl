@@ -1685,3 +1685,30 @@ end
         end
     end
 end
+
+@everywhere naive_scheduler_scale(x; scale=1) = x * scale
+@testset "Naive scheduler uses current task metadata and scopes" begin
+    A=zeros(Int,4);B=fill(3,4)
+    Dagger.spawn_datadeps(;scheduler=Dagger.NaiveScheduler(),hierarchical=false) do
+        Dagger.@spawn copyto!(Dagger.InOut(A),Dagger.In(B))
+    end
+    @test A == B
+    result=Ref{Dagger.DTask}()
+    Dagger.spawn_datadeps(;scheduler=Dagger.NaiveScheduler(),hierarchical=false) do
+        result[]=Dagger.@spawn naive_scheduler_scale(Dagger.In(3);scale=Dagger.In(4))
+    end
+    @test fetch(result[]) == 12
+    for proc in filter(p->p isa Dagger.ThreadProc,collect(Dagger.compatible_processors()))
+        Dagger.spawn_datadeps(;scheduler=Dagger.NaiveScheduler(),hierarchical=false) do
+            Dagger.with_options(;scope=Dagger.ExactScope(proc)) do
+                result[]=Dagger.@spawn Dagger.task_processor()
+            end
+        end
+        @test fetch(result[]) == proc
+    end
+    Dagger.spawn_datadeps(;scheduler=Dagger.NaiveScheduler(),hierarchical=false) do
+        upstream=Dagger.@spawn +(Dagger.In(1),Dagger.In(2))
+        result[]=Dagger.@spawn +(upstream,Dagger.In(4))
+    end
+    @test fetch(result[]) == 7
+end
