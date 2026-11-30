@@ -1,6 +1,7 @@
 import Dagger: ChunkView, Chunk, AbstractAliasing, MemorySpace, ArgumentWrapper
 import Dagger: aliasing, memory_space
 using LinearAlgebra, Graphs
+using SparseArrays
 
 @testset "Hierarchical timing gates" begin
     # Exercise both the identity slot and the general move_rewrap path. Timing
@@ -1557,4 +1558,101 @@ end
     copied = Dagger.aliased_object!(_ -> Dagger.tochunk(copy_x, proc, there), cache, x)
     @test Dagger.unwrap(copied) === copy_x
     @test only(store.keys) isa Dagger.CopyKey
+end
+
+@everywhere wrapper_bump!(x, idx...) = (x[idx...] += 10; nothing)
+@everywhere wrapper_snapshot(x) = (typeof(x), collect(x))
+@everywhere wrapper_sparse_update!(D::Dagger.DSparseArray) = (D.mat = 2 * D.mat; nothing)
+@everywhere wrapper_sparse_update!(W) = wrapper_bump!(W, 1, 2)
+@testset "Wrappers share their parent's slot" begin
+    # `transpose(A)` has exactly `A`'s aliasing, and a `PermutedDimsArray` or
+    # `ReshapedArray` is described by its parent's memory. Datadeps must give
+    # each such argument a slot of its own type, built around the *same* copy
+    # of the parent's memory as every other argument touching it, so a write
+    # through one is seen through the other. Each case runs a sequence of
+    # reads and writes, through the wrapper and its parent, and compares every
+    # read and the final array against running the same sequence serially.
+    # (On master, a remote `InOut(A)` after `In(transpose(A))` wrote `A[2,1]`.)
+    if nprocs() >= 2
+        w = workers()[1]
+        P = A -> A
+        Vs = A -> view(A, 1:2, 1:2)
+        wrappers = [
+            ("Transpose", A -> transpose(A), (2, 1), Float64),
+            ("Adjoint", A -> adjoint(A), (2, 1), Float64),
+            ("Adjoint (complex)", A -> adjoint(A), (2, 1), ComplexF64),
+            ("PermutedDimsArray", A -> PermutedDimsArray(A, (2, 1)), (2, 1), Float64),
+            ("ReshapedArray", A -> reshape(view(A, 1:3, 1:2), 6), (4,), Float64),
+            ("Transpose of a SubArray", A -> transpose(view(A, 1:3, 1:3)), (2, 1), Float64),
+            ("SubArray", A -> view(A, 1:2, 1:3), (1, 2), Float64),
+        ]
+        for hierarchical in (true, false)
+            @testset "$name (hierarchical=$hierarchical)" for (name, Wr, widx, T) in wrappers
+                sequences = [
+                    "read wrapper, write parent" => [(Wr, :R, (), w), (P, :W, (1, 2), w)],
+                    "write parent, read wrapper" => [(P, :W, (1, 2), w), (Wr, :R, (), w)],
+                    "write wrapper, read parent" => [(Wr, :W, widx, w), (P, :R, (), w)],
+                    "read parent, write wrapper" => [(P, :R, (), w), (Wr, :W, widx, w)],
+                    "write parent remotely, read wrapper locally" => [(P, :W, (1, 2), w), (Wr, :R, (), 1)],
+                    "write part remotely, read wrapper" => [(Vs, :W, (1, 2), w), (Wr, :R, (), w)],
+                ]
+                @testset "$seq_name" for (seq_name, ops) in sequences
+                    A = reshape(T <: Complex ? T.(1:9, 1:9) : T.(1:9), 3, 3)
+                    B = copy(A)
+                    expected = Any[]
+                    for (mk, mode, idx, _) in ops
+                        mode == :W ? wrapper_bump!(mk(B), idx...) : push!(expected, wrapper_snapshot(mk(B)))
+                    end
+                    reads = DTask[]
+                    Dagger.spawn_datadeps(; hierarchical) do
+                        for (mk, mode, idx, wid) in ops
+                            scope = Dagger.scope(worker=wid)
+                            if mode == :W
+                                Dagger.@spawn scope=scope wrapper_bump!(InOut(mk(A)), idx...)
+                            else
+                                push!(reads, Dagger.@spawn scope=scope wrapper_snapshot(In(mk(A))))
+                            end
+                        end
+                    end
+                    for (r, e) in zip(map(fetch, reads), expected)
+                        @test r[1] == e[1]
+                        @test r[2] == e[2]
+                    end
+                    @test A == B
+                end
+            end
+        end
+    end
+end
+
+@testset "Wrappers share the complete sparse container" begin
+    if nprocs() >= 2
+        write_scope = Dagger.scope(worker=first(workers()))
+        read_scope = Dagger.scope(worker=last(workers()))
+        wrappers = [("transpose", transpose), ("view", D -> view(D, 1:2, 1:2))]
+        @testset "$name (hierarchical=$hierarchical, write_parent=$write_parent, write_first=$write_first)" for
+            (name, wrap) in wrappers, hierarchical in (false, true),
+            write_parent in (false, true), write_first in (false, true)
+            D = Dagger.DSparseArray(sparse([1.0 0 2; 0 3 0; 4 0 5]))
+            reference = Dagger.DSparseArray(copy(D.mat))
+            writer, reader = write_parent ? (D, wrap(D)) : (wrap(D), D)
+            ref_writer, ref_reader = write_parent ? (reference, wrap(reference)) : (wrap(reference), reference)
+            write_first && wrapper_sparse_update!(ref_writer)
+            expected = collect(ref_reader)
+            write_first || wrapper_sparse_update!(ref_writer)
+
+            local result
+            Dagger.spawn_datadeps(; hierarchical) do
+                if write_first
+                    Dagger.@spawn scope=write_scope wrapper_sparse_update!(InOut(writer))
+                end
+                result = Dagger.@spawn scope=read_scope collect(In(reader))
+                if !write_first
+                    Dagger.@spawn scope=write_scope wrapper_sparse_update!(InOut(writer))
+                end
+            end
+            @test fetch(result) == expected
+            @test D.mat == reference.mat
+        end
+    end
 end

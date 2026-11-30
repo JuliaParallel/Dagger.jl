@@ -1198,6 +1198,27 @@ function populate_ainfo!(state::DataDepsState, original_arg_w::ArgumentWrapper, 
         # Initialize owner and readers
         state.ainfos_owner[target_ainfo] = nothing
         state.ainfos_readers[target_ainfo] = Pair{DTask,Int}[]
+    else
+        # The ainfo is already known, but `original_arg_w` may not be: a
+        # *different* argument with exactly this aliasing registered it
+        # (`transpose(A)` and `A`, or `reshape(A, n)` and `A`). The overlap
+        # search above never sees that argument, since it skips equal ainfos,
+        # so without this the two would not be linked: a write through one
+        # would leave no history on the other, which would then be "refreshed"
+        # from its stale origin, overwriting the write. Link this argument to
+        # every argument of every ainfo overlapping this one, itself included.
+        for other_ainfo in state.ainfos_overlaps[target_ainfo]
+            for other_remote_arg_w in state.ainfo_arg[other_ainfo]
+                other_arg = state.remote_arg_to_original[other_remote_arg_w.arg]
+                other_arg_w = ArgumentWrapper(other_arg, other_remote_arg_w.dep_mod)
+                other_arg_w == original_arg_w && continue
+                if !(other_arg_w in state.arg_overlaps[original_arg_w])
+                    push!(state.arg_overlaps[original_arg_w], other_arg_w)
+                    push!(state.arg_overlaps[other_arg_w], original_arg_w)
+                    merge_history!(state, original_arg_w, other_arg_w)
+                end
+            end
+        end
     end
 end
 function merge_history!(state::DataDepsState, arg_w::ArgumentWrapper, other_arg_w::ArgumentWrapper)
@@ -1645,10 +1666,20 @@ function generate_slot!(state::DataDepsState, dest_space, data)
         # Nothing to move: the slot for data already in `dest_space` is the data
         # itself. Going through `move_rewrap` here would allocate a second Chunk
         # (and DRef) over the very same memory, which costs a MemPool round-trip
-        # per argument per region and buys nothing. Still route through
+        # per argument per region and buys nothing. Still route a leaf through
         # `aliased_object!` so the cache records this object as the (never-freed)
         # original for its aliasing key, exactly as the general path does.
-        aliased_object!(Returns(data), aliased_object_cache, data)::Chunk
+        #
+        # N.B. The slot is `data` itself, never the cache's value: another
+        # argument with the same aliasing key may have registered a different
+        # object for it (a `Transpose`'s key is its parent's). And only a leaf
+        # may be registered, because `move_rewrap` caches only leaves and
+        # rebuilds wrappers around them; a wrapper registered here would be
+        # handed out as some later argument's parent copy.
+        if move_rewrap_child_types(chunktype(data)) === nothing
+            aliased_object!(Returns(data), aliased_object_cache, data)::Chunk
+        end
+        data
     else
         moved = with(DATADEPS_THUNK_ID=>tid) do
             remotecall_endpoint_toplevel(move_rewrap, current_acceleration(), aliased_object_cache, from_proc, to_proc, orig_space, dest_space, data)
@@ -1775,6 +1806,47 @@ for wrapper in (UpperTriangular, LowerTriangular, UnitUpperTriangular, UnitLower
             $wrapper{eltype(PT),PT}
     end
 end
+
+# Transpose/Adjoint: parent payload, empty header. These must not be leaves:
+# their `aliasing` *is* their parent's, so as leaves a wrapper and its parent
+# shared one aliased-object cache key, and whichever reached a space first
+# became the other's slot (a `Transpose` handed to a task asking for the
+# `Matrix`, or vice versa). As wrappers, only the parent is cached, and each
+# argument gets its own wrapper rebuilt around the shared copy.
+for wrapper in (Transpose, Adjoint)
+    @eval begin
+        move_rewrap_parts(x::$wrapper) = ((parent(x),), nothing)
+        move_rewrap_build(::Type{<:$wrapper}, (p,), ::Nothing) = $wrapper(p)
+        move_rewrap_child_types(::Type{T}) where {T<:$wrapper} = (T.parameters[2],)
+        # N.B. Not `$wrapper{eltype(PT),PT}`: the wrapper's eltype is the
+        # transposed/adjointed element type, which differs for nested arrays.
+        move_rewrap_result_type(::Type{<:$wrapper}, (PT,), ::Nothing) =
+            Base.promote_op($wrapper, PT)
+    end
+end
+
+# PermutedDimsArray and ReshapedArray have no `aliasing` method of their own;
+# the generic struct fallback describes them by their parent's memory. As
+# leaves they were therefore *moved whole*, giving each one a private copy of
+# its parent's memory in the destination space, which the dependency tracking
+# (which assumes one copy of any memory per space) cannot keep coherent: a
+# write through the parent was invisible to the wrapper, and vice versa. As
+# wrappers they share the parent's copy.
+#
+# PermutedDimsArray: the permutation is a type parameter, so no header is needed
+move_rewrap_parts(x::PermutedDimsArray) = ((parent(x),), nothing)
+move_rewrap_build(::Type{<:PermutedDimsArray{T,N,perm}}, (p,), ::Nothing) where {T,N,perm} =
+    PermutedDimsArray(p, perm)
+move_rewrap_child_types(::Type{T}) where {T<:PermutedDimsArray} = (T.parameters[5],)
+move_rewrap_result_type(::Type{<:PermutedDimsArray{T,N,perm,iperm}}, (PT,), ::Nothing) where {T,N,perm,iperm} =
+    PermutedDimsArray{eltype(PT),N,perm,iperm,PT}
+# ReshapedArray: the shape is a value, so it is carried as the header
+move_rewrap_parts(x::Base.ReshapedArray) = ((parent(x),), size(x))
+move_rewrap_build(::Type{<:Base.ReshapedArray}, (p,), dims) = reshape(p, dims)
+move_rewrap_child_types(::Type{T}) where {T<:Base.ReshapedArray} = (T.parameters[3],)
+move_rewrap_header_mode(::Type{<:Base.ReshapedArray}) = :broadcast
+move_rewrap_result_type(::Type{<:Base.ReshapedArray}, (PT,), dims) =
+    Base.promote_op(reshape, PT, typeof(dims))
 
 # Nested Chunk: unwrap on the owner and recurse
 move_rewrap(accel, cache::AliasedObjectCache, from_proc::Processor, to_proc::Processor, from_space::MemorySpace, to_space::MemorySpace, data::Chunk) =
