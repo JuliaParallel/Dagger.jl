@@ -336,11 +336,75 @@ const MPIClusterProcChildren = Dict{MPI.Comm, Set{Processor}}()
 # processors the current scope admits (see `uniform_mpi_processors`), not just
 # on the communicator.
 const MPIUniformProcsCache = Dict{Tuple{MPI.Comm, Dagger.AbstractScope}, Vector{Processor}}()
+const MPIThreadScopesCache = Dict{Tuple{MPI.Comm,Int},Vector{Dagger.ExactScope}}()
+
+struct MPIExactScopeMembers
+    scopes::Tuple
+    members::Dict{Dagger.AbstractScope,Nothing}
+end
+mutable struct MPIExactScopeMembersCache
+    @atomic table::Dict{UInt,MPIExactScopeMembers}
+end
+const MPI_EXACT_SCOPE_MEMBERS = MPIExactScopeMembersCache(Dict{UInt,MPIExactScopeMembers}())
+const MPI_EXACT_SCOPE_MEMBERS_LOCK = ReentrantLock()
+
+# The constructor retains an immutable content hash; collisions are checked
+# with the original scope identity. Publish the bounded table whole for
+# lock-free reads, without changing UnionScope identity or indexing its Tuple.
+# Retain the Set's backing Dict: returning a Union{Nothing,Set} boxes its
+# immutable wrapper on the hot path, whereas the Dict is already a reference.
+mpi_exact_scope_key(scope::Dagger.UnionScope) = scope.membership_hash
+function Dagger.record_union_scope_members!(scope::Dagger.UnionScope, members::Set{Dagger.AbstractScope})
+    for inner in members
+        inner isa Dagger.ExactScope || return nothing
+    end
+    key = mpi_exact_scope_key(scope)
+    hit = get((@atomic MPI_EXACT_SCOPE_MEMBERS.table), key, nothing)
+    hit !== nothing && hit.scopes === scope.scopes && return nothing
+    lock(MPI_EXACT_SCOPE_MEMBERS_LOCK) do
+        old = @atomic MPI_EXACT_SCOPE_MEMBERS.table
+        table = length(old) >= 256 ? Dict{UInt,MPIExactScopeMembers}() : copy(old)
+        table[key] = MPIExactScopeMembers(scope.scopes, members.dict)
+        @atomic MPI_EXACT_SCOPE_MEMBERS.table = table
+    end
+    return nothing
+end
+@inline function mpi_exact_scope_members(scope::Dagger.UnionScope)
+    key = mpi_exact_scope_key(scope)
+    hit = get((@atomic MPI_EXACT_SCOPE_MEMBERS.table), key, nothing)
+    hit !== nothing && hit.scopes === scope.scopes && return hit.members
+    return mpi_exact_scope_members_slow(scope)
+end
+@noinline function mpi_exact_scope_members_slow(scope::Dagger.UnionScope)
+    for inner in scope.scopes
+        inner isa Dagger.ExactScope || return nothing
+    end
+    members = Set{Dagger.AbstractScope}(scope.scopes)
+    Dagger.record_union_scope_members!(scope, members)
+    return members.dict
+end
 
 # Drop every cached uniform listing for `comm`, across all scopes.
 function invalidate_uniform_cache!(comm::MPI.Comm)
     for key in collect(keys(MPIUniformProcsCache))
         key[1] == comm && delete!(MPIUniformProcsCache, key)
+    end
+    for key in collect(keys(MPIThreadScopesCache))
+        key[1] == comm && delete!(MPIThreadScopesCache, key)
+    end
+    lock(MPI_EXACT_SCOPE_MEMBERS_LOCK) do
+        old = @atomic MPI_EXACT_SCOPE_MEMBERS.table
+        table = copy(old)
+        for (key, entry) in old
+            for inner in entry.scopes
+                proc = inner.processor
+                if proc isa MPIProcessor && proc.comm == comm
+                    delete!(table, key)
+                    break
+                end
+            end
+        end
+        @atomic MPI_EXACT_SCOPE_MEMBERS.table = table
     end
 end
 
@@ -987,6 +1051,17 @@ function Dagger.inplace_mpi_alloc(::Type{T}, shape::Tuple) where {T<:DenseArray}
 end
 Dagger.inplace_mpi_build(::Type{<:DenseArray}, (A,), ::Tuple) = A
 
+# Host buffers for a Datadeps slot received into CPU memory. Datadeps frees its
+# slot copies eagerly at region end, which only releases memory that is
+# Libc-backed (see `libc_backed`), so a dense isbits payload is received
+# straight into Libc memory: making it freeable afterwards would cost a second,
+# GC-managed buffer of the same size plus a copy. Anything else is allocated as
+# usual. Not the default allocator: an ordinary received value (a task result,
+# a fetch) is never freed eagerly, and malloc'd memory exerts no GC pressure.
+mpi_slot_alloc(::Type{T}, shape::Dims) where {T<:DenseArray} =
+    isbitstype(eltype(T)) ? (Dagger.alloc_libc_array(eltype(T), shape),) : inplace_mpi_alloc(T, shape)
+mpi_slot_alloc(::Type{T}, header) where {T} = inplace_mpi_alloc(T, header)
+
 function supports_inplace_mpi(value)
     if value isa DenseArray && isbitstype(eltype(value))
         return true
@@ -1069,7 +1144,9 @@ function recv_yield!(buffer, comm, src, tag)
     end
 end
 
-function recv_yield(comm, src, tag)
+# `alloc(T, header)` supplies the buffers a raw-bytes (`InplaceInfo`) payload is
+# received into; see `mpi_slot_alloc` for why a caller would pick another one.
+function recv_yield(comm, src, tag, alloc=inplace_mpi_alloc)
     rank = MPI.Comm_rank(comm)
     #Core.println("[rank $(MPI.Comm_rank(comm))][tag $tag] Starting recv from [$src]")
 
@@ -1078,7 +1155,7 @@ function recv_yield(comm, src, tag)
     try
         value = recv_yield_serialized(comm, rank, src, tag)
         if value isa InplaceInfo
-            return recv_yield_inplace(value, comm, rank, src, tag)
+            return recv_yield_inplace(value, comm, rank, src, tag, alloc)
         end
         return value
     finally
@@ -1130,9 +1207,9 @@ function _recv_yield_inplace_raw!(array, comm, my_rank, their_rank, tag)
     end
 end
 
-function recv_yield_inplace(_value::InplaceInfo, comm, my_rank, their_rank, tag)
+function recv_yield_inplace(_value::InplaceInfo, comm, my_rank, their_rank, tag, alloc=inplace_mpi_alloc)
     T = _value.type
-    parts = inplace_mpi_alloc(T, _value.header)
+    parts = alloc(T, _value.header)
     parts = map(p -> recv_yield_inplace!(p, comm, my_rank, their_rank, tag), parts)
     return inplace_mpi_build(T, parts, _value.header)
 end
@@ -1709,7 +1786,8 @@ function move!(dep_mod, to_space::MPIMemorySpace, from_space::MPIMemorySpace, to
         # source handle's tag outside of task context
         tag = Dagger.in_task() ? to_tag() : to_tag(from.handle)
         @dagdebug nothing :mpi "[$local_rank][$tag] Moving from  $(from_space.rank)  to  $(to_space.rank)\n"
-        if dep_mod === identity
+        # A whole-object wrapper transports its aliasing root as a full value.
+        if dep_mod === identity || dep_mod === Dagger.aliasing_root
             # Below the crossover, handle+ack overhead makes host staging
             # competitive; each side checks its own (equal-sized) buffer
             local_nbytes = local_rank == from_space.rank ? from.handle.size :
@@ -1726,15 +1804,16 @@ function move!(dep_mod, to_space::MPIMemorySpace, from_space::MPIMemorySpace, to
                 end
             # Full copy: receive directly into the destination buffer when possible
             elseif local_rank == from_space.rank
-                send_yield!(poolget(from.handle; uniform=false), to_space.comm, to_space.rank, tag)
+                from_val = dep_mod(poolget(from.handle; uniform=false))
+                send_yield!(from_val, to_space.comm, to_space.rank, tag)
             elseif local_rank == to_space.rank
-                to_val = poolget(to.handle; uniform=false)
+                to_val = dep_mod(poolget(to.handle; uniform=false))
                 val, inplace = recv_yield!(to_val, from_space.comm, from_space.rank, tag)
                 if !inplace
                     # Dense payloads may arrive host-staged; materialize in
                     # dest storage so inner move! sees matching spaces
                     val = mpi_localize(to_space.innerSpace, val)
-                    move!(dep_mod, to_space.innerSpace, from_space.innerSpace, to_val, val)
+                    move!(identity, to_space.innerSpace, from_space.innerSpace, to_val, val)
                 end
             end
         else
@@ -2047,6 +2126,15 @@ end
 # uniform Chunk (real payload on the destination, placeholder elsewhere).
 # Both ranks run move: owner does egress before send, dest does ingress after
 # recv. Chunk type is computed uniformly on every rank via move_type.
+#
+# The result is a Datadeps slot copy, which Datadeps frees at region end. Like
+# the generic leaf (`tochunk(libc_backed(move(...)))`), the payload is made
+# Libc-backed so that free actually releases it; this has to happen here, on
+# the rank holding the payload, because the Chunk returned to every rank is
+# only a handle (`libc_backed` passes a Chunk through unchanged). Only the
+# destination rank's local storage is affected, never the Chunk's type or the
+# messages exchanged, so the ranks stay uniform. `libc_backed` leaves anything
+# but a CPU isbits `Array` alone, so device payloads are unaffected.
 function mpi_endpoint_transfer(accel::MPIAcceleration, from_proc, to_proc, from_space, to_space, w::MPIWireValue{T}) where T
     local_rank = MPI.Comm_rank(accel.comm)
     from_mpi = as_mpi_proc(from_proc, from_space)
@@ -2059,6 +2147,11 @@ function mpi_endpoint_transfer(accel::MPIAcceleration, from_proc, to_proc, from_
         # converting between inner spaces (e.g. CPU -> GPU) when they differ
         if local_rank == from_space.rank
             value = move(from_mpi, to_mpi, wire_value(w))
+            # Within one space `move` is the identity: the "copy" is the value
+            # itself, which must be neither duplicated nor ever freed.
+            if from_space != to_space
+                value = Dagger.libc_backed(value)
+            end
             return tochunk(value, to_proc, to_space; type=T_new)
         else
             return tochunk(nothing, to_proc, to_space; type=T_new)
@@ -2085,9 +2178,14 @@ function mpi_endpoint_transfer(accel::MPIAcceleration, from_proc, to_proc, from_
         send_yield(value, accel.comm, to_space.rank, tag)
         return tochunk(nothing, to_proc, to_space; type=T_new)
     elseif local_rank == to_space.rank
-        value = recv_yield(accel.comm, from_space.rank, tag)
-        # Dest: ingress move into this space's native storage
+        # Dest: receive a CPU slot's dense payload straight into Libc memory
+        # (see `mpi_slot_alloc`); a device slot's host staging stays ordinary
+        alloc = to_space.innerSpace isa CPURAMMemorySpace ? mpi_slot_alloc : inplace_mpi_alloc
+        value = recv_yield(accel.comm, from_space.rank, tag, alloc)
+        # Ingress move into this space's native storage
         value = move(from_mpi, to_mpi, value)
+        # A no-op for a payload received into Libc memory; covers any other
+        value = Dagger.libc_backed(value)
         return tochunk(value, to_proc, to_space; type=T_new)
     else
         return tochunk(nothing, to_proc, to_space; type=T_new)
@@ -2162,8 +2260,9 @@ function move_rewrap(accel::MPIAcceleration, cache::AliasedObjectCache, from_pro
                 return mpi_endpoint_alloc(accel, to_proc, to_space, T_dest, w)
             end
         end
+        # The transfer makes its payload freeable on the destination rank
         return aliased_object!(cache, w) do w
-            return Dagger.libc_backed(mpi_endpoint_transfer(accel, from_proc, to_proc, from_space, to_space, w))
+            return mpi_endpoint_transfer(accel, from_proc, to_proc, from_space, to_space, w)
         end
     end
 
@@ -2266,8 +2365,8 @@ end
 # The aliased-object cache is a per-rank replicated store; every rank updates
 # its own copy at the same logical point during SPMD planning, so no
 # cross-rank communication is required here.
-function set_stored!(accel::MPIAcceleration, cache::AliasedObjectCache, value::Chunk, ainfo::AbstractAliasing)
-    set_stored!(unwrap(cache.chunk)::AliasedObjectCacheStore, cache.space, value, ainfo)
+function set_stored!(accel::MPIAcceleration, cache::AliasedObjectCache, value::Chunk, ainfo::AbstractAliasing, original::Bool=false)
+    set_stored!(unwrap(cache.chunk)::AliasedObjectCacheStore, cache.space, value, ainfo, original)
     return
 end
 function set_key_stored!(accel::MPIAcceleration, cache::AliasedObjectCache, space::MemorySpace, ainfo::AbstractAliasing, value::Chunk)
@@ -2446,6 +2545,11 @@ function mpi_execute_bcast_plan(f, args, proc::MPIProcessor)
 end
 
 # --- Running a task on a free thread of its rank --------------------------------------
+
+function Dagger.task_processor(proc::MPIProcessor{ThreadProc})
+    inner = ThreadProc(proc.innerProc.owner, Threads.threadid())
+    return MPIProcessor(inner, proc.comm, proc.rank)
+end
 #
 # `execute!(::ThreadProc)` binds the function to the processor's thread, so an MPI task
 # waits behind anything that occupies that thread without yielding (a long kernel, a
@@ -2456,46 +2560,49 @@ end
 # Datadeps and explicit pinning use, or a union of only some threads) did ask for one:
 # it stays on the thread of the processor the scheduler picked within that scope.
 
+function mpi_thread_scopes(proc::MPIProcessor)
+    key = (proc.comm, proc.rank)
+    while true
+        @lock MPI_PROC_CACHE_LOCK begin
+            haskey(MPIThreadScopesCache, key) && return MPIThreadScopesCache[key]
+        end
+        children = ensure_children!(proc.comm)
+        scopes = Dagger.ExactScope[]
+        for inner in children
+            inner isa ThreadProc || continue
+            push!(scopes, Dagger.ExactScope(MPIProcessor(inner, proc.comm, proc.rank)))
+        end
+        @lock MPI_PROC_CACHE_LOCK begin
+            # A processor callback may have refreshed children while these
+            # scopes were built outside the registry lock. Retry that snapshot.
+            if get(MPIClusterProcChildren, proc.comm, nothing) === children
+                return get!(MPIThreadScopesCache, key, scopes)
+            end
+        end
+    end
+end
+
 # Does `scope` leave out a thread of the rank of `proc`?
 function mpi_thread_requested(proc::MPIProcessor, scope)
     (scope === nothing || scope isa Dagger.AnyScope || scope === Dagger.DefaultScope()) && return false
-    nthreads = count(p -> p isa Dagger.ThreadProc, ensure_children!(proc.comm))
-    if scope isa Dagger.UnionScope
-        # A union of `ExactScope`s (what `scope(mpi_rank=...)` builds) is the common shape: count
-        # the distinct threads of this rank it names instead of testing every thread against it
-        named = 0
-        for sub in scope.scopes
-            if sub isa Dagger.ExactScope && sub.processor isa MPIProcessor{Dagger.ThreadProc}
-                p = sub.processor
-                (p.rank == proc.rank && p.comm == proc.comm) && (named += 1)
-            else
-                return mpi_thread_requested_slow(proc, scope)
-            end
+    thread_scopes = mpi_thread_scopes(proc)
+    # The scheduler has already established that this processor is eligible.
+    # On a one-thread rank there is no other CPU thread a scope could exclude.
+    length(thread_scopes) <= 1 && return false
+    members = scope isa Dagger.UnionScope ? mpi_exact_scope_members(scope) : nothing
+    if members !== nothing
+        for candidate in thread_scopes
+            haskey(members, candidate) || return true
         end
-        return named < nthreads
+        return false
     end
-    return mpi_thread_requested_slow(proc, scope)
+    return mpi_thread_requested_slow(thread_scopes, scope)
 end
-function mpi_thread_requested_slow(proc::MPIProcessor, scope)
-    for inner in ensure_children!(proc.comm)
-        inner isa Dagger.ThreadProc || continue
-        Dagger.proc_in_scope(MPIProcessor(inner, proc.comm, proc.rank), scope) || return true
+function mpi_thread_requested_slow(thread_scopes, scope)
+    for candidate in thread_scopes
+        Dagger.proc_in_scope(candidate.processor, scope) || return true
     end
     return false
-end
-
-# The task that runs `execute!` is a pooled, migratable task with its TLS in place, so
-# the function can simply be called: Julia runs it on whichever thread is free
-function mpi_run_unbound(f, args...; kwargs...)
-    if Dagger.task_logging_enabled()
-        Dagger.TimespanLogging.prof_task_put!(Dagger.get_tls().sch_handle.thunk_id.id)
-    end
-    try
-        return @invokelatest f(args...; kwargs...)
-    catch err
-        err isa InterruptException && rethrow()
-        rethrow(CapturedException(err, catch_backtrace()))
-    end
 end
 
 # Start the task of an MPI processor already pinned to the thread of its inner processor.
@@ -2515,7 +2622,7 @@ end
 function mpi_execute_inner(proc::MPIProcessor, f, args...; kwargs...)
     if proc.innerProc isa ThreadProc && Dagger.in_task() &&
        !mpi_thread_requested(proc, Dagger.get_tls().task_spec.scope)
-        return mpi_run_unbound(f, args...; kwargs...)
+        return Dagger.execute_thread_function(f, args...; kwargs...)
     end
     return execute!(proc.innerProc, f, args...; kwargs...)
 end
@@ -2560,7 +2667,9 @@ function mpi_execute_body(proc::MPIProcessor, f, args...; kwargs...)
         elseif local_rank == from_space.rank
             first(processors(from_space.innerSpace))
         else
-            ThreadProc(myid(), 1)
+            # The first default-pool thread; thread 1 is interactive
+            # whenever an interactive thread exists.
+            ThreadProc(myid(), Dagger.first_default_tid())
         end
         execute!(local_proc, f, raw_args...; kwargs...)
         space = memory_space(nothing, proc)::MPIMemorySpace
@@ -2680,8 +2789,6 @@ function initialize_acceleration!(a::MPIAcceleration)
         a.comm in comms
     end
     already && return
-    # Tiles crossing ranks are libc buffers allocated and freed per region: keep their pages in the heap
-    Dagger.tune_malloc!()
     if !MPI.Initialized()
         MPI.Init(;threadlevel=:multiple)
     end

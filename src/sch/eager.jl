@@ -45,7 +45,9 @@ function init_eager()
     # wakes up. Further testing is needed.
     sched_task = @task try
         sopts = SchedulerOptions(;allow_errors=true)
-        opts = Dagger.Options((;scope=Dagger.ExactScope(Dagger.ThreadProc(1, 1)),
+        # The first default-pool thread, not thread 1: when an interactive
+        # thread exists it is thread 1, and Dagger has no processor for it.
+        opts = Dagger.Options((;scope=Dagger.ExactScope(Dagger.ThreadProc(1, Dagger.first_default_tid())),
                                 occupancy=Dict(Dagger.ThreadProc=>0),
                                 time_util=Dict(Dagger.ThreadProc=>0)))
         Dagger.compute(ctx, Dagger._delayed(eager_thunk, opts)();
@@ -53,6 +55,15 @@ function init_eager()
     catch err
         # Scheduler halting is considered normal
         err isa SchedulerHaltedException && return
+        # So is a halt requested by `cancel!(; halt_sch=true)`, which warns about
+        # it on the caller's side. The halt ends the eager task normally; should
+        # a cancellation interrupt it anyway, say so briefly instead of printing
+        # a scheduler error with its backtrace.
+        state = EAGER_STATE[]
+        if state !== nothing && state.halt_cancelled[]
+            @warn "Dagger's eager scheduler task was interrupted while `cancel!` halted the scheduler"
+            return
+        end
 
         iob = IOContext(IOBuffer(), :color=>true)
         println(iob, "Error in eager scheduler:")

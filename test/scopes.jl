@@ -27,7 +27,10 @@
     ps1_ch = Dagger.tochunk(nothing, OSProc(), ps1)
     ps2_ch = Dagger.tochunk(nothing, OSProc(), ps2)
 
-    es1, es2 = ExactScope(Dagger.ThreadProc(wid1, 1)), ExactScope(Dagger.ThreadProc(wid2, 2))
+    # The workers' first two threads: not 1 and 2 when they have an
+    # interactive thread (Julia 1.12+ adds one to `-t2`)
+    t1, t2 = remotecall_fetch(Dagger.default_pool_tids, wid1)
+    es1, es2 = ExactScope(Dagger.ThreadProc(wid1, t1)), ExactScope(Dagger.ThreadProc(wid2, t2))
     es1_ch = Dagger.tochunk(nothing, OSProc(), es1)
     es2_ch = Dagger.tochunk(nothing, OSProc(), es2)
 
@@ -96,11 +99,11 @@
         # One process
         ts = fetch.([Dagger.@spawn exact_scope_test(isodd(i) ? es1_ch : es2_ch) for i in 1:20])
         @test all(x->x.owner==wid1, ts[1:2:20])
-        @test all(x->x.owner==wid2&&x.tid==2, ts[2:2:20])
+        @test all(x->x.owner==wid2&&x.tid==t2, ts[2:2:20])
 
         # Same process
         t = fetch(Dagger.@spawn exact_scope_test(es1_ch, es1_ch))
-        @test t.owner == wid1 && t.tid == 1
+        @test t.owner == wid1 && t.tid == t1
 
         # Different process, different processor
         for (ch1, ch2) in [(es1_ch, es2_ch), (es2_ch, es1_ch)]
@@ -108,7 +111,7 @@
         end
 
         # Same process, different processor
-        es1_2 = ExactScope(Dagger.ThreadProc(wid1, 2))
+        es1_2 = ExactScope(Dagger.ThreadProc(wid1, t2))
         es1_2_ch = Dagger.tochunk(nothing, OSProc(), es1_2)
         for (ch1, ch2) in [(es1_ch, es1_2_ch), (es1_2_ch, es1_ch)]
             @test_throws_unwrap (Dagger.DTaskFailedException, Dagger.Sch.SchedulingException) reason<"Current scope and argument Chunk scope are not compatible:" fetch(Dagger.@spawn ch1 + ch2)
@@ -255,13 +258,13 @@
         @test all(proc->proc in comp_procs, Dagger.get_processors(OSProc(wid1)))
         @test !any(proc->proc in comp_procs, Dagger.get_processors(OSProc(wid2)))
 
-        scope = Dagger.scope(worker=wid1, thread=2)
+        scope = Dagger.scope(worker=wid1, thread=t2)
         comp_procs = Dagger.compatible_processors(scope)
         @test Dagger.num_processors(scope) == length(comp_procs)
         @test length(comp_procs) == 1
         @test !all(proc->proc in comp_procs, Dagger.get_processors(OSProc(wid1)))
         @test !all(proc->proc in comp_procs, Dagger.get_processors(OSProc(wid2)))
-        @test Dagger.ThreadProc(wid1, 2) in comp_procs
+        @test Dagger.ThreadProc(wid1, t2) in comp_procs
 
         scope = Dagger.scope(workers=[wid1, wid2])
         comp_procs = Dagger.compatible_processors(scope)
@@ -275,7 +278,7 @@
 
     @testset "scope comparison" begin
         scope1 = Dagger.scope(worker=wid1)
-        scope2 = Dagger.scope(worker=wid1, thread=1)
+        scope2 = Dagger.scope(worker=wid1, thread=t1)
         @test issubset(scope2, scope1)
         @test !issubset(scope1, scope2)
         @test issetequal(scope1, scope1)

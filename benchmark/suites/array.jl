@@ -50,6 +50,14 @@ function array_suite(ctx; method, accels)
                 setup = (X = rand(Blocks($b, $b), $T, $N, $N; assignment=$fixture_assignment); wait(X)),
                 teardown = (X = nothing; @everywhere GC.gc()))
 
+            if fixture_assignment === :cyclicrow
+                sub["add! (fixed destination)"] = @benchmarkable(wait(Y .= X .+ X),
+                    setup = (X = rand(Blocks($b, $b), $T, $N, $N; assignment=$fixture_assignment);
+                             Y = DArray{$T}(undef, Blocks($b, $b), $N, $N; assignment=$fixture_assignment);
+                             wait(X); wait(Y)),
+                    teardown = (X = nothing; Y = nothing; @everywhere GC.gc()))
+            end
+
             sub["map (sin.(X))"] = @benchmarkable(wait(sin.(X)),
                 setup = (X = rand(Blocks($b, $b), $T, $N, $N; assignment=$fixture_assignment); wait(X)),
                 teardown = (X = nothing; @everywhere GC.gc()))
