@@ -52,6 +52,7 @@ end
             counts = Dagger.dynamic_for(i -> (hits[i] += 1), 2; workers=2, chunk=huge_chunk)
             @test hits == [1, 1]
             @test sum(counts) == 2
+            @test Dagger.dynamic_reduce(identity, +, 2; workers=2, chunk=huge_chunk) == 3
         end
         # (a worker that was started with a chunk of 0 would never finish; keep it off the driver's thread so a missing check is a
         # failed test and not a hang)

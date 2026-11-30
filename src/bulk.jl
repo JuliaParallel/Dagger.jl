@@ -183,7 +183,7 @@ function dynamic_reduce_async(f, op, n::Integer, args...; init=NoLoopInit(), chu
         init isa NoLoopInit && throw(ArgumentError("dynamic_reduce of an empty range needs `init`"))
         return Dagger.@spawn identity(init)
     end
-    chunk = Int(something(chunk, max(1, cld(n, 64))))
+    chunk = Int(min(something(chunk, max(1, cld(n, 64))), n))
     nchunks = cld(n, chunk)
     workers = max(1, min(Int(workers), nchunks))
     scope = scope === nothing ? local_scope() : scope
