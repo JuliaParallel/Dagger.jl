@@ -189,6 +189,30 @@ end
     @test all(s -> s.ntasks == 0 && s.section_tasks == 0, timings)
 end
 
+@testset "Bounded timing loss is explicit" begin
+    capture = Dagger.with_datadeps_timing() do
+        region = Dagger.HierTimingRegion(;event_limit=2, report=false)
+        Dagger.with_hier_timing_region(region) do
+            for n in 1:4
+                Dagger.hier_log!(Dagger.LogHierSlot, 0x01, Dagger.LogHierSlotId(:total), UInt64(n))
+            end
+            @test length(region.slot) == 2
+            @test_logs (:warn, r"planning timing is incomplete") begin
+                Dagger.report_hier_stats(1, 1, 1; planner=:flat)
+            end
+        end
+    end
+    stats = only(capture)
+    @test !stats.complete && stats.dropped_events == 2
+    @test stats.slot_count == 2 && stats.slot_ns == 3
+    clean = Dagger.with_datadeps_timing() do
+        Dagger.spawn_datadeps(;hierarchical=false) do
+            nothing
+        end
+    end
+    @test only(clean).complete && only(clean).dropped_events == 0
+end
+
 @testset "Datadeps planning timing" begin
     old = (Dagger.HIER_TIMING[], Dagger.HIER_TIMING_REPORT[])
     A = zeros(4, 4); B = ones(4, 4)

@@ -486,7 +486,10 @@ function report_hier_stats(ntasks::Int, nargs::Int, npartitions::Int; planner::S
     end
     sections = NamedTuple{HIER_SECTIONS}(map(s -> get(section_ns, s, UInt64(0)), HIER_SECTIONS))
 
-    stats = (;planner, ntasks, nargs, npartitions,
+    region = hier_timing_region()
+    dropped_events = region === nothing ? 0 : region.dropped_events
+    complete = iszero(dropped_events)
+    stats = (;planner, ntasks, nargs, npartitions, complete, dropped_events,
              prescan_ns=ns(:prescan), aliasing_ns=ns(:aliasing), dag_ns=ns(:dag),
              partition_ns=ns(:partition), schedule_ns=ns(:schedule), epilogue_ns=ns(:epilogue),
              flush_ns=ns(:flush), close_ns=ns(:close), sections, section_tasks,
@@ -498,7 +501,7 @@ function report_hier_stats(ntasks::Int, nargs::Int, npartitions::Int; planner::S
             push!(capture.stats, stats)
         end
     end
-    region = hier_timing_region()
+    complete || @warn "Datadeps planning timing is incomplete: event buffers reached their limits" dropped_events
     (region === nothing ? hier_timing_report() : region.report) && _print_hier_stats(stats)
     return stats
 end
@@ -530,6 +533,7 @@ function _print_hier_stats(stats)
     if stats.flush_ns + stats.close_ns > 0
         tail *= "\n  final flush $(ms(stats.flush_ns)) ms, close_submitter! (waits for the submitter) $(ms(stats.close_ns)) ms"
     end
+    stats.complete || (tail *= "\n  incomplete: $(stats.dropped_events) timing events dropped")
     @info head * tail
     return nothing
 end
@@ -559,7 +563,9 @@ end
 The planning timings of the most recently planned Datadeps region, recorded while
 timing was on (see [`Dagger.datadeps_timing!`](@ref)), or `nothing`. Times are in
 nanoseconds; `sections` holds the per-section totals of the per-task planning step
-over `section_tasks` tasks.
+over `section_tasks` tasks. `complete` is false if the bounded event buffers
+overflowed; `dropped_events` counts omitted events. An incomplete report always
+emits a warning, including when `report=false`.
 """
 last_datadeps_timing() = lock(() -> LAST_HIER_STATS[], HIER_STATS_LOCK)
 
