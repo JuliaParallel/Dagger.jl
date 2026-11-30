@@ -964,6 +964,7 @@ Logic per field:
 - Otherwise (typically other struct types), recurse into the field: `move!(getfield(to, fieldname), getfield(from, fieldname))`.
 """
 function move!(to::T, from::T) where T
+    to === from && return to
     # If T itself is not a struct type, this field-by-field logic doesn't apply.
     !isstructtype(T) && return to
 
@@ -972,7 +973,7 @@ function move!(to::T, from::T) where T
         val_from = getfield(from, fname)
 
         # Skip condition from the problem description
-        if !ismutable(T) && !ismutable(val_from) && Base.datatype_pointerfree(typeof(val_from))
+        if !ismutabletype(T) && !ismutable(val_from) && Base.datatype_pointerfree(typeof(val_from))
             continue
         end
 
@@ -1002,7 +1003,7 @@ function move!(to::T, from::T) where T
                typeof(val_from) <: String ||
                typeof(val_from) <: Type ||
                typeof(val_from) <: Function
-            if ismutable(T)
+            if ismutabletype(T)
                 try
                     setfield!(to, fname, val_from)
                 catch e
@@ -1011,7 +1012,7 @@ function move!(to::T, from::T) where T
             end
             # If T is immutable, simple fields cannot be changed (and should have been skipped if also immutable & pointerfree)
         elseif isstructtype(typeof(val_from)) && !ismutable(val_from) # Field is an immutable struct
-            if ismutable(T) # Parent is mutable
+            if ismutabletype(T) # Parent is mutable
                 try
                     setfield!(to, fname, val_from) # Replace the immutable struct instance
                 catch e
