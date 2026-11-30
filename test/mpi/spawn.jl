@@ -107,3 +107,21 @@ reftid_size() = lock(d -> length(d), MPIExt._MPIREF_TID)
     @test fetch(t) == 42
     @test allequal(MPI.Allgather(Int(t.uid), comm))
 end
+
+mpi_spawn_wide(xs...) = sum(xs)
+@testset "Wide macro calls preserve MPI result metadata" begin
+    for checks in (true, false)
+        Dagger.check_uniformity!(checks)
+        try
+            for nargs in (Dagger.TYPED_SPAWN_MAX_ARGS,
+                          Dagger.TYPED_SPAWN_MAX_ARGS + 1,
+                          Dagger.TYPED_SPAWN_MAX_ARGS + 4)
+                task = Dagger.@spawn mpi_spawn_wide(fill(2, nargs)...)
+                @test Dagger.chunktype(task) === Int
+                @test fetch(task) == 2nargs
+            end
+        finally
+            Dagger.check_uniformity!(true)
+        end
+    end
+end
