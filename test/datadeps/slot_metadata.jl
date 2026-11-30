@@ -2,7 +2,7 @@
 # registers the header/children protocol required for storage-sharing wrappers.
 @everywhere begin
     struct LeafMetadataBox
-        id::Int
+        id
         data
     end
     struct RewrappedMetadataBox
@@ -32,6 +32,10 @@ end
     @test !Dagger.slot_metadata_needs_check(RewrappedMetadataBox)
     @test Dagger.leaf_metadata_equal(LeafMetadataBox(1, [0.0]), LeafMetadataBox(1, [2.0]))
     @test !Dagger.leaf_metadata_equal(LeafMetadataBox(1, [0.0]), LeafMetadataBox(2, [0.0]))
+    @test Dagger.leaf_metadata_equal(Float64, Float64)
+    @test !Dagger.leaf_metadata_equal(Float64, Int)
+    @test !Dagger.leaf_metadata_equal(:left, :right)
+    @test !Dagger.leaf_metadata_equal(LeafMetadataBox(Float64, [0.0]), LeafMetadataBox(Int, [0.0]))
     if length(procs()) > 1
         worker = first(workers())
         for hierarchical in (false, true)
@@ -45,8 +49,9 @@ end
                 @test fetch(result) == (id, 4.0)
                 @test data == ones(4)
             end
+            for (first_header, second_header) in ((1, 2), (Float64, Int), (:left, :right))
             data = zeros(4)
-            a, b = LeafMetadataBox(1, data), LeafMetadataBox(2, data)
+            a, b = LeafMetadataBox(first_header, data), LeafMetadataBox(second_header, data)
             err = try
                 Dagger.spawn_datadeps(; hierarchical) do
                     Dagger.@spawn scope=Dagger.scope(;worker) metadata_box_write!(InOut(a))
@@ -58,6 +63,7 @@ end
             end
             @test err !== nothing
             @test occursin("move_rewrap_parts", sprint(showerror, err))
+            end
         end
     else
         @test_skip false

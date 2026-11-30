@@ -706,7 +706,10 @@ slot_metadata_needs_check(::Type{C}) where {T,C<:Chunk{T}} = slot_metadata_needs
 # match; payload contents may have changed since the source was registered.
 leaf_metadata_equal(x, y) = false
 leaf_metadata_equal(x::String, y::String) = isequal(x, y)
+leaf_metadata_equal(x::Type, y::Type) = x === y
+leaf_metadata_equal(x::Symbol, y::Symbol) = x === y
 function leaf_metadata_equal(x::T, y::T) where T
+    type_may_alias(T) || return isequal(x, y)
     ismutabletype(T) && return true
     isbitstype(T) && return x === y
     isstructtype(T) || return x === y
