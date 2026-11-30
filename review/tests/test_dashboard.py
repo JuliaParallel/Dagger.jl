@@ -82,6 +82,26 @@ class DashboardTest(unittest.TestCase):
         path.write_text(json.dumps({**report, "answer_round": 2}))
         self.assertEqual(dashboard.merge_order(self.row())[0], 0)
 
+    def test_pr_brief_requires_a_current_diff_and_committed_head(self):
+        (self.folder / "pr.json").write_text(json.dumps(self.metadata))
+        (self.folder / "brief.md").write_text("# Review")
+        path = self.folder / "report.validated.json"
+        path.write_text(json.dumps({"repo": {"head": self.metadata["head"], "diff_id": "old"}}))
+        (self.folder / "evidence.json").write_text(json.dumps({"repo": {"diff_id": "new"}}))
+        with mock.patch.object(worktree, "worktrees", return_value=[self.tree]), \
+                mock.patch.object(worktree, "registered_outputs", return_value={}):
+            output, = dashboard.reviews(self.tree["path"])
+        row = dashboard.status_row(output, self.remote, fresh=True)
+        self.assertTrue(row["stale"])
+        self.assertEqual(row["action"], "Refresh the brief for the collected change")
+        self.assertIsNone(row["finding_score"])
+
+        path.write_text(json.dumps({"repo": {"head": "WORKTREE", "diff_id": "new"}}))
+        self.assertTrue(dashboard.status_row(output, self.remote, fresh=True)["stale"])
+
+        path.write_text(json.dumps({"repo": {"head": self.metadata["head"], "diff_id": "new"}}))
+        self.assertEqual(dashboard.merge_order(dashboard.status_row(output, self.remote, fresh=True))[0], 0)
+
     def test_dashboard_does_not_bind_a_maintainer_request(self):
         report = {"repo": {"head": self.metadata["head"]}, "categories": {}, "findings": [
             {"id": "F1", "title": "A finding", "severity": "blocker", "claims": []}

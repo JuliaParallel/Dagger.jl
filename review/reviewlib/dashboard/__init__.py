@@ -69,14 +69,13 @@ def reviews(repo):
                 except (OSError, ValueError):
                     pass  # Can be observed while `start` rewrites pr.json.
             collected = {}
-            if not pr:
-                try:
-                    evidence = folder / "evidence.json"
-                    if not evidence.is_symlink():
-                        collected = json.loads(evidence.read_text(encoding="utf-8"))
-                except (OSError, ValueError):
-                    pass  # The output may consist only of an existing brief.
-                pr = collected.get("pr") or {}
+            try:
+                evidence = folder / "evidence.json"
+                if not evidence.is_symlink():
+                    collected = json.loads(evidence.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                pass  # The output may consist only of an existing brief.
+            pr = pr or collected.get("pr") or {}
             if not pr and not collected and not any((folder / name).is_file()
                                                     for name in ("report.validated.json", "brief.md")):
                 continue
@@ -126,7 +125,7 @@ def action_for(row):
     if row["whole_hold"]:
         return "waiting", "Check the condition for releasing the review"
     if row["stale"]:
-        action = ("Refresh and review the new head" if row["number"] is not None
+        action = ("Refresh and review the new head" if row["head_stale"]
                   else "Refresh the brief for the collected change")
         return "review", action
     if row.get("rerun_pending"):
@@ -202,23 +201,26 @@ def status_row(output, remote, fresh):
     reviewed = (report or {}).get("repo") or {}
     collected = output.collected.get("repo") or {}
     report_head = reviewed.get("head")
+    diff_stale = bool(reviewed.get("diff_id") and collected.get("diff_id") and
+                      reviewed["diff_id"] != collected["diff_id"])
+    head_stale = False
     key = output.key
     name, number = key or ("", None)
     if key:
         known_head = pr.get("head") or pr.get("head_commit")
         head = (remote or {}).get("headRefOid") or known_head
-        stale = bool(validate.superseded(known_head, head) or validate.superseded(report_head, head))
+        head_stale = bool(validate.superseded(known_head, head) or validate.superseded(report_head, head))
+        stale = diff_stale or head_stale or report_head == "WORKTREE"
     else:
         head = collected.get("head") or report_head or w.get("head")
-        stale = bool(reviewed.get("diff_id") and collected.get("diff_id") and
-                     reviewed["diff_id"] != collected["diff_id"])
+        stale = diff_stale
     title = pr.get("title") or (report or {}).get("title") or w.get("branch") or Path(w["path"]).name
     row.update(
         id=output.token, number=number, title=title, author=pr.get("author"),
         path=w["path"], branch=w.get("branch"), repository=name, live=fresh and remote is not None,
         url=f"https://github.com/{name}/pull/{number}" if name else None,
         state=(remote or {}).get("state") or pr.get("state"), head=head, report_head=report_head, stale=stale,
-        rerun_pending=rerun_pending,
+        head_stale=head_stale, rerun_pending=rerun_pending,
         draft=(remote or {}).get("isDraft"), mergeable=(remote or {}).get("mergeable"), ci=(remote or {}).get("ci"),
         local_error=local_error, unresolved=answers.unresolved(bindings) if report else [],
         whole_hold=any(r["state"] == "review" for r in holds),
