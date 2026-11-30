@@ -2808,9 +2808,7 @@ const MPI_LOCAL_ID_COUNTER = Threads.Atomic{Int}(MPI_LOCAL_ID_BASE)
 function Dagger.eager_next_id(accel::MPIAcceleration)
     accel.comm == MPI.COMM_WORLD && return Dagger.eager_next_id()
     if accel.comm != MPI.COMM_SELF
-        g = lock(MPI_GROUPS) do groups
-            get(groups, accel.comm, nothing)
-        end
+        g = @lock MPI_GROUPS get(MPI_GROUPS.payload, accel.comm, nothing)
         g === nothing && error("Task ids of a group graph need the group to be registered (`Dagger.with_group`)")
         c = Threads.atomic_add!(g.counter, 1)
         # Only the low 22 bits reach the wire. Stop before those tags repeat, and keep
