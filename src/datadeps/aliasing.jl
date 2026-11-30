@@ -1627,10 +1627,10 @@ function add_unkeyed_user!(unkeyed::UnkeyedSlots, state::DataDepsState, arg_w::A
 end
 
 """
-    push_copy_users_syncdeps!(state, key::CopyKey, syncdeps)
+    copy_users(state, key::CopyKey)
 
-Add to `syncdeps` every task that used the slot holding the `CopyKey` copy
-`key`, so that the copy's region-end free waits for them (see `UnkeyedSlots`).
+Return every task that used the slot holding `key`, so its region-end free
+can wait for them and inspect their results (see `UnkeyedSlots`).
 """
 function copy_users(state::DataDepsState, key::CopyKey)
     unkeyed = state.unkeyed_slots
