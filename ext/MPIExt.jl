@@ -2726,23 +2726,33 @@ accel_matches_proc(accel::MPIAcceleration, proc) = false
 # shuts the scheduler down again afterwards; it is skipped if that fails.
 using PrecompileTools: @compile_workload
 function mpi_precompile_workload()
-    Dagger.accelerate!(MPIAcceleration(MPI.COMM_WORLD))
-    c1 = Dagger.tochunk(zeros(4, 4))
-    c2 = Dagger.tochunk(zeros(4, 4))
-    Dagger.spawn_datadeps() do
-        Dagger.spawn(copyto!, Dagger.InOut(c1), Dagger.In(c2))
-        Dagger.spawn(copyto!, Dagger.InOut(c2), Dagger.In(c1))
+    accel = MPIAcceleration(MPI.COMM_WORLD)
+    try
+        Dagger.accelerate!(accel)
+        c1 = Dagger.tochunk(zeros(4, 4))
+        c2 = Dagger.tochunk(zeros(4, 4))
+        Dagger.spawn_datadeps() do
+            Dagger.spawn(copyto!, Dagger.InOut(c1), Dagger.In(c2))
+            Dagger.spawn(copyto!, Dagger.InOut(c2), Dagger.In(c1))
+        end
+        fetch(c1); fetch(c2)
+    finally
+        # Initialization may fail after starting the relay but before
+        # accelerate! installs the acceleration in task-local state.
+        try
+            finalize_acceleration!(accel)
+        finally
+            Dagger.set_task_acceleration!(Dagger.DistributedAcceleration())
+            # Cached processors describe the one-thread precompile child,
+            # not the process that will later load the extension image.
+            lock(MPI_PROC_CACHE_LOCK) do
+                empty!(MPIClusterProcChildren)
+                empty!(MPIUniformProcsCache)
+            end
+            lock(MPI_INITIALIZED_COMMS) do comms; empty!(comms); end
+            lock(MPI_NODE_UUIDS) do m; empty!(m); end
+        end
     end
-    fetch(c1); fetch(c2)
-    Dagger.accelerate!(Dagger.DistributedAcceleration())
-    # What the workload cached describes the precompilation process (one thread, one rank). It must not be baked
-    # into the image: a process that loads the image would see that one-thread processor list on every rank.
-    lock(MPI_PROC_CACHE_LOCK) do
-        empty!(MPIClusterProcChildren)
-        empty!(MPIUniformProcsCache)
-    end
-    lock(MPI_INITIALIZED_COMMS) do comms; empty!(comms); end
-    lock(MPI_NODE_UUIDS) do m; empty!(m); end
     return nothing
 end
 # `MPI_Init` aborts in a process that an MPI launcher started as a rank but that is not meant to be one (this is
@@ -2753,8 +2763,14 @@ mpi_launched() = any(k -> haskey(ENV, k), ("PMI_RANK", "PMIX_RANK", "OMPI_COMM_W
         @warn "MPIExt precompile workload skipped: precompiling under an MPI launcher"
     else
         try
-            mpi_precompile_workload()
-            Dagger.shutdown_precompile_workload!()
+            try
+                mpi_precompile_workload()
+            finally
+                # A failed region can leave the scheduler running too.
+                if Dagger.Sch.EAGER_STATE[] !== nothing
+                    Dagger.shutdown_precompile_workload!()
+                end
+            end
         catch err
             @warn "MPIExt precompile workload skipped" exception=err
         end
