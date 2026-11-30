@@ -16,6 +16,10 @@ struct DataDepsTaskQueue{Scheduler<:DataDepsScheduler} <: AbstractTaskQueue
         task_to_id = Dict{DTask,Int}()
         return new{typeof(scheduler)}(upper_queue, seen_tasks, g, task_to_id, scheduler)
     end
+    # The async wrapper changes submission only; the caller retains ownership
+    # of the existing task vector and graph for the duration of planning.
+    DataDepsTaskQueue(upper_queue, queue::DataDepsTaskQueue{Scheduler}) where {Scheduler} =
+        new{Scheduler}(upper_queue, queue.seen_tasks, queue.g, queue.task_to_id, queue.scheduler)
 end
 
 function enqueue!(queue::DataDepsTaskQueue, pair::DTaskPair)
@@ -147,8 +151,7 @@ function distribute_tasks!(queue::DataDepsTaskQueue)
         (length(queue.seen_tasks) >= DATADEPS_FLAT_ASYNC_MIN && Threads.nthreads() > 1))
         Threads.atomic_add!(DATADEPS_FLAT_ASYNC_REGIONS, 1)
         aeq = AsyncEnqueueQueue(queue.upper_queue, ReentrantLock())
-        aqueue = DataDepsTaskQueue(aeq; scheduler=queue.scheduler)
-        append!(aqueue.seen_tasks, queue.seen_tasks)
+        aqueue = DataDepsTaskQueue(aeq, queue)
         try
             # N.B. Copy and free tasks are spawned through the *scoped* task queue; routing them through
             # the async queue as well keeps them behind the compute tasks whose thunks they depend on
