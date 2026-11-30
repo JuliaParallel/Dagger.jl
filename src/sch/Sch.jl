@@ -2201,9 +2201,9 @@ Executes a batch of tasks on `to_proc`, returning their results through
 """
 # Rotates where `do_tasks` starts looking for a runner to wake, so that the same runners are not always the thieves
 const KICK_CURSOR = Threads.Atomic{Int}(0)
-# Bound eligibility probes per batch. Larger cross-products use the ordinary
-# broad wakeup, so a batch cannot spend runners × tasks time filtering wakeups.
-const MAX_KICK_SCOPE_CHECKS = 64
+# Bound probes by a constant multiple of runners + tasks. This preserves
+# selective waking for small batches even on very large thread pools.
+const MAX_KICK_SCOPE_CHECKS = 8
 
 # Test hook: called by `do_tasks` right after it enqueued a batch, i.e. from the moment on at which another runner may take, run and
 # recycle the specs. Tests set it to a sleep to make that window wide; `nothing` (the default) costs one load and compare per batch.
@@ -2319,11 +2319,13 @@ function do_tasks(to_proc, return_queue, tasks)
     # of unscoped tasks at 32 threads and more. A runner that is not parked will look at the
     # queues again by itself (see `ProcessorInternalState.parked`), and one that cannot take any
     # of the tasks (scope, acceleration, free occupancy) would only go back to sleep.
+    # If exact eligibility would exceed a linear probe budget, wake broadly and
+    # leave compatibility checks to stealing instead.
     states_vec = states_snapshot!(STATES_CACHE_TLV[], proc_states(uid))
     nstates = length(states_vec)
     nkick = 0
     maxkick = length(kick_scopes)
-    broad_kick = nstates > div(MAX_KICK_SCOPE_CHECKS, maxkick)
+    broad_kick = nstates > div(MAX_KICK_SCOPE_CHECKS * (nstates + maxkick), maxkick)
     start_idx = nstates <= 1 ? 1 : mod1(Threads.atomic_add!(KICK_CURSOR, 1), nstates)
     for state_offset in 0:(nstates-1)
         state_idx = start_idx + state_offset
