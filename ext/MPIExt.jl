@@ -1699,13 +1699,21 @@ end
 
 WeakChunk(c::Chunk{T,H}) where {T,H<:MPIRef} = WeakChunk(c.handle.rank, c.handle.id.id, WeakRef(c), T)
 
+# A collective fetch uses the allocator of its reference communicator even
+# when the driver is temporarily planning a rank-local graph.
+function mpi_fetch_tag(comm::MPI.Comm)
+    a = Dagger.current_acceleration()
+    a isa MPIAcceleration && a.comm == comm && return to_tag()
+    return Dagger.with_acceleration(to_tag, MPIAcceleration(comm))
+end
+
 function MemPool.poolget(ref::MPIRef; uniform::Bool=uniform_execution())
     @assert uniform || ref.rank == MPI.Comm_rank(ref.comm) "MPIRef rank mismatch: $(ref.rank) != $(MPI.Comm_rank(ref.comm))"
     # A communicator of size one has nobody to broadcast to, and the tag a broadcast takes
     # would be a generic id that only this rank consumes
     uniform && MPI.Comm_size(ref.comm) == 1 && return poolget(ref.innerRef)
     if uniform
-        tag = to_tag()
+        tag = mpi_fetch_tag(ref.comm)
         if ref.rank == MPI.Comm_rank(ref.comm)
             return bcast_yield(ref.comm, ref.rank, tag, poolget(ref.innerRef))
         else
@@ -2934,7 +2942,9 @@ end
 
 function Dagger.per_rank(f, ::Type{T}) where {T}
     comm = MPI.COMM_WORLD
-    ids = [take_ref_id!() for _ in 1:MPI.Comm_size(comm)]
+    ids = Dagger.with_acceleration(MPIAcceleration(comm)) do
+        [take_ref_id!() for _ in 1:MPI.Comm_size(comm)]
+    end
     return mpi_handoff(f, T, comm, ids)
 end
 

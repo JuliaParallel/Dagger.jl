@@ -244,3 +244,23 @@ include("handoff.jl")
 within(120, "rank-local handoff failures") do
     test_mpi_handoff(Dagger.per_rank, MPI.COMM_WORLD)
 end
+
+within(120, "world handoff ids inside a rank-local driver") do
+    @testset "per_rank reserves world ids despite ambient acceleration" begin
+        chunks = Dagger.with_rank_local() do
+            fetch.([Dagger.@spawn(local_inc(i)) for i in 1:rank+2])
+            Dagger.per_rank(Int) do
+                rank + 1
+            end
+        end
+        ids = map(c -> c.handle.id, chunks)
+        @test allequal(MPI.Allgather(hash(ids), comm))
+        @test fetch.(chunks) == collect(1:nranks)
+        values = Dagger.with_rank_local() do
+            fetch.([Dagger.@spawn(local_inc(i)) for i in 1:rank+3])
+            fetch.(chunks)
+        end
+        @test values == collect(1:nranks)
+        @test allequal(MPI.Allgather(Int(Dagger.eager_next_id()), comm))
+    end
+end
