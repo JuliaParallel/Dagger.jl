@@ -1217,3 +1217,11 @@ this section verbatim). Each entry is one bullet starting with `- `.
     the protocol alone is not enough for them. Test with a remote reader
     *and* a remote writer, in both orders: in one process every slot is the
     argument itself, so none of this is visible.
+
+109. **A cache hit that skips an MPI collective must not depend on wrapper GC.**
+    Keying a communicator cache by its raw MPI handle is insufficient if the
+    entry still holds only a weak reference to the original Julia wrapper.
+    Equivalent wrappers can keep the MPI communicator live while the cached
+    wrapper disappears on one rank; that rank duplicates while its peers skip
+    the collective. Retain the source wrapper until explicit communicator or
+    acceleration teardown, and keep request contexts alive through completion.

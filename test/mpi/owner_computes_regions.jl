@@ -213,7 +213,14 @@ end
     cpus = filter(p -> p.innerProc isa Dagger.ThreadProc, mpi_procs())
     proc = first(cpus)
     @test Dagger.tile_scope_rank(Dagger.ExactScope(proc)) === nothing
-    @test Dagger.tile_scope_rank(Dagger.scope(mpi_rank=proc.rank)) == proc.rank
+    @test Dagger.tile_scope_rank(MPIExt.MPIProcessScope(comm, proc.rank)) == proc.rank
+    # Construct the actual default pool explicitly: older processor registries
+    # may expose interactive thread IDs instead of every default thread ID.
+    offset = Threads.threadpoolsize(:interactive)
+    full_pool = Dagger.UnionScope([Dagger.ExactScope(MPIExt.MPIProcessor(
+        Dagger.ThreadProc(myid(), tid), comm, proc.rank))
+        for tid in (offset + 1):(offset + Threads.threadpoolsize(:default))])
+    @test Dagger.tile_scope_rank(full_pool) == proc.rank
     if Threads.threadpoolsize(:default) > 1
         subset = Dagger.UnionScope(Dagger.ExactScope(proc))
         @test Dagger.tile_scope_rank(subset) === nothing
