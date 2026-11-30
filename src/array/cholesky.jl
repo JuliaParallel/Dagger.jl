@@ -58,6 +58,9 @@ function LinearAlgebra._chol!(A::DArray{T,2}, ::Type{UpperTriangular}) where T
         err isa DTaskFailedException || rethrow()
         err = Dagger.Sch.unwrap_nested_exception(err.ex)
         err isa PosDefException || rethrow()
+        # Under MPI only the rank that owns `info` saw the failing `potrf!`
+        # write its status; the exception, however, reaches every rank.
+        info[1] = err.info
     end
 
     return UpperTriangular(A), owner_computes_agree_info(info[1])
@@ -104,6 +107,9 @@ function LinearAlgebra._chol!(A::DArray{T,2}, ::Type{LowerTriangular}) where T
         err isa DTaskFailedException || rethrow()
         err = Dagger.Sch.unwrap_nested_exception(err.ex)
         err isa PosDefException || rethrow()
+        # Under MPI only the rank that owns `info` saw the failing `potrf!`
+        # write its status; the exception, however, reaches every rank.
+        info[1] = err.info
     end
 
     return LowerTriangular(A), owner_computes_agree_info(info[1])
