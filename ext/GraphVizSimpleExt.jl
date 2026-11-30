@@ -62,7 +62,7 @@ function custom_dependents(node::Thunk)
         if !haskey(deps, next)
             deps[next] = Set{Thunk}()
         end
-        for inp in next.syncdeps
+        for inp in next.options.syncdeps
             unwrapped = unwrap_weak(inp)
             if (unwrapped === nothing)
                 continue
@@ -247,7 +247,10 @@ convert_to_thunk(t::DTask) = Dagger.Sch._find_thunk(t)
 getargs!(d, t) = nothing
 
 function getargs!(d, t::Thunk)
-    raw_inputs = map(last, t.inputs)
+    haskey(d, t.id) && return
+    # The first input is the function; the remaining slots hold Argument
+    # wrappers and may contain weak references to upstream tasks.
+    raw_inputs = map(arg -> unwrap_weak(Dagger.value(arg)), t.inputs[2:end])
     d[t.id] = [filter(x->!istask(x[2]), collect(enumerate(raw_inputs)))...,]
     foreach(i->getargs!(d, i), raw_inputs)
 end
