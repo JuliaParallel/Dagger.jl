@@ -1,4 +1,5 @@
 function render_saturation!(logs, key::Symbol)
+    haskey(logs, key) || return
     sat = logs[key]
     if length(sat) == 0
         return
