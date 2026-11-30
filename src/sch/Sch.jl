@@ -940,6 +940,47 @@ function schedule_one_guarded!(state, task::Thunk, procs)
     return
 end
 
+# Build the failure diagnostic from metadata. Rendering a callable or a scope can
+# execute user code before set_failed! has signaled the waiting task.
+function scheduling_name(name::Symbol)
+    limit = 96
+    # A symbol's null-terminated spelling can be arbitrarily long. Copy only the
+    # prefix and retain complete UTF-8 characters.
+    GC.@preserve name begin
+        ptr = Base.unsafe_convert(Ptr{UInt8}, name)
+        for i in 1:limit
+            iszero(unsafe_load(ptr, i)) && return unsafe_string(ptr, i - 1)
+        end
+        n = limit
+        iszero(unsafe_load(ptr, n + 1)) && return unsafe_string(ptr, n)
+        while n > 0 && (unsafe_load(ptr, n + 1) & 0xc0) == 0x80
+            n -= 1
+        end
+        return unsafe_string(ptr, n) * "…"
+    end
+end
+
+function scheduling_function_name(@nospecialize(f))
+    T = f isa Chunk ? getfield(f, :chunktype) : typeof(f)
+    return T isa DataType ? scheduling_name(nameof(T)) : "callable"
+end
+
+function scheduling_scope_name(@nospecialize(scope))
+    name = scheduling_name(nameof(typeof(scope)))
+    if scope isa Dagger.ExactScope
+        proc = scope.processor
+        if proc isa Dagger.ThreadProc
+            return "$name(worker=$(proc.owner), thread=$(proc.tid))"
+        end
+        return "$name(worker=$(scope.parent.wid), processor=$(scheduling_name(nameof(typeof(proc)))))"
+    elseif scope isa Dagger.ProcessScope
+        return "$name(worker=$(scope.wid))"
+    elseif scope isa Dagger.UnionScope
+        return "$name($(length(scope.scopes)) members)"
+    end
+    return name
+end
+
 """
     schedule_one!(state, task[, procs])
 
@@ -1030,6 +1071,7 @@ concurrently across threads.
     # Lightweight placement for a task that certainly runs on a thread of this process
     # (fastpath.jl); anything it does not handle takes the general path below.
     scheduled = false
+    no_proc_diag = ""   # filled only when no processor could be chosen, to say why in the exception
     local best_loc, best_spec
     fast_cand = local_fast_candidates(task, options, procs_filt, accel)
     if fast_cand !== nothing
@@ -1141,8 +1183,13 @@ concurrently across threads.
                 end
             end
         end
+        if !scheduled
+            no_proc_diag = string(" for task ", task.id, " (", scheduling_function_name(task.f), "): ", length(sorted_procs),
+                                 " compatible candidate(s), scope=", scope, ", proclist=", options.proclist)
+        end
         empty!(sorted_procs)
     end
+
 
     # Phase 3 — brief state.lock hold: fire or fail the task.
     # `restore_ready` only becomes non-empty if a task completes synchronously
@@ -1157,7 +1204,7 @@ concurrently across threads.
         if scheduled
             fire_tasks!(ctx, best_loc, [best_spec], state, restore_ready)
         else
-            ex = SchedulingException("No processors available, try widening scope")
+            ex = SchedulingException("No processors available, try widening scope" * no_proc_diag)
             set_failed!(state, task; ex)
             @dagdebug task :schedule "No processors available, skipping"
             # `task` was already credited to `running_count` when it entered
@@ -2063,6 +2110,10 @@ function (dts::DoTaskSpec)()
                     if haskey(istate.tasks, tid)
                         delete!(istate.tasks, tid)
                         delete!(istate.task_specs, tid)
+                        # Registered with `task_specs`, so dropped with it: a
+                        # token left behind looks like a not-yet-started task
+                        # to `cancel!`, which would "cancel" it again
+                        delete!(istate.cancel_tokens, tid)
                         if !(tid in istate.cancelled)
                             istate.proc_occupancy[] -= task.est_occupancy
                             istate.time_pressure[] -= task.est_time_util
@@ -2070,7 +2121,6 @@ function (dts::DoTaskSpec)()
                             # Task was cancelled, so occupancy and pressure are
                             # already reduced
                             pop!(istate.cancelled, tid)
-                            delete!(istate.cancel_tokens, tid)
                             was_cancelled = true
                         end
                         return true
