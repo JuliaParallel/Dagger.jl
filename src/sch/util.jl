@@ -865,8 +865,9 @@ end
 """
     estimate_task_costs!(sorted_procs, costs, state, procs, task; sig=nothing)
 
-Fill `sorted_procs` with `procs` ordered by estimated cost of running `task` (cheapest
-first; equally costly processors in random order). `costs` is an optional
+Fill `sorted_procs` with `procs`, selecting the cheapest four candidates first.
+The remaining candidates retain a random rotation order, so a fallback beyond
+those four need not choose the next cheapest processor. `costs` is an optional
 `Dict{Processor,Float64}` that receives the estimate of each processor; the scheduler
 passes `nothing`, because a dictionary keyed by an abstractly typed, isbits processor
 allocates a box for every insertion and is looked up again by the sort.
