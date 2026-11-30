@@ -178,7 +178,7 @@ mutable struct AsyncEnqueueQueue <: AbstractTaskQueue
     submitter::Union{Task,Nothing}
     # Set by the submitter, re-thrown on the planning task so a submission
     # failure surfaces as the region's error rather than a silent hang.
-    failure::Any
+    @atomic failure::Any
 end
 function AsyncEnqueueQueue(inner::AbstractTaskQueue, lock::ReentrantLock;
                            limit::Int=DATADEPS_ASYNC_BATCH_LIMIT[])
@@ -219,14 +219,18 @@ function _async_submit_loop(queue::AsyncEnqueueQueue)
                 @lock queue.lock _enqueue_async_batch!(queue.inner, item)
             end
         catch err
-            queue.failure === nothing && (queue.failure = err)
+            (@atomic :monotonic queue.failure) === nothing &&
+                (@atomic :release queue.failure = err)
             item isa Base.Event && notify(item)
         end
     end
     return
 end
-_async_check_failure(queue::AsyncEnqueueQueue) =
-    queue.failure === nothing || throw(queue.failure)
+function _async_check_failure(queue::AsyncEnqueueQueue)
+    failure = @atomic :acquire queue.failure
+    failure === nothing || throw(failure)
+    return
+end
 function enqueue!(aeq::AsyncEnqueueQueue, pair::DTaskPair)
     push!(aeq.pending, pair)
     length(aeq.pending) >= aeq.limit && _async_hand_off!(aeq)
