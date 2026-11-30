@@ -434,8 +434,10 @@ struct AliasedObjectCacheStore
     # The `(space, key)` pairs identifying the user's original data, as opposed
     # to Datadeps-allocated copies. A `key` ainfo is recorded here at the space
     # where it is first registered (its source space, see `set_key_stored!`),
-    # which is exactly where its value is the user's own object. Every *other*
-    # space holding that key is a copy we allocated and may free.
+    # which is exactly where its value is the user's own object -- and at any
+    # other space whose slot turned out to be the user's object as well (see
+    # `slot_holds_value`). Every other space holding that key is a copy we
+    # allocated and may free.
     originals::Set{Tuple{MemorySpace,AbstractAliasing}}
     # Copies whose own (destination-side) ainfo has not been computed yet, as
     # `key => copy`. See `resolve_pending!`.
@@ -495,7 +497,8 @@ function resolve_pending!(cache::AliasedObjectCacheStore)
     end
     for (i, value_ainfo) in enumerate(batch_ainfos(cache.accel, values, dep_mods))
         key, value = entries[i]
-        cache.derived[value_ainfo] = key
+        # Copies under a `CopyKey` are never looked up by aliasing.
+        key isa CopyKey || (cache.derived[value_ainfo] = key)
         # Keep `value_ainfo` around: this is the one point where the buffer's own
         # aliasing is computed on every rank, and the free loop needs it later.
         ainfos_dict = get!(Dict{AbstractAliasing,AbstractAliasing}, cache.value_ainfos, memory_space(value))
@@ -516,8 +519,9 @@ end
     is_original(cache, space, ainfo) -> Bool
 
 Whether `cache.values[space][ainfo]` holds the user's original data (which must
-never be freed) rather than a Datadeps-allocated copy. True only at the `key`
-ainfo's source space (recorded by `set_key_stored!`).
+never be freed) rather than a Datadeps-allocated copy. True at the `key` ainfo's
+source space (recorded by `set_key_stored!`), and at any other space whose slot
+is the user's own object (recorded by `set_stored!`; see `slot_holds_value`).
 """
 is_original(cache::AliasedObjectCacheStore, space::MemorySpace, ainfo::AbstractAliasing) =
     (space, ainfo) in cache.originals
@@ -538,11 +542,19 @@ function get_stored(cache::AliasedObjectCacheStore, space::MemorySpace, ainfo::A
     @assert key !== nothing "Cache does not have derived ainfo $ainfo"
     return cache.values[space][key]
 end
-function set_stored!(cache::AliasedObjectCacheStore, dest_space::MemorySpace, value::Chunk, ainfo::AbstractAliasing)
+# `original` marks `value` as the user's own object rather than a copy (see
+# `slot_holds_value`): it is then never freed, and needs no destination-side
+# ainfo of its own, since its memory is the key's.
+function set_stored!(cache::AliasedObjectCacheStore, dest_space::MemorySpace, value::Chunk, ainfo::AbstractAliasing, original::Bool=false)
     @assert !is_stored(cache, dest_space, ainfo) "Cache already has derived ainfo $ainfo"
     @check_uniform(value)
+    @check_uniform(original)
     key = cache.derived[ainfo]
-    push!(cache.pending, key => value)
+    if original
+        push!(cache.originals, (dest_space, key))
+    else
+        push!(cache.pending, key => value)
+    end
     push!(get!(Set{AbstractAliasing}, cache.stored, dest_space), key)
     values_dict = get!(Dict{AbstractAliasing,Chunk}, cache.values, dest_space)
     values_dict[key] = value
@@ -585,6 +597,43 @@ function set_key_stored!(cache::AliasedObjectCacheStore, space::MemorySpace, ain
     return
 end
 
+"""
+    CopyKey(id)
+
+Cache key of a copy made for a value whose aliasing has no identity (see
+`aliasing_has_identity`). Never looked up by aliasing, only walked by teardown,
+whose free of it waits for every task that used its slot (see `UnkeyedSlots`).
+"""
+struct CopyKey <: AbstractAliasing
+    id::Int
+end
+memory_spans(::CopyKey) = MemorySpan{CPURAMMemorySpace}[]
+
+"""
+    aliasing_has_identity(ainfo) -> Bool
+
+Whether `ainfo` distinguishes the object it describes from every other object.
+`false` for aliasings that compare equal for all values (`NoAliasing`, an empty
+`CombinedAliasing`); the object cache cannot key such values by their aliasing.
+"""
+aliasing_has_identity(::AbstractAliasing) = true
+aliasing_has_identity(::NoAliasing) = false
+aliasing_has_identity(ca::CombinedAliasing) = any(aliasing_has_identity, ca.sub_ainfos)
+aliasing_has_identity(w::AliasingWrapper) = aliasing_has_identity(w.inner)
+
+# Records `value` as a Datadeps-allocated copy under a fresh key. It is not an
+# original (so it is freed) and not in `derived` (nothing can look it up).
+function set_copy_stored!(cache::AliasedObjectCacheStore, space::MemorySpace, value::Chunk)
+    @check_uniform(value)
+    key = CopyKey(length(cache.keys) + 1)
+    push!(cache.keys, key)
+    push!(get!(Set{AbstractAliasing}, cache.stored, space), key)
+    values_dict = get!(Dict{AbstractAliasing,Chunk}, cache.values, space)
+    values_dict[key] = value
+    push!(cache.pending, key => value)
+    return
+end
+
 struct AliasedObjectCache
     accel::Acceleration
     space::MemorySpace
@@ -615,13 +664,22 @@ function get_stored(cache::AliasedObjectCache, ainfo::AbstractAliasing)
     return get_stored(cache_raw, cache.space, ainfo)
 end
 
-function set_stored!(accel::DistributedAcceleration, cache::AliasedObjectCache, value::Chunk, ainfo::AbstractAliasing)
+function set_stored!(accel::DistributedAcceleration, cache::AliasedObjectCache, value::Chunk, ainfo::AbstractAliasing, original::Bool=false)
     wid = root_worker_id(cache.chunk)
     if wid != myid()
-        return remotecall_fetch(set_stored!, wid, accel, cache, value, ainfo)
+        return remotecall_fetch(set_stored!, wid, accel, cache, value, ainfo, original)
     end
     cache_raw = unwrap(cache.chunk)::AliasedObjectCacheStore
-    set_stored!(cache_raw, cache.space, value, ainfo)
+    set_stored!(cache_raw, cache.space, value, ainfo, original)
+    return
+end
+
+function set_copy_stored!(cache::AliasedObjectCache, value::Chunk)
+    wid = root_worker_id(cache.chunk)
+    if wid != myid()
+        return remotecall_fetch(set_copy_stored!, wid, cache, value)
+    end
+    set_copy_stored!(unwrap(cache.chunk)::AliasedObjectCacheStore, cache.space, value)
     return
 end
 
@@ -635,6 +693,12 @@ function set_key_stored!(accel::DistributedAcceleration, cache::AliasedObjectCac
 end
 
 function aliased_object!(f, cache::AliasedObjectCache, x; ainfo=aliasing(cache.accel, x, identity))
+    # An aliasing without identity (`NoAliasing`, an empty `CombinedAliasing`,
+    # ...) is equal for every value that has it, so it cannot be the cache key:
+    # the second distinct argument would be handed the first one's slot. There is
+    # no aliasing to preserve, so each value gets its own copy, which is recorded
+    # under a fresh key so that region teardown still frees it.
+    aliasing_has_identity(ainfo) || return aliased_object_unkeyed!(f, cache, x)
     x_space = memory_space(x)
     if !is_key_present(cache, x_space, ainfo)
         # Preserve the object's memory-space/processor pairing when inserting
@@ -653,17 +717,100 @@ function aliased_object!(f, cache::AliasedObjectCache, x; ainfo=aliasing(cache.a
         # the space assertion above already implies it, and asking for `y`'s ainfo
         # here would cost a collective per slot (see `resolve_pending!`).
         @assert memory_space(y) == cache.space "Space mismatch! $(memory_space(y)) != $(cache.space)"
-        set_stored!(cache.accel, cache, y, ainfo)
+        # Usually `y` is a copy, which the region-end free loop releases. But it
+        # can be the user's own object: `f` may hand back `x` itself (the
+        # in-place slot of `generate_slot!`, when another argument with the same
+        # aliasing was registered first in another space), or `move` may be the
+        # identity between two spaces of one process. Datadeps frees only what
+        # it allocated, so record such a slot as an original instead.
+        set_stored!(cache.accel, cache, y, ainfo, slot_holds_value(cache.accel, x, y))
         return y
     end
 end
 
-# N.B. Declared `mutable` (despite no field ever being rebound) purely for
-# identity: an immutable struct this large is re-boxed on every dynamic call
-# that passes it, and planning threads it through hundreds of such calls per
-# task. A mutable struct has a stable heap identity and is passed by pointer
-# instead, so those boxes disappear. It is never used as a `Dict` key, so the
-# resulting identity-based `hash`/`==` are not observed.
+"""
+    slot_holds_value(accel, x, y::Chunk) -> Bool
+
+Whether the slot `y` made for `x` holds `x`'s own payload rather than a copy of
+it. `move` between two memory spaces normally copies, and `libc_backed` copies
+any `Array` it did not allocate -- but it returns an already Libc-backed `Array`
+unchanged, so a `move` that is the identity between two spaces of one process
+(the default `move` for a user-defined processor, say) would hand back the
+user's own object. And a slot that is `x` itself (`y === x`) is the user's
+object by construction. Datadeps frees only what it allocated, so such a slot
+must not be recorded for freeing.
+
+`y === x` is decided identically on every rank, as both are the same uniform
+`Chunk`. Beyond that, only values in one process can be the same object, so this
+compares payloads only when both are local. Under uniform (MPI) execution that
+comparison is skipped (`false`): whether a slot is freed must agree across ranks,
+and only the rank that owns both payloads could compare them, so the others would
+answer differently. This is a uniformity requirement, not a claim that MPI is
+safe: a GPU `move` can return its input (a device array already on the target
+device), so an identity move under MPI is not ruled out, only left undetected.
+"""
+function slot_holds_value(accel, x, y::Chunk)
+    y === x && return true
+    uniform_execution(accel) && return false
+    root_worker_id(y) == myid() || return false
+    if x isa Chunk
+        root_worker_id(x) == myid() || return false
+        return unwrap(y) === unwrap(x)
+    end
+    return unwrap(y) === x
+end
+
+function aliased_object_unkeyed!(f, cache::AliasedObjectCache, x)
+    x_space = memory_space(x)
+    y = f(x)
+    @assert y isa Chunk "Didn't get a Chunk from functor"
+    # Only a copy made for another space is ours to free. `y === x` is the
+    # already-in-place case. An identity move can also wrap the user's same
+    # payload in a different Chunk, so check ownership before recording it.
+    if y !== x && x_space != cache.space
+        @assert memory_space(y) == cache.space "Space mismatch! $(memory_space(y)) != $(cache.space)"
+        slot_holds_value(cache.accel, x, y) || set_copy_stored!(cache, y)
+    end
+    return y
+end
+
+"""
+    UnkeyedSlots
+
+The slots holding copies recorded under a `CopyKey` (see
+`aliased_object_unkeyed!`), and every task that used each of them.
+
+The region-end free loop finds the tasks a buffer's free must wait for through
+dependency tracking, and dependency tracking orders nothing on an aliasing without
+identity (`get_write_deps!` returns at once for `NoAliasing`). On its own, the
+free of such a copy would therefore wait for nothing and race the tasks reading
+it. But a `CopyKey` copy is private to the slot whose creation made it (the slot
+itself for a leaf argument, or one of a wrapper slot's children), so the tasks
+that may touch it are exactly the tasks that used that slot. `generate_slot!`
+attributes each copy to its slot, `add_reader!` (which every task touching a
+slot passes through, writers and copies included) records the slot's users, and
+the free loops add those users to the copy's free syncdeps
+(`push_copy_users_syncdeps!`).
+
+Everything here is filled in planning order, which is rank-uniform, so under
+uniform (MPI) execution every rank derives the same syncdeps.
+"""
+struct UnkeyedSlots
+    # Slot, as stored in `DataDepsState.remote_args` => index into `users`
+    slot_index::IdDict{Any,Int}
+    # `CopyKey` id => index into `users` of the slot holding that copy
+    copy_slot::Dict{Int,Int}
+    # Per slot, in creation order, the tasks that used it
+    users::Vector{Vector{DTask}}
+end
+UnkeyedSlots() = UnkeyedSlots(IdDict{Any,Int}(), Dict{Int,Int}(), Vector{DTask}[])
+
+# N.B. Declared `mutable` purely for identity (only `unkeyed_slots` is ever
+# rebound, once, lazily): an immutable struct this large is re-boxed on every
+# dynamic call that passes it, and planning threads it through hundreds of such
+# calls per task. A mutable struct has a stable heap identity and is passed by
+# pointer instead, so those boxes disappear. It is never used as a `Dict` key, so
+# the resulting identity-based `hash`/`==` are not observed.
 mutable struct DataDepsState
     # The mapping of original raw argument to its Chunk
     # N.B. Values are Chunks, or raw remote handles (e.g. ChunkView under MPI)
@@ -723,6 +870,15 @@ mutable struct DataDepsState
     # The mapping of, for a given memory space, the backing Chunks that an ainfo references
     # Used by slot generation to replace the backing Chunks during move
     ainfo_backing_chunk::Chunk{AliasedObjectCacheStore}
+    # The store `ainfo_backing_chunk` holds. That chunk is created here, by the
+    # planner, so it is always local; holding the store directly lets slot
+    # generation check it without a MemPool lookup per slot.
+    ainfo_backing::AliasedObjectCacheStore
+
+    # Slots holding `CopyKey` copies, and the tasks using them; see
+    # `UnkeyedSlots`. `nothing` until a region makes such a copy, so that
+    # regions without any pay nothing for it.
+    unkeyed_slots::Union{UnkeyedSlots,Nothing}
 
     # Cache of argument's supports_inplace_move query result
     supports_inplace_cache::IdDict{Any,Bool}
@@ -753,6 +909,11 @@ mutable struct DataDepsState
     scratch_deps::Vector{DataDepsTaskDependency}
     scratch_remote::Vector{Any}
 
+    # Reuse the hashed wrapper and populated aliasing for identical dependency
+    # descriptors. One variant lives directly in the entry, with a vector only
+    # for arguments used with multiple variants.
+    dep_memo::IdDict{Any,Union{DataDepsTaskDependency,Vector{DataDepsTaskDependency}}}
+
     function DataDepsState()
         arg_to_chunk = IdDict{Any,Any}()
         sparse_arg_wrap = IdDict{Any,Any}()
@@ -766,8 +927,9 @@ mutable struct DataDepsState
         arg_current = Dict{ArgumentWrapper,Set{MemorySpace}}()
         arg_overlaps = Dict{ArgumentWrapper,Set{ArgumentWrapper}}()
         accel = current_acceleration()
+        ainfo_backing = AliasedObjectCacheStore(accel)
         ainfo_backing_chunk = _with_default_acceleration() do
-            tochunk(AliasedObjectCacheStore(accel))
+            tochunk(ainfo_backing)
         end
 
         supports_inplace_cache = IdDict{Any,Bool}()
@@ -779,9 +941,10 @@ mutable struct DataDepsState
         ainfos_owner = Dict{AliasingWrapper,Union{Pair{DTask,Int},Pair{CopyBatchOwner,Int},Nothing}}()
         ainfos_readers = Dict{AliasingWrapper,Vector{Pair{DTask,Int}}}()
 
-        return new(arg_to_chunk, sparse_arg_wrap, arg_origin, remote_args, remote_arg_to_original, remote_arg_w, ainfo_arg, arg_history, arg_owner, arg_current, arg_overlaps, ainfo_backing_chunk,
+        return new(arg_to_chunk, sparse_arg_wrap, arg_origin, remote_args, remote_arg_to_original, remote_arg_w, ainfo_arg, arg_history, arg_owner, arg_current, arg_overlaps, ainfo_backing_chunk, ainfo_backing, nothing,
                    supports_inplace_cache, ainfo_cache, ainfos_lookup, ainfos_overlaps, ainfos_owner, ainfos_readers,
-                   TaskArgInfo[], DataDepsTaskDependency[], Any[])
+                   TaskArgInfo[], DataDepsTaskDependency[], Any[],
+                   IdDict{Any,Union{DataDepsTaskDependency,Vector{DataDepsTaskDependency}}}())
     end
 end
 
@@ -921,6 +1084,11 @@ function _populate_one_arg!(state::DataDepsState, infos::Vector{TaskArgInfo},
     return _populate_arg_deps!(state, infos, deps_vec, arg, pos, raw_deps, task)
 end
 # Record the aliasing and dependency info for one already-resolved argument.
+const DEP_MEMO_MAX = 8 # Bound per-argument storage even for fresh modifiers, such as views.
+
+matches_dependency(cached::DataDepsTaskDependency, dep) =
+    cached.arg_w.dep_mod === dep[1] && cached.readdep == dep[2] && cached.writedep == dep[3]
+
 # Split out of `_populate_one_arg!` so that this body specializes on the
 # concrete argument type; see the note there.
 function _populate_arg_deps!(state::DataDepsState, infos::Vector{TaskArgInfo},
@@ -940,17 +1108,53 @@ function _populate_arg_deps!(state::DataDepsState, infos::Vector{TaskArgInfo},
     # Generate a Chunk for the argument if necessary
     arg_chunk = get_or_make_arg_chunk!(state, arg, task)
 
-    # Track the origin space of the argument
-    origin_space = memory_space(arg_chunk)
-    @check_uniform(origin_space)
-    state.arg_origin[arg_chunk] = origin_space
+    # The origin and ArgumentWrapper hash checks are MPI rendezvous. Local
+    # object identity can differ across ranks even for the same chunk handle.
+    # Bypass the dependency memo while checking so every use runs both checks.
+    checking_uniformity = CHECK_UNIFORMITY[]
+    memo = checking_uniformity ? nothing : get(state.dep_memo, arg_chunk, nothing)
+    if memo === nothing
+        origin_space = memory_space(arg_chunk)
+        checking_uniformity && check_uniform(origin_space)
+        state.arg_origin[arg_chunk] = origin_space
+    end
+    # N.B. Recorded on every use, not only the first: slot generation also writes
+    # this entry, and when another argument has identical aliasing, `aliased_object!`
+    # hands it this argument's chunk as its slot, which points this entry at that
+    # other argument. The next use of this argument is what puts it back.
     state.remote_arg_to_original[arg_chunk] = arg_chunk
 
     # Record and populate argument info for all aliasing dependencies
     for dep in raw_deps
-        dep_full = DataDepsTaskDependency(arg_chunk, dep)
+        dep_full = nothing
+        if memo isa DataDepsTaskDependency
+            matches_dependency(memo, dep) && (dep_full = memo)
+        elseif memo !== nothing
+            for cached in memo
+                if matches_dependency(cached, dep)
+                    dep_full = cached
+                    break
+                end
+            end
+        end
+        # A hit skips `populate_argument_info!`. That is only valid because a repeat
+        # call does nothing: the owner, history and overlap entries already exist,
+        # `aliasing!` returns its cached result, and nothing in a region removes them.
+        # Anything per-use added there would be skipped from the second use on.
+        if dep_full === nothing
+            dep_full = DataDepsTaskDependency(arg_chunk, dep)
+            populate_argument_info!(state, dep_full.arg_w, memory_space(arg_chunk))
+            if !checking_uniformity
+                if memo === nothing
+                    memo = state.dep_memo[arg_chunk] = dep_full
+                elseif memo isa DataDepsTaskDependency
+                    memo = state.dep_memo[arg_chunk] = DataDepsTaskDependency[memo, dep_full]
+                elseif length(memo) < DEP_MEMO_MAX
+                    push!(memo, dep_full)
+                end
+            end
+        end
         push!(deps_vec, dep_full)
-        populate_argument_info!(state, dep_full.arg_w, origin_space)
     end
     push!(infos, TaskArgInfo(arg_chunk, pos, may_alias, inplace_move, dep_start, length(deps_vec)))
     return
@@ -1041,6 +1245,27 @@ function populate_ainfo!(state::DataDepsState, original_arg_w::ArgumentWrapper, 
         # Initialize owner and readers
         state.ainfos_owner[target_ainfo] = nothing
         state.ainfos_readers[target_ainfo] = Pair{DTask,Int}[]
+    else
+        # The ainfo is already known, but `original_arg_w` may not be: a
+        # *different* argument with exactly this aliasing registered it
+        # (`transpose(A)` and `A`, or `reshape(A, n)` and `A`). The overlap
+        # search above never sees that argument, since it skips equal ainfos,
+        # so without this the two would not be linked: a write through one
+        # would leave no history on the other, which would then be "refreshed"
+        # from its stale origin, overwriting the write. Link this argument to
+        # every argument of every ainfo overlapping this one, itself included.
+        for other_ainfo in state.ainfos_overlaps[target_ainfo]
+            for other_remote_arg_w in state.ainfo_arg[other_ainfo]
+                other_arg = state.remote_arg_to_original[other_remote_arg_w.arg]
+                other_arg_w = ArgumentWrapper(other_arg, other_remote_arg_w.dep_mod)
+                other_arg_w == original_arg_w && continue
+                if !(other_arg_w in state.arg_overlaps[original_arg_w])
+                    push!(state.arg_overlaps[original_arg_w], other_arg_w)
+                    push!(state.arg_overlaps[other_arg_w], original_arg_w)
+                    merge_history!(state, original_arg_w, other_arg_w)
+                end
+            end
+        end
     end
 end
 function merge_history!(state::DataDepsState, arg_w::ArgumentWrapper, other_arg_w::ArgumentWrapper)
@@ -1063,14 +1288,17 @@ function merge_history!(state::DataDepsState, arg_w::ArgumentWrapper, other_arg_
                 end
             end
             match && continue
-
-            # Insert at the first position
-            idx = first(range)
-        else
-            # Insert at the last position
-            idx = length(history) + 1
         end
-        insert!(history, idx, other_entry)
+        # Keep `history` sorted by `write_num`: `compute_remainder_for_arg!`
+        # walks it backwards, newest write first. When no entry has this
+        # `write_num`, `range` is empty, and `first(range)` is still the sorted
+        # insertion point. Appending here instead would put an older write
+        # through an overlapping argument after this argument's own newer
+        # write. The remainder walk would then take that region from the older
+        # writer, and wait on it instead of the newer writer. The copy could
+        # then read before the newer write finishes, or read stale data from
+        # another memory space.
+        insert!(history, first(range), other_entry)
     end
 end
 function truncate_history!(state::DataDepsState, arg_w::ArgumentWrapper)
@@ -1345,6 +1573,57 @@ function add_writer!(state::DataDepsState, arg_w::ArgumentWrapper, dest_space::M
 end
 function add_reader!(state::DataDepsState, arg_w::ArgumentWrapper, dest_space::MemorySpace, ainfo::AbstractAliasing, task, write_num)
     push!(state.ainfos_readers[ainfo], task=>write_num)
+    # Every task touching a slot comes through here, writers and copies
+    # included (`add_writer!` records them as readers too).
+    unkeyed = state.unkeyed_slots
+    unkeyed === nothing || add_unkeyed_user!(unkeyed, state, arg_w, dest_space, task)
+    return
+end
+
+# Attribute the `CopyKey` copy `key`, made while generating `slot`, to that slot.
+function add_unkeyed_copy!(state::DataDepsState, slot, key::CopyKey)
+    unkeyed = state.unkeyed_slots
+    if unkeyed === nothing
+        unkeyed = state.unkeyed_slots = UnkeyedSlots()
+    end
+    idx = get(unkeyed.slot_index, slot, 0)
+    if idx == 0
+        push!(unkeyed.users, DTask[])
+        idx = unkeyed.slot_index[slot] = length(unkeyed.users)
+    end
+    unkeyed.copy_slot[key.id] = idx
+    return
+end
+function add_unkeyed_user!(unkeyed::UnkeyedSlots, state::DataDepsState, arg_w::ArgumentWrapper, space::MemorySpace, task::DTask)
+    space_args = get(state.remote_args, space, nothing)
+    space_args === nothing && return
+    slot = get(space_args, arg_w.arg, nothing)
+    slot === nothing && return
+    idx = get(unkeyed.slot_index, slot, 0)
+    idx == 0 && return
+    users = unkeyed.users[idx]
+    # A task reaches here once per dependency on the slot; record it once.
+    (isempty(users) || last(users) !== task) && push!(users, task)
+    return
+end
+
+"""
+    push_copy_users_syncdeps!(state, key::CopyKey, syncdeps)
+
+Add to `syncdeps` every task that used the slot holding the `CopyKey` copy
+`key`, so that the copy's region-end free waits for them (see `UnkeyedSlots`).
+"""
+function push_copy_users_syncdeps!(state::DataDepsState, key::CopyKey, syncdeps)
+    unkeyed = state.unkeyed_slots
+    idx = unkeyed === nothing ? 0 : get(unkeyed.copy_slot, key.id, 0)
+    # Every `CopyKey` copy is made inside `generate_slot!`, which attributes it
+    # to its slot. Carrying on without one would free the copy with nothing to
+    # wait for -- the use-after-free this exists to prevent.
+    idx == 0 && error("No slot recorded for Datadeps copy $key; cannot determine free syncdeps")
+    for user in unkeyed.users[idx]
+        push!(syncdeps, ThunkSyncdep(user))
+    end
+    return
 end
 
 # Make a copy of each piece of data on each worker
@@ -1428,14 +1707,26 @@ function generate_slot!(state::DataDepsState, dest_space, data)
     tid = something(DATADEPS_CURRENT_TASK[], (;uid=0)).uid
     timing = HIER_TIMING[]
     t0 = timing ? time_ns() : UInt64(0)
+    cache_keys = state.ainfo_backing.keys
+    n_keys = length(cache_keys)
     data_chunk = if slot_is_already_in_place(data, orig_space, dest_space)
         # Nothing to move: the slot for data already in `dest_space` is the data
         # itself. Going through `move_rewrap` here would allocate a second Chunk
         # (and DRef) over the very same memory, which costs a MemPool round-trip
-        # per argument per region and buys nothing. Still route through
+        # per argument per region and buys nothing. Still route a leaf through
         # `aliased_object!` so the cache records this object as the (never-freed)
         # original for its aliasing key, exactly as the general path does.
-        aliased_object!(Returns(data), aliased_object_cache, data)::Chunk
+        #
+        # N.B. The slot is `data` itself, never the cache's value: another
+        # argument with the same aliasing key may have registered a different
+        # object for it (a `Transpose`'s key is its parent's). And only a leaf
+        # may be registered, because `move_rewrap` caches only leaves and
+        # rebuilds wrappers around them; a wrapper registered here would be
+        # handed out as some later argument's parent copy.
+        if move_rewrap_child_types(chunktype(data)) === nothing
+            aliased_object!(Returns(data), aliased_object_cache, data)::Chunk
+        end
+        data
     else
         moved = with(DATADEPS_THUNK_ID=>tid) do
             remotecall_endpoint_toplevel(move_rewrap, current_acceleration(), aliased_object_cache, from_proc, to_proc, orig_space, dest_space, data)
@@ -1449,6 +1740,12 @@ function generate_slot!(state::DataDepsState, dest_space, data)
     end
     timing && hier_log!(LogHierSlot, 0x01, LogHierSlotId(:total), time_ns() - t0)
     logging && @logfinish ctx LogMove LogMoveId(0, ArgPosition(), to_proc, id) data_chunk
+    # Any `CopyKey` copies made just now belong to this slot alone (see
+    # `UnkeyedSlots`). Keys are appended in creation order on every rank.
+    for i in (n_keys + 1):length(cache_keys)
+        key = cache_keys[i]
+        key isa CopyKey && add_unkeyed_copy!(state, data_chunk, key)
+    end
     @assert memory_space(data_chunk) == dest_space "space mismatch! $dest_space (dest) != $(memory_space(data_chunk)) (actual) ($(typeof(data)) (data) vs. $(typeof(data_chunk)) (chunk)), spaces ($orig_space -> $dest_space)"
     dest_space_args[data] = data_chunk
     state.remote_arg_to_original[data_chunk] = data
@@ -1556,6 +1853,47 @@ for wrapper in (UpperTriangular, LowerTriangular, UnitUpperTriangular, UnitLower
             $wrapper{eltype(PT),PT}
     end
 end
+
+# Transpose/Adjoint: parent payload, empty header. These must not be leaves:
+# their `aliasing` *is* their parent's, so as leaves a wrapper and its parent
+# shared one aliased-object cache key, and whichever reached a space first
+# became the other's slot (a `Transpose` handed to a task asking for the
+# `Matrix`, or vice versa). As wrappers, only the parent is cached, and each
+# argument gets its own wrapper rebuilt around the shared copy.
+for wrapper in (Transpose, Adjoint)
+    @eval begin
+        move_rewrap_parts(x::$wrapper) = ((parent(x),), nothing)
+        move_rewrap_build(::Type{<:$wrapper}, (p,), ::Nothing) = $wrapper(p)
+        move_rewrap_child_types(::Type{T}) where {T<:$wrapper} = (T.parameters[2],)
+        # N.B. Not `$wrapper{eltype(PT),PT}`: the wrapper's eltype is the
+        # transposed/adjointed element type, which differs for nested arrays.
+        move_rewrap_result_type(::Type{<:$wrapper}, (PT,), ::Nothing) =
+            Base.promote_op($wrapper, PT)
+    end
+end
+
+# PermutedDimsArray and ReshapedArray have no `aliasing` method of their own;
+# the generic struct fallback describes them by their parent's memory. As
+# leaves they were therefore *moved whole*, giving each one a private copy of
+# its parent's memory in the destination space, which the dependency tracking
+# (which assumes one copy of any memory per space) cannot keep coherent: a
+# write through the parent was invisible to the wrapper, and vice versa. As
+# wrappers they share the parent's copy.
+#
+# PermutedDimsArray: the permutation is a type parameter, so no header is needed
+move_rewrap_parts(x::PermutedDimsArray) = ((parent(x),), nothing)
+move_rewrap_build(::Type{<:PermutedDimsArray{T,N,perm}}, (p,), ::Nothing) where {T,N,perm} =
+    PermutedDimsArray(p, perm)
+move_rewrap_child_types(::Type{T}) where {T<:PermutedDimsArray} = (T.parameters[5],)
+move_rewrap_result_type(::Type{<:PermutedDimsArray{T,N,perm,iperm}}, (PT,), ::Nothing) where {T,N,perm,iperm} =
+    PermutedDimsArray{eltype(PT),N,perm,iperm,PT}
+# ReshapedArray: the shape is a value, so it is carried as the header
+move_rewrap_parts(x::Base.ReshapedArray) = ((parent(x),), size(x))
+move_rewrap_build(::Type{<:Base.ReshapedArray}, (p,), dims) = reshape(p, dims)
+move_rewrap_child_types(::Type{T}) where {T<:Base.ReshapedArray} = (T.parameters[3],)
+move_rewrap_header_mode(::Type{<:Base.ReshapedArray}) = :broadcast
+move_rewrap_result_type(::Type{<:Base.ReshapedArray}, (PT,), dims) =
+    Base.promote_op(reshape, PT, typeof(dims))
 
 # Nested Chunk: unwrap on the owner and recurse
 move_rewrap(accel, cache::AliasedObjectCache, from_proc::Processor, to_proc::Processor, from_space::MemorySpace, to_space::MemorySpace, data::Chunk) =
