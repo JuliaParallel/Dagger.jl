@@ -31,6 +31,47 @@
         to.other = from.other
         return
     end
+    mutable struct FlexibleFieldBox{T}
+        value::T
+        other::Int
+    end
+    field_set_value!(X::FlexibleFieldBox, x) = (X.value = x; nothing)
+    field_get_value(X::FlexibleFieldBox) = X.value
+    field_set_ref!(R::Base.RefValue{Any}, x) = (R[] = x; nothing)
+    function Dagger.move!(::typeof(identity), to_space::Dagger.MemorySpace,
+                          from_space::Dagger.MemorySpace, to::FlexibleFieldBox{T}, from::FlexibleFieldBox{T}) where T
+        to.value = from.value
+        to.other = from.other
+        return
+    end
+end
+
+function test_reference_field_writes(; scope, reader_scope=scope, writeback_visible=true, hierarchical=nothing)
+    cases = ((Any, 0, 42), (Real, 0, 42), (Union{Nothing,Int}, nothing, 42),
+             (String, "before", "after"), (Symbol, :before, :after))
+    for (T, initial, replacement) in cases, whole_writer in (false, true)
+        X = FlexibleFieldBox{T}(initial, 17)
+        seen = nothing
+        Dagger.spawn_datadeps(; hierarchical) do
+            if whole_writer
+                Dagger.@spawn scope=scope field_set_value!(InOut(X), replacement)
+                seen = Dagger.@spawn scope=reader_scope field_get_value(Deps(X, In(:value)))
+            else
+                Dagger.@spawn scope=scope field_set_value!(Deps(X, InOut(:value)), replacement)
+                seen = Dagger.@spawn scope=reader_scope field_get_value(In(X))
+            end
+        end
+        @test fetch(seen) == replacement
+        if writeback_visible
+            @test X.value == replacement
+            @test X.other == 17
+        end
+    end
+    R = Ref{Any}(0)
+    Dagger.spawn_datadeps(; hierarchical) do
+        Dagger.@spawn scope=scope field_set_ref!(Deps(R, InOut(:x)), 42)
+    end
+    writeback_visible && @test R[] == 42
 end
 
 function test_isbits_field_writes(; scope, reader_scope=scope, writeback_visible=true, hierarchical=nothing)

@@ -614,6 +614,7 @@ end
     test_isbits_field_writes(; hierarchical, scope=rank_scope(0), writeback_visible = rank == 0)
     test_isbits_field_writes(; hierarchical, scope=rank_scope(r1), writeback_visible = rank == 0)
     test_isbits_field_writes(; hierarchical, scope=rank_scope(r1), reader_scope=rank_scope(nranks-1), writeback_visible = rank == 0)
+    test_reference_field_writes(; hierarchical, scope=rank_scope(r1), reader_scope=rank_scope(0), writeback_visible = rank == 0)
 end
 
 @testset "Field aliasing" begin

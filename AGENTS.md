@@ -1058,3 +1058,14 @@ lesson.
      An immutable wrapper costs no extra descriptor allocation; wrapping it in
      a one-element `CombinedAliasing` vector added three allocations (80 bytes)
      per field query in the isolated warmed probe.
+
+102. **A mutable field is writable even when its declared type is not isbits,
+     but its reference bytes are never a wire format.** `Any`, abstract,
+     `Union`, `String` and `Symbol` fields have storage inside their parent just
+     like `Int` fields. Describing only the value incorrectly rejects writes
+     when that value is `NoAliasing`. Describe the field storage and retain
+     referent aliasing where present. For partial copies, split bytes around
+     reference-valued fields and serialize scalar field values separately;
+     scattering raw source-process pointers into a destination object bypasses
+     Julia's GC and is invalid. Both Distributed and MPI need this protocol;
+     MPI's previous partial-field path packed bytes even for `FullCopy`.

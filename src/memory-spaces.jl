@@ -217,8 +217,10 @@ Copy one field of `from` into `to`, for a field dependency (see
 `field_aliasing`).
 """
 function move_field!(to_space::MemorySpace, from_space::MemorySpace, to::T, from::T, field::Symbol) where T
+    return move_field_value!(to_space, from_space, to, field, getfield(from, field))
+end
+function move_field_value!(to_space::MemorySpace, from_space::MemorySpace, to::T, field::Symbol, from_f) where T
     to_f = getfield(to, field)
-    from_f = getfield(from, field)
     if to_f isa AbstractArray && from_f isa AbstractArray && axes(to_f) == axes(from_f)
         # Update the field's storage in place: aliasing spans computed when the
         # destination slot was created point into that storage, and rebinding
@@ -625,27 +627,33 @@ function aliasing(x, dep_mod)
     return aliasing(dep_mod(x))
 end
 
+field_storage_size(::Type{T}, i::Int) where T =
+    (i < fieldcount(T) ? fieldoffset(T, i + 1) : sizeof(T)) - fieldoffset(T, i)
+
 """
     field_aliasing(x, field::Symbol) -> AbstractAliasing
 
 The aliasing of a `Deps(x, In(:field))`-style dependency on one field of `x`.
 
-- An isbits field of a mutable struct is stored inline, inside `x`'s own memory:
-  its aliasing is that memory, `sizeof` the field at its `fieldoffset`. It
-  therefore overlaps `x` as a whole, and is copied on its own (see `move_field!`).
-- Any other field -- a reference field, or any field of an immutable struct --
-  aliases whatever it refers to, so writing *through* it (e.g. into an array it
-  holds) is tracked, but rebinding the field itself is not. For an isbits field
-  of an immutable struct that is `NoAliasing`: there is nothing to write.
+- Every field of a mutable struct includes its own storage inside `x`, so
+  rebinding scalar, `Any`, `Union`, string and symbol fields is tracked and
+  copied back. Memory reachable through a reference field is included too.
+- A field of an immutable struct aliases its value. An isbits value then
+  describes no writable memory; an array value still supports writes through
+  the field.
 """
 function field_aliasing(x::T, field::Symbol) where T
     idx = Base.fieldindex(T, field)
     FT = fieldtype(T, idx)
-    if ismutabletype(T) && isbitstype(FT)
+    if ismutabletype(T)
         addr = UInt(pointer_from_objref(x)) + UInt(fieldoffset(T, idx))
         # A field is a splittable part of its parent object, unlike a bare
         # ObjectAliasing (the contract for indivisible containers).
-        return FieldAliasing(ObjectAliasing(RemotePtr{Cvoid}(addr, CPURAMMemorySpace(myid())), sizeof(FT)))
+        own = ObjectAliasing(RemotePtr{Cvoid}(addr, CPURAMMemorySpace(myid())), field_storage_size(T, idx))
+        isbitstype(FT) && return FieldAliasing(own)
+        referent = aliasing(getfield(x, field))
+        describes_memory(referent)::Bool || return FieldAliasing(own)
+        return FieldAliasing(CombinedAliasing(AbstractAliasing[own, referent]))
     end
     return aliasing(getfield(x, field))
 end

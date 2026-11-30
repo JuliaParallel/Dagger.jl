@@ -207,9 +207,13 @@ A field dependency covers different memory depending on the field:
   ...) is stored inside the struct, so the dependency covers exactly that field.
   It may be written from any memory space: Datadeps copies just that field to
   where the task runs, and back afterwards.
-- Any other field refers to another object (an array, say), and the dependency
-  covers that object. Writing *into* it (e.g. `X.v .= 0`) is tracked; replacing
-  the field with a different object is not.
+- A non-isbits field of a mutable struct includes the field's own storage too.
+  Scalar writes to fields declared as `Any`, an abstract type, a `Union`,
+  `String` or `Symbol` are copied back just like isbits fields. Julia values are
+  serialized; process-local GC pointers are never copied as bytes.
+- A field referring to another memory-bearing object (an array, say) also
+  covers that object. Writing *into* it (e.g. `X.v .= 0`) is tracked while its
+  backing storage remains fixed; replacing or resizing that storage is not.
 - A field of an immutable struct cannot be written. An isbits one describes no
   memory, so it may only be read (`In`).
 
