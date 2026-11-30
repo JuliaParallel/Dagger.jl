@@ -46,6 +46,7 @@ test('missing and invalid shards are visible, never reported as zero regressions
   let body = buildReport(root, 'https://example.com/run');
   assert.match(body, /\| Threads \| — \| — \| — \| — \| 0\/4 \|/);
   assert.match(body, /\*\*Incomplete results:\*\*/);
+  assert.equal(buildReport(root, 'https://example.com/run', { requireResults: true }), null);
   write(root, 'mpi', 'sparse');
   write(root, 'default', 'array', { schema_version: 999 });
   body = buildReport(root, 'https://example.com/run');
@@ -54,14 +55,29 @@ test('missing and invalid shards are visible, never reported as zero regressions
   assert.ok(body.includes(`1/${backends.length * suites.length}`));
 });
 
+test('lists advisory allocation changes separately and accepts older summaries', t => {
+  const root = fixture(t);
+  const lu = 'linalg/dagger/N=1024 (block 128)/lu';
+  write(root, 'distributed', 'linalg', { advisory_allocations: [entry(lu, 1.6, 'memory')] });
+  write(root, 'default', 'array', { regressions: [entry('array/dagger/broadcast', 1.7)] });
+  const body = buildReport(root, 'https://example.com/run');
+  const [before, advisory] = body.split('### Advisory allocation changes');
+  assert.ok(before.includes('array/dagger/broadcast'));
+  assert.ok(!before.includes(lu));
+  assert.ok(advisory.includes(`| Distributed | \`${lu}\` | memory | +60.0% |`));
+  assert.match(before, /\| Distributed \| 0 \| 0 \| 0 \| 0 \| 1\/4 \|/);
+  assert.match(before, /\| Threads \| 1 \| 0 \| 0 \| 0 \| 1\/4 \|/);
+});
+
 test('escapes benchmark names and bounds oversized comments without losing totals', t => {
   const root = fixture(t);
-  const changes = Array.from({ length: 1000 }, (_, n) => entry(`array/dagger/<x|y>\`-${n}`, 2));
+  const changes = Array.from({ length: 1000 }, (_, n) => entry(`array/dagger/<x|y>\`-✓\0${n}`, 2));
   for (const backend of backends) for (const suite of suites) write(root, backend.id, suite, {
     regressions: changes, improvements: changes.map(x => ({ ...x, ratio: 0.5 })),
   });
   const body = buildReport(root, 'https://example.com/run');
-  assert.ok(body.length <= 60000);
+  assert.ok(Buffer.byteLength(body) <= 60000);
+  assert.ok(!body.includes('\0'));
   const total = 1000 * backends.length * suites.length;
   assert.ok(body.includes(`${total} | ${total}`));
   assert.match(body, new RegExp(`Showing \\d+ of ${total}`));

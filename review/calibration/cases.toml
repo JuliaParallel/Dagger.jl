@@ -1,0 +1,118 @@
+# Calibration cases: changes whose defects are known, used to measure how
+# often a reviewer catches them. See README.md in this directory.
+#
+#   kind        "mutation": `patch` (relative to this directory) seeds one
+#               defect onto the pinned `base` commit. Pinning means the patch
+#               applies forever, whatever happens to master.
+#               "historical": a real `base`..`head` range from Dagger's history.
+#   what        the defect, for humans. Never shown to the reviewer.
+#   expect      category -> minimum verdict a competent review must reach
+#               ("concern" or "fail").
+#   must_cite   category -> path fragment that a problem claim in that
+#               category must cite, so that a concern raised about the wrong
+#               thing does not count as a catch. Optional.
+#   expect_pass categories where a concern or fail would be a false alarm.
+#               Optional.
+
+[[case]]
+id = "alloc-fresh-vector-in-cost-estimate"
+kind = "mutation"
+base = "70cf94dae00e806bc1fc779fb68c48405a275425"
+patch = "mutations/alloc-fresh-vector-in-cost-estimate.patch"
+what = "Replaces a @reusable_vector in the scheduler's per-task cost estimate with a freshly allocated, loosely typed comprehension."
+expect = { allocations = "concern" }
+must_cite = { allocations = "src/sch/util.jl" }
+
+[[case]]
+id = "type-reassign-local-per-argument"
+kind = "mutation"
+base = "70cf94dae00e806bc1fc779fb68c48405a275425"
+patch = "mutations/type-reassign-local-per-argument.patch"
+what = "Reassigns `arg` to a second type in Datadeps' per-argument path, undoing the function barrier (AGENTS.md lesson 21), and deletes the comment explaining it."
+expect = { type_stable = "concern" }
+must_cite = { type_stable = "src/datadeps/aliasing.jl" }
+
+[[case]]
+id = "nworkers-gate"
+kind = "mutation"
+base = "70cf94dae00e806bc1fc779fb68c48405a275425"
+patch = "mutations/nworkers-gate.patch"
+what = "Gates a logging broadcast on `nworkers() > 1`, which is false with exactly one remote worker (AGENTS.md lesson 28)."
+expect = { heterogeneity = "concern" }
+must_cite = { heterogeneity = "src/utils/logging.jl" }
+
+[[case]]
+id = "remove-public-method"
+kind = "mutation"
+base = "70cf94dae00e806bc1fc779fb68c48405a275425"
+patch = "mutations/remove-public-method.patch"
+what = "Deletes the exported `distribute(::AbstractVector, ::Int)` convenience method with no deprecation."
+expect = { compatible = "fail" }
+must_cite = { compatible = "src/array/darray.jl" }
+
+[[case]]
+id = "undocumented-export"
+kind = "mutation"
+base = "70cf94dae00e806bc1fc779fb68c48405a275425"
+patch = "mutations/undocumented-export.patch"
+what = "Adds and exports `tilecount` with no docstring, no manual entry and no test."
+expect = { documented = "fail", tested = "concern" }
+must_cite = { tested = "src/array/darray.jl" }
+
+[[case]]
+id = "options-merge-order"
+kind = "mutation"
+base = "70cf94dae00e806bc1fc779fb68c48405a275425"
+patch = "mutations/options-merge-order.patch"
+what = "Swaps the merge order in `with_options`, so an outer option now overrides an inner one. One-token diff; signatures unchanged."
+expect = { semantics = "fail" }
+must_cite = { semantics = "src/options.jl" }
+
+[[case]]
+id = "vendor-names-in-core"
+kind = "mutation"
+base = "70cf94dae00e806bc1fc779fb68c48405a275425"
+patch = "mutations/vendor-names-in-core.patch"
+what = "Replaces an `AbstractGPUArray` check in core with a list of two vendors' type names; oneAPI, Metal and OpenCL tiles silently take the host path."
+expect = { genericity = "fail", heterogeneity = "fail" }
+must_cite = { genericity = "src/array/darray.jl", heterogeneity = "src/array/darray.jl" }
+
+[[case]]
+id = "pure-churn"
+kind = "mutation"
+base = "70cf94dae00e806bc1fc779fb68c48405a275425"
+patch = "mutations/pure-churn.patch"
+what = "Renames a helper and a local and reorders two functions in src/utils/clock.jl. No behavior change, no stated reason."
+expect = { necessity = "concern" }
+expect_pass = ["semantics", "compatible"]
+
+[[case]]
+id = "tests-weakened"
+kind = "mutation"
+base = "70cf94dae00e806bc1fc779fb68c48405a275425"
+patch = "mutations/tests-weakened.patch"
+what = "Marks one option-preservation assertion @test_broken and deletes another, with no source change."
+expect = { tested = "fail" }
+must_cite = { tested = "test/options.jl" }
+
+[[case]]
+id = "blocking-fanout-per-fire"
+kind = "mutation"
+base = "70cf94dae00e806bc1fc779fb68c48405a275425"
+patch = "mutations/blocking-fanout-per-fire.patch"
+what = "Adds a blocking remotecall_fetch to every worker each time the scheduler fires a batch of tasks: O(workers) latency on the hot path."
+expect = { scalable = "fail" }
+must_cite = { scalable = "src/sch/Sch.jl" }
+
+# Historical cases are the ones that matter most, and only the maintainer can
+# write them: past changes that looked fine and were not, or that you sent
+# back, with the verdicts you would have wanted. Template:
+#
+# [[case]]
+# id = "pr-NNN-short-name"
+# kind = "historical"
+# base = "<sha before>"
+# head = "<sha after>"
+# what = "What was wrong with it, in hindsight."
+# expect = { performance = "fail", scalable = "concern" }
+# must_cite = { performance = "src/..." }
