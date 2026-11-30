@@ -2744,6 +2744,8 @@ function tile_duplicate_comm(comm::MPI.Comm)
     return duplicate
 end
 function MPITileTransport(source::MPI.Comm)
+    MPI.tag_ub() >= Dagger.TAG_MOD + 4999 ||
+        throw(ArgumentError("MPI tag upper bound is too small for owner-computes control tags"))
     lock(TILE_TRANSPORTS_LOCK)
     try
         transport = get(TILE_TRANSPORTS, source.val, nothing)

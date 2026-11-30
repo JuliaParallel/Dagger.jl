@@ -119,7 +119,9 @@ _tile_wait(ev) = (wait(ev); nothing)
 
 "Thread pool for the communication tasks (sends, waits for receives, the MPI progress task): `:interactive` keeps them off the worker threads, whose kernels never yield."
 const TILE_COMM_POOL = :interactive
-const TAG_MOD = 4_000_000     # tags stay below Open MPI's tag_ub (8388607); matching is by (pair, tag) order, tags are unique per pair in flight
+# MPI guarantees at least32767. Transfer tags occupy1:16000; control tags end
+# at20999. A completed synchronization drains requests before any tag is reused.
+const TAG_MOD = 16_000
 
 # Make rank `r` hold the current version of tile `id`: decided identically on every rank (sender = lowest holder, tag = per-pair sequence number),
 # only the sender and the receiver do anything.
@@ -130,7 +132,13 @@ function _tile_ensure!(sp::TileSpace, id::Int, r::Int)
     me = sp.me
     sender = trailing_zeros(h)
     k = sender * sp.np + r + 1
-    sp.pairseq[k] += 1; tag = sp.pairseq[k] % TAG_MOD
+    if sp.pairseq[k] >= TAG_MOD
+        # Send readiness can differ from program order. Never wrap into a tag
+        # whose earlier physical producer might still be waiting on a kernel.
+        tile_sync!(sp)
+    end
+    sp.pairseq[k] += 1
+    tag = sp.pairseq[k]
     sp.nxfer += 1
     if me == sender
         t = sp.tiles[id]::LocalTile
@@ -236,6 +244,7 @@ function tile_wait_all!(sp::TileSpace)
     empty!(sp.all_tasks)
     tile_barrier(sp.tr)
     anyfail = tile_allreduce_max(sp.tr, err === nothing ? 0 : 1)
+    fill!(sp.pairseq, 0)
     return err, anyfail
 end
 
