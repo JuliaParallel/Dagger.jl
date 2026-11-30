@@ -56,15 +56,7 @@ function execute!(proc::ThreadProc, @nospecialize(f), @nospecialize(args...); @n
         # Already pinned to this processor's thread (the normal case when the
         # scheduler runs us on a pooled, pinned task): run inline instead of
         # spawning and fetching a second Task. TLS is already ours.
-        if task_logging_enabled()
-            TimespanLogging.prof_task_put!(tls.sch_handle.thunk_id.id)
-        end
-        try
-            return @invokelatest f(args...; kwargs...)
-        catch err
-            err isa InterruptException && rethrow()
-            rethrow(CapturedException(err, catch_backtrace()))
-        end
+        return execute_thread_function(f, args...; kwargs...)
     end
     # FIXME: Use return type of the call to specialize container
     result = Ref{Any}()
@@ -98,3 +90,17 @@ default_enabled(proc::ThreadProc) = true
 short_name(proc::ThreadProc) = "W: $(proc.owner), TID: $(proc.tid)"
 
 # TODO: ThreadGroupProc?
+
+# Shared by the pinned CPU fast path and accelerations that allow execution
+# on whichever default-pool thread is currently running the scheduler task.
+function execute_thread_function(@nospecialize(f), @nospecialize(args...); @nospecialize(kwargs...))
+    if task_logging_enabled()
+        TimespanLogging.prof_task_put!(get_tls().sch_handle.thunk_id.id)
+    end
+    try
+        return @invokelatest f(args...; kwargs...)
+    catch err
+        err isa InterruptException && rethrow()
+        rethrow(CapturedException(err, catch_backtrace()))
+    end
+end

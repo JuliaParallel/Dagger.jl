@@ -2503,20 +2503,6 @@ function mpi_thread_requested_slow(proc::MPIProcessor, scope)
     return false
 end
 
-# The task that runs `execute!` is a pooled, migratable task with its TLS in place, so
-# the function can simply be called: Julia runs it on whichever thread is free
-function mpi_run_unbound(f, args...; kwargs...)
-    if Dagger.task_logging_enabled()
-        Dagger.TimespanLogging.prof_task_put!(Dagger.get_tls().sch_handle.thunk_id.id)
-    end
-    try
-        return @invokelatest f(args...; kwargs...)
-    catch err
-        err isa InterruptException && rethrow()
-        rethrow(CapturedException(err, catch_backtrace()))
-    end
-end
-
 # Start the task of an MPI processor already pinned to the thread of its inner processor.
 # Without this the task is migratable, and `execute!(::ThreadProc)` then misses its inline
 # fast path: it creates a second task pinned to the thread, schedules it and waits, which
@@ -2534,7 +2520,7 @@ end
 function mpi_execute_inner(proc::MPIProcessor, f, args...; kwargs...)
     if proc.innerProc isa ThreadProc && Dagger.in_task() &&
        !mpi_thread_requested(proc, Dagger.get_tls().task_spec.scope)
-        return mpi_run_unbound(f, args...; kwargs...)
+        return Dagger.execute_thread_function(f, args...; kwargs...)
     end
     return execute!(proc.innerProc, f, args...; kwargs...)
 end
