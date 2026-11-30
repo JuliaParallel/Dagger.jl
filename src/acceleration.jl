@@ -59,11 +59,10 @@ accel_kind(::DistributedAcceleration) = :distributed
 function compatible_processors(accel::Union{Acceleration,Nothing}, scope::AbstractScope, procs::Vector{<:Processor})
     comp = compatible_processors(scope, procs)
     accel === nothing && return comp
-    # N.B. Explicitly Set{Processor}: `Set(gen)` infers a concrete element
-    # type (e.g. Set{MPIProcessor{ThreadProc}} under MPI), which fails the
-    # Set{Processor} typeassert in Sch's compatible-processor cache — and this
-    # function's contract is `-> Set{Processor}`.
-    return Set{Processor}(p for p in comp if accel_matches_proc(accel, p))
+    # The scope lookup returns an owned Set{Processor}; filter it in place
+    # rather than allocating another processor set on every cache miss.
+    filter!(p -> accel_matches_proc(accel, p), comp)
+    return comp
 end
 compatible_processors(accel::Union{Acceleration,Nothing}, scope::AbstractScope=get_compute_scope(), ctx::Context=Sch.eager_context()) =
     compatible_processors(accel, scope, procs(ctx))
