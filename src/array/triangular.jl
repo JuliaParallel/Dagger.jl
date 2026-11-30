@@ -1,6 +1,6 @@
 export LowerTriangular, UpperTriangular, tril, triu, tril!, triu!
 
-function _GenericTriangular(f::Union{Function, UndefInitializer}, p::Blocks{2}, eltype::Type, compar::Function, wrap, dims)
+function _GenericTriangular(f::Union{Function, UndefInitializer}, p::Blocks{2}, eltype::Type, wrap, dims)
     @assert dims[1] == dims[2] "matrix is not square: dimensions are $dims (try using trapezoidal)"
     d = ArrayDomain(map(x->1:x, dims))
     dc = partition(p, d)
@@ -10,8 +10,8 @@ function _GenericTriangular(f::Union{Function, UndefInitializer}, p::Blocks{2}, 
     diag = [(i,i) for i in 1:min(size(d)...)]
     thunks = []
     alloc(sz) = f(eltype, sz)
-    transform = (wrap == LowerTrapezoidal) ? tril! : triu!
-    compar = (wrap == LowerTrapezoidal) ? (>) : (<)
+    transform = (wrap == LowerTriangular) ? tril! : triu!
+    compar = (wrap == LowerTriangular) ? (>) : (<)
     for c in dc
         sz = size(c)
         if any(x -> x[1] in c.indexes[1] && x[2] in c.indexes[2], diag)
@@ -28,13 +28,13 @@ function _GenericTriangular(f::Union{Function, UndefInitializer}, p::Blocks{2}, 
     return wrap(Dagger.DArray(eltype, d, dc, thunks, p))
 end
 
-LinearAlgebra.LowerTriangular(f::Union{Function, UndefInitializer}, p::Blocks{2}, dims::Integer...) = _GenericTriangular(f, p, eltype, LowerTriangular, dims)
-LinearAlgebra.LowerTriangular(f::Union{Function, UndefInitializer}, p::Blocks{2}, dims::Tuple) = _GenericTriangular(f, p, eltype, LowerTriangular, dims)
+LinearAlgebra.LowerTriangular(f::Union{Function, UndefInitializer}, p::Blocks{2}, dims::Integer...) = _GenericTriangular(f, p, Float64, LowerTriangular, dims)
+LinearAlgebra.LowerTriangular(f::Union{Function, UndefInitializer}, p::Blocks{2}, dims::Tuple) = _GenericTriangular(f, p, Float64, LowerTriangular, dims)
 LinearAlgebra.LowerTriangular(f::Union{Function, UndefInitializer}, p::Blocks{2}, eltype::Type, dims::Integer...) = _GenericTriangular(f, p, eltype, LowerTriangular, dims)
 LinearAlgebra.LowerTriangular(f::Union{Function, UndefInitializer}, p::Blocks{2}, eltype::Type, dims::Tuple) = _GenericTriangular(f, p, eltype, LowerTriangular, dims)
 
-LinearAlgebra.UpperTriangular(f::Union{Function, UndefInitializer}, p::Blocks{2}, dims::Integer...) = _GenericTriangular(f, p, eltype, UpperTriangular, dims)
-LinearAlgebra.UpperTriangular(f::Union{Function, UndefInitializer}, p::Blocks{2}, dims::Tuple) = _GenericTriangular(f, p, eltype, UpperTriangular, dims)
+LinearAlgebra.UpperTriangular(f::Union{Function, UndefInitializer}, p::Blocks{2}, dims::Integer...) = _GenericTriangular(f, p, Float64, UpperTriangular, dims)
+LinearAlgebra.UpperTriangular(f::Union{Function, UndefInitializer}, p::Blocks{2}, dims::Tuple) = _GenericTriangular(f, p, Float64, UpperTriangular, dims)
 LinearAlgebra.UpperTriangular(f::Union{Function, UndefInitializer}, p::Blocks{2}, eltype::Type, dims::Integer...) = _GenericTriangular(f, p, eltype, UpperTriangular, dims)
 LinearAlgebra.UpperTriangular(f::Union{Function, UndefInitializer}, p::Blocks{2}, eltype::Type, dims::Tuple) = _GenericTriangular(f, p, eltype, UpperTriangular, dims)
 

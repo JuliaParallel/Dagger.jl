@@ -1,3 +1,16 @@
+@testset "Triangular and trapezoidal allocation constructors" begin
+    p = Blocks(2, 2)
+    for wrap in (LowerTriangular, UpperTriangular, LowerTrapezoidal, UpperTrapezoidal)
+        expected = Matrix(wrap(ones(4, 4)))
+        @test collect(wrap(ones, p, 4, 4)) == expected
+        @test collect(wrap(ones, p, (4, 4))) == expected
+        @test collect(wrap(ones, p, Int, 4, 4)) == expected
+        @test collect(wrap(ones, p, Int, (4, 4))) == expected
+        @test eltype(wrap(undef, p, 4, 4)) == Float64
+        @test eltype(wrap(undef, p, Int, (4, 4))) == Int
+    end
+end
+
  @testset "Tile QR:  $T" for T in (Float32, Float64, ComplexF32, ComplexF64)
      ## Square matrices
      A = rand(T, 128, 128)
