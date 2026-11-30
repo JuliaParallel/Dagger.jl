@@ -1,7 +1,5 @@
 # Shared by the Distributed and MPI suites. Capture tasks without launching
 # them so ordering checks do not depend on execution speed or thread count.
-using Graphs: ne, has_path
-
 function capture_launch_graph(f)
     queue = Dagger.DataDepsTaskQueue(Dagger.DefaultTaskQueue();
                                     scheduler=Dagger.RoundRobinScheduler())
@@ -94,11 +92,12 @@ end
             # remains independent of the unrelated known-writer chain.
             Dagger.@spawn fill!(Dagger.Out(B), 0)
         end
-        @test ne(dag) < 5n
+        @test sum(length(Dagger.outneighbors(dag,v)) for v in Dagger.vertices(dag)) < 5n
         last_writer = length(metas)
         @test all(last_writer in Dagger.outneighbors(dag, i) for i in 2:(n+1))
         @test !(last_writer in Dagger.outneighbors(dag, last_writer-1))
-        @test all(has_path(dag, i, 2n+1) for i in 2:(n+1))
+        @test all((n+2) in Dagger.outneighbors(dag, i) for i in 2:(n+1))
+        @test all((i+1) in Dagger.outneighbors(dag, i) for i in (n+2):(2n))
     end
 
     @testset "Unknown-reader coverage resets across writes" begin
@@ -115,7 +114,7 @@ end
             Dagger.@spawn sum(Dagger.In(t))          # 9: later reader
             Dagger.@spawn fill!(Dagger.Out(A), 0)    # 10
         end
-        @test all(has_path(dag, a, b) for (a,b) in
+        @test all(b in Dagger.outneighbors(dag, a) for (a,b) in
                   ((2,3), (3,4), (4,5), (5,6), (5,7), (7,8), (9,10)))
         @test 7 in Dagger.outneighbors(dag, 6) # unresolved read may alias B
     end
