@@ -1291,3 +1291,11 @@ this section verbatim). Each entry is one bullet starting with `- `.
      count assertion, or schedules an unordered copy into an already complete
      by-value slot. Test the host declaration alone; declaring the converted
      GPU type NoAliasing as well hides this failure.
+
+115. **Reference-safe remainder selection must look through immutable wrappers.**
+     A tuple has no mutable fields of its own, but its aliasing spans can reach
+     a mutable child's `Any` or `String` field. Selecting raw-byte staging from
+     only the root's mutability then copies that child's GC pointer. Recurse
+     through non-array field types when selecting `FieldRemainder`, and keep
+     direct arrays on their ordinary staging path. Check that nested reference
+     slots are zero in the byte payload as well as checking their copied values.

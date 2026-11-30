@@ -1235,6 +1235,7 @@ include(joinpath(@__DIR__, "array", "sparse_defs.jl"))
 end
 
 include("field_deps_defs.jl")
+@testset "Nested field remainder payload" test_nested_field_remainders()
 
 # The same body runs under MPI from test/mpi/cpu.jl.
 @testset "Isbits Field Dependencies" begin

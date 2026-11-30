@@ -45,6 +45,7 @@ include(joinpath(@__DIR__, "..", "util.jl"))
 include(joinpath(@__DIR__, "..", "array", "stencil_defs.jl"))
 include(joinpath(@__DIR__, "..", "array", "sparse_defs.jl"))
 include(joinpath(@__DIR__, "..", "field_deps_defs.jl"))
+@testset "Nested field remainder payload" test_nested_field_remainders()
 
 Dagger.accelerate!(:mpi)
 Dagger.check_uniformity!(true)

@@ -684,8 +684,14 @@ struct FieldRemainder
 end
 
 function remainder_needs_fields(::Type{T}) where T
-    ismutabletype(T) && !(T <: AbstractArray) || return false
-    return any(FT -> !isbitstype(FT), fieldtypes(T))
+    T <: AbstractArray && return false
+    isbitstype(T) && return false
+    isconcretetype(T) || return true
+    fields = fieldtypes(T)
+    ismutabletype(T) && any(FT -> !isbitstype(FT), fields) && return true
+    # Immutable wrappers have no writable storage of their own, but their
+    # spans can reach a mutable child's reference-valued fields.
+    return any(remainder_needs_fields, fields)
 end
 
 function gather_field_remainder(from, spans)

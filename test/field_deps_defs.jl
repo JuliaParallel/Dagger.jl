@@ -110,3 +110,25 @@ function test_isbits_field_writes(; scope, reader_scope=scope, writeback_visible
         writeback_visible && @test X.value == 42
     end
 end
+
+function test_nested_field_remainders()
+    # An immutable wrapper's spans can reach a mutable child's reference slot.
+    X = FlexibleFieldBox{Any}("before", 17)
+    wrapped = (X,)
+    @test Dagger.remainder_needs_fields(typeof(wrapped))
+    spans = Dagger.memory_spans(Dagger.field_aliasing(X, :value))
+    payload = Dagger.gather_field_remainder(wrapped, spans)
+    @test all(iszero, payload.bytes)
+    @test only(payload.values).second == "before"
+    # Round-trip the actual payload, rather than copying process-local pointer
+    # bytes. Scatter into a separate object while preserving its other field.
+    buffer = IOBuffer()
+    Dagger.serialize(buffer, payload)
+    seekstart(buffer)
+    received = Dagger.deserialize(buffer)
+    Y = FlexibleFieldBox{Any}("destination", 23)
+    dest_spans = Dagger.memory_spans(Dagger.field_aliasing(Y, :value))
+    Dagger.scatter_field_remainder!((Y,), received, dest_spans)
+    @test Y.value == "before"
+    @test Y.other == 23
+end
