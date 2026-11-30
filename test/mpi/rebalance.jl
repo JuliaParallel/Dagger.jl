@@ -222,3 +222,26 @@ MPI.Barrier(comm)
     end
 end
 MPI.Barrier(comm)
+
+@testset "rebalance arithmetic representation and context agree" begin
+    if nranks >= 2
+        for checking in (false, true)
+            Dagger.check_uniformity!(checking)
+            @test_throws ArgumentError Dagger.rebalance(Dagger.Chunk[], Float64[];
+                horizon=rank == 0 ? 1.1 : BigFloat(1.1))
+            @test_throws ArgumentError Dagger.rebalance(Dagger.Chunk[], Float64[];
+                tolerance=rank == 0 ? 1.1 : BigFloat(1.1))
+            @test_throws ArgumentError Dagger.rebalance(Dagger.Chunk[], Float64[];
+                move_cost=rank == 0 ? 0.0 : [0.0])
+            setprecision(BigFloat, rank == 0 ? 64 : 256) do
+                @test_throws ArgumentError Dagger.rebalance(Dagger.Chunk[], Float64[];
+                    horizon=BigFloat(1))
+            end
+            setrounding(BigFloat, rank == 0 ? RoundNearest : RoundDown) do
+                @test_throws ArgumentError Dagger.rebalance(Dagger.Chunk[], Float64[];
+                    horizon=BigFloat(1))
+            end
+        end
+        Dagger.check_uniformity!(true)
+    end
+end

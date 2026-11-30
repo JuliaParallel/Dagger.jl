@@ -140,7 +140,10 @@ comes back as a vector in the same position. `moves` then lists the index of the
 The old chunks are not freed by the call: their memory is released by the garbage collector
 once nothing refers to them. The application must schedule the tasks bound to a chunk on its new owner, e.g.
 `Dagger.scope(mpi_rank=Dagger.owner_rank(chunk))`, and drop its references to the old chunks so their memory can be reclaimed.
-`costs` and every planning option (`tolerance`, `max_moves`, `speeds`, `move_cost`, `horizon`) must be equal on all ranks: this is checked on every call and throws an `ArgumentError` on every rank.
+`costs` and every planning option (`tolerance`, `max_moves`, `speeds`, `move_cost`, `horizon`) must agree on all ranks: this is checked on every call and throws an `ArgumentError` on every rank.
+For options retaining their original arithmetic (`tolerance`, `max_moves`, `horizon`),
+types must agree too. Scalar and vector movement costs must use the same form.
+If `tolerance` or `horizon` is a `BigFloat`, stored and active MPFR precision and rounding must agree.
 The graph must be the one of the whole job. Other accelerations throw.
 """
 rebalance(chunks::AbstractVector, costs::AbstractVector; kwargs...) = rebalance(current_acceleration(), chunks, costs; kwargs...)

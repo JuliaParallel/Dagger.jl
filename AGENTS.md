@@ -1229,3 +1229,11 @@ this section verbatim). Each entry is one bullet starting with `- `.
     horizons compare equal while they chose different sides of a move's
     break-even threshold. Compare the original value when the planner uses
     it unchanged; normalize only inputs that the planner itself normalizes.
+
+
+111. **A collective plan hash must bind arithmetic representation as well as value.**
+    Equal Float64 and BigFloat options can hash alike while rounding a break-even
+    product differently. Unnormalized options must agree in type; BigFloat also
+    needs stored precision and the active precision/rounding context. Bind scalar
+    versus vector option forms when their planner validation differs. Otherwise
+    one rank may accept or choose a migration that its peers never enter.

@@ -2751,9 +2751,20 @@ function Dagger.rebalance(accel::MPIAcceleration, chunks::AbstractVector, costs:
     # Compare every planning input in one unconditional handshake. In particular,
     # tolerance/max_moves can make one rank return without launching the moves
     # that its peers wait for; optional speeds must not change the handshake count.
-    inputs = (owners, Float64[x for x in costs], tolerance, max_moves,
+    # Equal numeric values may dispatch to different arithmetic (Float64 vs
+    # BigFloat), and MPFR's active context can change a break-even comparison.
+    float_context = if tolerance isa BigFloat || horizon isa BigFloat
+        (precision(BigFloat), rounding(BigFloat),
+         tolerance isa BigFloat ? precision(tolerance) : 0,
+         horizon isa BigFloat ? precision(horizon) : 0)
+    else
+        nothing
+    end
+    inputs = (owners, Float64[x for x in costs], typeof(tolerance), tolerance,
+              typeof(max_moves), max_moves,
               speeds === nothing ? nothing : Float64[x for x in speeds],
-              Float64[x for x in (move_cost isa Real ? (move_cost,) : move_cost)], horizon)
+              move_cost isa Real, Float64[x for x in (move_cost isa Real ? (move_cost,) : move_cost)],
+              typeof(horizon), horizon, float_context)
     compare_all(hash(inputs), comm) || throw(ArgumentError(
         "`Dagger.rebalance`: owners, costs or planning options differ between ranks"))
     plan = Dagger.rebalance_plan(owners, costs, MPI.Comm_size(comm); tolerance, max_moves, speeds, move_cost, horizon)
