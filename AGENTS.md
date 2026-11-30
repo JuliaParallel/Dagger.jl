@@ -1218,6 +1218,11 @@ this section verbatim). Each entry is one bullet starting with `- `.
     *and* a remote writer, in both orders: in one process every slot is the
     argument itself, so none of this is visible.
 
+    Tuple and NamedTuple aggregates need the same treatment when a child's
+    field storage supplies all their memory. Rebuild their headers around
+    shared child slots, and provide whole-copy movement of memory-bearing
+    children; bitstype/by-value children are already complete in the slot.
+
 109. **Datadeps orders nothing on `NoAliasing`, so such arguments must be
     passed by value.** The dependency helpers (`_get_write_deps!` and friends)
     return early for a `NoAliasing` ainfo, so no task ever waits on such a slot

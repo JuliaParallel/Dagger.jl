@@ -37,6 +37,8 @@
     end
     field_set_value!(X::FlexibleFieldBox, x) = (X.value = x; nothing)
     field_get_value(X::FlexibleFieldBox) = X.value
+    field_get_nested_value(X::Union{Tuple,NamedTuple}) = first(X).value
+    field_set_nested_value!(X::Union{Tuple,NamedTuple}, value) = (first(X).value = value; nothing)
     field_set_ref!(R::Base.RefValue{Any}, x) = (R[] = x; nothing)
     function Dagger.move!(::typeof(identity), to_space::Dagger.MemorySpace,
                           from_space::Dagger.MemorySpace, to::FlexibleFieldBox{T}, from::FlexibleFieldBox{T}) where T
@@ -131,4 +133,23 @@ function test_nested_field_remainders()
     Dagger.scatter_field_remainder!((Y,), received, dest_spans)
     @test Y.value == "before"
     @test Y.other == 23
+end
+
+function test_nested_field_writes(; scope, reader_scope=scope, writeback_visible=true, hierarchical=nothing)
+    for named in (false, true), whole_writer in (false, true)
+        X = FlexibleFieldBox{Any}("before", 17)
+        wrapped = named ? (; box=X) : (X,)
+        seen = nothing
+        Dagger.spawn_datadeps(; hierarchical) do
+            if whole_writer
+                Dagger.@spawn scope=scope field_set_nested_value!(InOut(wrapped), "nested")
+                seen = Dagger.@spawn scope=reader_scope field_get_value(Deps(X, In(:value)))
+            else
+                Dagger.@spawn scope=scope field_set_value!(Deps(X, InOut(:value)), "nested")
+                seen = Dagger.@spawn scope=reader_scope field_get_nested_value(In(wrapped))
+            end
+        end
+        @test fetch(seen) == "nested"
+        writeback_visible && @test X.value == "nested"
+    end
 end

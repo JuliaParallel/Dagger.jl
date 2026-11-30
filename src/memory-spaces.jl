@@ -181,6 +181,24 @@ function move!(dep_mod, to_space::MemorySpace, from_space::MemorySpace, to::T, f
     end
     throw(ArgumentError("No `move!` implementation defined for $F -> $T"))
 end
+# Aggregates cannot rebind their fields, but their memory-bearing children can
+# be updated in place. No-memory children already arrived by value with the slot.
+function move!(::typeof(identity), to_space::MemorySpace, from_space::MemorySpace,
+               to::Tuple, from::Tuple)
+    length(to) == length(from) || throw(DimensionMismatch("Tuple copy lengths differ"))
+    for i in eachindex(to)
+        from_child = from[i]
+        describes_memory(aliasing(from_child))::Bool || continue
+        move!(identity, to_space, from_space, to[i], from_child)
+    end
+    return
+end
+function move!(::typeof(identity), to_space::MemorySpace, from_space::MemorySpace,
+               to::NamedTuple, from::NamedTuple)
+    keys(to) == keys(from) || throw(ArgumentError("NamedTuple copy keys differ"))
+    return move!(identity, to_space, from_space, values(to), values(from))
+end
+
 function move!(dep_mod, to_space::MemorySpace, from_space::MemorySpace, to::Chunk, from::Chunk)
     to_w = root_worker_id(to_space)
     remotecall_wait(to_w, dep_mod, to_space, from_space, to, from) do dep_mod, to_space, from_space, to, from

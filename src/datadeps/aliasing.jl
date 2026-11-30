@@ -1915,6 +1915,19 @@ move_rewrap_parts(x) = nothing
 move_rewrap_child_types(::Type) = nothing
 move_rewrap_header_mode(::Type) = :none
 
+# Tuple aggregates share their children's storage without becoming a child's
+# cached leaf slot when both describe exactly the same memory.
+move_rewrap_parts(x::Tuple) = (x, nothing)
+move_rewrap_build(::Type{<:Tuple}, children, ::Nothing) = children
+move_rewrap_child_types(::Type{T}) where {T<:Tuple} = fieldtypes(T)
+move_rewrap_result_type(::Type{<:Tuple}, child_types, ::Nothing) = Tuple{child_types...}
+move_rewrap_parts(x::NamedTuple) = (values(x), nothing)
+move_rewrap_build(::Type{<:NamedTuple{names}}, children, ::Nothing) where names =
+    NamedTuple{names}(children)
+move_rewrap_child_types(::Type{T}) where {T<:NamedTuple} = fieldtypes(T)
+move_rewrap_result_type(::Type{<:NamedTuple{names}}, child_types, ::Nothing) where names =
+    NamedTuple{names,Tuple{child_types...}}
+
 # SubArray: parent payload + indices header
 move_rewrap_parts(x::SubArray) = ((parent(x),), parentindices(x))
 move_rewrap_build(::Type{<:SubArray}, (p,), inds) = view(p, inds...)
