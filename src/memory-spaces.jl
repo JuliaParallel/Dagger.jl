@@ -808,7 +808,7 @@ function aliasing(x::SubArray{T,N}) where {T,N}
         raw_inds = parentindices(x)
         inds = ntuple(i->raw_inds[i] isa Integer ? (raw_inds[i]:raw_inds[i]) : UnitRange(raw_inds[i]), NA)
         # The view's first element, located from the parent's address
-        first_offset = isempty(x) ? 0 : sum(ntuple(i->(first(inds[i]) - 1) * stride(p, i), NA))
+        first_offset = isempty(x) ? 0 : sum(ntuple(i->(first(inds[i]) - first(axes(p, i))) * stride(p, i), NA))
         ptr = RemotePtr{Cvoid}(base + UInt64(first_offset * sizeof(T)), space)
         sz = ntuple(i->length(inds[i]), NA)
         return StridedAliasing{T,NA,S}(parent_ptr,
