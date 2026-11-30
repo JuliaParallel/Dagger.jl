@@ -135,6 +135,9 @@ function _tile_ensure!(sp::TileSpace, id::Int, r::Int)
         arr = _pool_take(sp, sp.types(id), sp.tsize(id))
         ev = tile_post_recv(sp.tr, arr, sender, tag)          # posted now, in program order: rendezvous sends find their receive at once
         rt = light_spawn_on(TILE_COMM_POOL, _tile_wait, ev)
+        # Restore's second wait must include the receive itself, even when no
+        # subsequent kernel reads this replica before it is copied home.
+        push!(sp.all_tasks, rt)
         sp.tiles[id] = LocalTile(arr, true, rt, Any[]); sp.nrecv += 1
     end
     sp.holders[id] = h | rbit
