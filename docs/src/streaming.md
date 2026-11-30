@@ -113,7 +113,8 @@ initialized to zero; the forwarding task adds the size of each materialized
 payload, so different payload sizes are counted separately. The counter must
 be accessible to the forwarding task. Use a `Threads.Atomic` counter if it has
 concurrent writers; other counter implementations must have only one writer.
-For a process-local counter, keep the
+The rate window starts with the first materialized payload on the forwarding
+worker. For a process-local counter, keep the
 streaming region on that process:
 
 ```julia

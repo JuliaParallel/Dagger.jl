@@ -103,3 +103,30 @@ end
     end
 end
 
+struct ThroughputCaptureQueue <: Dagger.AbstractTaskQueue
+    tasks::Vector{Dagger.DTaskPair}
+end
+Dagger.enqueue!(q::ThroughputCaptureQueue,p::Dagger.DTaskPair)=(push!(q.tasks,p);nothing)
+
+@testset "Throughput starts its clock where payloads run" begin
+    for worker in (myid(), filter(!=(myid()), procs())...)
+        q=ThroughputCaptureQueue(Dagger.DTaskPair[])
+        payload=zeros(UInt8,16)
+        Dagger.with_options(task_queue=q) do
+            Dagger.throughput_monitor(Threads.Atomic{Int}(0),payload)
+        end
+        args=[Dagger.value(a) for a in only(q.tasks).spec.fargs]
+        sleep(0.15)
+        runner=args->begin
+            before=time_ns()
+            value=args[1](args[2:end]...)
+            after=time_ns()
+            clock=args[3]
+            stamp=clock isa UInt64 ? clock : clock.start_ns
+            (before,stamp,after,value)
+        end
+        before,stamp,after,value=worker==myid() ? runner(args) : remotecall_fetch(runner,worker,args)
+        @test before<=stamp<=after
+        @test value==payload
+    end
+end
