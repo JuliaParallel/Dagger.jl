@@ -1,14 +1,31 @@
 abstract type DataDepsScheduler end
 
+# Default for user-defined schedulers with a zero-arg constructor. Schedulers
+# that carry mutable state should specialize `similar` to return a fresh shard
+# (used when hierarchical scheduling clones a scheduler per partition).
+Base.similar(s::DataDepsScheduler) = typeof(s)()
+
 mutable struct RoundRobinScheduler <: DataDepsScheduler
     proc_idx::Int
     RoundRobinScheduler() = new(1)
 end
+Base.similar(::RoundRobinScheduler) = RoundRobinScheduler()
 function datadeps_schedule_task(sched::RoundRobinScheduler, state::DataDepsState, all_procs, all_scope, task_scope, spec::DTaskSpec, task::DTask)
     proc_idx = sched.proc_idx
     our_proc = all_procs[proc_idx]
-    if task_scope == all_scope
+    if task_scope === all_scope
         # all_procs is already limited to scope
+    elseif task_scope === DefaultScope()
+        # Common case: no user-specified scope. `DefaultScope()` is a shared
+        # singleton, so `===` identifies it exactly. Its inner scope is
+        # `AnyScope`, so `constrain(task_scope, all_scope)` can never be an
+        # `InvalidScope` and the compatibility check is skippable; all that
+        # remains of `proc_in_scope(proc, DefaultScope())` is its lone
+        # `DefaultEnabledTaint`, i.e. `default_enabled(proc)`.
+        while !default_enabled(our_proc)
+            proc_idx = mod1(proc_idx + 1, length(all_procs))
+            our_proc = all_procs[proc_idx]
+        end
     else
         if isa(constrain(task_scope, all_scope), InvalidScope)
             throw(Sch.SchedulingException("Scopes are not compatible: $(all_scope), $(task_scope)"))
@@ -24,6 +41,7 @@ function datadeps_schedule_task(sched::RoundRobinScheduler, state::DataDepsState
 end
 
 struct NaiveScheduler <: DataDepsScheduler end
+Base.similar(::NaiveScheduler) = NaiveScheduler()
 function datadeps_schedule_task(sched::NaiveScheduler, state::DataDepsState, all_procs, all_scope, task_scope, spec::DTaskSpec, task::DTask)
     raw_args = map(arg->tochunk(value(arg)), spec.fargs)
     our_proc = remotecall_fetch(1, all_procs, raw_args) do all_procs, raw_args
@@ -59,6 +77,7 @@ struct UltraScheduler <: DataDepsScheduler
                     Dict{MemorySpace,Int}())
     end
 end
+Base.similar(::UltraScheduler) = UltraScheduler()
 function datadeps_schedule_task(sched::UltraScheduler, state::DataDepsState, all_procs, all_scope, task_scope, spec::DTaskSpec, task::DTask)
     args = Base.mapany(spec.fargs) do arg
         pos, data = arg
@@ -74,7 +93,7 @@ function datadeps_schedule_task(sched::UltraScheduler, state::DataDepsState, all
         sch_state = Sch.EAGER_STATE[]
         return @lock sch_state.lock begin
             sig = Sch.signature(sch_state, f, args)
-            return get(sch_state.signature_time_cost, sig, 1000^3)
+            return lock(sch_state.signature_time_cost) do stc; get(stc, sig, 1000^3); end
         end
     end
 

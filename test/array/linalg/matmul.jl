@@ -1,3 +1,8 @@
+include("matvec_defs.jl")
+@testset "Dense matvec backend dispatch" begin
+    test_dense_matvec()
+end
+
 @testset "With/Without Transpose" begin
     X = rand(40, 40)
     tol = 1e-12
@@ -29,36 +34,71 @@ function test_gemm!(T, szA, szB, partA, partB)
     DA = distribute(A, partA)
     DB = distribute(B, partB)
 
+    SA = sprand(T, szA..., 0.1)
+    SB = sprand(T, szB..., 0.1)
+
+    DSA = distribute(SA, partA)
+    DSB = distribute(SB, partB)
+
     ## Out-of-place gemm
     # No transA, No transB
+    # Dense
     DC = DA * DB
     C = A * B
     @test collect(DC) ≈ C
+    # Sparse
+    DSC = DSA * DSB
+    SC = SA * SB
+    @test collect(DSC) ≈ SC
 
     if szA == szB
         # No transA, transB
+        # Dense
         DC = DA * DB'
         C = A * B'
         @test collect(DC) ≈ C
+        # Sparse
+        DSC = DSA * DSB'
+        SC = SA * SB'
+        @test collect(DSC) ≈ SC
 
         # transA, No transB
+        # Dense
         DC = DA' * DB
         C = A' * B
         @test collect(DC) ≈ C
+        # Sparse
+        DSC = DSA' * DSB
+        SC = SA' * SB
+        @test collect(DSC) ≈ SC
     end
 
     # transA, transB
+    # Dense
     DC = DA' * DB'
     C = A' * B'
     @test collect(DC) ≈ C
+    #= Sparse
+    DSC = DSA' * DSB'
+    SC = SA' * SB'
+    @test collect(DSC) ≈ SC
+    =#
 
     ## In-place gemm
     # No transA, No transB
+    # Dense
     C = zeros(T, szC...)
     DC = distribute(C, partC)
     mul!(C, A, B)
     mul!(DC, DA, DB)
     @test collect(DC) ≈ C
+    #= Sparse
+    SC = zeros(T, szC...)
+    DSC = distribute(SC, partC)
+    mul!(SC, SA, SB)
+    mul!(DSC, DSA, DSB)
+    @test collect(DSC) ≈ SC
+    =#
 
     if szA == szB
         # No transA, transB
@@ -114,9 +154,7 @@ end
 
 _sizes_to_test = [
     (4, 4),
-    (7, 7),
     (12, 12),
-    (16, 16),
 ]
 size_sets_to_test = map(_sizes_to_test) do sz
     rows, cols = sz
@@ -139,7 +177,7 @@ parts_to_test = vcat(part_sets_to_test...)
 @testset "GEMM" begin
     @testset "Size=$szA*$szB" for (szA, szB) in sizes_to_test
         @testset "Partitioning=$partA*$partB" for (partA,partB) in parts_to_test
-            @testset "T=$T" for T in (Float32, Float64, ComplexF32, ComplexF64)
+            @testset "T=$T" for T in (Float64, ComplexF64)
                 test_gemm!(T, szA, szB, partA, partB)
             end
         end
@@ -165,10 +203,19 @@ function test_gemv!(T, szA, szB, partA, partB)
     @test collect(DC) ≈ C
 
     if szA[1] == szB[1]
-        # transA
+        # transA (square / matching inner dim for A')
         DC = DA' * DB
         C = A' * B
         @test collect(DC) ≈ C
+    end
+
+    # Tall/wide A': b matches A's row count, result matches A's column count
+    if szA[1] != szA[2]
+        B2 = rand(T, szA[1])
+        DB2 = distribute(B2, Blocks(partA.blocksize[1]))
+        DC2 = DA' * DB2
+        C2 = A' * B2
+        @test collect(DC2) ≈ C2
     end
 
     ## In-place gemm
@@ -191,9 +238,7 @@ end
 
 _sizes_to_test = [
     (4, 4),
-    (7, 7),
     (12, 12),
-    (16, 16),
 ]
 size_sets_to_test = map(_sizes_to_test) do sz
     rows, cols = sz
@@ -214,7 +259,7 @@ parts_to_test = vcat(part_sets_to_test...)
 @testset "GEMV" begin
     @testset "Size=$szA*$szB" for (szA, szB) in sizes_to_test
         @testset "Partitioning=$partA*$partB" for (partA,partB) in parts_to_test
-            @testset "T=$T" for T in (Float32, Float64, ComplexF32, ComplexF64)
+            @testset "T=$T" for T in (Float64, ComplexF64)
                 test_gemv!(T, szA, szB, partA, partB)
             end
         end

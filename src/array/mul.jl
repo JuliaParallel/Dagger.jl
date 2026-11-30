@@ -1,3 +1,91 @@
+"""
+    matmatmul!(C, transA::Char, transB::Char, A, B, alpha, beta)
+
+A general-purpose matrix-matrix multiply, like `LinearAlgebra.generic_matmatmul!`,
+but with extra functionality. May internally convert `A` and `B` to a type that
+better matches `C` and provides optimal portability and, when possible,
+better performance. The actual matrix multiply operation should happen in
+`LinearAlgebra.generic_matmatmul!` or an equivalent call.
+
+The following automatic conversions are performed:
+- If no `LinearAlgebra.generic_matmatmul!` method is available, convert `A` and `B` to dense Array-like
+- If `C` is a `DSparseMatrix`, perform the operation out-of-place and then update `C` in-place
+"""
+# CPU dense tiles: same `BLAS.gemm!` kernel `gemm_dagger!` used before sparse
+# support. The generic method below is unspecialized (and probes `hasmethod`).
+# Do not widen this to `StridedMatrix` — `CuArray` is strided, and stealing
+# those tiles would send GPU GEMM through host BLAS.
+function matmatmul!(
+    C::Matrix{T},
+    transA::Char,
+    transB::Char,
+    A::Matrix{T},
+    B::Matrix{T},
+    alpha::Number,
+    beta::Number,
+) where T
+    BLAS.gemm!(transA, transB, convert(T, alpha), A, B, convert(T, beta), C)
+    return C
+end
+
+function matmatmul!(
+    C,
+    transA::Char,
+    transB::Char,
+    A,
+    B,
+    alpha,
+    beta
+)
+    EC = eltype(C)
+    EA = eltype(A)
+    EB = eltype(B)
+
+    TC = typeof(C)
+    TA = typeof(A)
+    TB = typeof(B)
+
+    mam = LinearAlgebra.MulAddMul(alpha, beta)
+
+    # Check if C doesn't support in-place operations (e.g. DSparseMatrix)
+    # We'll get here if A and B don't have equivalent types
+    if isa(C, DSparseMatrix)
+        C.mat = alpha * A * B + beta * C.mat
+        return C
+    end
+
+    # Check if the call will fail due to MethodError
+    sig = Tuple{TC, Char, Char, TA, TB, typeof(mam)}
+    if !hasmethod(LinearAlgebra.generic_matmatmul!, sig)
+        # Convert to Array-like
+        # FIXME: GPU support
+        C_new = C
+        A_new = collect(A)
+        B_new = collect(B)
+        alpha_new = alpha
+        beta_new = beta
+        # FIXME: Re-check hasmethod, and if no method, then convert and bounce C
+        @goto ready
+    end
+
+    C_new = C
+    A_new = A
+    B_new = B
+    alpha_new = alpha
+    beta_new = beta
+
+    @label ready
+    mam_new = LinearAlgebra.MulAddMul(alpha_new, beta_new)
+    return LinearAlgebra.generic_matmatmul!(
+        C_new,
+        transA,
+        transB,
+        A_new,
+        B_new,
+        mam_new
+    )
+end
+
 function LinearAlgebra.generic_matmatmul!(
     C::DMatrix{T},
     transA::Char,
@@ -41,6 +129,7 @@ function LinearAlgebra.generic_matmatmul!(
         return gemm_dagger!(C, transA, transB, A, B, alpha, beta)
     end
 end
+# FIXME: Mixed-precision methods
 function _repartition_matmatmul(C, A, B, transA::Char, transB::Char)
     partA = A.partitioning.blocksize
     partB = B.partitioning.blocksize
@@ -124,7 +213,12 @@ function gemm_dagger!(
     alpha = T(_alpha)
     beta = T(_beta)
 
-    if Ant != Bmt
+    # The contracted ("inner") block dimension depends on whether each operand is
+    # transposed: for `op(A)*op(B)`, A contributes its column-blocks when not
+    # transposed and its row-blocks when transposed (and vice versa for B).
+    A_inner = transA == 'N' ? Ant : Amt
+    B_inner = transB == 'N' ? Bmt : Bnt
+    if A_inner != B_inner
         throw(DimensionMismatch(lazy"A has number of blocks ($Amt,$Ant) but B has number of blocks ($Bmt,$Bnt)"))
     end
 
@@ -136,28 +230,28 @@ function gemm_dagger!(
                         # A: NoTrans / B: NoTrans
                         for k in range(1, Ant)
                             mzone = k == 1 ? beta : T(1.0)
-                            Dagger.@spawn BLAS.gemm!(
+                            Dagger.@spawn matmatmul!(
+                                InOut(Cc[m, n]),
                                 transA,
                                 transB,
-                                alpha,
                                 In(Ac[m, k]),
                                 In(Bc[k, n]),
+                                alpha,
                                 mzone,
-                                InOut(Cc[m, n]),
                             )
                         end
                     else
                         # A: NoTrans / B: [Conj]Trans
                         for k in range(1, Ant)
                             mzone = k == 1 ? beta : T(1.0)
-                            Dagger.@spawn BLAS.gemm!(
+                            Dagger.@spawn matmatmul!(
+                                InOut(Cc[m, n]),
                                 transA,
                                 transB,
-                                alpha,
                                 In(Ac[m, k]),
                                 In(Bc[n, k]),
+                                alpha,
                                 mzone,
-                                InOut(Cc[m, n]),
                             )
                         end
                     end
@@ -166,28 +260,28 @@ function gemm_dagger!(
                         # A: [Conj]Trans / B: NoTrans
                         for k in range(1, Amt)
                             mzone = k == 1 ? beta : T(1.0)
-                            Dagger.@spawn BLAS.gemm!(
+                            Dagger.@spawn matmatmul!(
+                                InOut(Cc[m, n]),
                                 transA,
                                 transB,
-                                alpha,
                                 In(Ac[k, m]),
                                 In(Bc[k, n]),
+                                alpha,
                                 mzone,
-                                InOut(Cc[m, n]),
                             )
                         end
                     else
                         # A: [Conj]Trans / B: [Conj]Trans
                         for k in range(1, Amt)
                             mzone = k == 1 ? beta : T(1.0)
-                            Dagger.@spawn BLAS.gemm!(
+                            Dagger.@spawn matmatmul!(
+                                InOut(Cc[m, n]),
                                 transA,
                                 transB,
-                                alpha,
                                 In(Ac[k, m]),
                                 In(Bc[n, k]),
+                                alpha,
                                 mzone,
-                                InOut(Cc[m, n]),
                             )
                         end
                     end
@@ -235,6 +329,7 @@ function syrk_dagger!(
 
     iscomplex = T <: Complex
     transs = iscomplex ? 'C' : 'T'
+    anti_transs = trans == 'N' ? transs : 'N'
 
     Dagger.spawn_datadeps() do
         for n in range(1, Cnt)
@@ -242,114 +337,61 @@ function syrk_dagger!(
                 # NoTrans
                 for k in range(1, Ant)
                     mzone = k == 1 ? real(beta) : one(real(T))
-                    if iscomplex
-                        Dagger.@spawn BLAS.herk!(
-                            uplo,
-                            trans,
-                            real(alpha),
-                            In(Ac[n, k]),
-                            mzone,
-                            InOut(Cc[n, n]),
-                        )
-                    else
-                        Dagger.@spawn BLAS.syrk!(
-                            uplo,
-                            trans,
-                            alpha,
-                            In(Ac[n, k]),
-                            mzone,
-                            InOut(Cc[n, n]),
-                        )
-                    end
+                    _alpha = iscomplex ? real(alpha) : alpha
+                    Dagger.@spawn matmatmul!(
+                        InOut(Cc[n, n]),
+                        trans,
+                        anti_transs,
+                        In(Ac[n, k]),
+                        In(Ac[n, k]),
+                        _alpha,
+                        mzone,
+                    )
                 end
-                if uplo == 'L'
-                    # NoTrans / Lower
-                    for m in range(n + 1, Cmt)
-                        for k in range(1, Ant)
-                            mzone = k == 1 ? beta : one(T)
-                            Dagger.@spawn BLAS.gemm!(
-                                trans,
-                                transs,
-                                alpha,
-                                In(Ac[m, k]),
-                                In(Ac[n, k]),
-                                mzone,
-                                InOut(Cc[m, n]),
-                            )
-                        end
-                    end
-                else
-                    # NoTrans / Upper
-                    for m in range(n + 1, Cmt)
-                        for k in range(1, Ant)
-                            mzone = k == 1 ? beta : one(T)
-                            Dagger.@spawn BLAS.gemm!(
-                                trans,
-                                transs,
-                                alpha,
-                                In(Ac[n, k]),
-                                In(Ac[m, k]),
-                                mzone,
-                                InOut(Cc[n, m]),
-                            )
-                        end
+                # NoTrans / Upper
+                for m in range(n + 1, Cmt)
+                    for k in range(1, Ant)
+                        mzone = k == 1 ? beta : one(T)
+                        Dagger.@spawn matmatmul!(
+                            InOut(Cc[n, m]),
+                            trans,
+                            transs,
+                            In(Ac[n, k]),
+                            In(Ac[m, k]),
+                            alpha,
+                            mzone,
+                        )
                     end
                 end
             else
                 # [Conj]Trans
                 for k in range(1, Amt)
                     mzone = k == 1 ? real(beta) : one(real(T))
-                    if iscomplex
-                        Dagger.@spawn BLAS.herk!(
-                            uplo,
-                            transs,
-                            real(alpha),
-                            In(Ac[k, n]),
-                            mzone,
-                            InOut(Cc[n, n]),
-                        )
-                    else
-                        Dagger.@spawn BLAS.syrk!(
-                            uplo,
-                            trans,
-                            alpha,
-                            In(Ac[k, n]),
-                            mzone,
-                            InOut(Cc[n, n]),
-                        )
-                    end
+                    _alpha = iscomplex ? real(alpha) : alpha
+                    _trans = iscomplex ? transs : trans
+                    Dagger.@spawn matmatmul!(
+                        InOut(Cc[n, n]),
+                        _trans,
+                        anti_transs,
+                        In(Ac[k, n]),
+                        In(Ac[k, n]),
+                        _alpha,
+                        mzone,
+                    )
                 end
-                if uplo == 'L'
-                    # [Conj]Trans / Lower
-                    for m in range(n + 1, Cmt)
-                        for k in range(1, Amt)
-                            mzone = k == 1 ? beta : one(T)
-                            Dagger.@spawn BLAS.gemm!(
-                                transs,
-                                'N',
-                                alpha,
-                                In(Ac[k, m]),
-                                In(Ac[k, n]),
-                                mzone,
-                                InOut(Cc[m, n]),
-                            )
-                        end
-                    end
-                else
-                    # [Conj]Trans / Upper
-                    for m in range(n + 1, Cmt)
-                        for k in range(1, Amt)
-                            mzone = k == 1 ? beta : one(T)
-                            Dagger.@spawn BLAS.gemm!(
-                                transs,
-                                'N',
-                                alpha,
-                                In(Ac[k, n]),
-                                In(Ac[k, m]),
-                                mzone,
-                                InOut(Cc[n, m]),
-                            )
-                        end
+                # [Conj]Trans / Upper
+                for m in range(n + 1, Cmt)
+                    for k in range(1, Amt)
+                        mzone = k == 1 ? beta : one(T)
+                        Dagger.@spawn matmatmul!(
+                            InOut(Cc[n, m]),
+                            transs,
+                            'N',
+                            In(Ac[k, n]),
+                            In(Ac[k, m]),
+                            alpha,
+                            mzone,
+                        )
                     end
                 end
             end
@@ -393,31 +435,33 @@ end
     return A
 end
 
-@inline function copytile!(A, B)
+function copytile!(A, B)
     m, n = size(A)
     C = B'
 
     for i = 1:m, j = 1:n
         A[i, j] = C[i, j]
     end
+    return nothing
 end
 
-@inline function copydiagtile!(A, uplo)
+function copydiagtile!(A, uplo)
     m, n = size(A)
-    Acpy = copy(A)
 
     if uplo == 'U'
-        C = UpperTriangular(Acpy)' + UpperTriangular(Acpy)
+        C = UpperTriangular(A)' + UpperTriangular(A)
         C[diagind(C)] .= A[diagind(A)]
     elseif uplo == 'L'
-        C = LowerTriangular(Acpy)' + Acpy - UpperTriangular(Acpy)
+        C = LowerTriangular(A)' + A - UpperTriangular(A)
         C[diagind(C)] .= A[diagind(A)]
     end
 
     for i = 1:m, j = 1:n
         A[i, j] = C[i, j]
     end
+    return nothing
 end
+
 function LinearAlgebra.generic_matvecmul!(
     C::DVector{T},
     transA::Char,
@@ -440,7 +484,7 @@ function LinearAlgebra.generic_matvecmul!(
         return gemv_dagger!(C, transA, A, B, _alpha, _beta)
     end
 end
-function _repartition_matvecmul(C, A, B, transA::Char)
+function _repartition_matvecmul(C, A, B, transA::Char)::Tuple{Blocks{1}, Blocks{2}, Blocks{1}}
     partA = A.partitioning.blocksize
     partB = B.partitioning.blocksize
     istransA = transA == 'T' || transA == 'C'
@@ -464,6 +508,29 @@ function _repartition_matvecmul(C, A, B, transA::Char)
     partC = (dimA,)
     return Blocks(partC...), Blocks(partA...), Blocks(partB...)
 end
+"""
+    matvecmul!(C, transA::Char, A, B, alpha, beta)
+
+Tile-level matrix-vector multiply computing `C = alpha*op(A)*B + beta*C` in
+place on the (dense) output vector `C`, where `op` is determined by `transA`
+(`'N'`, `'T'`, `'C'`). Dispatches on the tile types: dense CPU tiles use host
+BLAS, other dense tiles use their backend's matrix-vector multiply, while
+sparse tiles (e.g. `DSparseArray`) provide their own method (in a package
+extension) using a sparse matrix-vector product. This is the matvec analogue of
+[`matmatmul!`](@ref).
+"""
+# Restrict host BLAS to CPU arrays. GPU arrays can satisfy BLAS.gemv!'s
+# AbstractArray signature without having host-accessible pointers.
+function matvecmul!(C::Vector{T}, transA::Char, A::Matrix{T}, B::Vector{T},
+                    alpha, beta) where T
+    BLAS.gemv!(transA, alpha, A, B, beta, C)
+    return C
+end
+function matvecmul!(C, transA::Char, A, B, alpha, beta)
+    return LinearAlgebra.generic_matvecmul!(
+        C, transA, A, B, LinearAlgebra.MulAddMul(alpha, beta))
+end
+
 function gemv_dagger!(
     C::DVector{T},
     transA::Char,
@@ -482,11 +549,22 @@ function gemv_dagger!(
     alpha = T(_alpha)
     beta = T(_beta)
 
-    if Ant != Bmt
-        throw(DimensionMismatch(lazy"A has number of blocks ($Amt,$Ant) but B has number of blocks ($Bmt)"))
-    end
-    if Amt != Cmt
-        throw(DimensionMismatch(lazy"A has number of blocks ($Amt,$Ant) but C has number of blocks ($Cmt)"))
+    # For op(A)*x: when A is not transposed, x matches A's column-blocks and
+    # C matches A's row-blocks; when A is [conj-]transposed the roles swap.
+    if transA == 'N'
+        if Ant != Bmt
+            throw(DimensionMismatch(lazy"A has number of blocks ($Amt,$Ant) but B has number of blocks ($Bmt)"))
+        end
+        if Amt != Cmt
+            throw(DimensionMismatch(lazy"A has number of blocks ($Amt,$Ant) but C has number of blocks ($Cmt)"))
+        end
+    else
+        if Amt != Bmt
+            throw(DimensionMismatch(lazy"A' has number of blocks ($Ant,$Amt) but B has number of blocks ($Bmt)"))
+        end
+        if Ant != Cmt
+            throw(DimensionMismatch(lazy"A' has number of blocks ($Ant,$Amt) but C has number of blocks ($Cmt)"))
+        end
     end
 
     Dagger.spawn_datadeps() do
@@ -495,26 +573,26 @@ function gemv_dagger!(
                 # A: NoTrans
                 for k in range(1, Ant)
                     mzone = k == 1 ? beta : T(1.0)
-                    Dagger.@spawn BLAS.gemv!(
+                    Dagger.@spawn matvecmul!(
+                        InOut(Cc[m]),
                         transA,
-                        alpha,
                         In(Ac[m, k]),
                         In(Bc[k]),
+                        alpha,
                         mzone,
-                        InOut(Cc[m]),
                     )
                 end
             else
-                # A: [Conj]Trans
+                # A: [Conj]Trans — C's blocks index A's column-blocks
                 for k in range(1, Amt)
                     mzone = k == 1 ? beta : T(1.0)
-                    Dagger.@spawn BLAS.gemv!(
+                    Dagger.@spawn matvecmul!(
+                        InOut(Cc[m]),
                         transA,
-                        alpha,
                         In(Ac[k, m]),
                         In(Bc[k]),
+                        alpha,
                         mzone,
-                        InOut(Cc[m]),
                     )
                 end
             end
@@ -522,4 +600,54 @@ function gemv_dagger!(
     end
 
     return C
+end
+
+wrap_as_darray(A::DArray) = A
+wrap_as_darray(A::Array) = view(A, AutoBlocks())
+function wrap_as_darray(A::SubArray{T,Nv,Array{T,Na}}) where {T,Nv,Na}
+    Ap = parent(A)
+    part = auto_blocks(map(last, parentindices(Ap)))
+    partsize = part.blocksize
+    inds = parentindices(A)
+    inds_ranges_parent = ntuple(i->to_range(inds[i]), Val(Na))
+    inds_ranges_view = ntuple(i->to_range(inds[i]), Val(Nv))
+    subdomains = partition(part, ArrayDomain(inds_ranges_parent))
+    nparts = size(subdomains)
+    chunks = Array{Any,Na}(undef, nparts...)
+    for idx in CartesianIndices(nparts)
+        subdomain_view = subdomains[idx]
+        subdomain_parent = ArrayDomain(ntuple(i->Nv >= i ? subdomain_view.indexes[i] : inds_ranges_parent[i], Val(Na)))
+        subinds = ntuple(i->subdomain_parent.indexes[i], Val(Na))
+        subA = view(Ap, subinds...)
+        chunks[idx] = tochunk(subA)
+    end
+    return DArray(T, ArrayDomain(inds_ranges_parent), subdomains, chunks, part)
+end
+
+# Generate generic_matvecmul! methods for all combinations of DArray, Array, and SubArray
+for CT in (DVector, Vector, SubArray{<:Any,1,<:Array}),
+    AT in (DMatrix, Matrix, SubArray{<:Any,2,<:Array}),
+    BT in (DVector, Vector, SubArray{<:Any,1,<:Array})
+
+    # Don't commit type piracy
+    CT isa DArray || AT isa DArray || BT isa DArray || continue
+
+    @eval function LinearAlgebra.generic_matvecmul!(
+        C::$(CT),
+        transA::Char,
+        A::$(AT),
+        B::$(BT),
+        _add::LinearAlgebra.MulAddMul,
+    )
+        new_C = wrap_as_darray(C)
+        new_A = wrap_as_darray(A)
+        new_B = wrap_as_darray(B)
+        return LinearAlgebra.generic_matvecmul!(
+            new_C,
+            transA,
+            new_A,
+            new_B,
+            _add,
+        )
+    end
 end

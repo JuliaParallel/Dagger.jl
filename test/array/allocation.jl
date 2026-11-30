@@ -99,7 +99,8 @@ end
                 @test size(Xsp) == dims
                 AT = length(dims) == 2 ? SparseMatrixCSC : SparseVector
                 Ach = fetch(Xsp.chunks[1])
-                @test Ach isa AT{T}
+                @test Ach isa Dagger.DSparseArray{T,length(dims)}
+                @test Ach.mat isa AT{T}
                 AXsp = collect(Xsp)
                 @test AXsp isa Array{T,length(dims)}
                 @test AXsp == collect(Xsp)
@@ -234,6 +235,9 @@ end
 
 function chunk_processors(Ad::DArray)
     [Dagger.processor(fetch(Ad.chunks[idx]; raw=true)) for idx in CartesianIndices(size(domainchunks(Ad)))]
+end
+function tile_processors(proc_grid::Dagger.AbstractProcGrid{N}, block_grid::Tuple{Vararg{Int,N}}) where N
+    return [Dagger.procgrid_processor(proc_grid, I) for I in CartesianIndices(block_grid)]
 end
 function tile_processors(proc_grid::AbstractArray{<:Dagger.Processor,N}, block_grid::Tuple{Vararg{Int,N}}) where N
     reps       = Int.(ceil.(block_grid ./ size(proc_grid)))

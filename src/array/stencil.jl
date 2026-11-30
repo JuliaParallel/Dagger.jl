@@ -17,6 +17,14 @@ function validate_neigh_dist(neigh_dist, size)
         throw(ArgumentError("Neighborhood distance ($neigh_dist) must not be larger than the chunk size ($size)"))
     end
 end
+# Overload for checking only tuple-length compatibility, called outside @spawn where only
+# ndims is known (not actual chunk sizes). The full size check still runs inside @spawn.
+function validate_neigh_dist(neigh_dist, N::Int)
+    validate_neigh_dist(neigh_dist)
+    if neigh_dist isa Tuple && length(neigh_dist) != N
+        throw(ArgumentError("Neighborhood distance tuple length ($(length(neigh_dist))) must match array ndims ($N)"))
+    end
+end
 
 get_neigh_dist(neigh_dist::Integer, i::Int) = neigh_dist
 get_neigh_dist(neigh_dist::Tuple, i::Int) = neigh_dist[i]
@@ -46,8 +54,7 @@ function load_neighbor_region(arr, region_code::NTuple{N,Int}, neigh_dist) where
             lastindex(arr, i)
         end
     end)
-    # FIXME: Don't collect
-    return move(task_processor(), collect(@view arr[start_idx:stop_idx]))
+    return move(task_processor(), copy(@view arr[start_idx:stop_idx]))
 end
 
 is_past_boundary(size, idx) = any(ntuple(i -> idx[i] < 1 || idx[i] > size[i], length(size)))
@@ -153,8 +160,9 @@ function load_boundary_region(pad::Pad, arr, region_code::NTuple{N,Int}, neigh_d
     region_size = ntuple(N) do i
         region_code[i] == 0 ? size(arr, i) : get_neigh_dist(neigh_dist, i)
     end
-    # FIXME: return Fill(pad.padval, region_size)
-    return move(task_processor(), fill(pad.padval, region_size))
+    result = similar(arr, region_size...)
+    fill!(result, pad.padval)
+    return move(task_processor(), result)
 end
 
 # Use edge as source index (value will be overridden by apply_boundary_value)
@@ -420,7 +428,7 @@ function load_boundary_region(::Reflect{Symm}, arr, region_code::NTuple{N,Int}, 
         end
     end)
 
-    region = move(task_processor(), collect(@view arr[start_idx:stop_idx]))
+    region = move(task_processor(), copy(@view arr[start_idx:stop_idx]))
 
     # Reverse only along dimensions that are actually being reflected
     # (both non-zero in region_code AND past boundary)
@@ -446,6 +454,63 @@ function boundary_source_index(::Reflect{Symm}, arr, rc, nd, idx_d, d) where Sym
         return idx_d
     end
 end
+
+#############################################################################
+# AntiReflect Boundary Condition
+#############################################################################
+
+"""
+AntiReflect boundary condition. Non-local accesses are reflected back into the
+array exactly as with `Reflect`, but each reflected value has its sign flipped
+(an antisymmetric, or "odd", reflection).
+
+If `symm` is true (the default), the reflected values include the nearest center
+elements; if `symm` is false, they do not — matching `Reflect(true)` and
+`Reflect(false)` respectively. For an array `[1, 2, 3, 4]`, `AntiReflect(true)`
+extends it as `[..., -3, -2, -1, 1, 2, 3, 4, -4, -3, ...]`, while
+`AntiReflect(false)` extends it as `[..., -4, -3, -2, 1, 2, 3, 4, -3, -2, ...]`.
+
+This is the boundary condition for a quantity that must vanish at the edge of
+the domain, the classic case being the velocity (or momentum) component normal
+to a solid wall: the negated ghost value cancels the interior value, so the
+field interpolates to zero at the boundary and nothing flows through it.
+Reflecting such a quantity with `Reflect` instead leaves a non-zero normal flow
+at the wall, which quietly behaves like an outflow rather than a wall.
+
+Typically only one dimension is antireflected, via a mixed boundary condition:
+a wall-normal momentum in a channel that is periodic along dimension 1 and
+walled along dimension 2 uses `(Wrap(), AntiReflect())`, while the scalar
+fields and the wall-tangential momentum use `(Wrap(), Reflect(true))`.
+
+When `AntiReflect` is applied to several dimensions at once, the sign is
+flipped once per reflected dimension, so a corner region reflected in two
+dimensions keeps its original sign.
+
+Requires an element type that supports negation.
+"""
+struct AntiReflect{Symmetric} end
+AntiReflect(symm::Bool=true) = AntiReflect{symm}()
+
+boundary_has_transition(::AntiReflect) = true
+
+# Clamp to valid chunk indices - we stay at the boundary chunk
+boundary_transition(::AntiReflect, idx, size) =
+    CartesianIndex(ntuple(i -> clamp(idx[i], 1, size[i]), length(size)))
+
+function load_boundary_region(::AntiReflect{Symm}, arr, region_code::NTuple{N,Int}, neigh_dist, boundary_dims::NTuple{N,Bool}) where {N, Symm}
+    region = load_boundary_region(Reflect{Symm}(), arr, region_code, neigh_dist, boundary_dims)
+
+    # Flip the sign once per dimension that was actually reflected, so that this
+    # agrees with the per-dimension folding done for mixed boundary conditions
+    # (a region reflected in two dimensions is negated twice, i.e. unchanged).
+    nreflected = count(ntuple(i -> region_code[i] != 0 && boundary_dims[i], N))
+    return isodd(nreflected) ? -region : region
+end
+
+boundary_source_index(::AntiReflect{Symm}, arr, rc, nd, idx_d, d) where Symm =
+    boundary_source_index(Reflect{Symm}(), arr, rc, nd, idx_d, d)
+
+apply_boundary_value(::AntiReflect, value, arr, rc, nd, idx_d, src_idx, d) = -value
 
 #############################################################################
 # Mixed Boundary Conditions (Tuple of Boundary Conditions)
@@ -568,6 +633,123 @@ end
 # Chunk Selection and Halo Building
 #############################################################################
 
+function load_neighborhood_halos(chunks, idx, neigh_dist, boundary)
+    validate_neigh_dist(neigh_dist)
+
+    N = ndims(chunks)
+    chunk_dist = 1
+    nhalos = 3^N - 1
+    halos = Vector{Any}(undef, nhalos)
+    h = 0
+
+    for i in 0:(3^N - 1)
+        region_code = ntuple(N) do d
+            ((i ÷ 3^(d-1)) % 3) - 1
+        end
+        all(==(0), region_code) && continue
+        h += 1
+
+        chunk_offset = CartesianIndex(ntuple(N) do d
+            region_code[d] * chunk_dist
+        end)
+        new_idx = idx + chunk_offset
+
+        if is_past_boundary(size(chunks), new_idx)
+            boundary_dims = ntuple(N) do d
+                new_idx[d] < 1 || new_idx[d] > size(chunks)[d]
+            end
+            if boundary_has_transition(boundary)
+                new_idx = boundary_transition(boundary, new_idx, size(chunks))
+            else
+                new_idx = idx
+            end
+            chunk = chunks[new_idx]
+            halos[h] = load_boundary_region(boundary, chunk, region_code, neigh_dist, boundary_dims)
+        else
+            chunk = chunks[new_idx]
+            halos[h] = load_neighbor_region(chunk, region_code, neigh_dist)
+        end
+    end
+
+    @assert h == nhalos
+    return Tuple(halos)
+end
+
+function load_neighborhood_halos_from_deps(deps, idx, chunk_size, neigh_dist, boundary)
+    validate_neigh_dist(neigh_dist)
+
+    N = length(chunk_size)
+    chunk_dist = 1
+    nhalos = 3^N - 1
+    halos = Vector{Any}(undef, nhalos)
+    h = 0
+
+    for i in 0:(3^N - 1)
+        region_code = ntuple(N) do d
+            ((i ÷ 3^(d-1)) % 3) - 1
+        end
+        all(==(0), region_code) && continue
+        h += 1
+
+        chunk_offset = CartesianIndex(ntuple(N) do d
+            region_code[d] * chunk_dist
+        end)
+        new_idx = idx + chunk_offset
+
+        chunk = deps[h+1]
+        if is_past_boundary(chunk_size, new_idx)
+            boundary_dims = ntuple(N) do d
+                new_idx[d] < 1 || new_idx[d] > chunk_size[d]
+            end
+            halos[h] = load_boundary_region(boundary, chunk, region_code, neigh_dist, boundary_dims)
+        else
+            halos[h] = load_neighbor_region(chunk, region_code, neigh_dist)
+        end
+    end
+
+    @assert h == nhalos
+    return Tuple(halos)
+end
+
+function select_neighborhood_chunk_deps(chunks, idx, neigh_dist, boundary)
+    validate_neigh_dist(neigh_dist)
+
+    N = ndims(chunks)
+    chunk_dist = 1
+
+    accesses = Any[chunks[idx]]
+
+    for i in 0:(3^N - 1)
+        region_code = ntuple(N) do d
+            ((i ÷ 3^(d-1)) % 3) - 1
+        end
+        all(==(0), region_code) && continue
+
+        chunk_offset = CartesianIndex(ntuple(N) do d
+            region_code[d] * chunk_dist
+        end)
+        new_idx = idx + chunk_offset
+
+        if is_past_boundary(size(chunks), new_idx)
+            if boundary_has_transition(boundary)
+                new_idx = boundary_transition(boundary, new_idx, size(chunks))
+            else
+                new_idx = idx
+            end
+        end
+        push!(accesses, chunks[new_idx])
+    end
+
+    @assert length(accesses) == 3^N
+    return accesses
+end
+
+function build_chunk_halo(neigh_dist, boundary, idx, chunk_size, own_center::Bool, read_deps...)
+    center = read_deps[1]
+    halos = load_neighborhood_halos_from_deps(read_deps, idx, chunk_size, neigh_dist, boundary)
+    return build_halo(neigh_dist, boundary, center, halos...; own_center=own_center)
+end
+
 function select_neighborhood_chunks(chunks, idx, neigh_dist, boundary)
     validate_neigh_dist(neigh_dist)
 
@@ -615,29 +797,384 @@ function select_neighborhood_chunks(chunks, idx, neigh_dist, boundary)
     return accesses
 end
 
-function build_halo(neigh_dist, boundary, center, all_halos...)
+# Returns (region_metadata, neighbor_chunk_dtasks) without spawning intermediate load tasks.
+# region_metadata: Vector of (region_code, is_boundary, boundary_dims, is_prematerialized).
+# `is_prematerialized` is set by `stencil_region_info`; it is always `false` here,
+# meaning the region is still to be taken from the neighboring chunk itself.
+# neighbor_chunk_dtasks: Vector of raw chunk DTasks (resolved to arrays when build_halo_new runs).
+function select_neighborhood_info(chunks, idx, neigh_dist, boundary)
+    validate_neigh_dist(neigh_dist)
+    N = ndims(chunks)
+    chunk_dist = 1
+    # Concretely typed: every element has this exact shape, and an abstract
+    # `Tuple[]` would box each one on `push!` and box each field again on the
+    # destructure in `stencil_region_info`, which reads all 3^N-1 of them per
+    # chunk.
+    region_metadata = Tuple{NTuple{N,Int},Bool,NTuple{N,Bool},Bool}[]
+    neighbor_chunks = Any[]
+
+    for i in 0:(3^N - 1)
+        region_code = ntuple(N) do d
+            ((i ÷ 3^(d-1)) % 3) - 1
+        end
+        all(==(0), region_code) && continue
+
+        chunk_offset = CartesianIndex(ntuple(N) do d
+            region_code[d] * chunk_dist
+        end)
+        new_idx = idx + chunk_offset
+
+        if is_past_boundary(size(chunks), new_idx)
+            boundary_dims = ntuple(N) do d
+                new_idx[d] < 1 || new_idx[d] > size(chunks)[d]
+            end
+            if boundary_has_transition(boundary)
+                new_idx = boundary_transition(boundary, new_idx, size(chunks))
+            else
+                new_idx = idx
+            end
+            push!(region_metadata, (region_code, true, boundary_dims, false))
+        else
+            push!(region_metadata, (region_code, false, ntuple(_ -> false, N), false))
+        end
+        push!(neighbor_chunks, chunks[new_idx])
+    end
+
+    @assert length(region_metadata) == 3^N - 1
+    return region_metadata, neighbor_chunks
+end
+
+function build_halo(neigh_dist, boundary, center, all_halos...; own_center::Bool=false)
     N = ndims(center)
     expected_halos = 3^N - 1
     @assert length(all_halos) == expected_halos "Halo mismatch: N=$N expected $expected_halos halos, got $(length(all_halos))"
-    return HaloArray(copy(center), (all_halos...,), ntuple(i->get_neigh_dist(neigh_dist, i), N))
+    center_data = own_center ? copy(center) : center
+    return HaloArray(center_data, (all_halos...,), ntuple(i->get_neigh_dist(neigh_dist, i), N); own_center)
 end
 
-function load_neighborhood(arr::HaloArray{T,N}, idx) where {T,N}
-    start_idx = idx - CartesianIndex(ntuple(i->arr.halo_width[i], ndims(arr)))
-    stop_idx = idx + CartesianIndex(ntuple(i->arr.halo_width[i], ndims(arr)))
-    return @view arr[start_idx:stop_idx]
+#############################################################################
+# Fused halo construction
+#############################################################################
+#
+# The `@stencil` fast path builds a chunk's `HaloArray` inside the same task that
+# sweeps it, from the neighboring chunks passed as `In` dependencies. Compared to
+# filling a cached `HaloArray` in a separate task this avoids (a) a second task per
+# chunk per expression and (b) copying the whole center chunk, which for a
+# double-buffered stencil is as much memory traffic as the sweep itself.
+
+struct ViewHalos end
+struct CopyHalos end
+
+# Whether a boundary condition's halo regions are plain slices of a neighboring
+# chunk, in which case they can be `view`s rather than materialized copies.
+@inline halo_build_style(@nospecialize(boundary)) = CopyHalos()
+@inline halo_build_style(::Wrap) = ViewHalos()
+@inline halo_build_style(boundary::Tuple) = _combine_halo_style(map(halo_build_style, boundary))
+@inline _combine_halo_style(::Tuple{}) = ViewHalos()
+@inline _combine_halo_style(styles::Tuple) =
+    first(styles) isa ViewHalos ? _combine_halo_style(Base.tail(styles)) : CopyHalos()
+
+@inline function neighbor_region_view(arr, region_code::NTuple{N,Int}, neigh_dist) where N
+    ranges = ntuple(Val(N)) do i
+        nd = get_neigh_dist(neigh_dist, i)
+        start_i = region_code[i] == -1 ? lastindex(arr, i) - nd + 1 : firstindex(arr, i)
+        stop_i = region_code[i] == +1 ? firstindex(arr, i) + nd - 1 : lastindex(arr, i)
+        start_i:stop_i
+    end
+    return view(arr, ranges...)
 end
+
+# One halo region, taken from the neighboring chunk `chunk` that supplies it.
+@inline halo_region(::ViewHalos, neigh_dist, boundary, region_code, is_boundary, boundary_dims, chunk) =
+    neighbor_region_view(chunk, region_code, neigh_dist)
+@inline halo_region(::CopyHalos, neigh_dist, boundary, region_code, is_boundary, boundary_dims, chunk) =
+    is_boundary ? load_boundary_region(boundary, chunk, region_code, neigh_dist, boundary_dims) :
+                  load_neighbor_region(chunk, region_code, neigh_dist)
+
+# Same region, but always materialized: used when the region is computed in the
+# neighbor's memory space and then shipped, where a view would drag its parent along.
+@inline halo_region_materialized(::ViewHalos, neigh_dist, boundary, region_code, is_boundary, boundary_dims, chunk) =
+    load_neighbor_region(chunk, region_code, neigh_dist)
+@inline halo_region_materialized(style::CopyHalos, neigh_dist, boundary, region_code, is_boundary, boundary_dims, chunk) =
+    halo_region(style, neigh_dist, boundary, region_code, is_boundary, boundary_dims, chunk)
+
+@inline prematerialized_halo_region(style, region) = region
+# Local Wrap halos are SubArrays. Give received CPU regions the same view
+# representation, rather than generating a distinct heterogeneous halo tuple
+# (and a new unrolled halo_load kernel) for every cross-worker placement.
+@inline function prematerialized_halo_region(::ViewHalos, region::Array{T,N}) where {T,N}
+    ranges = ntuple(i -> firstindex(region, i):lastindex(region, i), Val(N))
+    return view(region, ranges...)
+end
+
+# Keep host-side view construction and kernel launches out of the unrolled
+# tuple builder: 4D has 80 regions, and inlining their bodies makes LLVM spend
+# minutes compiling one halo assembly. This barrier still specializes on the
+# region's types; it does not erase the types used by the device kernel.
+@noinline function _build_fused_halo_region(style, neigh_dist, boundary, metadata, neighbor)
+    region_code, is_boundary, boundary_dims, is_prematerialized = metadata
+    if is_prematerialized
+        # `stencil_region_info` already built this region in its owner's memory
+        # space; `neighbor` is the region itself, not a chunk to slice.
+        return prematerialized_halo_region(style, neighbor)
+    else
+        return halo_region(style, neigh_dist, boundary, region_code, is_boundary,
+                           boundary_dims, neighbor)
+    end
+end
+
+@inline function _build_fused_halos(style, neigh_dist, boundary, region_metadata,
+                                    neighbor_chunks::NTuple{NH,Any}) where NH
+    return ntuple(Val(NH)) do i
+        _build_fused_halo_region(style, neigh_dist, boundary,
+                                region_metadata[i], neighbor_chunks[i])
+    end
+end
+
+"""
+    build_fused_halo(neigh_dist, boundary, region_metadata, center, neighbor_chunks...)
+
+Wraps `center` (used in place, not copied) plus halo regions taken from
+`neighbor_chunks` into a `HaloArray`. `region_metadata` is the per-region
+`(region_code, is_boundary, boundary_dims, is_prematerialized)` tuple precomputed
+on the submitting task by `stencil_region_info`. Where `is_prematerialized` is
+set, the corresponding entry of `neighbor_chunks` is the halo region itself
+rather than the chunk to slice it out of.
+"""
+function build_fused_halo(neigh_dist, boundary, region_metadata,
+                          center::AbstractArray{T,N}, neighbor_chunks::Vararg{Any,NH}) where {T,N,NH}
+    validate_neigh_dist(neigh_dist, size(center))
+    halo_width = ntuple(i -> get_neigh_dist(neigh_dist, i), Val(N))
+    halos = _build_fused_halos(halo_build_style(boundary), neigh_dist, boundary,
+                               region_metadata, neighbor_chunks)
+    return HaloArray(center, halos, halo_width; own_center=false)
+end
+
+"""
+    stencil_source_chunks(read_chunks, write_chunks) -> chunks
+
+The chunk array a neighborhood read should be taken from. Normally that is
+`read_chunks` itself, but when the expression writes back into the same chunks it
+reads (`A[idx] = f(@neighbors(A[idx]))`), neighbors must come from a snapshot
+taken before any chunk is overwritten.
+"""
+function stencil_source_chunks(read_chunks, write_chunks)
+    write_set = IdDict{Any,Nothing}()
+    for chunk in write_chunks
+        write_set[chunk] = nothing
+    end
+    overlaps = any(chunk -> haskey(write_set, chunk), read_chunks)
+    overlaps || return read_chunks
+    snapshot_tasks = map(chunk -> Dagger.@spawn(name="stencil_snapshot", copy(chunk)), read_chunks)
+    return map(task -> fetch(task; raw=true), snapshot_tasks)
+end
+
+"""
+    stencil_region_info(src_chunks, write_chunks, neigh_dist, boundary) -> table
+
+Per-chunk `(region_metadata, neighbor_values)` for a neighborhood read, laid out
+like `src_chunks`. `neighbor_values[i]` is what the sweeping task needs in order
+to obtain halo region `i`, and the region's `is_prematerialized` flag says which
+of the two forms it takes:
+
+- a neighboring chunk, sliced by the sweeping task itself (`false`), or
+- the halo region itself, already extracted (`true`).
+
+The first form is what we want when the neighbor is in the same memory space as
+the chunk being written, because slicing it there is free. When the neighbor lives
+elsewhere it is emphatically not: passing the neighbor as a task argument makes
+Datadeps copy the *entire* chunk across the space boundary to serve a halo of a
+few elements, which for one MPI rank per chunk means shipping the whole
+neighborhood every sweep. So in that case the region is extracted by a task
+scoped to the neighbor's own space and only the region crosses the boundary.
+"""
+# `memory_space` of a chunk `DTask` is not free -- it `fetch`es the task's result
+# reference, boxing it -- and this loop asks the same question about the same
+# chunks repeatedly: every chunk is some neighbor's neighbor 3^N-1 times over.
+# Memoize by identity so each distinct chunk is resolved once per sweep.
+function _memoized_memory_space!(memo::IdDict{Any,Any}, @nospecialize(chunk))
+    space = get(memo, chunk, nothing)
+    space === nothing || return space
+    space = memory_space(chunk)
+    memo[chunk] = space
+    return space
+end
+
+function stencil_region_info(src_chunks, write_chunks, neigh_dist, boundary)
+    style = halo_build_style(boundary)
+    table = Array{Any}(undef, size(src_chunks))
+    # (index, region) => extraction task, resolved after all of them are spawned so
+    # that the extractions run concurrently rather than one chunk at a time.
+    extractions = Pair{Tuple{CartesianIndex{ndims(src_chunks)},Int},Any}[]
+    space_memo = IdDict{Any,Any}()
+    for idx in CartesianIndices(src_chunks)
+        region_metadata, neighbor_chunks = select_neighborhood_info(src_chunks, idx, neigh_dist, boundary)
+        target_space = _memoized_memory_space!(space_memo, write_chunks[idx])
+        for i in eachindex(region_metadata)
+            region_code, is_boundary, boundary_dims, _ = region_metadata[i]
+            neighbor = neighbor_chunks[i]
+            neighbor_space = _memoized_memory_space!(space_memo, neighbor)
+            neighbor_space == target_space && continue
+            region_metadata[i] = (region_code, is_boundary, boundary_dims, true)
+            task = Dagger.@spawn name="stencil_halo" scope=memory_space_scope(neighbor_space) halo_region_materialized(style, neigh_dist, boundary, region_code, is_boundary, boundary_dims, neighbor)
+            push!(extractions, (idx, i) => task)
+        end
+        table[idx] = (Tuple(region_metadata), neighbor_chunks)
+    end
+    for ((idx, i), task) in extractions
+        table[idx][2][i] = fetch(task; raw=true)
+    end
+    return table
+end
+
+@inline load_neighborhood(arr::HaloArray{T,N}, idx) where {T,N} =
+    StencilNeighborhood(arr, idx, arr.halo_width)
+@inline load_neighborhood(arr::HaloInterior{T,N}, idx) where {T,N} =
+    StencilNeighborhood(arr.parent, idx, arr.halo_width)
 
 function inner_stencil!(f, output, read_vars)
     processor = task_processor()
     inner_stencil_proc!(processor, f, output, read_vars)
-    foreach(v -> v isa HaloArray && unsafe_free!(v), values(read_vars))
+    # HaloArray lifetime is now managed by the DArray finalizer registered in
+    # get_halo_inner_cache; do not unsafe_free! here to avoid use-after-free on cache hits.
 end
 
 # Non-KA (for CPUs)
 function inner_stencil_proc!(::ThreadProc, f, output, read_vars)
-    for idx in CartesianIndices(output)
-        f(idx, output, read_vars)
+    cpu_stencil_sweep!(f, output, read_vars)
+    return
+end
+
+# Widest halo required by any neighborhood variable, per dimension. Zero in every
+# dimension means no variable is accessed through a halo, so the whole chunk can
+# take the fast path.
+@inline _widen_halo(w::NTuple{N,Int}, ::Any) where N = w
+@inline _widen_halo(w::NTuple{N,Int}, A::HaloArray{T,N}) where {T,N} =
+    ntuple(i -> max(w[i], A.halo_width[i]), Val(N))
+@inline _max_halo_width(vars::Tuple{}, w::NTuple{N,Int}) where N = w
+@inline _max_halo_width(vars::Tuple, w::NTuple{N,Int}) where N =
+    _max_halo_width(Base.tail(vars), _widen_halo(w, first(vars)))
+
+# Interior stand-ins: HaloArrays become HaloInterior (direct center indexing),
+# everything else is passed through untouched.
+@inline _interior_var(A::HaloArray) = HaloInterior(A.center, A.halo_width)
+@inline _interior_var(A) = A
+
+"""
+    cpu_stencil_sweep!(f, output, read_vars)
+
+Applies `f` at every index of `output`, splitting the chunk into an interior
+where all neighborhood accesses land in the center array, and a thin boundary
+shell where they may reach into halos.
+
+The split is what makes stencils fast: the interior (essentially the whole chunk)
+runs against plain arrays under `@inbounds @simd` with `f` force-inlined, while
+the generic, branch-heavy `HaloArray` path is confined to the shell.
+"""
+function cpu_stencil_sweep!(f::F, output::AbstractArray{T,N}, read_vars::NamedTuple) where {F,T,N}
+    w = _max_halo_width(values(read_vars), ntuple(_ -> 0, Val(N)))
+    ax = axes(output)
+
+    interior_ax = ntuple(Val(N)) do i
+        (first(ax[i]) + w[i]):(last(ax[i]) - w[i])
+    end
+    if any(isempty, interior_ax)
+        # Halos are as wide as the chunk itself; there is no interior to split off.
+        for idx in CartesianIndices(output)
+            @inline f(idx, output, read_vars)
+        end
+        return
+    end
+
+    interior_vars = map(_interior_var, read_vars)
+    @inbounds @simd for idx in CartesianIndices(interior_ax)
+        @inline f(idx, output, interior_vars)
+    end
+
+    all(iszero, w) && return
+
+    # Boundary shell, decomposed into 2N disjoint slabs: for dimension `d`, the
+    # low and high slabs span the full extent in dimensions after `d` and only the
+    # interior extent in dimensions before `d`.
+    for d in 1:N
+        for low_side in (true, false)
+            slab_ax = ntuple(Val(N)) do i
+                if i < d
+                    interior_ax[i]
+                elseif i == d
+                    low_side ? (first(ax[i]):(first(ax[i]) + w[i] - 1)) :
+                               ((last(ax[i]) - w[i] + 1):last(ax[i]))
+                else
+                    first(ax[i]):last(ax[i])
+                end
+            end
+            for idx in CartesianIndices(slab_ax)
+                @inline f(idx, output, read_vars)
+            end
+        end
+    end
+    return
+end
+
+@kernel function _stencil_box_kernel!(f, output, read_vars, offset)
+    idx = @index(Global, Cartesian)
+    @inline f(idx + offset, output, read_vars)
+end
+
+# Sweep `f` over one box of `output`. KernelAbstractions indexes an `ndrange`
+# from 1, so a sub-box is expressed as a shifted full launch.
+@inline function _stencil_box!(f, output, read_vars, ranges::NTuple{N,AbstractUnitRange}) where N
+    nd = map(length, ranges)
+    any(iszero, nd) && return
+    offset = CartesianIndex(ntuple(i -> first(ranges[i]) - 1, Val(N)))
+    Kernel(_stencil_box_kernel!)(f, output, read_vars, offset; ndrange=nd)
+    return
+end
+
+"""
+    gpu_stencil_sweep!(f, output, read_vars)
+
+Applies `f` at every index of `output` using KernelAbstractions, with the same
+interior/boundary split as [`cpu_stencil_sweep!`](@ref).
+
+The split matters more here than on the CPU. Every `@neighbors` access on the
+general path recomputes a region code, branches on it, and remaps the index; a
+GPU runs that scalar bookkeeping for all `(2w+1)^N` accesses of every element.
+Sweeping the interior against `HaloInterior` stand-ins reduces it to a direct
+load from the center array, leaving the general path to the `2N` boundary slabs.
+"""
+function gpu_stencil_sweep!(f::F, output::AbstractArray{T,N}, read_vars::NamedTuple) where {F,T,N}
+    w = _max_halo_width(values(read_vars), ntuple(_ -> 0, Val(N)))
+    ax = axes(output)
+    full_ax = ntuple(i -> first(ax[i]):last(ax[i]), Val(N))
+
+    interior_ax = ntuple(Val(N)) do i
+        (first(ax[i]) + w[i]):(last(ax[i]) - w[i])
+    end
+    if any(isempty, interior_ax)
+        # Halos are as wide as the chunk itself; there is no interior to split off.
+        _stencil_box!(f, output, read_vars, full_ax)
+        return
+    end
+
+    _stencil_box!(f, output, map(_interior_var, read_vars), interior_ax)
+
+    all(iszero, w) && return
+
+    for d in 1:N
+        for low_side in (true, false)
+            slab_ax = ntuple(Val(N)) do i
+                if i < d
+                    interior_ax[i]
+                elseif i == d
+                    low_side ? (first(ax[i]):(first(ax[i]) + w[i] - 1)) :
+                               ((last(ax[i]) - w[i] + 1):last(ax[i]))
+                else
+                    full_ax[i]
+                end
+            end
+            _stencil_box!(f, output, read_vars, slab_ax)
+        end
     end
     return
 end
@@ -791,8 +1328,11 @@ macro stencil(orig_ex)
         end
     end
 
-    # 2. Stencil operations (inside spawn_datadeps)
-    datadeps_body = Expr(:block)
+    # 2. Stencil operations: one spawn_datadeps region per expression.
+    # Because spawn_datadeps blocks until all its tasks complete, each expression's
+    # region fully finishes before the next expression's halo tasks are spawned.
+    # This means HaloArray allocations can always live outside spawn_datadeps,
+    # avoiding Datadeps aliasing issues unconditionally.
     for (;inner_ex, accessed_vars, write_var, write_idx, read_ex, read_vars, neighborhoods, is_allocation, source_var) in inners
         # Generate a variable for chunk access
         @gensym chunk_idx
@@ -815,59 +1355,112 @@ macro stencil(orig_ex)
         end
         new_inner_f = :(($inner_index_var, $inner_write_var, $inner_vars)->$new_inner_ex_body)
         actual_read_vars = filter(v -> (v != write_var) || (v in keys(neighborhoods)), collect(read_vars))
-        new_inner_ex = quote
-            $inner_vars = (;$(actual_read_vars...))
-            $inner_stencil!($new_inner_f, $inner_write_var, $inner_vars)
-        end
-        inner_fn = Expr(:->, Expr(:tuple, Expr(:parameters, inner_write_var, actual_read_vars...)), new_inner_ex)
 
-        # 2a. Pre-spawn all halos for this expression
-        # This ensures all readers capture the "old" state before any writers start.
-        @gensym halo_tasks_map
-        push!(datadeps_body.args, :($halo_tasks_map = Dict{Symbol, Any}()))
+        # 2a. For each neighborhood read_var, pre-compute on the main task (so no DArray
+        # is ever passed into @spawn) the chunk array to read neighbors from and, per
+        # chunk, the region metadata plus what each halo region is to be built from
+        # (see `stencil_region_info`).
+        #
+        # `stencil_source_chunks` substitutes a snapshot when the expression writes back
+        # into the chunks it reads (`A[idx] = f(@neighbors(A[idx]))`); everywhere else it
+        # is the identity, and the neighbor chunks are read directly.
+        neigh_sym_map = Dict{Symbol, NamedTuple}()
         for read_var in read_vars
             if read_var in keys(neighborhoods)
                 neigh_dist, boundary = neighborhoods[read_var]
-                @gensym halo_tasks
-                push!(datadeps_body.args, :($halo_tasks = Array{$DTask}(undef, size($chunks($read_var)))))
-                push!(datadeps_body.args, quote
-                    for $chunk_idx in $CartesianIndices($chunks($read_var))
-                        $halo_tasks[$chunk_idx] = Dagger.@spawn name="stencil_build_halo" $build_halo($neigh_dist, $boundary, map($Read, $select_neighborhood_chunks($chunks($read_var), $chunk_idx, $neigh_dist, $boundary))...)
-                    end
-                end)
-                push!(datadeps_body.args, :($halo_tasks_map[$(QuoteNode(read_var))] = $halo_tasks))
+                @gensym region_info_table src_chunks
+                neigh_sym_map[read_var] = (; region_info_table, src_chunks)
+                push!(final_ex.args, :($validate_neigh_dist($neigh_dist, ndims($read_var))))
+                push!(final_ex.args, :($src_chunks = $stencil_source_chunks($chunks($read_var), $chunks($write_var))))
+                push!(final_ex.args, :($region_info_table = $stencil_region_info($src_chunks, $chunks($write_var), $neigh_dist, $boundary)))
             end
         end
 
-        # 2b. Generate @spawn call with appropriate vars and deps
-        deps_ex = Any[]
-        if write_var in read_vars
-            push!(deps_ex, Expr(:kw, inner_write_var, :($ReadWrite($chunks($write_var)[$chunk_idx]))))
-        else
-            push!(deps_ex, Expr(:kw, inner_write_var, :($Write($chunks($write_var)[$chunk_idx]))))
-        end
+        # 2b. Build the per-chunk task. Neighborhood variables are passed as their own
+        # chunk followed by their `3^N - 1` neighboring chunks (a runtime-length group,
+        # hence the positional splat); the task assembles the HaloArray itself.
+        prologue_exs = Expr[]     # runs per chunk on the submitting task
+        arg_exs = Any[]           # positional args of the spawned task
+        unpack_exs = Expr[]       # runs inside the task, binds each read var
+        local_vars = Any[]        # task-local binding holding each read var's chunk data
+        @gensym task_args arg_offset
         for read_var in actual_read_vars
+            # N.B. Bind into a gensym rather than `read_var` itself: the task closure is
+            # nested inside the user's scope, so assigning `read_var` there would rebind
+            # the user's DArray variable instead of creating a task-local binding.
+            local_var = gensym(read_var)
             if read_var in keys(neighborhoods)
-                push!(deps_ex, Expr(:kw, read_var, :($Read($halo_tasks_map[$(QuoteNode(read_var))][$chunk_idx]))))
-            else
-                if read_var != write_var
-                    push!(deps_ex, Expr(:kw, read_var, :($Read($chunks($read_var)[$chunk_idx]))))
-                end
+                neigh_dist, boundary = neighborhoods[read_var]
+                syms = neigh_sym_map[read_var]
+                @gensym region_meta neighbor_cks nneighbors
+                push!(prologue_exs, quote
+                    ($region_meta, $neighbor_cks) = $(syms.region_info_table)[$chunk_idx]
+                    $nneighbors = length($neighbor_cks)
+                end)
+                push!(arg_exs, :($Read($(syms.src_chunks)[$chunk_idx])))
+                # A neighbor may be a local DTask or a remotely extracted Chunk;
+                # Chunk types also encode processor/scope provenance. Keep that
+                # runtime metadata out of the submission signature, or every
+                # placement pattern specializes the whole planner again. The
+                # wrapper still records a read dependency, and task execution
+                # specializes on the actual array values after unwrapping.
+                push!(arg_exs, Expr(:..., :(map($(Read{Any}), $neighbor_cks))))
+                push!(unpack_exs, quote
+                    $local_var = $build_fused_halo($neigh_dist, $boundary, $region_meta,
+                                                   $task_args[$arg_offset + 1],
+                                                   $task_args[($arg_offset + 2):($arg_offset + 1 + $nneighbors)]...)
+                    $arg_offset += 1 + $nneighbors
+                end)
+            elseif read_var != write_var
+                push!(arg_exs, :($Read($chunks($read_var)[$chunk_idx])))
+                push!(unpack_exs, quote
+                    $local_var = $task_args[$arg_offset + 1]
+                    $arg_offset += 1
+                end)
             end
+            push!(local_vars, local_var)
         end
-        spawn_ex = :(Dagger.@spawn name="stencil_inner_fn" $inner_fn(;$(deps_ex...)))
+        write_dep_ex = if write_var in read_vars
+            :($ReadWrite($chunks($write_var)[$chunk_idx]))
+        else
+            :($Write($chunks($write_var)[$chunk_idx]))
+        end
 
-        # 2c. Generate loop to spawn stencil tasks
-        push!(datadeps_body.args, quote
+        # The kernel body may mention an accessed variable bare (e.g. `length(A)`), which
+        # would otherwise capture the user's DArray into the spawned closure -- illegal,
+        # since Datadeps analyzes the closure's captures for aliasing. Shadow each
+        # accessed name with a parameter bound to that chunk's local data, so the body
+        # sees the chunk (with halos, where applicable) instead.
+        shadow_params = copy(actual_read_vars)
+        shadow_args = copy(local_vars)
+        if !(write_var in actual_read_vars)
+            push!(shadow_params, write_var)
+            push!(shadow_args, inner_write_var)
+        end
+        shadow_body = quote
+            $inner_vars = (;$([Expr(:kw, v, v) for v in actual_read_vars]...))
+            $inner_stencil!($new_inner_f, $inner_write_var, $inner_vars)
+        end
+        shadow_fn = Expr(:->, Expr(:tuple, shadow_params...), shadow_body)
+        inner_fn_body = quote
+            $arg_offset = 0
+            $(unpack_exs...)
+            $shadow_fn($(shadow_args...))
+        end
+        inner_fn = Expr(:->, Expr(:tuple, inner_write_var, Expr(:..., task_args)), inner_fn_body)
+        inner_spawn_ex = Expr(:block, prologue_exs...,
+                              :(Dagger.@spawn name="stencil_inner_fn" $inner_fn($write_dep_ex, $(arg_exs...))))
+
+        # 2c. One spawn_datadeps region per expression, one task per chunk. Because the
+        # region blocks until all of its tasks finish, the next expression's tasks are
+        # only submitted once this expression has been applied everywhere, which is what
+        # gives `@stencil` its "all at once" semantics.
+        push!(final_ex.args, :(Dagger.spawn_datadeps() do
             for $chunk_idx in $CartesianIndices($chunks($write_var))
-                $spawn_ex
+                $inner_spawn_ex
             end
-        end)
+        end))
     end
-
-    push!(final_ex.args, :(Dagger.spawn_datadeps() do
-        $datadeps_body
-    end))
 
     # 3. Return last allocated var if applicable
     if !isempty(inners) && inners[end].is_allocation
