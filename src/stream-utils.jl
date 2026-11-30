@@ -5,6 +5,8 @@ Forward the values produced by `x` and print their byte rate at most once per
 0.1 seconds as values arrive. `ctr` is a shared mutable byte counter initialized
 to zero. Count each value after task arguments have been materialized, so
 varying payload sizes are measured rather than the producer task handle.
+Use `Threads.Atomic` for a counter with concurrent writers; other counter
+implementations must have only one writer.
 """
 function throughput_monitor(ctr, x)
     time_start = time_ns()
@@ -24,7 +26,10 @@ function _measure_throughput!(ctr, time_start, last_print, x)
     return x
 end
 
+_add_throughput_bytes!(ctr, n) = (ctr[] += n)
+_add_throughput_bytes!(ctr::Threads.Atomic{T}, n) where T = Threads.atomic_add!(ctr, convert(T, n))
+
 function _measure_throughput!(ctr, x)
-    ctr[] += sizeof(x)
+    _add_throughput_bytes!(ctr, sizeof(x))
     return x
 end

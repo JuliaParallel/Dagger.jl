@@ -81,3 +81,25 @@ end
         end
     end
 end
+
+function throughput_producer(ctr,payload,start,ready)
+    Threads.atomic_add!(ready,1)
+    wait(start)
+    for _ in 1:100_000
+        Dagger._measure_throughput!(ctr,payload)
+    end
+end
+@testset "Concurrent Atomic throughput updates" begin
+    payload=zeros(UInt8,16)
+    for _ in 1:3
+        ctr=Threads.Atomic{Int}(0)
+        ready=Threads.Atomic{Int}(0)
+        start=Base.Event()
+        tasks=[Threads.@spawn throughput_producer(ctr,payload,start,ready) for _ in 1:2]
+        @test timedwait(()->ready[]==2,5.0)==:ok
+        notify(start)
+        foreach(fetch,tasks)
+        @test ctr[]==2*100_000*sizeof(payload)
+    end
+end
+

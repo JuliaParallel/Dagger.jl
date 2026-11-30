@@ -111,7 +111,9 @@ will return with `"Finished!"`, and the task `vals` will have terminated.
 and prints their byte rate at most every 0.1 seconds as values arrive. Use a shared mutable byte counter
 initialized to zero; the forwarding task adds the size of each materialized
 payload, so different payload sizes are counted separately. The counter must
-be accessible to the forwarding task. For a process-local counter, keep the
+be accessible to the forwarding task. Use a `Threads.Atomic` counter if it has
+concurrent writers; other counter implementations must have only one writer.
+For a process-local counter, keep the
 streaming region on that process:
 
 ```julia
