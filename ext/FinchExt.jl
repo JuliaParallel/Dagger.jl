@@ -73,46 +73,6 @@ function Dagger._sparse_copyto_view!(mat::Finch.Tensor, Brange, src)
     return _finch_materialize(dense, eltype(mat), size(mat))
 end
 
-# Finch 1 retains its existing contraction path. Finch 2 removed @einsum;
-# its COO output requires each output position to be grouped before reduction.
-@static if isdefined(Finch, Symbol("@einsum"))
-# Compute `C_out += alpha * op(A) * op(B)` via Finch's `@einsum`, choosing the
-# right index pattern for each transpose option. We deliberately use *explicit*
-# index patterns (`A[k,i]`) rather than `Finch.swizzle`, because feeding a
-# swizzled tensor into `@einsum` makes it return a lazy `SwizzleArray` (rather
-# than a materialized `Tensor`), which breaks subsequent accumulation steps.
-# Adjoint ('C') additionally applies `conj` inside the einsum.
-function _finch_einsum_matmul!(C_out, A, B, transA::Char, transB::Char, alpha)
-    aT = transA == 'T' || transA == 'C'
-    aC = transA == 'C'
-    bT = transB == 'T' || transB == 'C'
-    bC = transB == 'C'
-    if !aT && !bT
-        bC ? Finch.@einsum(C_out[i,j] += alpha * (A[i,k] * conj(B[k,j]))) :
-             Finch.@einsum(C_out[i,j] += alpha * (A[i,k] * B[k,j]))
-    elseif !aT && bT
-        bC ? Finch.@einsum(C_out[i,j] += alpha * (A[i,k] * conj(B[j,k]))) :
-             Finch.@einsum(C_out[i,j] += alpha * (A[i,k] * B[j,k]))
-    elseif aT && !bT
-        aC ? Finch.@einsum(C_out[i,j] += alpha * (conj(A[k,i]) * B[k,j])) :
-             Finch.@einsum(C_out[i,j] += alpha * (A[k,i] * B[k,j]))
-    else # aT && bT
-        if aC && bC
-            Finch.@einsum C_out[i,j] += alpha * (conj(A[k,i]) * conj(B[j,k]))
-        elseif aC
-            Finch.@einsum C_out[i,j] += alpha * (conj(A[k,i]) * B[j,k])
-        elseif bC
-            Finch.@einsum C_out[i,j] += alpha * (A[k,i] * conj(B[j,k]))
-        else
-            Finch.@einsum C_out[i,j] += alpha * (A[k,i] * B[j,k])
-        end
-    end
-    return C_out
-end
-
-_finch_accumulate(A, B, beta) = A + beta * B
-
-else
 # Compute a sparse contraction with Finch's explicit loop notation, available
 # in both Finch 1 and Finch 2 (which removed the `@einsum` shorthand).
 # Explicit transpose index patterns avoid lazy SwizzleArray output wrappers.
@@ -201,8 +161,6 @@ function _finch_accumulate(A, B, beta)
         end
     end
     return C
-end
-
 end
 
 function Dagger.matmatmul!(
