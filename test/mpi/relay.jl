@@ -15,7 +15,17 @@ relay_hog(seconds::Float64) = (t0 = time(); while time() - t0 < seconds; end; no
     @test Base.current_task().sticky
     MPI.Barrier(comm)
     MPIExt.stop_bcast_relay!(accel.comm)
-    MPIExt.start_bcast_relay!(accel.comm)
+    Dagger.with_options(; scope=pin(0)) do
+        MPIExt.start_bcast_relay!(accel.comm)
+    end
+    relay = lock(MPIExt.BCAST_STATES) do states
+        states[accel.comm].relay
+    end
+    @static if VERSION >= v"1.11-"
+        @test getfield(relay, :scope) === nothing
+    else
+        @test getfield(relay, :logstate) === nothing
+    end
     MPI.Barrier(comm)
     # Whatever its placement, it forwards broadcasts
     w = Dagger.@spawn scope=pin(0) relay_union_value()
