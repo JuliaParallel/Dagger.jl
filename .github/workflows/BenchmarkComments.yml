@@ -1,0 +1,69 @@
+name: Benchmark comments
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.workflow_run.head_sha }}
+  cancel-in-progress: false
+
+jobs:
+  render:
+    if: github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.path == '.github/workflows/CI.yml' && github.event.workflow_run.conclusion != 'cancelled'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      body: ${{ steps.report.outputs.body }}
+    steps:
+      # workflow_run's SHA belongs to the default branch. Run only its renderer.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ github.event.workflow_run.id }}
+          pattern: benchmark-results-*
+          path: ${{ runner.temp }}/dagger-benchmark-results
+      - name: Render benchmark JSON
+        id: report
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const { buildReport } = require('./.github/scripts/benchmark-report.cjs');
+            const root = require('node:path').join(process.env.RUNNER_TEMP, 'dagger-benchmark-results');
+            const body = buildReport(root, context.payload.workflow_run.html_url, { requireResults: true });
+            if (body) core.setOutput('body', body);
+
+  publish:
+    needs: render
+    if: needs.render.outputs.body != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      # The write-token job receives rendered text and runs default-branch code.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Update PR benchmark comment
+        uses: actions/github-script@v9
+        env:
+          BENCHMARK_REPORT: ${{ needs.render.outputs.body }}
+        with:
+          script: |
+            const { publishCPUReport } = require('./.github/scripts/benchmark-comment.cjs');
+            const published = await publishCPUReport(
+              github, context.repo, context.payload.workflow_run, process.env.BENCHMARK_REPORT);
+            if (!published) core.info('No open PR matches the benchmark run.');
