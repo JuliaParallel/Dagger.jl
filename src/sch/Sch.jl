@@ -1184,7 +1184,8 @@ concurrently across threads.
         end
         if !scheduled
             no_proc_diag = string(" for task ", task.id, " (", scheduling_function_name(task.f), "): ", length(sorted_procs),
-                                 " compatible candidate(s), scope=", scope, ", proclist=", options.proclist)
+                                 " candidate processor(s) after scope ", scheduling_scope_name(scope),
+                                 ", ", length(procs_filt), " processor(s) known to this scheduler")
         end
         empty!(sorted_procs)
     end
