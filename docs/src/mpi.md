@@ -82,7 +82,7 @@ julia --project test/mpi/run.jl 4 4 my_program.jl
 
 ## The SPMD execution model
 
-Under MPI, **all ranks execute the same code**. When you write:
+Under MPI, **all ranks execute the same code that plans MPI work**. When you write:
 
 ```julia
 Dagger.accelerate!(:mpi)
@@ -130,6 +130,25 @@ acceleration runs uniformly (e.g. MPI); otherwise it is a no-op that returns
     data uniformly (e.g. seed RNGs identically on all ranks, or generate on one
     rank and let Dagger distribute it), and let *scopes* — not `if rank == …` —
     express where work should run.
+
+### Rank-local eager tasks
+
+An eager task can opt out of MPI execution with
+`Dagger.@spawn acceleration=Dagger.DistributedAcceleration() f(args...)`.
+It runs on a local processor outside the MPI scheduling protocol, so ranks may
+submit different numbers of these tasks. The same option can be applied with
+`Dagger.with_options(; acceleration=Dagger.DistributedAcceleration()) do ... end`.
+Children spawned inside a rank-local task also use local execution and do not
+change the IDs used by later uniform MPI tasks.
+
+A rank-local task may consume an MPI result already owned by its rank. It must
+not consume an MPI result owned by another rank: moving that result would require
+matching MPI operations on ranks that did not submit the local task. MPI work
+afterwards must still be planned uniformly on every rank.
+
+This task option applies to eager tasks. It does not make an enclosing
+`spawn_datadeps` region rank-local: a region planned under MPI acceleration still
+requires uniform submission and dependency planning on every rank.
 
 ## A first example
 
