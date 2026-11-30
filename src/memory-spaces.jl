@@ -280,9 +280,10 @@ raw_field_kind(::Type{F}) where {F} =
 # travelled as all 32 MB of the parent, so `copyto!(::DArray, ::Matrix)` (one view per block) grew
 # with blocks x matrix size: 2048^2 in 256^2 blocks, 2 ranks: 2.1-2.9 s. `serialize` sends only the
 # viewed elements.
-# A type with its own `Serialization.serialize` method (`Thunk`, `WeakChunk`, ...) must keep it: taking the
-# value apart would bypass it. Only the generic method (and the one for tuples) is replaced. This needs
-# reflection, which a generated function may not use, so it is decided at run time, once per type.
+# Types with their own Serialization serialize or deserialize methods must keep
+# those methods: taking a value apart or rebuilding it would bypass them. Only
+# generic struct/tuple dispatch is replaced. Reflection runs outside generated
+# functions and its per-type answers are invalidated when methods are added.
 function raw_plain_serialize(::Type{T}) where {T}
     try
         # MPI.serialize uses an IOBuffer-backed Serializer. Query its actual
@@ -291,6 +292,14 @@ function raw_plain_serialize(::Type{T}) where {T}
         m = which(Serialization.serialize, Tuple{Serialization.Serializer{IOBuffer}, T})
         p = Base.unwrap_unionall(m.sig).parameters[3]
         return p === Any || p === Tuple
+    catch
+        return false
+    end
+end
+function raw_plain_deserialize(::Type{T}) where {T}
+    try
+        m = which(Serialization.deserialize, Tuple{Serialization.Serializer{IOBuffer}, Type{T}})
+        return Base.unwrap_unionall(m.sig).parameters[3] === DataType
     catch
         return false
     end
@@ -318,7 +327,7 @@ function raw_collect!(parts, vals, sizes, checks, ::Type{T}, x) where {T}
     end
 end
 function raw_all_plain(::Type{T}) where {T}
-    raw_plain_serialize(T) || return false
+    (raw_plain_serialize(T) && raw_plain_deserialize(T)) || return false
     for i in 1:fieldcount(T)
         F = fieldtype(T, i)
         raw_field_kind(F) === :struct && !raw_all_plain(F) && return false

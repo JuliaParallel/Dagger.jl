@@ -67,6 +67,11 @@ struct ConcreteSerialized
 end
 Serialization.serialize(s::Serialization.Serializer{IOBuffer}, x::ConcreteSerialized) =
     (Serialization.serialize_type(s, ConcreteSerialized); Serialization.serialize(s, 2 .* x.v))
+struct OwnDeserialized
+    v::Vector{Float64}
+end
+Serialization.deserialize(s::Serialization.AbstractSerializer, ::Type{OwnDeserialized}) =
+    OwnDeserialized(2 .* Serialization.deserialize(s))
 Serialization.serialize(s::Serialization.AbstractSerializer, x::OwnSerialized) =
     (Serialization.serialize_type(s, OwnSerialized); Serialization.serialize(s, x.v .* 2))
 Serialization.deserialize(s::Serialization.AbstractSerializer, ::Type{OwnSerialized}) =
@@ -169,6 +174,7 @@ guard_check(b::GuardedBundle) = b.total == 2.0 * length(b.v)
         @test length(first(Dagger.inplace_mpi_parts((Padded[Padded(1, 2)], [1.0])))) == 1
         @test Dagger.inplace_mpi_parts(own_make(3)) === nothing             # its own `serialize` is kept
         @test Dagger.inplace_mpi_parts(ConcreteSerialized(ones(3))) === nothing
+        @test Dagger.inplace_mpi_parts(OwnDeserialized(ones(3))) === nothing
         late = LateSerialized(ones(3))
         @test Dagger.inplace_mpi_parts(late) !== nothing
         @eval Serialization.serialize(s::Serialization.AbstractSerializer, x::LateSerialized) =
