@@ -76,11 +76,13 @@ function Base.take!(rb::ProcessRingBuffer)
     while (@atomic rb.count) == 0
         yield()
     end
-    to_read_idx = rb.read_idx
+    to_read_idx = mod1(rb.read_idx, length(rb.buffer))
+    value = rb.buffer[to_read_idx]
     rb.read_idx += 1
+    # Decrementing grants the producer permission to overwrite this slot.
+    # Read the payload first, while the consumer still owns the slot.
     @atomic rb.count -= 1
-    to_read_idx = mod1(to_read_idx, length(rb.buffer))
-    return rb.buffer[to_read_idx]
+    return value
 end
 
 #= TODO
