@@ -2813,9 +2813,10 @@ function Dagger.eager_next_id(accel::MPIAcceleration)
         end
         g === nothing && error("Task ids of a group graph need the group to be registered (`Dagger.with_group`)")
         c = Threads.atomic_add!(g.counter, 1)
-        # The counter shares its word with the group index: past 2^24 the ids of this group would be
-        # the ids of another one
-        c < MPI_GROUP_COUNTER_LIMIT || error("A group graph has used up its task ids ($MPI_GROUP_COUNTER_LIMIT); free it with `Dagger.free_group!` and start a new one")
+        # Only the low 22 bits reach the wire. Stop before those tags repeat, and keep
+        # the communicator's top two tags reserved for agreement and group exchange.
+        limit = g.counter_limit
+        c < limit || error("A group graph has used up its task ids ($limit); free it with `Dagger.free_group!` and start a new one")
         return UInt64(MPI_GROUP_ID_BASE + (g.index << 24) + c)
     end
     return UInt64(Threads.atomic_add!(MPI_LOCAL_ID_COUNTER, 1))
@@ -2914,8 +2915,9 @@ struct MPIGroupState
     index::Int                        # unique across all groups of the job (see `mpi_group_acceleration`)
     counter::Threads.Atomic{Int}      # task ids of this group: MPI_GROUP_ID_BASE + (index << 24) + counter
     accel::MPIAcceleration
+    counter_limit::Int                # exclusive bound, including reserved MPI tags
 end
-const MPI_GROUP_COUNTER_LIMIT = 1 << 24
+const MPI_GROUP_COUNTER_LIMIT = 1 << 22
 const MPI_GROUPS = LockedObject(Dict{MPI.Comm,MPIGroupState}())
 const MPI_NEXT_GROUP_CANDIDATE = Threads.Atomic{Int}(1)
 mpi_is_group(comm::MPI.Comm) = lock(MPI_GROUPS) do groups
@@ -2966,7 +2968,8 @@ function mpi_group_acceleration(comm::MPI.Comm)
     accel = MPIAcceleration(comm)
     mpi_initialize_group!(accel, UInt128[e[2] for e in exchanged])
     lock(MPI_GROUPS) do groups
-        groups[comm] = MPIGroupState(index, Threads.Atomic{Int}(1), accel)
+        groups[comm] = MPIGroupState(index, Threads.Atomic{Int}(1), accel,
+                                     min(MPI_GROUP_COUNTER_LIMIT, Int(MPI.tag_ub()) - 1))
     end
     return accel
 end

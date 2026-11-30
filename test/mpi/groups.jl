@@ -218,7 +218,15 @@ within(300, "group graphs") do
                 g = lock(MPIExt.MPI_GROUPS) do groups
                     groups[sub2]
                 end
-                g.counter[] = MPIExt.MPI_GROUP_COUNTER_LIMIT
+                # The wire tag retains 22 bits even though the group index starts at bit 24.
+                # Reach the boundary without launching millions of tasks.
+                limit = min(1 << 22, Int(MPI.tag_ub()) - 1)
+                g.counter[] = limit - 1
+                last_id = Dagger.eager_next_id(g.accel)
+                @test MPIExt.mpi_tag_of(last_id) == limit - 1
+                @test MPIExt.mpi_tag_of(last_id) < MPI.tag_ub() - 1
+                @test_throws ErrorException Dagger.eager_next_id(g.accel)
+                g.counter[] = (1 << 22) + 1
                 @test_throws ErrorException Dagger.eager_next_id(g.accel)
                 msg = try
                     Dagger.with_group(sub2) do

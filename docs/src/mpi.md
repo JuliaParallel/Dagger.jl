@@ -428,8 +428,10 @@ Each group runs a broadcast relay on a duplicate of its communicator. Call
 freeing `comm`) to stop it and free the duplicate; a chunk of a freed group cannot be fetched
 any more (an error). A group costs a communicator and a relay task, so a group graph is worth
 it when many ranks would otherwise plan each other's tasks, not for a few ranks. The ids of a
-group's tasks are limited to `2^24` per group: past that the next spawn is an error, so free
-the group and start a new one. The first use of a communicator exchanges a small message with
+group's task and generic reference ids are limited to at most `2^22 - 1` per group,
+because transmitted tags retain 22 bits. An MPI implementation with a lower tag limit
+also reserves its top two tags. Exhaustion is an error; free the group and start a new one.
+The first use of a communicator exchanges a small message with
 every member on the tag `MPI.tag_ub() - 1` of `comm`; the application must not use that tag on it.
 Uniformity checks are off inside groups, and a task of the world cannot read a group chunk.
 
