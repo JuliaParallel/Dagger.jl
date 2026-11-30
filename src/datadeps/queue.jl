@@ -185,7 +185,7 @@ function distribute_tasks!(queue::DataDepsTaskQueue)
             enqueue_remainder_copy_from!(state, origin_space, arg_w, remainder, origin_scope, write_num)
         elseif remainder isa FullCopy
             origin_scope = UnionScope(map(ExactScope, collect(processors(origin_space)))...)
-            enqueue_copy_from!(state, origin_space, arg_w, origin_scope, write_num)
+            enqueue_copy_from!(state, origin_space, arg_w, remainder, origin_scope, write_num)
         else
             @assert remainder isa NoAliasing "Expected NoAliasing, got $(typeof(remainder))"
             @dagdebug nothing :spawn_datadeps "Skipped copy-from (up-to-date): $origin_space"
@@ -238,6 +238,9 @@ function distribute_tasks!(queue::DataDepsTaskQueue)
             free_syncdeps = Set{ThunkSyncdep}()
             buf_ainfo = stored_value_ainfo(obj_cache, remote_space, ainfo)
             gather_free_syncdeps!(state, remote_space, buf_ainfo, remote_arg, write_num, chunk_to_ainfos, free_syncdeps)
+            # Dependency tracking orders nothing on an identity-less copy, so
+            # wait for every task that used its slot instead.
+            ainfo isa CopyKey && push_copy_users_syncdeps!(state, ainfo, free_syncdeps)
             # `tag` keeps the free task rank-uniform under MPI/uniform execution.
             Dagger.@spawn scope=free_scope syncdeps=free_syncdeps tag=datadeps_task_tag() Dagger.unsafe_free!(remote_arg)
         end
@@ -247,6 +250,23 @@ map_or_ntuple(f, xs::Vector) = map(f, 1:length(xs))
 # N.B. Accept any `Tuple` (typed specs produce heterogeneous tuples of
 # `TypedArgument{T}`, not a homogeneous `NTuple{N,T}`).
 @inline map_or_ntuple(@specialize(f), xs::Tuple) = ntuple(f, Val(length(xs)))
+# Indices, among the positional arguments `execute!` will receive (the function
+# excluded), of the arguments a task writes; see the `writes` option.
+function written_positions(task_arg_ws, deps_vec)
+    writes = nothing
+    npos = 0
+    for idx in 2:length(task_arg_ws)
+        arg_ws = task_arg_ws[idx]
+        ispositional(arg_ws.pos) || continue
+        npos += 1
+        if any(di->deps_vec[di].writedep, arg_deps_range(arg_ws))
+            writes = something(writes, Int[])
+            push!(writes, npos)
+        end
+    end
+    return something(writes, Int[])
+end
+
 function distribute_task!(queue::DataDepsTaskQueue, state::DataDepsState, all_procs, all_scope, spec::DTaskSpec{typed}, task::DTask, fargs, proc_to_scope_lfu, write_num::Int; ownership=nothing) where typed
     @specialize spec fargs
 
@@ -361,7 +381,7 @@ function distribute_task!(queue::DataDepsTaskQueue, state::DataDepsState, all_pr
             if remainder isa MultiRemainderAliasing
                 enqueue_remainder_copy_to!(state, our_space, arg_w, remainder, value(f), idx, our_scope, task, write_num)
             elseif remainder isa FullCopy
-                enqueue_copy_to!(state, our_space, arg_w, value(f), idx, our_scope, task, write_num)
+                enqueue_copy_to!(state, our_space, arg_w, remainder, value(f), idx, our_scope, task, write_num)
             else
                 @assert remainder isa NoAliasing "Expected NoAliasing, got $(typeof(remainder))"
                 @dagdebug tid :spawn_datadeps "($(repr(value(f))))[$(idx-1)][$dep_mod] Skipped copy-to (up-to-date): $our_space"
@@ -422,6 +442,7 @@ function distribute_task!(queue::DataDepsTaskQueue, state::DataDepsState, all_pr
     new_spec = DTaskSpec(new_fargs, spec.options)
     new_spec.options.scope = our_scope
     new_spec.options.exec_scope = our_scope
+    new_spec.options.writes = written_positions(task_arg_ws, deps_vec)
     if uniform
         new_spec.options.occupancy = Dict(Any=>0)
     end

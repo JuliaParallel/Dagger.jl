@@ -43,8 +43,19 @@ memory_spans(mra::MultiRemainderAliasing) = vcat(memory_spans.(mra.remainders)..
 Base.hash(mra::MultiRemainderAliasing, h::UInt) = hash(mra.remainders, hash(MultiRemainderAliasing, h))
 Base.:(==)(mra1::MultiRemainderAliasing, mra2::MultiRemainderAliasing) = mra1.remainders == mra2.remainders
 
-# A whole-object copy from the argument's recorded owner space.
-struct FullCopy end
+# An ordinary full copy uses the argument's direct owner and dependency
+# modifier. An indivisible object uses the latest writer of its aliasing root.
+struct FullCopy{S<:Union{Nothing,MemorySpace}}
+    whole_object_source::S
+end
+FullCopy() = FullCopy(nothing)
+full_copy_source(state, arg_w, ::FullCopy{Nothing}) = (state.arg_owner[arg_w], arg_w.dep_mod)
+function full_copy_source(state, arg_w, copy::FullCopy)
+    # An explicit modifier may select the whole object from a field of a
+    # larger argument. Keep that selection for the in-place move.
+    dep_mod = arg_w.dep_mod === identity ? aliasing_root : arg_w.dep_mod
+    return copy.whole_object_source, dep_mod
+end
 
 """
     compute_remainder_for_arg!(state::DataDepsState,
@@ -115,23 +126,13 @@ function compute_remainder_for_arg!(state::DataDepsState,
     # memory space -- the whole object is current in exactly one space: the most
     # recent writer (or the origin owner if never written). There is thus never a
     # meaningful span "remainder" to compute, so we short-circuit to a whole-object
-    # `FullCopy` from the owner space (or `NoAliasing` if the target already holds
-    # it). This avoids the span-diff computation and the construction + transfer of
-    # a `RemainderAliasing` entirely. We detect this from the aliasing info, which
-    # is a bare `ObjectAliasing` for such containers (see `aliases_as_whole`).
-    #
-    # `arg_owner` is the most-recent *direct* writer of `arg_w`, while the merged
-    # `arg_history` records the latest write through *any* overlapping argument.
-    # For every path Datadeps currently exercises a whole-object container is only
-    # ever reached through a single argument, so these agree -- the assertion below
-    # guards that invariant. They could only diverge under cross-argument aliasing
-    # of a whole-object container (the same container written through one argument
-    # and read through a different, overlapping one); supporting that would require
-    # sourcing the copy from `history[end].space` instead of `arg_owner`.
+    # `FullCopy` of the aliasing root. The latest history entry includes writes
+    # through overlapping wrappers, while `arg_owner` only records direct
+    # writes to this argument.
     if aliases_as_whole(aliasing!(state, target_space, arg_w))
         history = state.arg_history[arg_w]
-        @assert isempty(history) || history[end].space == owner_space "whole-object container reached through a different overlapping argument than its owner; cross-argument aliasing of whole-object containers is unsupported"
-        return owner_space == target_space ? (NoAliasing(), 0) : (FullCopy(), 0)
+        source_space = isempty(history) ? owner_space : history[end].space
+        return source_space == target_space ? (NoAliasing(), 0) : (FullCopy(source_space), 0)
     end
 
     spaces_set = Set{MemorySpace}()
@@ -471,10 +472,9 @@ function enqueue_remainder_copy_from!(state::DataDepsState, dest_space::MemorySp
 end
 
 # FIXME: Document me
-function enqueue_copy_to!(state::DataDepsState, dest_space::MemorySpace, arg_w::ArgumentWrapper,
+function enqueue_copy_to!(state::DataDepsState, dest_space::MemorySpace, arg_w::ArgumentWrapper, copy::FullCopy,
                           f, idx, dest_scope, task, write_num::Int)
-    dep_mod = arg_w.dep_mod
-    source_space = state.arg_owner[arg_w]
+    source_space, dep_mod = full_copy_source(state, arg_w, copy)
     target_ainfo = aliasing!(state, dest_space, arg_w)
 
     @dagdebug task.uid :spawn_datadeps "($(repr(f)))[$(idx-1)][$dep_mod] Enqueueing full copy-to for $(typeof(arg_w.arg))[$(arg_w.dep_mod)]: $source_space => $dest_space"
@@ -506,10 +506,9 @@ function enqueue_copy_to!(state::DataDepsState, dest_space::MemorySpace, arg_w::
     add_reader!(state, arg_w, source_space, source_ainfo, copy_task, write_num)
     add_writer!(state, arg_w, dest_space, target_ainfo, copy_task, write_num; copied=true)
 end
-function enqueue_copy_from!(state::DataDepsState, dest_space::MemorySpace, arg_w::ArgumentWrapper,
+function enqueue_copy_from!(state::DataDepsState, dest_space::MemorySpace, arg_w::ArgumentWrapper, copy::FullCopy,
                             dest_scope, write_num::Int)
-    dep_mod = arg_w.dep_mod
-    source_space = state.arg_owner[arg_w]
+    source_space, dep_mod = full_copy_source(state, arg_w, copy)
     target_ainfo = aliasing!(state, dest_space, arg_w)
 
     @dagdebug nothing :spawn_datadeps "($(typeof(arg_w.arg)))[$dep_mod] Enqueueing full copy-from: $source_space => $dest_space"
@@ -542,17 +541,39 @@ function enqueue_copy_from!(state::DataDepsState, dest_space::MemorySpace, arg_w
     add_writer!(state, arg_w, dest_space, target_ainfo, copy_task, write_num; copied=true)
 end
 
+"""
+    device_remainder_copy!(to_space, from_space, to, from, spans) -> Bool
+
+Copy remainder `spans` (`(source, dest)` pairs) between two device memory
+spaces of this process without staging through the host, returning `true`, or
+return `false` to let the caller take the host-staged path. GPU extensions
+define methods for their own space and array types.
+"""
+device_remainder_copy!(to_space::MemorySpace, from_space::MemorySpace, to, from, spans) = false
+
 # Main copy function for RemainderAliasing
 function move!(dep_mod::RemainderAliasing{S}, to_space::MemorySpace, from_space::MemorySpace, to::Chunk, from::Chunk) where S
-    # Same-worker device-to-device: copy spans directly with one KA launch
-    if root_worker_id(from_space) == myid() && root_worker_id(to_space) == myid() &&
-       is_device_space(from_space) && is_device_space(to_space)
+    # Same-device: copy spans directly with one KA launch. Not merely
+    # same-worker: one kernel reading `from` and writing `to` needs both on
+    # one device (two GPUs of a worker need not be peer-accessible), so other
+    # device pairs stage through the host below.
+    if from_space == to_space && root_worker_id(to_space) == myid() &&
+       is_device_space(to_space)
         from_s = storage_array(unwrap(from))
         to_s = storage_array(unwrap(to))
         with_context!(from_space)
         with_context!(to_space)
         multi_span_copy!(to_s, from_s, dep_mod.spans)
         return
+    end
+    # Two devices of this process: let the backend copy device-to-device
+    # (`device_remainder_copy!`) instead of round-tripping through a host buffer.
+    if from_space != to_space && root_worker_id(to_space) == myid() &&
+       root_worker_id(from_space) == myid() &&
+       is_device_space(to_space) && is_device_space(from_space)
+        from_s = storage_array(unwrap(from))
+        to_s = storage_array(unwrap(to))
+        device_remainder_copy!(to_space, from_space, to_s, from_s, dep_mod.spans) && return
     end
     # N.B. Whole-object containers (e.g. `DSparseArray`) never reach here: their
     # storage reallocates on write, so they can't be span-copied. They are routed
@@ -653,8 +674,9 @@ function write_remainder!(copies::Vector{UInt8}, copies_offset::UInt64, to, to_p
     return write_remainder!(copies, copies_offset, real_to, to_ptr, n)
 end
 
-# Remainder copies for common objects
-for wrapper in (UpperTriangular, LowerTriangular, UnitUpperTriangular, UnitLowerTriangular, SubArray)
+# Remainder copies for common objects: each wrapper's spans lie in its parent
+for wrapper in (UpperTriangular, LowerTriangular, UnitUpperTriangular, UnitLowerTriangular, SubArray,
+                Transpose, Adjoint, PermutedDimsArray, Base.ReshapedArray)
     @eval function read_remainder!(copies::Vector{UInt8}, copies_offset::UInt64, from::$wrapper, from_ptr::UInt64, n::UInt64)
         read_remainder!(copies, copies_offset, parent(from), from_ptr, n)
     end

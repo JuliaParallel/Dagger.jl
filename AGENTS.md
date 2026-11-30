@@ -4,6 +4,41 @@ Lessons learned the hard way while working on this codebase. Follow them, and
 when you learn a new hard-won truth of your own, record it here as a new
 lesson.
 
+## Reviewing changes
+
+When asked to review a change (a diff, a branch, a pull request), follow
+`review/REVIEW.md`. It produces a fixed-format brief whose claims are checked
+against the repository; do not improvise a different review format.
+
+## Invariants
+
+Rules about how Dagger is meant to be used that the code does not enforce or
+state, as given by the maintainer. Code may rely on them; reviewers must not
+report a change for relying on one (`review/review.py task` gives reviewers
+this section verbatim). Each entry is one bullet starting with `- `.
+`review/review.py promote` appends maintainer answers marked
+`scope = "project"` here.
+
+- **`execute!` is only ever called inside a Dagger task**, by the scheduler
+  (`Sch.do_task`). An `execute!` method may therefore rely on task-local
+  state (`get_tls()`, `sch_handle()`) without an `in_task()` guard, even
+  though `execute!` is listed in the manual as a processor extension point:
+  that listing is for *defining* methods, not for calling them directly.
+- **A Datadeps argument whose aliasing describes no memory of its own
+  (`NoAliasing`) is read-only and passed by value.** Only `In` is permitted
+  for it; writing to it (`Out`/`InOut`, or a `move!`/`copyto!` into it) is
+  not. A `NoAliasing` argument's slot in another memory space is therefore a
+  by-value copy made by `move` (or the original argument itself, in its own
+  space), never an uninitialized buffer filled by a later copy task, and
+  nothing is ever copied back to it. A field dependency on a mutable object
+  (`Deps(X, InOut(:value))`) is not such a value: the field is memory inside
+  `X`, its aliasing must say so, and writing it is supported, from any worker
+  or rank. Like any other written argument, a field written in another memory
+  space is copied back to `X`'s owner afterwards.
+- **Datadeps frees only slots it allocated itself.** User-provided data,
+  including an argument that serves as its own slot, is freed by the user or
+  by whatever originally allocated it, never by Datadeps' region-end frees.
+
 ## Lessons
 
 1. **Record hard-won truths here.** When you discover something non-obvious
@@ -687,7 +722,503 @@ lesson.
     timeout, inspect rank PIDs/PGIDs and stop those groups too. Killing only
     the wrapper's group is not sufficient for this launcher.
 
-67. **A topological planning order can serialize independent execution.**
+67. **A Distributed GPU transfer must preserve the source's ownership.**
+   Sending a raw device array in a slot-creation RPC deserializes it on the
+   receiver while `from_proc` still names the sender. The subsequent GPU
+   `move` then activates a remote worker's context locally and asserts; some
+   backends cannot serialize the array in the first place. Send an owner-side
+   `Chunk` and use the backend's Chunk transport instead. The same rule
+   applies when fetching a remote source for in-place copies. Pin regression
+   inputs and consumers to different workers selecting device 1: a GPU scope
+   alone does not guarantee that a transfer actually happens.
+
+68. **CUDA IPC must export staging memory and return an owned copy.**
+   CUDA's pooled allocations cannot be exported with `cuIpcGetMemHandle`, and
+   returning an imported mapping makes the receiver alias the sender's data
+   and depend on its lifetime. Use the shared `ipc_export`/`ipc_materialize`
+   hooks, keep the staging token on the sender until the receiver finishes,
+   and release it in `finally`. Use `CUDADRV` for closing handles too: CUDA 6
+   moved the driver API into CUDACore. Test repeated transfers in both
+   directions and mutate the destination to verify source independence.
+
+69. **Two GPUs of one process are not one device, and may not even be
+   peers.** Several paths assumed "same worker" meant "one kernel may touch
+   both buffers": the same-worker device remainder copy, `collect`'s
+   in-process `cat`, and CUDA `pointer()` (which takes ownership for the
+   *active* device and throws without P2P). `CUDA.pin` is also only deduped
+   per context while host registration is process-wide. Key direct device
+   paths on equal memory spaces, not equal workers, read addresses without
+   ownership side effects, and test with tiles on two devices of one
+   process: the one-GPU-per-worker suites cannot see any of this.
+
+70. **Reading a GPU task's result needs Dagger's stream, not the caller's.**
+   GPU `execute!` returns without synchronizing: the kernels are still queued
+   on Dagger's per-device stream. A plain `fetch` + `Array(x)` from the
+   caller copies on the caller's own task-local stream, and is correct only
+   if the array library synchronizes the previous owner when another stream
+   touches a buffer. CUDA, AMDGPU and OpenCL do; oneAPI does not, and it also
+   copies on the *calling task's* device. A green CUDA run therefore does not
+   prove the wait exists. Before reading a tile on the host, call
+   `gpu_synchronize(chunk.processor)` and copy under `with_context`, on the
+   chunk's owner (as `collect` does via `_collect_host_tile`). Note that
+   IntelExt's hooks sync only the calling task's stream, and each oneAPI
+   `execute!` runs on a fresh task, so oneAPI's own hook is not sufficient yet.
+
+71. **Never unregister host memory from a finalizer that can block.**
+   `CUDA.pin` unregisters in a GC finalizer that takes a `ReentrantLock`
+   (as does `AMDGPU.Mem.unpin`, which ROCExt's finalizer used to call). When
+   that lock is contended the finalizer throws "task switch not allowed from
+   inside gc finalizer", the unregistration is lost, and GC frees the memory
+   anyway: the range stays registered with the driver, and a later
+   allocation at that address fails to register or is DMA'd through stale
+   pages. Multi-GPU GEMM segfaulted a few iterations in, with a backtrace
+   that blew the stack while printing (`jl_static_show` recursion) and showed
+   nothing of the cause; the "error in running finalizer" lines before it
+   were the only clue. (On ROCm, 2-GPU Datadeps tests segfaulted the same
+   way, inside `hipMemcpyWithStream`.) CUDAExt's and ROCExt's `pin_buffer!`
+   now register buffers themselves, and their finalizers only `trylock`,
+   re-arming themselves on contention (which keeps the buffer alive until a
+   later GC can unregister it). Anything that must run before
+   memory is freed has to be finalizer-safe: no blocking locks, no yields.
+
+72. **Two GPUs without peer access: never let CUDA.jl stage the copy.**
+   Without P2P, `copyto!` between devices goes through a fresh *pageable*
+   `Vector` with a synchronous DtoH: 1.4 GB/s on PCIe-attached L40S, where
+   `cuMemcpyPeerAsync` (which works without peer access; the driver pipelines
+   it through its own pinned buffers) reached 22 GB/s. A 4-GPU GEMM spent
+   27 s per call in copies. Check `can_access_peer` before assuming a copy
+   path is cheap, and measure the copy primitive in isolation first -- it
+   took one 30-line script to find a 15x. (HIP does not stage this way:
+   between two RX 6900 XTs without peer access, AMDGPU's `copyto!` and
+   `hipMemcpyPeerAsync` both reached ~5.5 GB/s, vs 1.4 GB/s through a
+   pageable host buffer, and `copyto!` blocks until the copy is done.)
+
+73. **One stream per device serializes every transfer with that device's
+   compute.** Copies enqueued on the device stream wait behind its kernels,
+   and an event recorded on the *source's* stream waits for kernels that
+   merely read the data being sent (a GEMM's panel owner is busy reading the
+   panel it is asked to send). Peer copies now run on a per-device copy stream
+   ordered only against the allocations they touch (`BUFFER_EVENTS`, fed by
+   Datadeps' `writes` option), and are host-synced so every existing
+   synchronization point stays valid; 4-GPU GEMM went from ~3.9 s to ~3.1 s.
+   (ROCExt does the same with HIP events and `hipMemcpyPeerAsync`.)
+   Bookkeeping keyed by address outlives the allocation: a peer copy's
+   "already complete, skip the next write" flag, left on short-lived packing
+   buffers, swallowed the first write to the next allocation at that address,
+   and a later copy out of it read stale data. Name the task the skip is for
+   (`filled_by`), or keep entries to plain events.
+   Two traps found on the way: Datadeps spawns copy tasks `meta`, so
+   `execute!` sees `Chunk`s, not arrays (unwrap before classifying, or every
+   copy looks like an opaque argument and falls back to whole-stream waits);
+   and `unsafe_free!` tasks hand you a freed array (check `data.freed`).
+
+74. **Level Zero IPC handles cannot be serialized between processes.** Intel's
+   opaque `ze_ipc_mem_handle_t` includes a process-local file descriptor.
+   MPI's serialized metadata copies the descriptor number, not its underlying
+   resource, so `zeMemOpenIpcHandle` fails with `ZE_RESULT_ERROR_INVALID_ARGUMENT`
+   on the receiving rank. A usable import needs descriptor passing, such as
+   Unix-domain `SCM_RIGHTS`, before reconstructing the handle. Keep Intel MPI
+   on host-staged transport until that exists; a same-node/device check or
+   `DAGGER_IPC=1` cannot supply the missing descriptor. See
+   https://github.com/intel/compute-runtime/issues/448.
+
+75. **ROCm Distributed tests need a spare Julia thread for host calls.**
+   AMDGPU's persistent host-call tasks poll HSA signals with
+   `Libc.systemsleep` and `yield`, which can monopolize a sticky task's only
+   thread (lesson 12). With one default thread the GPU suite stopped making
+   progress in `hostcall_host_wait`, without an exception; with two threads
+   the host-call task remained alive while the other thread continued into
+   the stencil suite. Give both the driver and Distributed workers two
+   default threads in ROCm CI. Increasing only the driver's thread count
+   leaves remote workers exposed to the same starvation.
+
+76. **GPU event tracking must check a chunk's acceleration ownership.**
+   `root_worker_id(::MPIRef)` and MPI processors intentionally return `myid()`
+   on every rank; Distributed's worker-id test therefore calls every MPI chunk
+   local. A GPU copy task executes on both endpoint ranks, and recording its
+   arguments then tries to unwrap the remote endpoint's placeholder and throws
+   "MPIRef is not owned by this rank". Check the handle with
+   `is_local(current_acceleration(), chunk.handle)` before inspecting storage.
+   The existing cross-rank GPU dataflow tests exercise both endpoints; a
+   Distributed-only suite cannot catch this mistake.
+
+77. **Reduce apparent GPU ordering failures below Julia before adding fences.**
+   This host's Ryzen 9600X `gfx1036` GPU with HIP 7.2 returns zeros after an
+   asynchronous kernel or device copy followed by a short pause, even when
+   the same stream is synchronized before reading. A native HIP C++ program
+   reproduces it without Julia, KernelAbstractions, or Dagger; synchronous
+   allocations and disabling SDMA do not fix it. Setting
+   `AMD_SERIALIZE_KERNEL=3 AMD_SERIALIZE_COPY=3` makes that reproducer pass.
+   Per-halo synchronization happened to hide the failure, but would impose
+   a production cost for a host runtime problem. Use the serialization flags
+   only for local correctness validation and report them with the results;
+   they are not a valid configuration for performance measurements.
+
+
+78. **oneMKL queue interop can fail below Dagger on Intel Xe2 GPUs.**
+   With oneAPI.jl 2.9.2 and its 2025.3 support libraries, this Arc Pro B60's
+   default Level Zero v2 adapter aborts with
+   `UR_RESULT_ERROR_UNSUPPORTED_FEATURE` when SYCL wraps a native Level Zero
+   queue for GEMM. A standalone `oneArray` `mul!` reproduces the abort; worker
+   EOF errors are its aftermath. `SYCL_UR_USE_LEVEL_ZERO_V2=0` selects the
+   legacy adapter and passes that reproducer. Diagnose native BLAS failures
+   separately from Dagger scheduling and record the adapter used in validation.
+
+
+79. **A passing GPU suite does not certify dependency finalizers.**
+   Julia logs finalizer exceptions without failing the suite or its exit code.
+   AMDGPU 2.8.0's `src/cache.jl` `library_state` accepts a `destroy_handle`
+   callback but its task finalizer calls undefined `destroy_handle!`, producing
+   an `UndefVarError` while the two-rank numerical suite passes all assertions.
+   Check stderr as well as test counts, and attribute the callback to its
+   owning package before changing Dagger's task or GPU resource lifecycle.
+
+
+80. **Installing an external GPU compiler is not the same as selecting it.**
+   GPUCompiler 1.23 defaults `GCNCompilerTarget.backend` to `:external` only
+   when `AMDGPU_LLVM_Backend_jll` is already loaded, not merely installed.
+   AMDGPU 2.1 on Julia 1.11 otherwise uses the embedded LLVM backend, which
+   computes wrong mixed-boundary indices on this `gfx1036` host despite
+   correct scalar arguments and valid-looking LLVM IR. Loading the external
+   LLVM 22 backend makes the unmodified kernel compute the correct indices.
+   Load it on every ROCm test/benchmark worker before kernel compilation;
+   adding it only to the driver's environment leaves remote codegen unchanged.
+   Keep both comparison revisions on the same backend.
+
+81. **Small Intel MPI smokes do not validate the benchmark workload.** On this
+   Arc Pro B60 with oneAPI 2.9.2, two-rank functional tests pass all 171/174
+   assertions with host staging and the legacy Level Zero adapter, and the
+   MPI array benchmark passes all 28 leaves at sizes 256/1024. The linalg
+   worker nevertheless segfaults on `A*A` at size 1024 with 128-element tiles,
+   inside SYCL's kernel-info lookup called by oneMKL GEMM. That stack identifies
+   the failing native call, not its root cause. Keep Intel MPI functional tests
+   enabled separately from the benchmark jobs; a green small matmul test is
+   insufficient evidence to enable the larger tiled benchmark matrix.
+
+82. **Dashboard aggregators run when logs are collected.** A `D3Renderer`
+    attached to a `MultiEventLog` does not start its HTTP listener when a task
+    emits an event. Call `get_logs!` to run the consumers and aggregators before
+    requesting its page. A short `LogWindow` may legitimately discard every
+    event emitted before a long first compilation; test the HTTP response
+    independently of whether that batch still contains recent events.
+
+83. **A log-window cutoff is a retained index, not a removal count.**
+    `findfirst(timestamp >= cutoff)` names the first event that must survive;
+    deleting through that index discards one valid event whenever a batch mixes
+    old and recent records. Convert it to the preceding index, and use the
+    full batch length only when every record expired. Apply the same removal
+    count to every consumer column and deletion hook.
+
+84. **Transport selection must cover the test harness and every extra worker.**
+    Dagger, MemPool, and TimespanLogging read their transport preference before
+    loading; setting only Dagger's preference or continuing to import stdlib
+    Distributed in tests creates separate process registries. Import the module
+    that owns `Dagger.myid` throughout the harness. Even workers launched inside
+    individual tests must inherit `Base.active_project()`; bare `--project`
+    selects the checkout instead and can lose DistributedNext and test-only
+    dependencies. Preference tests must restore the incoming transport.
+
+85. **Track LinearAlgebra's factorization allocation protocol across Julia versions.**
+    Dagger's `_zeros(T, rhs, n::Integer)` hook keeps factorization solves over
+    distributed right-hand sides distributed. Julia 1.14 now passes the
+    factorization itself as the third argument. Without the matching method,
+    Cholesky/QR solves silently allocate a local Array and bypass Dagger's
+    distributed solve path. Forward the new protocol to the existing column-count
+    method, and check both result type and values in solve tests.
+
+86. **LU pivot chunks must match the returned factors' row blocks.**
+    `_dagger_apply_ipiv_rows!` interprets every pivot chunk using the factors'
+    row block size. AutoBlocks for NoPivot can therefore permute an identity
+    permutation incorrectly, or run its unchecked swap kernel out of bounds.
+    Pivoted LU also needs to re-tile its pivots after square-panel buffering of
+    a non-square tile layout. Read the returned matrix's partitioning at that
+    point: the buffering closure reassigns the captured `mb`/`nb` locals to the
+    temporary square layout, so those locals no longer describe the original.
+
+87. **Sparse benchmark fixtures need fixed placement and fixed nonzeros.**
+    The sparse suite used arbitrary placement after the other suites adopted
+    `benchmark_assignment()`. Driver-only BenchmarkTools allocation counts then
+    changed with the driver's share of sparse tiles, even across the same
+    revision. Seed sparse matrices and right-hand sides in untimed setup and
+    use the shared assignment helper for both operands and capability probes.
+    Keep result placement and regression thresholds unchanged; MPI/GPU fixtures
+    must still use the helper's scope-aware arbitrary placement.
+
+88. **A Finch multiply may receive a CSC destination from `similar`.**
+    Dagger's generic sparse allocator does not retain Finch's tensor format.
+    Forwarding such a destination to generic matmul also forwards raw Finch
+    tensors to `collect`, which requires an iteration/length interface they do
+    not implement. Compute the Finch result and replace the DSparseArray's
+    storage; for nonzero beta, materialize the previous destination into Finch
+    before accumulation. Native Finch output still uses the same path. Finch
+    1.6.0 also has an independent thread-unsafe global `LogicExecutor.codes`
+    Dict: cold two-thread GEMM can raise a concurrent-write assertion even when
+    the one-thread-per-worker CI topology passes.
+
+89. **Wait for scheduler teardown before removing test workers.**
+    Notifying `state.halt` starts cleanup RPCs; it does not finish them. A
+    one-second sleep can expire while a worker is still compiling its cleanup
+    method, and removing its socket then logs a transport error after passing
+    assertions. Wait on `Sch.EAGER_STATE_LOCK` until `EAGER_INIT` clears, which
+    happens after scheduler cleanup, before calling `rmprocs`.
+
+90. **Inspect peer compilation before diagnosing an MPI receive timeout.**
+    The four-rank Julia 1.10 CPU suite can fail in the 4D stencil and cascade
+    into later uniformity checks (reproduced as 1,433 passes and seven errors).
+    Peer stack snapshots showed LLVM's `LiveDebugValues`/PHI-placement passes
+    compiling planning calls while other ranks waited on uniformity or result
+    broadcasts. The receive stack alone therefore does not establish a message
+    ordering defect. Isolate the cold 4D stencil and inspect all ranks; changing
+    planner specialization alone is not yet a validated fix, and increasing a
+    timeout would not fix the underlying compilation behavior.
+
+91. **A slow OpenCL stencil may be compiling host halo assembly.** A local
+    Julia 1.11/PoCL run passes all 53 shared stencil assertions, including 4D,
+    but takes 283 seconds cold: the first simple kernel takes 86 seconds and
+    the 4D case another 80. A stack snapshot in 4D showed host LLVM instruction
+    scheduling below `build_fused_halo`, before the device kernel runs; the
+    first simple kernel instead showed GPUCompiler inference/inlining. Time
+    the backend and dimension separately and inspect the active stack before
+    treating silence in the combined CPU/GPU suite as a device deadlock. Also
+    reproduce the CI worker topology: a single-process device pass does not
+    establish that the Distributed CPU half of the same job completes.
+
+92. **Unroll the halo tuple, not each region's construction body.**
+    `_build_fused_halos` uses `ntuple(Val(NH))` to retain heterogeneous device
+    view types, but inlining the view/kernel-launch body into every element
+    duplicates it 80 times in 4D. A specialized, non-inlined per-region helper
+    reduced an isolated cold PoCL 4D stencil from 115 to 47 seconds. Deep-warmed
+    CPU and OpenCL fixtures in 2D/3D/4D retained exactly the same allocation
+    counts, bytes, and inferred return types. Keep the barrier on the host
+    construction path; erasing halo types or moving dynamic dispatch into the
+    device sweep would break the reason for the typed tuple in the first place.
+
+93. **Extensions must use Dagger's selected transport too.** Importing
+    `Distributed.myid` or `remotecall_fetch` directly in an extension bypasses
+    the transport preference. Under DistributedNext, stdlib Distributed has
+    no workers, so OpenCL workers 2 and 3 both reported stdlib ID 1 and
+    registered their GPU processors with owner 1. Import these functions from
+    Dagger, which already selected the transport. The same rule applies to
+    Python processor registration and to every GPU extension's transfer RPCs.
+
+94. **Stencil placement must not become a kernel or planner type parameter.**
+    Local halo dependencies are `DTask`s while remote ones are `Chunk`s whose
+    parameters also encode processor/scope provenance. Wrapping each neighbor
+    in `Read{Any}` keeps the dependency wrapper concrete without specializing
+    submission on every placement pattern; execution still specializes on the
+    actual arrays. Separately, local CPU Wrap halos are views but received
+    regions are Arrays. Wrap received Arrays in full-range views too, or every
+    local/remote mask creates another heterogeneous 80-region tuple and unrolled
+    `halo_load` kernel in 4D. These are independent sources of compilation
+    growth. On Julia 1.11 with three workers, CPU 4D fell from 720 to 49 seconds;
+    warmed 4D allocations also fell from 217,684 / 15,401,096 bytes to
+    202,918 / 13,964,416. Check both dependency metadata types and unwrapped
+    value types before adding a dynamic-dispatch threshold to submission.
+    Apple M2/macOS 26.7 with Julia 1.13.2 reproduces the same problem with
+    CI's coverage flag and three two-thread workers: 4D fell from 200 to 31
+    seconds, and the full CPU stencil suite from 310 to 117 seconds despite
+    ten additional regression assertions. Native samples of the original
+    driver showed LLVM dead-store elimination and alias analysis, rather than
+    a blocked transport. `addprocs` inherits the coverage flag, so retain it
+    when reproducing the CI compilation workload.
+
+95. **The test project must directly declare its worker transport.**
+    DistributedNext launches each worker with `using DistributedNext` in Main.
+    Dagger can import a transitive dependency from its own module, but that
+    does not make the package visible to Main in the active test project.
+    Declaring it only in the root Project.toml therefore lets the driver load
+    and every worker fail before printing its host/port. Validate with a copy
+    of test/Project.toml and `JULIA_LOAD_PATH=@:@stdlib`; an ad-hoc environment
+    that explicitly adds DistributedNext hides this defect.
+
+96. **Log windows need elapsed ages, not an absolute unsigned cutoff.**
+    `time_ns()` and event timestamps are UInt64 counters. On a freshly booted
+    runner, subtracting a long window can underflow; constructing an older
+    fixture can wrap too (GHA's counter was about 104 seconds when the fixture
+    subtracted 120 seconds). Numeric timestamp ordering then retains expired
+    records or drops recent ones. Compare `now - timestamp <= window_length`
+    instead, and test a timestamp across UInt64 wrap explicitly so validation
+    does not depend on the developer machine's uptime.
+
+97. **A sparse indexing fallback can make ArrayDomain indexing ambiguous.**
+    Julia 1.14's SparseArrays adds `getindex(::AbstractSparseMatrixCSC, I...)`.
+    It is more specific in the array argument while Dagger's
+    `getindex(::AbstractArray, ::ArrayDomain)` is more specific in the index,
+    so ordinary `distribute(::SparseMatrixCSC, ::Blocks)` fails while slicing
+    its first tile. Put the intersection method in SparseArraysExt and expand
+    the domain's indices there. Test both direct sparse-domain slicing and the
+    existing allocation/distribute suite on the current nightly; an older
+    nightly without the fallback does not exercise the conflict.
+
+98. **Use the public fence API in both remainder-copy transports.**
+    Julia 1.14 added a sync-scope argument to the `atomic_fence` intrinsic.
+    A direct one-argument call can survive precompilation and then fail when
+    MPI first compiles a cross-rank remainder copy. Use
+    `Base.Threads.atomic_fence()` after scattering in both the Distributed
+    and MPI paths. When diagnosing MPI uniformity errors, check for an earlier
+    task failure that left ranks on different operations. Compare the actual
+    Julia versions behind rolling CI labels such as `pre`.
+
+99. **`NoAliasing` does not keep a value out of Datadeps' slot machinery.**
+    `type_may_alias` decides whether an argument goes through aliasing
+    analysis, and it looks only at the type's *fields*: a struct holding a
+    `Vector` answers `true` even when its `aliasing` method returns
+    `NoAliasing()`. Such values therefore reach `aliased_object!`, whose cache
+    is keyed by the aliasing value, and every `NoAliasing()` compares equal, so
+    before PR #792 a second distinct argument silently received the first
+    one's slot. A user declaring `NoAliasing` means "shares no memory with
+    anything", not "is interchangeable with every other such value". When
+    reasoning about which arguments Datadeps touches, check `type_may_alias`,
+    not `aliasing`. A single-process `spawn_datadeps` with two such values
+    reproduces it; it is not MPI-specific.
+    
+100. **An argument's write history must stay sorted by write number.**
+    `compute_remainder_for_arg!` walks `arg_history` backwards and treats each
+    entry as newer than the ones before it. It uses each entry both to choose
+    the space a region is copied from and to choose the task that copy waits
+    on. `merge_history!` used to append entries whose write number matched no
+    existing entry. That put an older write through an overlapping argument
+    after the argument's own newer write. For example, `InOut(A)`, then
+    `InOut(view(A, ...))`, then `Deps(A, InOut(UpperTriangular))` in a new
+    space: the view's write-back waited on the `A` writer instead of the view
+    writer. The wrong result is timing-dependent whether the two writers share
+    a space or not (with them on two workers, the history still misordered
+    but no trial of 10 gave a wrong value), so do not expect a reliable
+    end-to-end reproduction.
+    It appeared as an intermittent MPI x CUDA failure that seemed to depend on
+    unrelated precompile-workload changes, because those changes only moved
+    the timing. A Distributed reproduction of the same plan failed only 1 time
+    in 20. Instrumenting the history walk (entry task, space, write number)
+    and the copy tasks' start and end times found it in one run. Test
+    planner-ordering invariants directly on `DataDepsState`; end-to-end tests
+    catch them only at whatever rate the timing allows.
+
+101. **Make a value freeable where its payload lives, not on its handle.**
+    `libc_backed` passes anything but a CPU isbits `Array` through unchanged,
+    a `Chunk` included, so MPIExt's `libc_backed(mpi_endpoint_transfer(...))`
+    looked like the generic slot path and did nothing: no slot transferred
+    over MPI was Libc-backed, and Datadeps' region-end `unsafe_free!` released
+    none of them. Nothing failed, because the uninitialized-slot path
+    (`slot_may_be_uninit`) already allocates ordinary dense isbits slots with
+    `alloc_libc_array`, so only transferred slots were affected (types that
+    decline uninit allocation, and by-value `NoAliasing` arguments). Check a
+    slot with `is_libc_allocated` on the rank that holds it, and force the
+    transfer path in tests with a test-local type for which `can_alloc_uninit`
+    is `false`. Receive such a payload straight into Libc memory
+    (`mpi_slot_alloc`) rather than copying it afterwards; the copy leaves a
+    GC-managed buffer of the same size behind, which for 16 8 MB slots per
+    region was 989 MiB of GC allocation and 35 collections over 8 regions.
+
+102. **Check TOML edit locations with the parser before inserting bindings.**
+    A maintainer's multiline answer can contain a literal `[[hold]]` or
+    `binding = ...`. Counting it as syntax can make the tag rewrite fail its
+    round-trip check and fall back to ordinal keys, so deleting one real hold
+    moves another onto the wrong finding. Parse the prefix at each candidate
+    location to distinguish complete TOML from an open multiline value.
+
+103. **In eager mode, the scheduler's root thunk counts as running for the
+    scheduler's whole life.** `start_state` credits it to `running_count`, and
+    it gives the credit back only after `state.halt` is notified. So
+    `running_count == 0` never happens before a halt, and any wait for "all
+    running work has drained" must allow for the root (`<= 1` while it is
+    alive, as `cancel!`'s halt drain does via `_eager_root_thunk`). The old
+    halt only looked fast because `cancel!`'s fallback pass interrupted the
+    root, which released its credit; once the fallback skipped the root,
+    every `cancel!(; halt_sch=true)` waited out its full 5 s timeout (PR
+    #803). Note also that thunks waiting on dependencies hold no credit until
+    they become ready, so `running_count` covers running and ready work only.
+    Compare the root by identity and not-finished state, not by id alone:
+    Thunk pooling (lesson 8) hands a recycled thunk a fresh id.
+
+104. **Per-processor bookkeeping registered together must be dropped
+    together.** The processor runner records a task's `cancel_tokens` entry
+    in the same lock as its `task_specs` entry, but `DoTaskSpec` dropped the
+    token only for cancelled tasks. Every normally finished task's token
+    stayed behind for the processor's lifetime, and `cancel!`'s pre-running
+    pass (tokens with no `istate.tasks` entry) took each one for a task that
+    had not started yet: every `cancel!()` re-"cancelled" every task the
+    processor had ever run, posting a discarded `InterruptException` result
+    and leaving its id in `istate.cancelled` for good. Nothing visible broke,
+    so it went unnoticed until `cancel!` had to report whether it did
+    anything (PR #803). When code infers a state ("not started yet") from the
+    *absence* of one entry next to the *presence* of another, check that
+    every exit path removes them as a pair.
+
+105. **A queued cancellation result does not yet mark the thunk finished.**
+     A second cancel can acquire the scheduler lock before its result loop.
+     It must recognize a cancellation already queued for this thunk, or the
+     fallback posts another result and reports a cancellation it did not make.
+     Hold the scheduler lock across both requests in a regression test so the
+     result loop cannot make the race disappear. Reset the pending marker
+     when recycling a thunk or invalidating a completed result for replay.
+
+106. **Never leave a timer running that Dagger cannot stop on its own.**
+    A background task that loops on `sleep` (or any repeating `Timer`) keeps
+    libuv's event loop alive. Julia writes a package image only once that loop
+    is idle (`jl_task_wait_empty`), printing a notice after 10 ms and every
+    15 s after that: "waiting for IO to finish" on Julia 1.10-1.12, "Waiting
+    for background task / IO / timer to finish" on 1.13 and later (match
+    both when testing for it). The `errormonitor_tracked` reaper slept
+    once a second until the tracked list was empty, but a downstream package
+    whose precompile workload ran one `Dagger.@spawn` left the eager
+    scheduler's tasks tracked forever, so its precompilation never finished
+    (killed after 300 s); PackageCompiler builds are exposed the same way.
+    Tasks blocked on a `Condition` or `Channel` are harmless here: they hold no
+    libuv handle, and a downstream image never serializes Dagger's globals.
+    Do periodic housekeeping on a path that already runs (the tracked list is
+    now swept by the push that doubles it). And check what a background loop's
+    *last* iteration did before removing it: the reaper's final sweep was what
+    emptied the tracked list of `Task`s before Dagger's own image was written,
+    and without it precompilation fails with "Task cannot be serialized". The
+    precompile workload now waits for the interrupted tasks and empties the
+    list itself.
+
+107. **A wrapper lives in the host memory space unless something says
+    otherwise, and may share its parent's aliasing.** `memory_space` has
+    methods for device arrays, not for `Transpose`, `Adjoint` or a `SubArray`
+    of one, so `transpose(X)` of a `CuArray` is a host-space argument whose
+    `aliasing` is exactly `X`'s. Datadeps' aliased-object cache keys slots by
+    aliasing and records a key's original in the space where it is *first*
+    seen, so a region using both `transpose(X)` and `X` registers `X`'s memory
+    as a host original, and the device slot for `X` -- `X` itself -- was
+    recorded as a Datadeps copy and freed at region end. The same key sharing
+    also handed one argument the other's slot before lesson 108's fix: a task
+    asking for `InOut(A)` on another worker, after one reading
+    `In(transpose(A))`, received a `Transpose`, and its write landed
+    transposed in `A`. Never assume one object has one key in one space, and
+    never assume a slot `f` returns is not the user's own object; check
+    `slot_holds_value` before recording it for freeing.
+
+108. **A wrapper reaches the aliased-object cache only through its leaf, and
+    two arguments can share one aliasing exactly.** `transpose(A)`'s
+    `aliasing` *is* `A`'s, and three places assumed one argument per aliasing
+    key. `move_rewrap` cached unregistered wrappers as leaves, so `Transpose`
+    and `A` shared a cache entry and one received the other's slot: a remote
+    `InOut(A)` after `In(transpose(A))` got a `Transpose`, and its
+    `x[1,2] += 10` landed in `A[2,1]`. `generate_slot!`'s in-place path
+    returned the cache's value rather than the argument, so a copy's
+    origin-space source could be the *other* argument, and the data arrived
+    transposed. And `populate_ainfo!` links arguments only when an ainfo is
+    new, so a second argument with an *equal* ainfo had no history and was
+    "refreshed" from its stale origin over a write. Wrappers that use the
+    generic struct `aliasing` (`PermutedDimsArray`, `ReshapedArray`) fail the
+    opposite way: their key differs from the parent's, so as leaves each got
+    a private copy of the parent's memory in a space that must hold only one.
+    Any wrapper whose memory is its parent's needs the `move_rewrap` protocol
+    and remainder forwarding; the cache holds only leaves. For a whole-object
+    container such as `DSparseArray`, use the latest overlapping history entry
+    to find the source space. Copy the aliasing root itself: a view's copy
+    would update only part of the destination while marking the entire
+    container current. Two gaps remain:
+    `reshape(A::Array, n)` is a second *leaf* over `A`'s memory with a
+    different shape, which the cache cannot tell apart without per-hit shape
+    information (a collective under MPI); and `Symmetric`/`Hermitian` claim
+    the whole parent while `copyto!` between them copies one triangle, so
+    the protocol alone is not enough for them. Test with a remote reader
+    *and* a remote writer, in both orders: in one process every slot is the
+    argument itself, so none of this is visible.
+
+109. **A topological planning order can serialize independent execution.**
     Same-region `DTask` arguments are fetched by `populate_task_info!`, so the
     hierarchical sequential planner flushes submission before visiting a value
     consumer. DFS topological order interleaves a reduction tree's leaves and
@@ -702,7 +1233,7 @@ lesson.
     analysis when changing the traversal. This does not justify running MPI
     planning itself concurrently or skipping fetches for mutable results.
 
-68. **Submission order is not necessarily breadth-first tree order.** MPI
+110. **Submission order is not necessarily breadth-first tree order.** MPI
     `collect(::DArray)` builds a Datadeps concatenation tree through
     `treereduce_nd`, whose `treereduce` helper recursively emits one subtree
     before the next. With 16 vector tiles, both submission order and DFS visit
@@ -715,7 +1246,7 @@ lesson.
     change helps it. Buffer-based factorizations avoid this particular
     same-region result-fetch stall.
 
-69. **A placement plan is not proof that a launch reordering is safe.**
+111. **A placement plan is not proof that a launch reordering is safe.**
     The hierarchical prescan records same-region value edges but skips the
     unresolved result's aliasing. For `t = @spawn identity(In(A))`, followed
     by `@spawn sum(In(t))` and `@spawn fill!(Out(A), 0)`, the initial DAG has
@@ -729,7 +1260,7 @@ lesson.
     actual launch positions in the cost model; simply re-enabling the
     commented `DTaskDAGID` handling or swapping DFS for BFS is insufficient.
 
-70. **Explicit syncdeps constrain submission as well as execution.** The
+112. **Explicit syncdeps constrain submission as well as execution.** The
     eager submitter resolves a `ThunkSyncdep` ID through its thunk dictionary
     when submitting the consumer. A FIFO frontier that includes value and
     alias edges but omits explicit syncdeps can submit that consumer before
@@ -738,7 +1269,7 @@ lesson.
     Reuse the UID-to-vertex scratch dictionary and skip it entirely when no
     task has explicit syncdeps.
 
-71. **A returned array need not alias its argument's original storage.** An
+113. **A returned array need not alias its argument's original storage.** An
     `identity(In(A))` task placed away from A receives a Datadeps replica;
     its returned array aliases that replica, not necessarily the original A.
     A regression test that writes through the returned result and expects a
@@ -746,7 +1277,7 @@ lesson.
     Derive that scope from the acceleration-aware wrapped chunk's memory
     space so the test exercises actual aliasing under Distributed and MPI.
 
-72. **Gather a DArray before collecting a generic triangular wrapper.**
+114. **Gather a DArray before collecting a generic triangular wrapper.**
     `collect(cholesky(DA).U)` dispatches to LinearAlgebra's generic triangular
     copy, which scalar-indexes the DArray and fetches a tile for every element.
     The MPI production-mode smoke consequently spent minutes gathering a
