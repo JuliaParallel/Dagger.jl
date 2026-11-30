@@ -831,6 +831,11 @@ function single_worker_pid(procs, ::Type{P}) where {P}
     return pid
 end
 
+# Compute-only ranking is valid for same-worker CPU threads. Other processor
+# kinds may have distinct memory spaces and transfer costs even on one worker.
+two_choices_pid(procs) = candidate_type(procs) === Dagger.ThreadProc ?
+    single_worker_pid(procs, Dagger.ThreadProc) : -1
+
 function place_two_choices!(sorted_procs, state, procs, np::Int, pid::Int)
     i1 = rand(1:np)
     i2 = rand(1:np-1)
@@ -897,7 +902,7 @@ candidate lookups cost about 130 us for 16 threads and grew with the thread coun
     end
 
     if costs === nothing && np > TWO_CHOICES_MIN
-        pid = single_worker_pid(procs, candidate_type(procs))
+        pid = two_choices_pid(procs)
         if pid >= 0
             place_two_choices!(sorted_procs, state, procs, np, pid)
             return

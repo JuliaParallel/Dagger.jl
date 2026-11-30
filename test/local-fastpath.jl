@@ -165,7 +165,14 @@ end
 # Pressure counters aligned like `LocalFast.refs`
 struct FPOtherAccel <: Dagger.Acceleration end
 fp_refs(v) =[Threads.Atomic{UInt64}(UInt64(x)) for x in v]
-fast_values() = collect(values(@atomic Dagger.Sch.FAST_INDEX.dict))
+function fast_values()
+    entries = Dagger.Sch.CompatEntry[]
+    for slot in Dagger.Sch.FAST_INDEX
+        cached = @atomic slot.value
+        cached === nothing || push!(entries, cached.entry)
+    end
+    return entries
+end
 
 @testset "Local fast path: decisions" begin
     LocalFast = Dagger.Sch.LocalFast

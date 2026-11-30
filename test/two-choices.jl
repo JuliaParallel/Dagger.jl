@@ -2,6 +2,12 @@ using Dagger, Test
 using .Distributed
 import Dagger: ThreadProc, Processor, LockedObject
 
+struct NonThreadCandidate <: Processor
+    owner::Int
+    index::Int
+end
+Dagger.get_parent(proc::NonThreadCandidate) = Dagger.OSProc(proc.owner)
+
 @testset "Two-choices placement" begin
     pid = myid()
     nproc = 16
@@ -35,6 +41,11 @@ import Dagger: ThreadProc, Processor, LockedObject
     empty_state = (; worker_time_pressure=LockedObject(Dict{Int,Dict{Processor,Threads.Atomic{UInt64}}}()))
     Dagger.Sch.place_two_choices!(sorted, empty_state, procs, nproc, pid)
     @test Set(sorted) == Set(procs)
+
+    @test Dagger.Sch.two_choices_pid(procs) == pid
+    devices = Processor[NonThreadCandidate(pid, i) for i in 1:16]
+    @test Dagger.Sch.two_choices_pid(devices) == -1
+    @test Dagger.Sch.two_choices_pid(Processor[procs[1:8]..., devices[1:8]...]) == -1
 
     # candidates of two workers use the full ranking path
     @test Dagger.Sch.single_worker_pid(procs, Processor) == pid
