@@ -12,10 +12,11 @@ const backends = [
 ];
 const categories = ['regressions', 'improvements', 'within_noise', 'insufficient'];
 const advisory = 'advisory_allocations';
+const maxReportBytes = 60000;
 const entryIsValid = (entry, metrics) => typeof entry.name === 'string' &&
   metrics.includes(entry.metric) && Number.isFinite(entry.ratio);
 const escape = value => String(value).replaceAll('&', '&amp;').replaceAll('<', '&lt;')
-  .replaceAll('>', '&gt;').replaceAll('|', '&#124;').replaceAll('`', '&#96;').replaceAll('\n', ' ');
+  .replaceAll('>', '&gt;').replaceAll('|', '&#124;').replaceAll('`', '&#96;').replace(/[\x00-\x1f\x7f]/g, ' ');
 
 function readBackend(root, backend) {
   const shards = suites.map(suite => {
@@ -107,17 +108,18 @@ function renderReport(results, runUrl, limit) {
   return parts.join('\n');
 }
 
-function buildReport(root, runUrl) {
+function buildReport(root, runUrl, { requireResults = false } = {}) {
   const results = backends.map(backend => readBackend(root, backend));
+  if (requireResults && !results.some(backend => backend.available)) return null;
   const full = renderReport(results, runUrl, Infinity);
-  if (full.length <= 60000) return full;
-  // GitHub limits comment bodies to 65,536 characters. Preserve totals and
-  // coverage even in a very noisy run, and explicitly label any shortened list.
+  if (Buffer.byteLength(full) <= maxReportBytes) return full;
+  // Bound the UTF-8 report for both GitHub comments and the workflow's
+  // environment variable. Keep totals and label shortened lists.
   for (let limit = 256; limit >= 1; limit = Math.floor(limit / 2)) {
     const report = renderReport(results, runUrl, limit);
-    if (report.length <= 60000) return report;
+    if (Buffer.byteLength(report) <= maxReportBytes) return report;
   }
   throw new Error('Benchmark summary exceeds the comment size limit');
 }
 
-module.exports = { buildReport, marker, backends, suites };
+module.exports = { buildReport, marker, backends, suites, maxReportBytes };

@@ -909,6 +909,11 @@ mutable struct DataDepsState
     scratch_deps::Vector{DataDepsTaskDependency}
     scratch_remote::Vector{Any}
 
+    # Reuse the hashed wrapper and populated aliasing for identical dependency
+    # descriptors. One variant lives directly in the entry, with a vector only
+    # for arguments used with multiple variants.
+    dep_memo::IdDict{Any,Union{DataDepsTaskDependency,Vector{DataDepsTaskDependency}}}
+
     function DataDepsState()
         arg_to_chunk = IdDict{Any,Any}()
         sparse_arg_wrap = IdDict{Any,Any}()
@@ -938,7 +943,8 @@ mutable struct DataDepsState
 
         return new(arg_to_chunk, sparse_arg_wrap, arg_origin, remote_args, remote_arg_to_original, remote_arg_w, ainfo_arg, arg_history, arg_owner, arg_current, arg_overlaps, ainfo_backing_chunk, ainfo_backing, nothing,
                    supports_inplace_cache, ainfo_cache, ainfos_lookup, ainfos_overlaps, ainfos_owner, ainfos_readers,
-                   TaskArgInfo[], DataDepsTaskDependency[], Any[])
+                   TaskArgInfo[], DataDepsTaskDependency[], Any[],
+                   IdDict{Any,Union{DataDepsTaskDependency,Vector{DataDepsTaskDependency}}}())
     end
 end
 
@@ -1078,6 +1084,11 @@ function _populate_one_arg!(state::DataDepsState, infos::Vector{TaskArgInfo},
     return _populate_arg_deps!(state, infos, deps_vec, arg, pos, raw_deps, task)
 end
 # Record the aliasing and dependency info for one already-resolved argument.
+const DEP_MEMO_MAX = 8 # Bound per-argument storage even for fresh modifiers, such as views.
+
+matches_dependency(cached::DataDepsTaskDependency, dep) =
+    cached.arg_w.dep_mod === dep[1] && cached.readdep == dep[2] && cached.writedep == dep[3]
+
 # Split out of `_populate_one_arg!` so that this body specializes on the
 # concrete argument type; see the note there.
 function _populate_arg_deps!(state::DataDepsState, infos::Vector{TaskArgInfo},
@@ -1097,17 +1108,53 @@ function _populate_arg_deps!(state::DataDepsState, infos::Vector{TaskArgInfo},
     # Generate a Chunk for the argument if necessary
     arg_chunk = get_or_make_arg_chunk!(state, arg, task)
 
-    # Track the origin space of the argument
-    origin_space = memory_space(arg_chunk)
-    @check_uniform(origin_space)
-    state.arg_origin[arg_chunk] = origin_space
+    # The origin and ArgumentWrapper hash checks are MPI rendezvous. Local
+    # object identity can differ across ranks even for the same chunk handle.
+    # Bypass the dependency memo while checking so every use runs both checks.
+    checking_uniformity = CHECK_UNIFORMITY[]
+    memo = checking_uniformity ? nothing : get(state.dep_memo, arg_chunk, nothing)
+    if memo === nothing
+        origin_space = memory_space(arg_chunk)
+        checking_uniformity && check_uniform(origin_space)
+        state.arg_origin[arg_chunk] = origin_space
+    end
+    # N.B. Recorded on every use, not only the first: slot generation also writes
+    # this entry, and when another argument has identical aliasing, `aliased_object!`
+    # hands it this argument's chunk as its slot, which points this entry at that
+    # other argument. The next use of this argument is what puts it back.
     state.remote_arg_to_original[arg_chunk] = arg_chunk
 
     # Record and populate argument info for all aliasing dependencies
     for dep in raw_deps
-        dep_full = DataDepsTaskDependency(arg_chunk, dep)
+        dep_full = nothing
+        if memo isa DataDepsTaskDependency
+            matches_dependency(memo, dep) && (dep_full = memo)
+        elseif memo !== nothing
+            for cached in memo
+                if matches_dependency(cached, dep)
+                    dep_full = cached
+                    break
+                end
+            end
+        end
+        # A hit skips `populate_argument_info!`. That is only valid because a repeat
+        # call does nothing: the owner, history and overlap entries already exist,
+        # `aliasing!` returns its cached result, and nothing in a region removes them.
+        # Anything per-use added there would be skipped from the second use on.
+        if dep_full === nothing
+            dep_full = DataDepsTaskDependency(arg_chunk, dep)
+            populate_argument_info!(state, dep_full.arg_w, memory_space(arg_chunk))
+            if !checking_uniformity
+                if memo === nothing
+                    memo = state.dep_memo[arg_chunk] = dep_full
+                elseif memo isa DataDepsTaskDependency
+                    memo = state.dep_memo[arg_chunk] = DataDepsTaskDependency[memo, dep_full]
+                elseif length(memo) < DEP_MEMO_MAX
+                    push!(memo, dep_full)
+                end
+            end
+        end
         push!(deps_vec, dep_full)
-        populate_argument_info!(state, dep_full.arg_w, origin_space)
     end
     push!(infos, TaskArgInfo(arg_chunk, pos, may_alias, inplace_move, dep_start, length(deps_vec)))
     return

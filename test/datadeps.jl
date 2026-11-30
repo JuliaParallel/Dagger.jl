@@ -3,6 +3,35 @@ import Dagger: aliasing, memory_space
 using LinearAlgebra, Graphs
 using SparseArrays
 
+@testset "Dependency memo stores a single variant without a vector" begin
+    state = Dagger.DataDepsState()
+    A = Dagger.tochunk(zeros(8, 8))
+    task = Dagger.spawn(() -> nothing)
+    fetch(task)
+    deps = state.scratch_deps
+    function populate_dep!(dep)
+        empty!(state.scratch_args)
+        empty!(deps)
+        Dagger._populate_arg_deps!(state, state.scratch_args, deps, A,
+                                   Dagger.ArgPosition(true, 1, :NULL), (dep,), task)
+        return only(deps)
+    end
+    read_dep = (identity, true, false)
+    first_dep = populate_dep!(read_dep)
+    @test state.dep_memo[A] === first_dep
+    @test populate_dep!(read_dep) === first_dep
+    write_dep = populate_dep!((identity, false, true))
+    @test state.dep_memo[A] == [first_dep, write_dep]
+    @test populate_dep!(read_dep) === first_dep
+    for n in 1:7
+        dep_mod = tile -> view(tile, 1:n, :)
+        dep = populate_dep!((dep_mod, true, false))
+        @test dep.arg_w.dep_mod === dep_mod
+    end
+    @test length(state.dep_memo[A]) == Dagger.DEP_MEMO_MAX
+    @test populate_dep!(read_dep) === first_dep
+end
+
 @testset "Hierarchical timing gates" begin
     # Exercise both the identity slot and the general move_rewrap path. Timing
     # must remain available when enabled, independently of scheduler logging.
