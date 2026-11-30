@@ -1048,7 +1048,7 @@ concurrently across threads.
         scope = options.exec_scope
     else
         scope = constrain(Dagger.localize_scope(accel, @something(options.compute_scope, options.scope, DefaultScope())),
-                          @something(options.result_scope, AnyScope()))
+                          Dagger.localize_scope(accel, @something(options.result_scope, AnyScope())))
         if scope isa InvalidScope
             scope_ex = SchedulingException("compute_scope and result_scope are not compatible: $(scope.x), $(scope.y)")
         else

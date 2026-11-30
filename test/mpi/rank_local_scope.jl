@@ -6,6 +6,13 @@ within(120, "rank scopes inside a rank-local graph") do
     Dagger.with_rank_local() do
         # the rank's own world scope runs on this graph's processors
         @test fetch(Dagger.@spawn(scope=Dagger.scope(mpi_rank=me), 1 + 1)) == 2
+        tainted = Dagger.ProcessorTypeScope(Dagger.Processor, Dagger.scope(mpi_rank=me))
+        localized = Dagger.localize_scope(Dagger.current_acceleration(), tainted)
+        @test localized.taints === tainted.taints
+        @test fetch(Dagger.@spawn(scope=tainted, 1 + 2)) == 3
+        own_scope = Dagger.scope(mpi_rank=me)
+        @test fetch(Dagger.@spawn(result_scope=own_scope, 1 + 2)) == 3
+        @test fetch(Dagger.@spawn(scope=own_scope, result_scope=own_scope, 1 + 2)) == 3
         # a world processor of this rank is the same thread of the local graph
         proc = proc_for_rank(me)
         @test fetch(Dagger.@spawn(scope=Dagger.ExactScope(proc), Threads.threadid())) == proc.innerProc.tid

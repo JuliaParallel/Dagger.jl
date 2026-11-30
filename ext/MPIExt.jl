@@ -2853,6 +2853,10 @@ function mpi_localize_scope(accel::MPIAcceleration, s::Dagger.UnionScope)
     # members of other ranks stay out: a union over several ranks keeps what this graph can run
     return changed ? Dagger.UnionScope(mine) : s
 end
+function mpi_localize_scope(accel::MPIAcceleration, s::Dagger.TaintScope)
+    inner = mpi_localize_scope(accel, s.scope)
+    return inner === s.scope ? s : Dagger.TaintScope(inner, s.taints)
+end
 function Dagger.localize_scope(accel::MPIAcceleration, scope::Dagger.AbstractScope)
     accel.comm == MPI.COMM_SELF || return scope
     return mpi_localize_scope(accel, scope)
