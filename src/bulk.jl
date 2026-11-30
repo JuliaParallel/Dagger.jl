@@ -13,12 +13,24 @@ local_scope() = local_scope(current_acceleration())
 local_scope(::Acceleration) = Dagger.scope(worker=myid())
 
 # Hands out index chunks of `1:n` from the shared counter `next` until none are left
+# Claim only existing indices and stop at the limit. An exhausted worker must
+# not advance an Int counter past its representable range.
+function _loop_claim!(next::Threads.Atomic{Int}, limit::Int, amount::Int)
+    before = next[]
+    while before < limit
+        after = before + min(amount, limit - before)
+        observed = Threads.atomic_cas!(next, before, after)
+        observed == before && return before, after
+        before = observed
+    end
+    return before, before
+end
+
 function _dynamic_for_worker(next::Threads.Atomic{Int}, f, n::Int, chunk::Int, args...)
     taken = 0
     while true
-        lo = Threads.atomic_add!(next, chunk)
-        lo >= n && break
-        hi = min(lo + chunk, n)
+        lo, hi = _loop_claim!(next, n, chunk)
+        lo == hi && break
         for i in (lo + 1):hi
             f(i, args...)
         end
@@ -147,13 +159,15 @@ end
 # Folds the values of one chunk of indices in index order; the chunk's partial result goes to `parts[c]`
 function _dynamic_reduce_worker(next::Threads.Atomic{Int}, parts::Vector{Any}, f, op, n::Int, chunk::Int, nchunks::Int, args...)
     while true
-        c = Threads.atomic_add!(next, 1) + 1
-        c > nchunks && break
+        before, c = _loop_claim!(next, nchunks, 1)
+        before == c && break
         lo = (c - 1) * chunk
-        hi = min(lo + chunk, n)
+        hi = lo + min(chunk, n - lo)
         acc = f(lo + 1, args...)
-        for i in (lo + 2):hi
-            acc = op(acc, f(i, args...))
+        if lo + 1 < hi
+            for i in (lo + 2):hi
+                acc = op(acc, f(i, args...))
+            end
         end
         parts[c] = acc
     end

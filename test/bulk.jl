@@ -54,6 +54,16 @@ end
             @test sum(counts) == 2
             @test Dagger.dynamic_reduce(identity, +, 2; workers=2, chunk=huge_chunk) == 3
         end
+        # A failed first range can exhaust typemax(Int) without running an
+        # enormous loop. Later workers must not wrap and see negative indices.
+        boundary = Threads.Atomic{Int}(0)
+        seen = Int[]
+        stop_first(i) = (push!(seen, i); error("stop at first boundary index"))
+        @test_throws ErrorException Dagger._dynamic_for_worker(boundary, stop_first, typemax(Int), typemax(Int))
+        @test Dagger._dynamic_for_worker(boundary, stop_first, typemax(Int), typemax(Int)) == 0
+        @test Dagger._dynamic_for_worker(boundary, stop_first, typemax(Int), typemax(Int)) == 0
+        @test seen == [1]
+        @test boundary[] == typemax(Int)
         # (a worker that was started with a chunk of 0 would never finish; keep it off the driver's thread so a missing check is a
         # failed test and not a hang)
         away = Dagger.ExactScope(Dagger.ThreadProc(myid(), Threads.nthreads()))
