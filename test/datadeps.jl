@@ -1091,7 +1091,14 @@ end
         @testset "resize to $n" for n in (5, 15)
             c = Dagger.tochunk(collect(1.0:10.0))
             Dagger.spawn_datadeps() do
-                Dagger.@spawn scope=Dagger.scope(worker=1) resize!(Dagger.InOut(c), n)
+                Dagger.@spawn scope=Dagger.scope(worker=1) ((x, n) -> begin
+                    old_length = length(x)
+                    resize!(x, n)
+                    # Growing a vector leaves its new entries uninitialized.
+                    # Initialize them before comparing sums across workers.
+                    n > old_length && fill!(view(x, old_length+1:n), 0.0)
+                    nothing
+                end)(Dagger.InOut(c), n)
             end
             v = copy(fetch(c))
             @test length(v) == n
