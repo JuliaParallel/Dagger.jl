@@ -29,8 +29,14 @@ const DEFAULT_SCOPE_INSTANCE = TaintScope(AnyScope(),
                                           Set{AbstractScopeTaint}([DefaultEnabledTaint()]))
 DefaultScope() = DEFAULT_SCOPE_INSTANCE
 
-# Accelerations can retain the constructor's temporary deduplication set in an
-# external cache without adding mutable identity to the immutable scope itself.
+"""
+    record_union_scope_members!(scope, members) -> nothing
+
+Acceleration hook called by `UnionScope` after flattening and deduplicating its
+members. `members::Set{AbstractScope}` is temporary constructor-owned membership
+data; an implementation may retain it or its backing storage without mutating
+it. The default does nothing. Implementations return `nothing`.
+"""
 record_union_scope_members!(::AbstractScope, ::Set{AbstractScope}) = nothing
 
 "Union of two or more scopes."
