@@ -191,6 +191,9 @@ def status_row(output, remote, fresh):
             else:
                 # Briefs written before answer rounds were recorded still carry the applied answers.
                 rerun_pending = (report.get("answers") or []) != list(answer_state["applied"].values())
+                before = folder / answers.BEFORE_FILE
+                if not rerun_pending and answer_state["rounds"] and before.is_file():
+                    rerun_pending = report == json.loads(before.read_text(encoding="utf-8"))
             if rerun_pending:
                 row["stage"] = "reviewing"
     except (OSError, ValueError):
@@ -214,7 +217,9 @@ def status_row(output, remote, fresh):
     if key:
         known_head = pr.get("head") or pr.get("head_commit")
         head = (remote or {}).get("headRefOid") or known_head
-        head_stale = bool(validate.superseded(known_head, head) or validate.superseded(report_head, head))
+        collected_head = collected.get("head_commit") or collected.get("head")
+        head_stale = any(validate.superseded(candidate, head)
+                         for candidate in (known_head, report_head, collected_head))
         stale = diff_stale or head_stale or report_head == "WORKTREE"
     else:
         head = collected.get("head") or report_head or w.get("head")

@@ -110,6 +110,23 @@ class DashboardTest(unittest.TestCase):
         path.write_text(json.dumps({**report, "answer_round": 2}))
         self.assertEqual(dashboard.merge_order(self.row())[0], 0)
 
+        # An older brief had no round number. A rerun saves a copy of the
+        # exact brief that it superseded, even when all answers are withdrawn.
+        legacy = {k: v for k, v in report.items() if k != "answer_round"}
+        path.write_text(json.dumps(legacy))
+        (self.folder / answers.BEFORE_FILE).write_text(json.dumps(legacy))
+        self.assertTrue(self.row()["rerun_pending"])
+
+    def test_old_evidence_is_stale_before_the_first_brief(self):
+        (self.folder / "pr.json").write_text(json.dumps(self.metadata))
+        (self.folder / "evidence.json").write_text(json.dumps({"repo": {"head": "b" * 40}}))
+        with mock.patch.object(worktree, "worktrees", return_value=[self.tree]), \
+                mock.patch.object(worktree, "registered_outputs", return_value={}):
+            output, = dashboard.reviews(self.tree["path"])
+        row = dashboard.status_row(output, self.remote, fresh=True)
+        self.assertTrue(row["stale"])
+        self.assertEqual(row["action"], "Refresh and review the new head")
+
     def test_pr_brief_requires_a_current_diff_and_committed_head(self):
         (self.folder / "pr.json").write_text(json.dumps(self.metadata))
         (self.folder / "brief.md").write_text("# Review")
