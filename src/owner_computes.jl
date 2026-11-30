@@ -18,6 +18,8 @@ abstract type TileTransport end
 struct LocalTileTransport <: TileTransport end
 "`tile_transport(accel)`: the transport for an acceleration (MPIExt adds the MPI one)."
 tile_transport(accel) = LocalTileTransport()
+"A transport context private to one space; transports without message matching may reuse themselves."
+tile_space_transport(transport::TileTransport) = transport
 tile_rank(::LocalTileTransport) = 0
 tile_nranks(::LocalTileTransport) = 1
 "`tile_post_send(tr, arr, dest, tag)` / `tile_post_recv(tr, arr, source, tag)`: start a non-blocking transfer, return a waitable handle that completes or throws when it is done."
@@ -68,6 +70,7 @@ Every rank must build the same space and make the same `tile_spawn!` calls in th
 """
 function TileSpace(ntiles::Int, own::Function, tsize::Function, init::Function; T::DataType=Float64, types=nothing, initial=nothing, homes=nothing,
                    transport::TileTransport=tile_transport(current_acceleration()))
+    transport = tile_space_transport(transport)
     me = tile_rank(transport); np = tile_nranks(transport)
     np <= 64 || throw(ArgumentError("TileSpace supports at most 64 ranks (holder bitmask)"))
     tfun = types === nothing ? (id -> T) : types

@@ -3,3 +3,31 @@ include(joinpath(@__DIR__, "..", "owner_computes_defs.jl"))
 @testset "Owner-computes layer over MPI ($(MPI.Comm_size(comm)) ranks)" begin
     owner_computes_checks(MPI.Comm_rank(comm), MPI.Comm_size(comm))
 end
+
+@testset "Owner-computes message contexts are isolated" begin
+    transport = Dagger.tile_transport(Dagger.current_acceleration())
+    @test transport.comm != comm
+    @test transport === Dagger.tile_transport(Dagger.current_acceleration())
+    first_space = Dagger.TileSpace(1, _ -> 0, _ -> (1,), _ -> [1.0]; transport)
+    second_space = Dagger.TileSpace(1, _ -> 0, _ -> (1,), _ -> [2.0]; transport)
+    @test first_space.tr.comm != transport.comm
+    @test second_space.tr.comm != first_space.tr.comm
+    # The same pair/tag is live in both spaces. Delaying the first producer must
+    # never allow the second payload to satisfy the first receive.
+    gate = Base.Event()
+    if rank == 0
+        first_space.tiles[1].ready = Dagger.light_spawn(() -> (wait(gate); nothing))
+    end
+    Dagger.tile_spawn!(first_space, x -> nothing, Dagger.TileIn(1); at=nranks - 1)
+    Dagger.tile_spawn!(second_space, x -> nothing, Dagger.TileIn(1); at=nranks - 1)
+    Dagger.tile_sync!(second_space)
+    notify(gate)
+    Dagger.tile_sync!(first_space)
+    if rank == nranks - 1
+        @test Dagger.tile_data(first_space, 1) == [1.0]
+        @test Dagger.tile_data(second_space, 1) == [2.0]
+    end
+    @test timedwait(() -> lock(MPIExt.TILE_LOCK) do
+        isempty(MPIExt.TILE_PENDING) && MPIExt.TILE_PROGRESS[] === nothing
+    end, 10) == :ok
+end

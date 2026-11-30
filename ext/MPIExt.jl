@@ -2724,9 +2724,51 @@ accel_matches_proc(accel::MPIAcceleration, proc) = false
 # Owner-computes transport (src/owner_computes.jl).  One progress task polls every outstanding tile request; a sender or receiver only waits on an Event.
 # (A poll loop per request would put a `yield()` spinner on the queue for each message.)
 struct MPITileTransport <: Dagger.TileTransport
+    source_comm::WeakRef
     comm::MPI.Comm
 end
+# Cache by the MPI handle, with a weak source guard. Object-wrapper identity must
+# not decide whether one rank enters communicator duplication and another skips it.
+const TILE_TRANSPORTS_LOCK = ReentrantLock()
+const TILE_TRANSPORTS = Dict{typeof(MPI.COMM_WORLD.val),MPITileTransport}()
+
+function tile_duplicate_comm(comm::MPI.Comm)
+    duplicate = MPI.Comm()
+    request = MPI.Request()
+    MPI.API.MPI_Comm_idup(comm, duplicate, request)
+    GC.@preserve comm duplicate begin
+        tile_wait_request!(request)
+    end
+    # MPI.jl's normal owned communicator finalizer checks MPI.Finalized().
+    finalizer(MPI.free, duplicate)
+    return duplicate
+end
+function MPITileTransport(source::MPI.Comm)
+    lock(TILE_TRANSPORTS_LOCK)
+    try
+        transport = get(TILE_TRANSPORTS, source.val, nothing)
+        if transport !== nothing
+            original = transport.source_comm.value
+            original !== nothing && original == source && return transport
+        end
+        # Cold communicator registration only; never iterate the shared registry
+        # across the cooperative wait in tile_duplicate_comm below.
+        for key in collect(keys(TILE_TRANSPORTS))
+            original = TILE_TRANSPORTS[key].source_comm.value
+            (original === nothing || original == MPI.COMM_NULL) && delete!(TILE_TRANSPORTS, key)
+        end
+        transport = MPITileTransport(WeakRef(source), tile_duplicate_comm(source))
+        TILE_TRANSPORTS[source.val] = transport
+        return transport
+    finally
+        unlock(TILE_TRANSPORTS_LOCK)
+    end
+end
 Dagger.tile_transport(accel::MPIAcceleration) = MPITileTransport(accel.comm)
+# Distinct spaces may be live at once. Their per-pair tag sequences must never
+# share a matching context, even though control operations share a cached one.
+Dagger.tile_space_transport(transport::MPITileTransport) =
+    MPITileTransport(transport.source_comm, tile_duplicate_comm(transport.comm))
 Dagger.tile_rank(t::MPITileTransport) = MPI.Comm_rank(t.comm)
 Dagger.tile_nranks(t::MPITileTransport) = MPI.Comm_size(t.comm)
 
@@ -2820,7 +2862,10 @@ Dagger.tile_post_send(t::MPITileTransport, arr, dest, tag) = tile_register!(MPI.
 Dagger.tile_post_recv(t::MPITileTransport, arr, source, tag) = tile_register!(MPI.Irecv!(arr, t.comm; source, tag), t.comm)
 Dagger.tile_chunk_owner(c::Dagger.Chunk{<:Any,<:MPIRef}) = c.handle.rank
 Dagger.tile_chunk_array(c::Dagger.Chunk{<:Any,<:MPIRef}) = c.handle.rank == MPI.Comm_rank(c.handle.comm) ? unwrap(c.handle) : nothing
-Dagger.tile_chunk_transport_ok(t::MPITileTransport, c::Dagger.Chunk{<:Any,<:MPIRef}) = c.handle.comm == t.comm
+function Dagger.tile_chunk_transport_ok(t::MPITileTransport, c::Dagger.Chunk{<:Any,<:MPIRef})
+    source = t.source_comm.value
+    return source !== nothing && c.handle.comm == source
+end
 # An exact processor restriction cannot be represented by a migratable light
 # task. Rank-only scopes are safe only when they admit the entire default CPU
 # pool; a thread subset or any device restriction retains ordinary scheduling.
