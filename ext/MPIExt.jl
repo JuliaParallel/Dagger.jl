@@ -715,11 +715,18 @@ function processors(memSpace::MPIMemorySpace)
     # N.B. The generation is read before the list is built: a list built while
     # the callbacks change is stored under the old generation and never served.
     gen = Dagger.processor_generation()
-    snap = @atomic MPI_SPACE_PROCS.snap
-    if snap.generation == gen
-        cached = get(snap.table, memSpace, nothing)
-        cached === nothing || return copy(cached::Vector{Processor})
+    # Every table access holds the lock: a new space can then be inserted
+    # without cloning all previously cached spaces. Copy only the result, so
+    # callers cannot mutate the stored processor list.
+    cached = lock(MPI_SPACE_PROCS_LOCK) do
+        snap = @atomic MPI_SPACE_PROCS.snap
+        if snap.generation == gen
+            value = get(snap.table, memSpace, nothing)
+            value === nothing || return copy(value::Vector{Processor})
+        end
+        return nothing
     end
+    cached === nothing || return cached
     rawProc = Processor[]
     for innerProc in processors(memSpace.innerSpace)
         push!(rawProc, MPIProcessor(innerProc, memSpace.comm, memSpace.rank))
@@ -737,15 +744,18 @@ function processors(memSpace::MPIMemorySpace)
         snap = @atomic MPI_SPACE_PROCS.snap
         # A newer generation is already stored: this list is out of date
         snap.generation > gen && return
-        table = snap.generation == gen ? copy(snap.table) : Dict{MPIMemorySpace,Vector{Processor}}()
-        table[memSpace] = rawProc
-        @atomic MPI_SPACE_PROCS.snap = MPISpaceProcsSnapshot(gen, table)
+        if snap.generation == gen
+            snap.table[memSpace] = rawProc
+        else
+            table = Dict{MPIMemorySpace,Vector{Processor}}(memSpace => rawProc)
+            @atomic MPI_SPACE_PROCS.snap = MPISpaceProcsSnapshot(gen, table)
+        end
     end
     return copy(rawProc)
 end
-# Read without a lock: the snapshot (generation and table) is replaced as a whole.
-# N.B. `mutable` so that the atomic field below holds a single pointer: an inline
-# 16-byte immutable made each read a 16-byte atomic (15.8 vs 0.5 ns per load).
+# The generation snapshot is replaced when callbacks change. Its table is
+# read and extended only under MPI_SPACE_PROCS_LOCK, so a cold pass through S
+# spaces stores O(S) entries instead of copying O(S²) entries for publication.
 mutable struct MPISpaceProcsSnapshot
     const generation::UInt
     const table::Dict{MPIMemorySpace,Vector{Processor}}

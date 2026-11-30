@@ -202,7 +202,19 @@ end
     # putting it back must show in the list both times (every rank does the same)
     if Threads.nthreads() >= 2
         space = space_for_rank(rank)
-        before = Dagger.processors(space)
+        before = @inferred Dagger.processors(space)
+        # Returned vectors are private even when their contents came from cache.
+        scratch = Dagger.processors(space)
+        empty!(scratch)
+        @test Dagger.processors(space) == before
+        # Concurrent cold publication and reads must preserve every space.
+        spaces = [space_for_rank(r) for r in 0:nranks-1]
+        @sync for i in 1:16
+            Threads.@spawn begin
+                target = spaces[mod1(i, length(spaces))]
+                @test all(p -> p.rank == target.rank, Dagger.processors(target))
+            end
+        end
         cb_name = Symbol("__cpu_thread_$(Threads.nthreads())__")
         cb = Dagger.PROCESSOR_CALLBACKS[cb_name]
         try

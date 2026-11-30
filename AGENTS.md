@@ -1043,3 +1043,10 @@ lesson.
     distinct `ArgumentWrapper` records. A write through one must invalidate
     every equivalent replica before any per-descriptor current set is trusted.
     Shared ownership and invalidation for that case remain unresolved.
+
+100. **Copy-on-write cache publication can make a cold sweep quadratic.**
+    Cloning the complete MPI space table for every new entry copied O(S²)
+    metadata across S spaces. Lock every table access and mutate it in place
+    instead, replacing it only when processor generation changes. Continue
+    copying the returned vector so callers cannot mutate cached lists, and
+    test concurrent cache publication separately from callback invalidation.
