@@ -28,3 +28,22 @@ end
         @test_skip "needs two threads"
     end
 end
+
+@testset "Remote channel emptiness is nonblocking and nondestructive" begin
+    buffer = Dagger.RemoteChannelBuffer{Float64}(2)
+    put!(buffer, 10.5)
+    @test !isempty(buffer)
+    put!(buffer, 20.5)
+    @test take!(buffer) === 10.5
+
+    empty_buffer = Dagger.RemoteChannelBuffer{Float64}(1)
+    check = Threads.@spawn isempty(empty_buffer)
+    status = timedwait(() -> istaskdone(check), 1.0)
+    if status != :ok
+        # A destructive iteration blocks on empty channels; release it even
+        # when running this regression against the broken implementation.
+        put!(empty_buffer, 99.0)
+    end
+    @test status == :ok
+    @test fetch(check)
+end

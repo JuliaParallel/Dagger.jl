@@ -37,7 +37,9 @@ struct RemoteChannelBuffer{T}
     RemoteChannelBuffer{T}(len::Int=1024) where T =
         new{T}(RemoteChannel(()->Channel{T}(len)), len, Threads.Atomic{Int}(0))
 end
-Base.isempty(cb::RemoteChannelBuffer) = isempty(cb.channel)
+# RemoteChannel has iteration but no isempty method: the generic fallback
+# would consume a value, or block waiting for one on an empty channel.
+Base.isempty(cb::RemoteChannelBuffer) = !isready(cb.channel)
 isfull(cb::RemoteChannelBuffer) = cb.count[] == cb.len
 function Base.put!(cb::RemoteChannelBuffer{T}, x) where T
     put!(cb.channel, convert(T, x))
