@@ -20,6 +20,13 @@ using ModernGL
 using GLFW
 #using ImPlot
 
+"""
+    run_gui(renderer::Renderer)
+
+Open a native dashboard window and draw the renderer until the window closes.
+Call this from the application's GUI task; it requires an available display and
+OpenGL context. Saturation event producers may update the renderer concurrently.
+"""
 function run_gui(r::Renderer)
 
 CLEAR_COLOR = Cfloat[0.45, 0.55, 0.60, 1.00]
