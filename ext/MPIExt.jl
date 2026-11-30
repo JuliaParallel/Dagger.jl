@@ -338,6 +338,52 @@ const MPIClusterProcChildren = Dict{MPI.Comm, Set{Processor}}()
 const MPIUniformProcsCache = Dict{Tuple{MPI.Comm, Dagger.AbstractScope}, Vector{Processor}}()
 const MPIThreadScopesCache = Dict{Tuple{MPI.Comm,Int},Vector{Dagger.ExactScope}}()
 
+struct MPIExactScopeMembers
+    scopes::Tuple
+    members::Dict{Dagger.AbstractScope,Nothing}
+end
+mutable struct MPIExactScopeMembersCache
+    @atomic table::Dict{UInt,MPIExactScopeMembers}
+end
+const MPI_EXACT_SCOPE_MEMBERS = MPIExactScopeMembersCache(Dict{UInt,MPIExactScopeMembers}())
+const MPI_EXACT_SCOPE_MEMBERS_LOCK = ReentrantLock()
+
+# The constructor retains an immutable content hash; collisions are checked
+# with the original scope identity. Publish the bounded table whole for
+# lock-free reads, without changing UnionScope identity or indexing its Tuple.
+# Retain the Set's backing Dict: returning a Union{Nothing,Set} boxes its
+# immutable wrapper on the hot path, whereas the Dict is already a reference.
+mpi_exact_scope_key(scope::Dagger.UnionScope) = scope.membership_hash
+function Dagger.record_union_scope_members!(scope::Dagger.UnionScope, members::Set{Dagger.AbstractScope})
+    for inner in members
+        inner isa Dagger.ExactScope || return nothing
+    end
+    key = mpi_exact_scope_key(scope)
+    hit = get((@atomic MPI_EXACT_SCOPE_MEMBERS.table), key, nothing)
+    hit !== nothing && hit.scopes === scope.scopes && return nothing
+    lock(MPI_EXACT_SCOPE_MEMBERS_LOCK) do
+        old = @atomic MPI_EXACT_SCOPE_MEMBERS.table
+        table = length(old) >= 256 ? Dict{UInt,MPIExactScopeMembers}() : copy(old)
+        table[key] = MPIExactScopeMembers(scope.scopes, members.dict)
+        @atomic MPI_EXACT_SCOPE_MEMBERS.table = table
+    end
+    return nothing
+end
+@inline function mpi_exact_scope_members(scope::Dagger.UnionScope)
+    key = mpi_exact_scope_key(scope)
+    hit = get((@atomic MPI_EXACT_SCOPE_MEMBERS.table), key, nothing)
+    hit !== nothing && hit.scopes === scope.scopes && return hit.members
+    return mpi_exact_scope_members_slow(scope)
+end
+@noinline function mpi_exact_scope_members_slow(scope::Dagger.UnionScope)
+    for inner in scope.scopes
+        inner isa Dagger.ExactScope || return nothing
+    end
+    members = Set{Dagger.AbstractScope}(scope.scopes)
+    Dagger.record_union_scope_members!(scope, members)
+    return members.dict
+end
+
 # Drop every cached uniform listing for `comm`, across all scopes.
 function invalidate_uniform_cache!(comm::MPI.Comm)
     for key in collect(keys(MPIUniformProcsCache))
@@ -345,6 +391,20 @@ function invalidate_uniform_cache!(comm::MPI.Comm)
     end
     for key in collect(keys(MPIThreadScopesCache))
         key[1] == comm && delete!(MPIThreadScopesCache, key)
+    end
+    lock(MPI_EXACT_SCOPE_MEMBERS_LOCK) do
+        old = @atomic MPI_EXACT_SCOPE_MEMBERS.table
+        table = copy(old)
+        for (key, entry) in old
+            for inner in entry.scopes
+                proc = inner.processor
+                if proc isa MPIProcessor && proc.comm == comm
+                    delete!(table, key)
+                    break
+                end
+            end
+        end
+        @atomic MPI_EXACT_SCOPE_MEMBERS.table = table
     end
 end
 
@@ -2513,9 +2573,10 @@ function mpi_thread_requested(proc::MPIProcessor, scope)
     # The scheduler has already established that this processor is eligible.
     # On a one-thread rank there is no other CPU thread a scope could exclude.
     length(thread_scopes) <= 1 && return false
-    if scope isa Dagger.UnionScope && scope.all_exact
+    members = scope isa Dagger.UnionScope ? mpi_exact_scope_members(scope) : nothing
+    if members !== nothing
         for candidate in thread_scopes
-            candidate in scope.scope_set || return true
+            haskey(members, candidate) || return true
         end
         return false
     end

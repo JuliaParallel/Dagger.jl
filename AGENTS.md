@@ -1242,3 +1242,14 @@ this section verbatim). Each entry is one bullet starting with `- `.
      then appear in Distributed's list while exact Dagger scopes naming them
      fail to schedule. Launch and load Dagger on the workers first, or use
      `Dagger.addprocs!(ctx, workers)` to extend an existing context.
+
+111. **Mutable metadata changes immutable scope identity.** Adding a `Set` field
+    to `UnionScope` makes separately constructed scopes unequal under `===`,
+    even when their retained tuples and `==` results match. The scheduler
+    keys compatible-processor entries with `objectid(scope)` and checks `===`,
+    so that change loses reuse across equivalent regions. Keep retained
+    membership sets in an external bounded cache and put only deterministic
+    immutable metadata in the scope. Check fresh constructor identity and
+    compatible-set identity, not just equality. A hot cache key must also avoid
+    indexing an abstract `Tuple`: that boxes its immutable elements. Retain a
+    content hash at construction instead, and measure the lookup allocations.

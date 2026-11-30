@@ -29,13 +29,14 @@ const DEFAULT_SCOPE_INSTANCE = TaintScope(AnyScope(),
                                           Set{AbstractScopeTaint}([DefaultEnabledTaint()]))
 DefaultScope() = DEFAULT_SCOPE_INSTANCE
 
+# Accelerations can retain the constructor's temporary deduplication set in an
+# external cache without adding mutable identity to the immutable scope itself.
+record_union_scope_members!(::AbstractScope, ::Set{AbstractScope}) = nothing
+
 "Union of two or more scopes."
 struct UnionScope <: AbstractScope
     scopes::Tuple
-    # Keep the set already built for deduplication. Exact-processor membership
-    # checks can then avoid scanning a union containing every MPI rank.
-    scope_set::Set{AbstractScope}
-    all_exact::Bool
+    membership_hash::UInt
     function UnionScope(scopes::Tuple)
         scope_set = Set{AbstractScope}()
         for scope in scopes
@@ -50,20 +51,23 @@ struct UnionScope <: AbstractScope
         if isempty(scope_set)
             throw(ArgumentError("Cannot construct UnionScope with no inner scopes"))
         end
-        all_exact = true
-        for scope in scope_set
-            all_exact &= scope isa ExactScope
+        membership_hash = zero(UInt)
+        for inner in scope_set
+            membership_hash ⊻= hash(inner)::UInt
         end
-        return new((collect(scope_set)...,), scope_set, all_exact)
+        result = new((collect(scope_set)...,), membership_hash)
+        record_union_scope_members!(result, scope_set)
+        return result
     end
 end
 UnionScope(scopes...) = UnionScope((scopes...,))
 UnionScope(scopes::Vector{<:AbstractScope}) = UnionScope((scopes...,))
 UnionScope(s::AbstractScope) = UnionScope((s,))
 UnionScope() = UnionScope(())
-# Equality ignores member order. Hash the retained contents rather than the
-# identity of the mutable set held inside this otherwise immutable scope.
-Base.hash(scope::UnionScope, h::UInt) = hash(scope.scope_set, hash(UnionScope, h))
+# Equality ignores member order. Hash the tuple contents commutatively without
+# constructing another set. The retained UInt adds no mutable identity to the
+# scope: equivalent tuple constructions still share Sch objectid/=== cache keys.
+Base.hash(scope::UnionScope, h::UInt) = hash(scope.membership_hash, hash(UnionScope, h))
 proc_in_scope(proc::Processor, scope::UnionScope) =
     any(subscope->proc_in_scope(proc, subscope), scope.scopes)
 

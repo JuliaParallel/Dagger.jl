@@ -13,23 +13,34 @@ end
 @testset "Exact-scope union membership metadata" begin
     cpus = filter(p -> p.innerProc isa Dagger.ThreadProc, mpi_procs())
     all_threads = Dagger.UnionScope(map(Dagger.ExactScope, cpus))
-    @test all_threads.all_exact
-    @test length(all_threads.scope_set) == length(cpus)
+    members = MPIExt.mpi_exact_scope_members(all_threads)
+    @test members isa Dict{Dagger.AbstractScope,Nothing}
+    @test length(members) == length(cpus)
     reordered = Dagger.UnionScope(reverse(map(Dagger.ExactScope, cpus)))
     @test all_threads == reordered
     @test hash(all_threads) == hash(reordered)
     @test Dict(all_threads => true)[reordered]
+    fresh = Dagger.UnionScope(map(Dagger.ExactScope, cpus))
+    @test fresh === all_threads
+    @test MPIExt.mpi_exact_scope_members(fresh) === members
+    accel = Dagger.current_acceleration()
+    procs = unique(Dagger.Processor[Dagger.get_parent(p) for p in cpus])
+    a = Dagger.Sch.compatible_processors_cached(accel, all_threads, procs)
+    b = Dagger.Sch.compatible_processors_cached(accel, fresh, procs)
+    @test a === b
+    @test a == Set(cpus)
     for proc in cpus
         @test !MPIExt.mpi_thread_requested(proc, all_threads)
     end
     mixed = Dagger.UnionScope(Dagger.ExactScope(first(cpus)), Dagger.AnyScope())
-    @test !mixed.all_exact
+    @test MPIExt.mpi_exact_scope_members(mixed) === nothing
     @test !MPIExt.mpi_thread_requested(first(cpus), mixed)
     cached = MPIExt.mpi_thread_scopes(first(cpus))
     lock(MPIExt.MPI_PROC_CACHE_LOCK) do
         MPIExt.invalidate_uniform_cache!(comm)
     end
     @test MPIExt.mpi_thread_scopes(first(cpus)) !== cached
+    @test MPIExt.mpi_exact_scope_members(all_threads) !== members
 end
 
 @testset "Free MPI threads" begin
@@ -128,6 +139,13 @@ end
     else
         fetch(Dagger.@spawn(scope=Dagger.ExactScope(first(filter(p -> p.rank == 0, cpus))), free_where()))
     end
+    # A one-member union names a subset on two-thread ranks as well. Exercise
+    # the union membership cache and pinned pool without requiring three threads.
+    target = first(sort(filter(p -> p.rank == 0, cpus); by=p -> p.innerProc.tid))
+    subset = Dagger.UnionScope(Dagger.ExactScope(target))
+    @test MPIExt.mpi_thread_requested(target, subset) == (nthr > 1)
+    @test tid_for(target, spec(subset)) == (rank == 0 && nthr > 1 ? target.innerProc.tid : nothing)
+    @test fetch(Dagger.@spawn(scope=subset, free_where())) == target.innerProc.tid
     MPI.Barrier(comm)
 end
 
