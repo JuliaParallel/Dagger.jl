@@ -1244,3 +1244,10 @@ this section verbatim). Each entry is one bullet starting with `- `.
     instead, replacing it only when processor generation changes. Continue
     copying the returned vector so callers cannot mutate cached lists, and
     test concurrent cache publication separately from callback invalidation.
+
+111. **Skipping a data copy must not skip a history-pruning walk.**
+    The current-replica shortcut returns a zero history cutoff. A pruning call
+    still needs the backwards walk to find obsolete entries, even when no
+    bytes need copying; otherwise one remote entry can retain more than
+    100,000 superseded writes indefinitely. Keep the normal copy shortcut and
+    let the pruning query request the full history analysis.

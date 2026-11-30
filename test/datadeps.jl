@@ -1339,6 +1339,40 @@ end
     end
 end
 
+@testset "Current replicas still prune obsolete history" begin
+    state = Dagger.DataDepsState()
+    A, B = zeros(8), zeros(8)
+    arg, replica = Dagger.tochunk(A), Dagger.tochunk(B)
+    origin = Dagger.memory_space(arg)
+    # Seed a second space's metadata directly: this fixture tests the history
+    # walk without doing any remote copies or accessing these pointer spans.
+    remote = Dagger.CPURAMMemorySpace(myid() + 1)
+    arg_w = Dagger.ArgumentWrapper(arg, identity)
+    state.arg_origin[arg] = origin
+    state.remote_arg_to_original[arg] = arg
+    local_ainfo = Dagger.populate_argument_info!(state, arg_w, origin)
+    replica_w = Dagger.ArgumentWrapper(replica, identity)
+    remote_ainfo = Dagger.AliasingWrapper(Dagger.ObjectAliasing(
+        Dagger.RemotePtr{Cvoid}(UInt(pointer(B)), remote), sizeof(B)))
+    state.remote_arg_w[arg_w][remote] = replica_w
+    state.ainfo_cache[replica_w] = remote_ainfo
+    state.ainfo_arg[remote_ainfo] = Set((replica_w,))
+    state.remote_arg_to_original[replica] = arg
+    task = Dagger.@spawn identity(1)
+    fetch(task)
+    older = Dagger.HistoryEntry(remote_ainfo, remote, 1, task)
+    # The latest event is a copy into the replica; the origin remains current.
+    latest = Dagger.HistoryEntry(remote_ainfo, remote, 2, task)
+    state.arg_history[arg_w] = fill(older, 100000)
+    push!(state.arg_history[arg_w], latest)
+    state.arg_current[arg_w] = Set{Dagger.MemorySpace}((origin,))
+    remainder, cutoff = Dagger.compute_remainder_for_arg!(state, origin, arg_w, 3)
+    @test remainder isa Dagger.NoAliasing && cutoff == 0
+    Dagger.truncate_history!(state, arg_w)
+    @test state.arg_history[arg_w] == [latest]
+    @test state.arg_current[arg_w] == Set((origin,))
+end
+
 @everywhere set_to!(Y, v) = (Y .= v; nothing)
 @everywhere collect_view(V) = collect(V)
 @testset "First seen after an overlapping write elsewhere: not current at the origin" begin

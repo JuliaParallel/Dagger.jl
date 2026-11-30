@@ -133,7 +133,9 @@ function compute_remainder_for_arg!(state::DataDepsState,
     # What it relies on is that `arg_current` never lists a stale space; see
     # `origin_holds_latest` for the case that needs care.
     current = get(state.arg_current, arg_w, nothing)
-    if current !== nothing && target_space in current
+    # History pruning (compute_syncdeps=false) needs the walk's prefix cutoff,
+    # even when the target already holds current bytes.
+    if compute_syncdeps && current !== nothing && target_space in current
         return NoAliasing(), 0
     end
 
