@@ -1023,3 +1023,11 @@ lesson.
     and MPI paths. When diagnosing MPI uniformity errors, check for an earlier
     task failure that left ranks on different operations. Compare the actual
     Julia versions behind rolling CI labels such as `pre`.
+
+99. **Plain mutable task arguments are private after remote serialization.**
+    Several tasks sent to one Distributed worker each receive their own copy
+    of an ordinary atomic counter or results vector. A self-scheduling loop
+    then repeats every index and loses reduction partials. Create shared state
+    once in a producer on the target worker and pass that task to every
+    consumer, so they resolve one chunk. Test remote scopes as well as local
+    shared-memory execution.

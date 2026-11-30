@@ -57,6 +57,24 @@ end
 _worker_scope(scope::AbstractVector, w::Int) = scope[mod1(w, length(scope))]
 _worker_scope(scope, ::Int) = scope
 
+# A plain argument is serialized separately for each remote task. Shared loop
+# state therefore needs one producer on the destination worker: every loop
+# task then resolves the same chunk instead of receiving a private counter or
+# partial-results vector. In the caller's process the ordinary value is shared.
+_loop_shared_arg(scope, x) = _loop_shared_arg(current_acceleration(), scope, x)
+_loop_shared_arg(::Acceleration, scope, x) = x
+_loop_state_owner(accel, scope::ExactScope) = root_worker_id(scope.processor)
+function _loop_state_owner(accel, scope)
+    procs = compatible_processors(accel, scope)
+    isempty(procs) && throw(ArgumentError("loop scope has no compatible processors"))
+    return root_worker_id(first(procs))
+end
+function _loop_shared_arg(accel::DistributedAcceleration, scope, x)
+    first_scope = _worker_scope(scope, 1)
+    _loop_state_owner(accel, first_scope) == myid() && return x
+    return Dagger.@spawn scope=first_scope identity(x)
+end
+
 """
     dynamic_for_async(f, n::Integer, args...; chunk=nothing, workers=Threads.nthreads(), scope=nothing) -> Vector{DTask}
 
@@ -73,7 +91,9 @@ task per chunk, a loop of cheap iterations is dominated by the cost of a task (a
 100 us). `chunk` defaults to `cld(n, 4workers)`. Workers that find the counter exhausted
 return at once, so asking for more workers than free threads is harmless.
 
-All workers must run in one process (they share the counter): the default scope is the
+All workers must run in one process (they share the counter). When that process is a
+remote Distributed worker, a setup task creates the shared state there before the loop starts.
+The default scope is the
 current worker's processors, and each worker is bound to one thread of it (see
 [`loop_worker_scopes`](@ref)); under MPI pass a scope inside one rank, e.g.
 `scope=Dagger.scope(mpi_rank=r)`. `scope` may also be a vector with one scope per worker (cycled): a scope naming one
@@ -89,7 +109,7 @@ function dynamic_for_async(f, n::Integer, args...; chunk::Union{Nothing,Integer}
     chunk = Int(something(chunk, max(1, cld(n, 4 * workers))))
     scope = scope === nothing ? local_scope() : scope
     scope isa AbstractVector || (scope = loop_worker_scopes(scope, workers))
-    next = Threads.Atomic{Int}(0)
+    next = _loop_shared_arg(scope, Threads.Atomic{Int}(0))
     return DTask[Dagger.@spawn(scope=_worker_scope(scope, w), _dynamic_for_worker(next, f, n, chunk, args...)) for w in 1:workers]
 end
 
@@ -149,8 +169,8 @@ function dynamic_reduce_async(f, op, n::Integer, args...; init=nothing, chunk::U
     workers = max(1, min(Int(workers), nchunks))
     scope = scope === nothing ? local_scope() : scope
     scope isa AbstractVector || (scope = loop_worker_scopes(scope, workers))
-    next = Threads.Atomic{Int}(0)
-    parts = Vector{Any}(undef, nchunks)
+    next = _loop_shared_arg(scope, Threads.Atomic{Int}(0))
+    parts = _loop_shared_arg(scope, Vector{Any}(undef, nchunks))
     tasks = DTask[Dagger.@spawn(scope=_worker_scope(scope, w), _dynamic_reduce_worker(next, parts, f, op, n, chunk, nchunks, args...)) for w in 1:workers]
     return Dagger.@spawn(scope=_worker_scope(scope, 1), _dynamic_reduce_finish(op, parts, init, tasks...))
 end

@@ -176,6 +176,15 @@ end
             @test seen[2] == 60 && sum(seen) == 60
         end
     end
+    @testset "shared state on a remote Distributed worker" begin
+        if length(procs()) > 1
+            remote_scope = Dagger.scope(worker=first(workers()))
+            counts = Dagger.dynamic_for(identity, 100; workers=2, chunk=5, scope=remote_scope)
+            @test sum(counts) == 100
+            @test Dagger.dynamic_reduce(identity, +, 100; workers=2, chunk=5,
+                                        scope=remote_scope) == 5050
+        end
+    end
     @testset "dynamic_reduce: fixed combination order" begin
         # floating-point sum: bitwise the same for every worker count and run, and equal to the chunked fold in order
         x = [1 / (1 + i)^1.1 * (iseven(i) ? -1 : 1) for i in 1:5000]
