@@ -1,7 +1,6 @@
-import Base.Sort: Forward, Ordering, Algorithm, lt
-using Distributed
+import Base.Sort: Forward, Ordering, lt
 
-using StatsBase
+import StatsBase: sample
 
 
 function getmedians(x, n)
@@ -140,15 +139,9 @@ function transpose_vecvec(xs)
     end
 end
 
-const use_shared_array = Ref(true)
 function _promote_array(x::AbstractArray{T}, y::AbstractArray{S}) where {T,S}
     Q = promote_type(T,S)
-    ok = (isa(x, Array) || isa(x, SharedArray)) && (isa(y, Array) || isa(y, SharedArray))
-    if ok && isbitstype(Q) && use_shared_array[] && Distributed.check_same_host([workers()..., 1])
-        return SharedArray{Q}(length(x)+length(y), pids=Distributed.procs())
-    else
-        return similar(x, Q, length(x)+length(y))
-    end
+    similar(x, Q, length(x)+length(y))
 end
 
 function merge_sorted(ord::Ordering, x::AbstractArray, y::AbstractArray)
@@ -297,26 +290,6 @@ function dsort_chunks(cs, nchunks=length(cs), nsamples=2000;
                       splitters,
                       batchsize;
         merge=merge, by=by, sub=sub, order=order)
-    #=
-    for (w, c) in zip(Iterators.cycle(affinities), cs)
-        propagate_affinity!(c, Dagger.OSProc(w) => 1)
-    end
-    =#
-end
-
-function propagate_affinity!(c, aff)
-    if !isa(c, EagerThunk)
-        return
-    end
-    if c.affinity !== nothing
-        push!(c.affinity, aff)
-    else
-        c.affinity = [aff]
-    end
-
-    for t in c.inputs
-        propagate_affinity!(t, aff)
-    end
 end
 
 function Base.sort(v::ArrayOp;
@@ -332,8 +305,9 @@ function Base.sort(v::ArrayOp;
     nchunks = nchunks === nothing ? length(v1.chunks) : nchunks
     cs = dsort_chunks(v1.chunks, nchunks, nsamples,
                       order=ord, merge=(x,y)->merge_sorted(ord, x,y))
-    t=Dagger.spawn((xs...)->[xs...], cs...)
+    t = Dagger.spawn((xs...)->[xs...], cs...)
     chunks = fetch(t)
     dmn = ArrayDomain((1:sum(length(domain(c)) for c in chunks),))
-    DArray(eltype(v1), dmn, map(domain, chunks), chunks)
+    DArray(eltype(v1), dmn, map(domain, chunks), chunks,
+           v.partitioning, v.concat)
 end

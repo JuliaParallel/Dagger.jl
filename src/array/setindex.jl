@@ -1,4 +1,3 @@
-
 export setindex
 
 struct SetIndex{T,N} <: ArrayOp{T,N}
@@ -12,7 +11,7 @@ function setindex(x::ArrayOp, val, idxs...)
 end
 
 function stage(ctx::Context, sidx::SetIndex)
-    inp = cached_stage(ctx, sidx.input)
+    inp = stage(ctx, sidx.input)
 
     dmn = domain(inp)
     idxs = [if isa(sidx.idx[i], Colon)
@@ -41,6 +40,6 @@ function stage(ctx::Context, sidx::SetIndex)
             q
         end
     end
-    inp.chunks = ps
-    inp
+
+    return DArray(eltype(inp), d, subdmns, ps, inp.partitioning)
 end

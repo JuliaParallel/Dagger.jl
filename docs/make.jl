@@ -1,33 +1,67 @@
-using Dagger
+using Dagger, TimespanLogging, DaggerWebDash, GraphViz, Plots, DataFrames
+const GraphVizExt = something(Base.get_extension(Dagger, :GraphVizExt))
+const PlotsExt = something(Base.get_extension(Dagger, :PlotsExt))
 using Documenter
+import Documenter.Remotes: GitHub
 
 makedocs(;
-    modules = [Dagger],
+    modules = [Dagger, TimespanLogging, DaggerWebDash, GraphVizExt, PlotsExt],
     authors = "JuliaParallel and contributors",
-    repo = "https://github.com/JuliaParallel/Dagger.jl/blob/{commit}{path}#L{line}",
+    repo = GitHub("JuliaParallel", "Dagger.jl"),
     sitename = "Dagger.jl",
     format = Documenter.HTML(;
         prettyurls = get(ENV, "CI", "false") == "true",
         canonical = "https://JuliaParallel.github.io/Dagger.jl",
-        assets = String[],
+        assets = String["assets/favicon.ico"],
     ),
     pages = [
         "Home" => "index.md",
-        "Processors" => "processors.md",
-        "Scopes" => "scopes.md",
-        "Mutation and Shards" => "mutation.md",
-        "Dynamic Scheduler Control" => "dynamic.md",
-        "Option Propagation" => "propagation.md",
-        "Logging and Graphing" => "logging.md",
-        "Scheduler Visualization" => "scheduler-visualization.md",
-        "Benchmarking" => "benchmarking.md",
-        "Checkpointing" => "checkpointing.md",
-        "API" => [
-            "Types" => "api/types.md",
-            "Functions and Macros" => "api/functions.md",
+        "Use Cases" => [
+            "Parallel Nested Loops" => "use-cases/parallel-nested-loops.md",
         ],
+        "Task Spawning" => "task-spawning.md",
+        "Task Affinity" => "task-affinity.md",
+        "Data Management" => "data-management.md",
+        "Distributed Arrays" => "darray.md",
+        "Sparse Arrays" => "sparse-arrays.md",
+        "Iterative Solvers" => "iterative-solving.md",
+        "Streaming Tasks" => "streaming.md",
+        "Scopes" => "scopes.md",
+        "Processors" => "processors.md",
+        "Task Queues" => "task-queues.md",
+        "Datadeps" => [
+            "Basics" => "datadeps.md",
+            "Stencils" => "stencils.md",
+        ],
+        "GPUs" => "gpu.md",
+        "MPI" => "mpi.md",
+        "Option Propagation" => "propagation.md",
+        "Logging and Visualization" => [
+            "Logging: Basics" => "logging.md",
+            "Logging: Visualization" => "logging-visualization.md",
+            "Logging: Advanced" => "logging-advanced.md",
+        ],
+        "External Languages" => [
+            "Python" => "external-languages/python.md",
+        ],
+        "Checkpointing" => "checkpointing.md",
+        "Benchmarking" => "benchmarking.md",
+        "Dynamic Scheduler Control" => "dynamic.md",
         "Scheduler Internals" => "scheduler-internals.md",
-    ]
+        "Dagger API" => [
+            "Types" => "api-dagger/types.md",
+            "Functions and Macros" => "api-dagger/functions.md",
+        ],
+        "TimespanLogging API" => [
+            "Types" => "api-timespanlogging/types.md",
+            "Functions and Macros" => "api-timespanlogging/functions.md",
+        ],
+        "DaggerWebDash API" => [
+            "Types" => "api-daggerwebdash/types.md",
+            "Functions and Macros" => "api-daggerwebdash/functions.md",
+        ],
+    ],
+    warnonly=[:missing_docs]
 )
 
 deploydocs(;

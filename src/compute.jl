@@ -1,64 +1,30 @@
-export stage, cached_stage, compute, debug_compute, cleanup
+export compute, debug_compute
 
 ###### Scheduler #######
 
-compute(x; options=nothing) = compute(Context(global_context()), x; options=options)
-compute(ctx, c::Chunk; options=nothing) = c
+compute(x; options::Union{SchedulerOptions,Nothing}=nothing) =
+    compute(global_context(), x; options)
+compute(ctx, c::Chunk; options::Union{SchedulerOptions,Nothing}=nothing) = c
 
-collect(ctx::Context, t::Thunk; options=nothing) =
-    collect(ctx, compute(ctx, t; options=options); options=options)
-collect(d::Union{Chunk,Thunk}; options=nothing) =
-    collect(Context(global_context()), d; options=options)
+collect(ctx::Context, t::Thunk; options::Union{SchedulerOptions,Nothing}=nothing) =
+    collect(ctx, compute(ctx, t; options); options)
+collect(d::Union{Chunk,Thunk}; options::Union{SchedulerOptions,Nothing}=nothing) =
+    collect(global_context(), d; options)
 
 abstract type Computation end
 
 """
-    compute(ctx::Context, d::Thunk; options=nothing) -> Chunk
+    compute(ctx::Context, d::Thunk; options::Union{SchedulerOptions,Nothing}=nothing) -> Chunk
 
 Compute a Thunk - creates the DAG, assigns ranks to nodes for tie breaking and
 runs the scheduler with the specified options. Returns a Chunk which references
 the result.
 """
-function compute(ctx::Context, d::Thunk; options=nothing)
-    scheduler = get!(PLUGINS, :scheduler) do
-        get_type(PLUGIN_CONFIGS[:scheduler])
+function compute(ctx::Context, d::Thunk; options::Union{SchedulerOptions,Nothing}=nothing)
+    if options === nothing
+        options = SchedulerOptions()
     end
-    res = scheduler.compute_dag(ctx, d; options=options)
-    if ctx.log_file !== nothing
-        if ctx.log_sink isa TimespanLogging.LocalEventLog
-            logs = TimespanLogging.get_logs!(ctx.log_sink)
-            open(ctx.log_file, "w") do io
-                Dagger.show_plan(io, logs, d)
-            end
-        else
-            @warn "Context log_sink not set to LocalEventLog, skipping"
-        end
-    end
-    res
-end
-
-function debug_compute(ctx::Context, args...; profile=false, options=nothing)
-    @time res = compute(ctx, args...; options=options)
-    get_logs!(ctx.log_sink), res
-end
-
-function debug_compute(arg; profile=false, options=nothing)
-    ctx = Context(global_context())
-    dbgctx = Context(procs(ctx), LocalEventLog(), profile)
-    debug_compute(dbgctx, arg; options=options)
-end
-
-Base.@deprecate gather(ctx, x) collect(ctx, x)
-Base.@deprecate gather(x) collect(x)
-
-cleanup() = cleanup(Context(global_context()))
-function cleanup(ctx::Context)
-    if :scheduler in keys(PLUGINS)
-        scheduler = PLUGINS[:scheduler]
-        (scheduler).cleanup(ctx)
-        delete!(PLUGINS, :scheduler)
-    end
-    nothing
+    return Sch.compute_dag(ctx, d, options)
 end
 
 function get_type(s::String)
@@ -82,7 +48,7 @@ end
 Find the set of direct dependents for each task.
 """
 function dependents(node::Thunk)
-    deps = Dict{Union{Thunk,Chunk}, Set{Thunk}}()
+    deps = Dict{Thunk, Set{Thunk}}()
     visited = Set{Thunk}()
     to_visit = Set{Thunk}()
     push!(to_visit, node)
@@ -92,29 +58,30 @@ function dependents(node::Thunk)
         if !haskey(deps, next)
             deps[next] = Set{Thunk}()
         end
-        for (_, inp) in next.inputs
-            if istask(inp) || (inp isa Chunk)
-                s = get!(()->Set{Thunk}(), deps, inp)
-                push!(s, next)
-                if istask(inp) && !(inp in visited)
-                    push!(to_visit, inp)
-                end
+        for inp in syncdeps_iterator(next)
+            s = get!(()->Set{Thunk}(), deps, inp)
+            push!(s, next)
+            if !(inp in visited)
+                push!(to_visit, inp)
             end
         end
         push!(visited, next)
     end
-    deps
+    return deps
 end
+syncdeps_iterator(thunk::Thunk) =
+    Iterators.map(syncdep->unwrap_weak_checked(something(syncdep.thunk))::Thunk,
+                  thunk.options.syncdeps)
 
 """
-    noffspring(dpents::Dict{Union{Thunk,Chunk}, Set{Thunk}}) -> Dict{Thunk, Int}
+    noffspring(dpents::Dict{Thunk, Set{Thunk}}) -> Dict{Thunk, Int}
 
 Recursively find the number of tasks dependent on each task in the DAG.
 Takes a Dict as returned by [`dependents`](@ref).
 """
-function noffspring(dpents::Dict{Union{Thunk,Chunk}, Set{Thunk}})
+function noffspring(dpents::Dict{Thunk, Set{Thunk}})
     noff = Dict{Thunk,Int}()
-    to_visit = collect(filter(istask, keys(dpents)))
+    to_visit = collect(keys(dpents))
     while !isempty(to_visit)
         next = popfirst!(to_visit)
         haskey(noff, next) && continue
@@ -133,7 +100,7 @@ function noffspring(dpents::Dict{Union{Thunk,Chunk}, Set{Thunk}})
         has_all || continue
         noff[next] = off
     end
-    noff
+    return noff
 end
 
 """
@@ -160,7 +127,7 @@ function order(node::Thunk, ndeps)
         haskey(output, next) && continue
         s += 1
         output[next] = s
-        parents = filter(istask, map(last, next.inputs))
+        parents = collect(syncdeps_iterator(next))
         if !isempty(parents)
             # If parents is empty, sort! should be a no-op, but raises an ambiguity error
             # when InlineStrings.jl is loaded (at least, version 1.1.0), because InlineStrings

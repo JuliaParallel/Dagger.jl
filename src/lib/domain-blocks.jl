@@ -1,12 +1,13 @@
-import Base: ndims, size, getindex
+import Base: size, getindex
 
-struct DomainBlocks{N} <: AbstractArray{ArrayDomain{N}, N}
+struct DomainBlocks{N} <: AbstractArray{ArrayDomain{N, NTuple{N, UnitRange{Int}}}, N}
     start::NTuple{N, Int}
-    cumlength::Tuple
+    cumlength::NTuple{N, Vector{Int}}
 end
 Base.@deprecate_binding BlockedDomains DomainBlocks
 
-ndims(x::DomainBlocks{N}) where {N} = N
+Base.ndims(::DomainBlocks{N}) where N = N
+
 size(x::DomainBlocks) = map(length, x.cumlength)
 function _getindex(x::DomainBlocks{N}, idx::Tuple) where N
     starts = map((vec, i) -> i == 0 ? 0 : getindex(vec,i), x.cumlength, map(x->x-1, idx))
@@ -18,7 +19,7 @@ function getindex(x::DomainBlocks{N}, idx::Int) where N
     if N == 1
         _getindex(x, (idx,))
     else
-        _getindex(x, ind2sub(x, idx))
+        _getindex(x, Base._ind2sub(x, idx))
     end
 end
 
