@@ -518,9 +518,11 @@ function distribute_task!(queue::DataDepsTaskQueue, state::DataDepsState, all_pr
     # Reclaim the syncdeps set when the (synchronous) submission above has
     # already consumed it — see `syncdeps_consumed` for the guard rationale.
     # Under deferred submission (launch_wait / batched hierarchical enqueue)
-    # the guard fails and the set stays with the spec.
+    # the set stays with the spec. Never inspect or recycle it after handing it
+    # to an async queue: the submitter can consume the last entry while the
+    # planner is testing it, and may still hold the set when it is reused.
     let sd = new_spec.options.syncdeps
-        if sd !== nothing && syncdeps_consumed(sd)
+        if !(queue.upper_queue isa AsyncEnqueueQueue) && sd !== nothing && syncdeps_consumed(sd)
             new_spec.options.syncdeps = nothing
             return_syncdeps_set!(sd)
         end
