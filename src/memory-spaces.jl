@@ -331,6 +331,64 @@ function raw_enabled(::Type{T}) where {T}
 end
 @generated raw_candidate(::T) where {T} = raw_has_array(T)    # decided at compile time: no lock for the common values
 inplace_mpi_parts(x::T) where {T} = raw_candidate(x) && raw_enabled(T) ? raw_parts(x) : nothing
+
+raw_header_scalar_type(::Type{T}) where {T} = isbitstype(T) || T <: Union{String,Symbol,Type,Module}
+raw_header_atomic(x) = raw_header_scalar_type(typeof(x))
+# Dict serializes its entries, not its backing arrays. Scalar key/value types
+# cannot carry raw parts; avoid a visited set for ordinary Symbol/Int metadata.
+raw_header_atomic(x::Dict{K,V}) where {K,V} = raw_header_scalar_type(K) && raw_header_scalar_type(V)
+raw_header_array(x) = x isa Array
+@static if isdefined(Core, :Memory)
+    raw_header_array(x::Core.Memory) = true
+end
+function raw_header_disjoint(x, parts, seen)
+    raw_header_atomic(x) && return true
+    if x isa AbstractArray || raw_header_array(x)
+        for part in parts
+            Base.mightalias(part, x) && return false
+        end
+        isbitstype(eltype(x)) && return true
+        # Unknown array backends need not support scalar element access.
+        raw_header_array(x) || return false
+    end
+    x in seen && return true
+    push!(seen, x)
+    if raw_header_array(x)
+        for i in eachindex(x)
+            isassigned(x, i) || continue
+            raw_header_disjoint(x[i], parts, seen) || return false
+        end
+    elseif x isa Dict
+        for (key, value) in x
+            raw_header_disjoint(key, parts, seen) || return false
+            raw_header_disjoint(value, parts, seen) || return false
+        end
+    elseif x isa Core.SimpleVector
+        for value in x
+            raw_header_disjoint(value, parts, seen) || return false
+        end
+    else
+        for i in 1:fieldcount(typeof(x))
+            isdefined(x, i) || continue
+            raw_header_disjoint(getfield(x, i), parts, seen) || return false
+        end
+    end
+    return true
+end
+@noinline function raw_headers_disjoint_slow(vals, parts)
+    seen = Base.IdSet{Any}()
+    for value in vals
+        raw_header_disjoint(value, parts, seen) || return false
+    end
+    return true
+end
+function raw_headers_disjoint(vals, parts)
+    # Ordinary scalar/string headers need no graph walk or visited set.
+    for value in vals
+        raw_header_atomic(value) || return raw_headers_disjoint_slow(vals, parts)
+    end
+    return true
+end
 @generated function raw_parts(x::T) where {T}
     parts = Any[]; vals = Any[]; sizes = Any[]; checks = Any[]
     raw_collect!(parts, vals, sizes, checks, T, :x)
@@ -346,10 +404,11 @@ inplace_mpi_parts(x::T) where {T} = raw_candidate(x) && raw_enabled(T) ? raw_par
             for j in (i + 1):$n
                 Base.mightalias(parts[i], parts[j]) && return nothing
             end
-            for v in vals
-                v isa AbstractArray && Base.mightalias(parts[i], v) && return nothing
-            end
         end
+        # Header objects can hide a reference to a raw part inside a Dict,
+        # Ref, non-isbits array or another struct. Serializing the header
+        # separately would sever that sharing, including cyclic graphs.
+        raw_headers_disjoint(vals, parts) || return nothing
         (parts, (vals, ($(sizes...),)))
     end
 end

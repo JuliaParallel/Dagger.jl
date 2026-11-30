@@ -33,6 +33,10 @@ struct SharedBundle                    # one array reachable twice: must stay sh
     a::Vector{Float64}
     b::Vector{Float64}
 end
+struct HeaderGraphSharing
+    a::Vector{Float64}
+    header::Any
+end
 struct GuardedBundle                   # an inner constructor with an invariant: rebuilt without calling it, like Serialization
     v::Vector{Float64}
     total::Float64
@@ -98,7 +102,10 @@ function random_value(rng, depth=0)
 end
 function local_roundtrip(x)
     r = Dagger.inplace_mpi_parts(x)
-    r === nothing && return x
+    if r === nothing
+        io = IOBuffer(); Serialization.serialize(io, x); seekstart(io)
+        return Serialization.deserialize(io)
+    end
     parts, header = r
     io = IOBuffer(); Serialization.serialize(io, header); seekstart(io)
     header = Serialization.deserialize(io)
@@ -117,6 +124,8 @@ nested_make(n::Int) = NestedBundle(InnerParts(fill(3.0, n), n), fill(Int32(7), 2
 nested_check(b::NestedBundle) = b.inner.id == length(b.inner.xs) && all(==(3.0), b.inner.xs) && length(b.ys) == 2 * b.inner.id && b.label == "nest"
 shared_make(n::Int) = (v = fill(4.0, n); SharedBundle(v, v))
 shared_check(b::SharedBundle) = b.a === b.b && all(==(4.0), b.a)
+graph_make(n::Int) = (a = fill(5.0, n); HeaderGraphSharing(a, Dict{Symbol,Any}(:a => Any[Ref(a)])))
+graph_check(b::HeaderGraphSharing) = b.a === b.header[:a][1][] && all(==(5.0), b.a)
 guard_make(n::Int) = GuardedBundle(fill(2.0, n))
 guard_check(b::GuardedBundle) = b.total == 2.0 * length(b.v)
 
@@ -152,6 +161,18 @@ guard_check(b::GuardedBundle) = b.total == 2.0 * length(b.v)
         @test length(first(Dagger.inplace_mpi_parts((Padded[Padded(1, 2)], [1.0])))) == 1
         @test Dagger.inplace_mpi_parts(own_make(3)) === nothing             # its own `serialize` is kept
         @test Dagger.inplace_mpi_parts(view_make(3)) === nothing            # array and a view of it: sharing kept
+        let a = ones(4)
+            header = Dict{Symbol,Any}(:a => Any[Ref(a)])
+            @test Dagger.inplace_mpi_parts(HeaderGraphSharing(a, header)) === nothing
+            @test Dagger.inplace_mpi_parts(HeaderGraphSharing(a, Core.svec(a))) === nothing
+            cyclic = Dict{Symbol,Any}(:a => a)
+            cyclic[:self] = cyclic
+            @test Dagger.inplace_mpi_parts(HeaderGraphSharing(a, cyclic)) === nothing
+            separate = Dict{Symbol,Any}(:a => Any[Ref(zeros(4))])
+            @test Dagger.inplace_mpi_parts(HeaderGraphSharing(a, separate)) !== nothing
+            result = local_roundtrip(HeaderGraphSharing(a, header))
+            @test result.a === result.header[:a][1][]
+        end
         let a = collect(1.0:4.0)
             @test Dagger.inplace_mpi_parts(ViewBundle(a, view(reshape(rand(4, 4), 4, 4), 1:2, 1:2))) !== nothing
             @test Dagger.inplace_mpi_parts((a, reshape(a, 2, 2))) === nothing   # a reshape shares the memory
@@ -174,6 +195,7 @@ guard_check(b::GuardedBundle) = b.total == 2.0 * length(b.v)
                                      ("struct with a String and a Dict", mixed_make, mixed_check, MixedBundle),
                                      ("nested struct", nested_make, nested_check, NestedBundle),
                                      ("shared array", shared_make, shared_check, SharedBundle),
+                                     ("shared header graph", graph_make, graph_check, HeaderGraphSharing),
                                      ("inner constructor", guard_make, guard_check, GuardedBundle),
                                      ("padded elements, empty array, Union field", padded_make, padded_check, PaddedBundle),
                                      ("undefined field", undef_make, undef_check, PartlyUndefined),

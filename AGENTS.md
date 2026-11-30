@@ -1217,3 +1217,14 @@ this section verbatim). Each entry is one bullet starting with `- `.
     the protocol alone is not enough for them. Test with a remote reader
     *and* a remote writer, in both orders: in one process every slot is the
     argument itself, so none of this is visible.
+
+109. **A separately serialized header can sever a raw buffer's aliases.**
+    A struct's array can also be reachable through a Dict, Ref, non-isbits
+    array, SimpleVector, or cyclic header graph. Serializing that header
+    apart from its raw array duplicates the array and loses sharing. Trace
+    serialized header contents with an identity visited set and fall back
+    for sharing or unsupported array backends. Dict serializes entries, so
+    scalar key/value dictionaries need no graph allocation; Julia 1.11+
+    Memory storage must be handled when walking ordinary containers. Test
+    actual serialization and cross-rank identity, not a fallback that simply
+    returns the original object.
