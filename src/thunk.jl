@@ -123,6 +123,7 @@ mutable struct Thunk
     @atomic errored::Bool          # true if finished with an error result
     @atomic valid::Bool            # true while registered with the scheduler
     @atomic running::Bool          # true while a worker is executing this thunk
+    cancel_pending::Bool           # cancellation result queued, guarded by the scheduler lock
     running_on::Union{Processor,Nothing}  # which (gproc) Processor is running this thunk (an OSProc, or e.g. MPIOSProc under MPI)
     @atomic futures_head::Union{FutureNode,Nothing,Sealed}  # Treiber list of waiting futures
     @atomic pending_deps::Int      # count of unresolved upstream dependencies (dataflow counter)
@@ -133,7 +134,7 @@ mutable struct Thunk
                    spec.cache_ref,
                    spec.options,
                    true, true, false,
-                   false, false, false, nothing,
+                   false, false, false, false, nothing,
                    nothing,
                    0, nothing, nothing)
     end
@@ -235,6 +236,7 @@ function take_pooled_thunk!(spec::ThunkSpec)
     @atomic t.errored = false
     @atomic t.valid = false
     @atomic t.running = false
+    t.cancel_pending = false
     t.running_on = nothing
     @atomic t.futures_head = nothing
     @atomic t.pending_deps = 0
