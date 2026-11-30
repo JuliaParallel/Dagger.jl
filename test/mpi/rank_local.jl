@@ -3,6 +3,8 @@
 # numbers of them; they must neither land on MPI processors nor shift the task
 # IDs (and so the MPI tags) of the uniform tasks that follow.
 mpi_local_location(i) = (MPI.Comm_rank(MPI.COMM_WORLD), i)
+mpi_local_child(i) = fetch(Dagger.@spawn mpi_local_location(i))
+mpi_local_nested(i) = fetch(Dagger.@spawn mpi_local_child(i))
 
 @testset "Rank-local tasks" begin
     local_accel = Dagger.DistributedAcceleration()
@@ -19,6 +21,15 @@ mpi_local_location(i) = (MPI.Comm_rank(MPI.COMM_WORLD), i)
             [Dagger.@spawn(mpi_local_location(i)) for i in 1:n]
         end
         @test map(fetch, tasks) == [(rank, i) for i in 1:n]
+
+        # Nested local kernels have Distributed ambient acceleration too.
+        # Neither their children nor grandchildren may consume uniform IDs.
+        before = Dagger.ID_COUNTER[]
+        for i in 1:n
+            parent = Dagger.@spawn acceleration=local_accel mpi_local_nested(i)
+            @test fetch(parent) == (rank, i)
+        end
+        @test Dagger.ID_COUNTER[] == before
 
         # Uniform work afterwards still agrees across ranks
         x = Dagger.@spawn scope=Dagger.scope(mpi_rank=nranks-1) fill(Float64(round), 100)

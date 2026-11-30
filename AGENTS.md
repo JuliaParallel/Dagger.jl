@@ -1217,3 +1217,12 @@ this section verbatim). Each entry is one bullet starting with `- `.
     the protocol alone is not enough for them. Test with a remote reader
     *and* a remote writer, in both orders: in one process every slot is the
     argument itself, so none of this is visible.
+
+109. **Rank-local task IDs must preserve their lineage after acceleration changes.**
+    An MPI caller can submit a Distributed task with a separate local ID, but
+    that kernel's ambient acceleration is then Distributed too. Checking only
+    the current acceleration when its kernel spawns children sends those
+    children back to the uniform counter. Uneven local spawn counts shift the
+    IDs used for later MPI tags and can hang a cross-rank consumer. Preserve
+    the local ID range through the parent task's identity, and test children
+    and grandchildren as well as flat opt-out tasks.
