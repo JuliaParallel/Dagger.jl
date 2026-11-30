@@ -335,3 +335,26 @@ end
         Dagger.owner_computes_regions!(old)
     end
 end
+
+@testset "Completed lowered tasks can be explicit synchronization dependencies" begin
+    old = Dagger.OWNER_COMPUTES_REGIONS[]
+    try
+        Dagger.owner_computes_regions!(true)
+        data = ones(4)
+        task = nothing
+        Dagger.spawn_datadeps() do
+            task = Dagger.@spawn tf_sum!(Dagger.In(data))
+        end
+        deps = Set{Dagger.ThunkSyncdep}([Dagger.ThunkSyncdep(task)])
+        dependent = Dagger.with_options(syncdeps=deps) do
+            Dagger.@spawn identity(9)
+        end
+        @test fetch(dependent) == 9
+        @test_throws Dagger.DTaskFailedException Dagger.spawn_datadeps() do
+            task = Dagger.@spawn tf_boom!(Dagger.InOut(data))
+        end
+        @test_throws Dagger.DTaskFailedException Dagger.ThunkSyncdep(task)
+    finally
+        Dagger.owner_computes_regions!(old)
+    end
+end

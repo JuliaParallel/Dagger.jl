@@ -134,7 +134,11 @@ eager_submit_internal!(ctx, state, task, tid, payload::Tuple{<:AnyPayload}) =
 
     syncdeps_vec = @reusable_vector :eager_submit_interal!_syncdeps_vec ThunkSyncdep ThunkSyncdep() 32
     if options.syncdeps !== nothing
-        append!(syncdeps_vec, options.syncdeps)
+        for dep in options.syncdeps
+            (dep.id === nothing && dep.thunk === nothing) && continue
+            push!(syncdeps_vec, dep)
+        end
+        isempty(syncdeps_vec) && empty!(options.syncdeps)
     end
 
     # Lookup DTask/ThunkID -> Thunk

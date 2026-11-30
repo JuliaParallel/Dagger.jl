@@ -149,6 +149,12 @@ function Base.show(io::IO, t::DTask)
 end
 istask(t::DTask) = true
 function Base.convert(::Type{ThunkSyncdep}, task::Dagger.DTask)
+    if task.stub isa TileStub
+        # Lowered tasks have completed futures but no scheduler thunk. Resolve
+        # failure now; success contributes no edge to a future scheduler task.
+        fetch(task; move_value=false, unwrap=false)
+        return ThunkSyncdep()
+    end
     return ThunkSyncdep(ThunkID(task.uid, isdefined(task, :thunk_ref) ? task.thunk_ref : nothing))
 end
 ThunkSyncdep(task::DTask) = convert(ThunkSyncdep, task)
