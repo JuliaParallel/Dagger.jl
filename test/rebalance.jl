@@ -127,6 +127,14 @@ end
     @test_throws ArgumentError Dagger.rebalance_plan([0, 1], [1.0, 1.0], 2; speeds=[Inf, 1.0])
     @test_throws ArgumentError Dagger.rebalance_loads([0, 1], [1.0, 1.0], 2; speeds=[1.0, 0.0])
     @test_throws ArgumentError Dagger.rebalance_loads([0, 1], [1.0, 1.0], 2; speeds=[1.0])
+    # Individually finite inputs must not silently produce Inf/NaN planning arithmetic.
+    @test_throws ArgumentError Dagger.rebalance_plan([0, 0], [1.0, 1.0], 2; speeds=[1e-308, 1e-308])
+    @test_throws ArgumentError Dagger.rebalance_plan([0, 0], [1.0, 1.0], 2; speeds=[1e308, 1e308])
+    @test_throws ArgumentError Dagger.rebalance_plan([0, 0], [1e308, 1e308], 2)
+    @test_throws ArgumentError Dagger.rebalance_plan([0, 0], [nextfloat(0.0), nextfloat(0.0)], 2; speeds=[1e308, 1.0])
+    @test_throws ArgumentError Dagger.rebalance_plan([0, 0], [1e-308, 3e-308], 2; speeds=[1e-308, 1e-308])
+    @test_throws ArgumentError Dagger.rebalance_loads([0, 0], [1.0, 1.0], 2; speeds=[1e-308, 1e-308])
+    @test Dagger.rebalance_plan([0, 0], [1.0, 1.0], 2; speeds=[1e-100, 1e-100]) == [1 => 1]
     # deterministic
     p1 = Dagger.rebalance_plan(zeros(Int, 9), fill(1.0, 9), 4; speeds=[1.0, 2.0, 2.0, 0.5])
     @test all(_ -> Dagger.rebalance_plan(zeros(Int, 9), fill(1.0, 9), 4; speeds=[1.0, 2.0, 2.0, 0.5]) == p1, 1:100)

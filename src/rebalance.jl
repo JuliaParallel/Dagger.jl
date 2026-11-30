@@ -16,7 +16,10 @@ already within `tolerance`.
 operation counts, or times measured on a reference rank), a rank needs `work / speed`, and the plan equalises that time instead of the work:
 a rank of half the speed ends with about half the work. Without `speeds` all ranks are assumed equally fast, so costs measured as
 times on the rank that ran them are inflated on a slow rank and chunks can drift back and forth; pass work and `speeds`, or costs that are
-already independent of the rank's speed.
+already independent of the rank's speed. The implementation uses `Float64` work and
+speed arithmetic: totals, per-rank times, the mean time and the reciprocal-speed sum
+must remain finite, and a positive mean must remain representable. Inputs outside
+that range throw `ArgumentError`; rescale work, speeds and movement times consistently.
 
 `move_cost` (the time a move of each chunk takes: one number for all chunks, or one per chunk; default 0) and `horizon` (the number of steps the
 new placement is expected to last; default 1) make a move pay for itself: a move is made only if the time it takes off the slower of the two
@@ -46,14 +49,23 @@ function rebalance_plan(owners::AbstractVector{<:Integer}, costs::AbstractVector
     end
     total = sum(load)
     total > 0 || return Pair{Int,Int}[]
+    speed_sum = sum(spd)
     load ./= spd                       # from here on `load` is the time a rank needs: work / speed
-    mean_load = total / sum(spd)       # the time every rank would need with a perfect split
+    mean_load = total / speed_sum      # the time every rank would need with a perfect split
+    (isfinite(total) && isfinite(speed_sum) && all(isfinite, load) &&
+     isfinite(mean_load) && mean_load > 0) ||
+        throw(ArgumentError("rebalance work totals and times must remain representable in Float64; rescale costs, speeds and move_cost consistently"))
     moved = 0
     while moved < max_moves
         hi = argmax(load); lo = argmin(load)
         load[hi] <= tolerance * mean_load && break
         gap = load[hi] - load[lo]
-        ideal = gap / (1 / spd[hi] + 1 / spd[lo])   # the work that makes both ranks finish together (gap / 2 at equal speeds)
+        inverse_sum = 1 / spd[hi] + 1 / spd[lo]
+        (isfinite(inverse_sum) && inverse_sum > 0) ||
+            throw(ArgumentError("rebalance reciprocal speeds must remain representable in Float64; rescale costs, speeds and move_cost consistently"))
+        ideal = gap / inverse_sum   # the work that makes both ranks finish together (gap / 2 at equal speeds)
+        (isfinite(ideal) && (gap <= 0 || ideal > 0)) ||
+            throw(ArgumentError("rebalance target work must remain representable in Float64; rescale costs, speeds and move_cost consistently"))
         best = 0; bestcost = 0.0
         for i in eachindex(owner)
             owner[i] == hi - 1 || continue
@@ -66,6 +78,7 @@ function rebalance_plan(owners::AbstractVector{<:Integer}, costs::AbstractVector
         best == 0 && break
         # a move must pay for itself: the time it takes off the slowest of the two ranks, over `horizon` steps, against its cost
         gain = load[hi] - max(load[hi] - bestcost / spd[hi], load[lo] + bestcost / spd[lo])
+        isfinite(gain) || throw(ArgumentError("rebalance move times must remain representable in Float64; rescale costs, speeds and move_cost consistently"))
         horizon * gain > mcost[best] || break
         owner[best] = lo - 1
         load[hi] -= bestcost / spd[hi]; load[lo] += bestcost / spd[lo]
@@ -87,6 +100,7 @@ end
 
 The per-rank time (`work / speed`, summed over the chunks a rank owns) before the moves of `plan` (the default, an empty plan) or after them:
 the loads [`rebalance_plan`](@ref) predicts, to compare with measured ones.
+Derived times outside the finite `Float64` range throw `ArgumentError`, as in the planner.
 """
 function rebalance_loads(owners::AbstractVector{<:Integer}, costs::AbstractVector{<:Real}, nranks::Integer;
                          speeds::Union{Nothing,AbstractVector{<:Real}}=nothing, plan=Pair{Int,Int}[])
@@ -103,7 +117,9 @@ function rebalance_loads(owners::AbstractVector{<:Integer}, costs::AbstractVecto
     for i in eachindex(owner)
         load[owner[i] + 1] += costs[i]
     end
-    return load ./ spd
+    load ./= spd
+    all(isfinite, load) || throw(ArgumentError("rebalance loads must remain representable in Float64; rescale costs and speeds consistently"))
+    return load
 end
 
 """
