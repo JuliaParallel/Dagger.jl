@@ -183,3 +183,33 @@ function test_immutable_field_write_rejected(; scope, hierarchical=nothing)
         Dagger.@spawn scope=scope noalias_touch(Deps(B, InOut(:value)))
     end
 end
+
+@everywhere begin
+    struct NoAliasRetentionNode
+        left::Any
+        right::Any
+    end
+    function noalias_retention_dag(n)
+        root = nothing
+        for _ in 1:n
+            root = NoAliasRetentionNode(root, root)
+        end
+        return root
+    end
+end
+function test_noaliasing_retention_budget()
+    payload = noalias_tiles(8)
+    @test !Dagger.retains_unkeyed_storage((1, :unrelated, nothing), payload)
+    @test Dagger.retains_unkeyed_storage(view(payload, :), payload)
+    # Only 22 unique nodes, but an unbounded recursive walk unfolds 2^23-1.
+    # This size still finishes promptly if the work bound regresses.
+    @test Dagger.retains_unkeyed_storage(noalias_retention_dag(22), payload)
+    cycle = Any[nothing]
+    cycle[1] = cycle
+    @test Dagger.retains_unkeyed_storage(cycle, payload)
+    # Every child fits individually, but their combined inspection is bounded.
+    siblings = ntuple(_ -> noalias_retention_dag(5), 5)
+    @test Dagger.retains_unkeyed_storage(siblings, payload)
+    @test Dagger.retains_unkeyed_storage(Vector{Any}(undef, 1000), payload)
+    @test Dagger.retains_unkeyed_storage(noalias_retention_dag(22), noalias_retention_dag(22))
+end

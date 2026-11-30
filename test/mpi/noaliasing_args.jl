@@ -3,6 +3,7 @@
 # rank. The bodies are shared with test/datadeps.jl; see test/noaliasing_defs.jl.
 
 include(joinpath(@__DIR__, "..", "noaliasing_defs.jl"))
+@testset "Bounded escaped-storage inspection" test_noaliasing_retention_budget()
 
 @testset "NoAliasing Arguments" begin
     # Two values per rank, so that distinct values meet in one memory space.

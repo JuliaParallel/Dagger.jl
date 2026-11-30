@@ -1257,6 +1257,7 @@ include("field_deps_defs.jl")
 end
 
 include("noaliasing_defs.jl")
+@testset "Bounded escaped-storage inspection" test_noaliasing_retention_budget()
 
 # The same bodies run under MPI from test/mpi/noaliasing_args.jl.
 @testset "NoAliasing Arguments" begin

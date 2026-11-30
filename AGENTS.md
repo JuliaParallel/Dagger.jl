@@ -1304,3 +1304,13 @@ this section verbatim). Each entry is one bullet starting with `- `.
      through non-array field types when selecting `FieldRemainder`, and keep
      direct arrays on their ordinary staging path. Check that nested reference
      slots are zero in the byte payload as well as checking their copied values.
+
+116. **A depth limit does not bound a shared-graph walk.** Each node of a
+     small DAG can reference the same child twice, making recursive inspection
+     revisit exponentially many paths without approaching its depth limit.
+     Cleanup must also cap total visits and retain storage conservatively when
+     proof runs out. Pass the remaining work through sibling inspections and
+     returned values; resetting it on each edge does not bound the total work.
+     Even `===` can recursively compare non-bits immutable aggregates: avoid
+     that comparison for matching immutable payload/result types and retain
+     conservatively instead.

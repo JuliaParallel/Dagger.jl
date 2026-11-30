@@ -1648,10 +1648,14 @@ function push_copy_users_syncdeps!(state::DataDepsState, key::CopyKey, syncdeps)
     return
 end
 
+const UNKEYED_RETENTION_BUDGET = 256
+
 function free_unkeyed_copy!(copy::Chunk, results...)
     payload = unwrap(copy)
+    budget = UNKEYED_RETENTION_BUDGET
     for result in results
-        retains_unkeyed_storage(result, payload) && return
+        budget = unkeyed_retention_budget(result, payload, 0, budget)
+        budget < 0 && return
     end
     unsafe_free!(payload)
     return
@@ -1659,41 +1663,57 @@ end
 
 # `NoAliasing` deliberately hides the copy's memory from dependency tracking,
 # so use object identity / Base's storage identities to inspect returned values.
-# A bounded walk handles cycles conservatively without allocating a visited set:
-# when uncertain, leave the allocation to its ordinary GC finalizer.
-function retains_unkeyed_storage(result, payload, depth::Int=0)
-    result === payload && return true
-    depth >= 128 && return true
+# Bound both depth and total visits: a shared DAG can expand exponentially even
+# at a shallow depth. Exhaustion conservatively leaves storage to its GC owner.
+retains_unkeyed_storage(result, payload, depth::Int=0) =
+    unkeyed_retention_budget(result, payload, depth, UNKEYED_RETENTION_BUDGET) < 0
+
+# Negative means retain; otherwise return the budget left for the next child.
+# Passing one integer through the walk avoids a visited set or mutable counter.
+function unkeyed_retention_budget(result, payload, depth::Int, budget::Int)::Int
+    if typeof(result) === typeof(payload)
+        # Equality of non-bits immutable aggregates can recursively revisit a
+        # shared DAG before the walk even starts. A matching immutable type is
+        # sufficient uncertainty to retain; mutable values use pointer identity.
+        T = typeof(payload)
+        (!ismutabletype(T) && !isbitstype(T)) && return -1
+        result === payload && return -1
+    end
+    (budget <= 0 || depth >= 128) && return -1
+    budget -= 1
     if result isa Chunk
-        is_local(current_acceleration(), processor(result)) || return false
-        return retains_unkeyed_storage(unwrap(result), payload, depth + 1)
+        is_local(current_acceleration(), processor(result)) || return budget
+        return unkeyed_retention_budget(unwrap(result), payload, depth + 1, budget)
     elseif result isa AbstractArray
         if payload isa AbstractArray && Base.mightalias(result, payload)
-            return true
+            return -1
         end
         p = parent(result)
-        if p !== result && retains_unkeyed_storage(p, payload, depth + 1)
-            return true
+        if p !== result
+            budget = unkeyed_retention_budget(p, payload, depth + 1, budget)
+            budget < 0 && return budget
         end
-        isbitstype(eltype(result)) && return false
+        isbitstype(eltype(result)) && return budget
         if result isa Array
             for i in eachindex(result)
-                isassigned(result, i) || continue
-                retains_unkeyed_storage(result[i], payload, depth + 1) && return true
+                child = isassigned(result, i) ? result[i] : nothing
+                budget = unkeyed_retention_budget(child, payload, depth + 1, budget)
+                budget < 0 && return budget
             end
         elseif p === result
             # An arbitrary non-bits array may prohibit scalar indexing.
-            return true
+            return -1
         end
     elseif !(isbits(result) || result isa Union{String,Symbol,Type,Module})
         T = typeof(result)
-        isstructtype(T) || return false
+        isstructtype(T) || return budget
         for i in 1:fieldcount(T)
-            isdefined(result, i) || continue
-            retains_unkeyed_storage(getfield(result, i), payload, depth + 1) && return true
+            child = isdefined(result, i) ? getfield(result, i) : nothing
+            budget = unkeyed_retention_budget(child, payload, depth + 1, budget)
+            budget < 0 && return budget
         end
     end
-    return false
+    return budget
 end
 
 function enqueue_cached_free!(state::DataDepsState, key::CopyKey, copy::Chunk, scope, syncdeps)
