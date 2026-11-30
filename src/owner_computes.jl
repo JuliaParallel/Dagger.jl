@@ -55,6 +55,7 @@ mutable struct TileSpace
     pairseq::Vector{Int}                # np*np sequence numbers of transfers per (sender, dest)
     ntasks::Int; nown::Int; nxfer::Int; nsent::Int; nrecv::Int
     all_tasks::Vector{Any}
+    failure::Any                       # first drained local failure, retained until final publication
     pool::Dict{Tuple{DataType,Tuple},Vector{Any}}
     pool_lock::ReentrantLock
 end
@@ -76,7 +77,7 @@ function TileSpace(ntiles::Int, own::Function, tsize::Function, init::Function; 
     tfun = types === nothing ? (id -> T) : types
     isbitstype(T) || throw(ArgumentError("TileSpace needs an isbits element type, got $T"))
     sp = TileSpace(transport, me, np, fill(UInt64(0), ntiles), zeros(Int32, ntiles), Vector{Union{Nothing,LocalTile}}(nothing, ntiles),
-                   own, tsize, tfun, fill(UInt64(0), ntiles), Vector{Any}(nothing, ntiles), zeros(Int, np * np), 0, 0, 0, 0, 0, Any[],
+                   own, tsize, tfun, fill(UInt64(0), ntiles), Vector{Any}(nothing, ntiles), zeros(Int, np * np), 0, 0, 0, 0, 0, Any[], nothing,
                    Dict{Tuple{DataType,Tuple},Vector{Any}}(), ReentrantLock())
     mine = Int[]
     for id in 1:ntiles
@@ -135,7 +136,7 @@ function _tile_ensure!(sp::TileSpace, id::Int, r::Int)
     if sp.pairseq[k] >= TAG_MOD
         # Send readiness can differ from program order. Never wrap into a tag
         # whose earlier physical producer might still be waiting on a kernel.
-        tile_sync!(sp)
+        tile_wait_all!(sp)
     end
     sp.pairseq[k] += 1
     tag = sp.pairseq[k]
@@ -233,7 +234,7 @@ ranks (0: nobody failed). Every rank passes the barrier and the agreement either
 happen after a failure.
 """
 function tile_wait_all!(sp::TileSpace)
-    err = nothing
+    err = sp.failure
     for t in sp.all_tasks
         try
             fetch(t)
@@ -241,6 +242,7 @@ function tile_wait_all!(sp::TileSpace)
             err === nothing && (err = e)
         end
     end
+    sp.failure = err
     empty!(sp.all_tasks)
     tile_barrier(sp.tr)
     anyfail = tile_allreduce_max(sp.tr, err === nothing ? 0 : 1)

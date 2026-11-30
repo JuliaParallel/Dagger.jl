@@ -87,3 +87,16 @@ end
     end
     @test values == collect(2:5)
 end
+
+@testset "Internal tag drains defer kernel errors until finalization" begin
+    tr = PendingTileSend(Base.Event(), Base.Event(), Int[])
+    notify(tr.done)
+    space = Dagger.TileSpace(1, _ -> 0, _ -> (1,), _ -> [1.0]; transport=tr)
+    push!(space.all_tasks, Dagger.light_spawn(() -> error("drained kernel failure")))
+    space.pairseq[2] = Dagger.TAG_MOD
+    @test Dagger._tile_ensure!(space, 1, 1) === nothing
+    err, failed = Dagger.tile_wait_all!(space)
+    @test err !== nothing
+    @test failed == 1
+    @test_throws Exception Dagger.tile_sync!(space)
+end
