@@ -1783,9 +1783,14 @@ proc_state(proc::Processor) = proc_state(Dagger.get_tls().sch_uid, proc)
 
 task_tid_for_processor(::Processor) = nothing
 task_tid_for_processor(proc::Dagger.ThreadProc) = proc.tid
-# The thread the task for `task` should run on at `proc`. An acceleration whose processor wraps
-# a `ThreadProc` overrides this so the task starts pinned where `execute!(::ThreadProc)` would
-# otherwise have to create a second pinned task, hand the call over and wait for it.
+"""
+    task_tid_for_processor(proc, task)
+
+Return `nothing` for a migratable task, or the fixed thread assigned to `proc`.
+An acceleration wrapping a `ThreadProc` can opt individual tasks into that
+processor's pinned launch path. Every non-`nothing` result for a given processor
+must name the same thread: pooled tasks are pinned once and reused.
+"""
 task_tid_for_processor(proc::Processor, task) = task_tid_for_processor(proc)
 
 stealing_permitted(::Processor) = true

@@ -1217,3 +1217,44 @@ this section verbatim). Each entry is one bullet starting with `- `.
     the protocol alone is not enough for them. Test with a remote reader
     *and* a remote writer, in both orders: in one process every slot is the
     argument itself, so none of this is visible.
+
+109. **Thread 1 is not always a Dagger thread.** Julia numbers interactive
+    threads first and, since 1.12, starts one by default (`-t N` means N
+    default threads plus one interactive; `-t N,1` does the same on 1.10 and
+    1.11). Thread 1 is then interactive, the main task and REPL run on it, and
+    the default pool is threads `2:N+1`. `Threads.nthreads()` counts only the
+    default pool, so `1:nthreads()` is the wrong set: registering ThreadProcs
+    for it ran Dagger tasks on the interactive thread and never on the last
+    default thread. ThreadProcs come from `default_pool_tids()`; where code
+    means "the first thread", use `first_default_tid()` (or, for another
+    worker, its lowest-tid ThreadProc), never a literal `1`. A scope naming a
+    thread with no processor (`ExactScope(ThreadProc(1, 1))`) fails to
+    schedule rather than falling back, so a stray literal breaks only on
+    configurations with an interactive thread. In CI those are the 1.12+
+    multithreaded jobs (`-t auto`) and MPI ranks (`--threads=2`), not 1.10/1.11
+    or the distributed job (`JULIA_NUM_THREADS=1`); the processors suite runs a
+    `-t 2,1` subprocess so every version covers it.
+
+110. **Start Distributed test workers before the first eager Dagger task.**
+     `eager_context()` takes its worker list from `procs()` when it is first
+     created. A local warmup or a processor probe that spawns a task can
+     initialize it before the test calls `addprocs`. The workers will
+     then appear in Distributed's list while exact Dagger scopes naming them
+     fail to schedule. Launch and load Dagger on the workers first, or use
+     `Dagger.addprocs!(ctx, workers)` to extend an existing context.
+
+111. **Mutable metadata changes immutable scope identity.** Adding a `Set` field
+    to `UnionScope` makes separately constructed scopes unequal under `===`,
+    even when their retained tuples and `==` results match. The scheduler
+    keys compatible-processor entries with `objectid(scope)` and checks `===`,
+    so that change loses reuse across equivalent regions. Keep retained
+    membership sets in an external bounded cache and put only deterministic
+    immutable metadata in the scope. Check fresh constructor identity and
+    compatible-set identity, not just equality. A hot cache key must also avoid
+    indexing an abstract `Tuple`: that boxes its immutable elements. Retain a
+    content hash at construction instead, and measure the lookup allocations.
+    Derived hashes must be rebuilt after serialization because member
+    identities can change. Do not serialize cached identity hashes as data.
+    Specializing a function on a large scope tuple also incurs its full tuple
+    ABI cost: a three-member fingerprint prototype took 18 s to compile at 1024
+    members and its lookup scaled with tuple size despite zero allocations.

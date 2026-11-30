@@ -336,11 +336,91 @@ const MPIClusterProcChildren = Dict{MPI.Comm, Set{Processor}}()
 # processors the current scope admits (see `uniform_mpi_processors`), not just
 # on the communicator.
 const MPIUniformProcsCache = Dict{Tuple{MPI.Comm, Dagger.AbstractScope}, Vector{Processor}}()
+const MPIThreadScopesCache = Dict{Tuple{MPI.Comm,Int},Vector{Dagger.ExactScope}}()
+
+struct MPIExactScopeMembers
+    scopes::Tuple
+    members::Dict{Dagger.AbstractScope,Nothing}
+end
+mutable struct MPIExactScopeMembersCache
+    @atomic table::Dict{UInt,MPIExactScopeMembers}
+end
+const MPI_EXACT_SCOPE_MEMBERS = MPIExactScopeMembersCache(Dict{UInt,MPIExactScopeMembers}())
+const MPI_EXACT_SCOPE_MEMBERS_LOCK = ReentrantLock()
+
+# The constructor retains an immutable content hash; collisions are checked
+# with the original scope identity. Publish the bounded table whole for
+# lock-free reads, without changing UnionScope identity or indexing its Tuple.
+# Retain the Set's backing Dict: returning a Union{Nothing,Set} boxes its
+# immutable wrapper on the hot path, whereas the Dict is already a reference.
+mpi_exact_scope_key(scope::Dagger.UnionScope) = scope.membership_hash
+function Dagger.record_union_scope_members!(scope::Dagger.UnionScope, members::Set{Dagger.AbstractScope})
+    for inner in members
+        inner isa Dagger.ExactScope || return nothing
+    end
+    record_mpi_exact_scope_members!(scope, members)
+    return nothing
+end
+function record_mpi_exact_scope_members!(scope::Dagger.UnionScope, members::Set{Dagger.AbstractScope})
+    key = mpi_exact_scope_key(scope)
+    return lock(MPI_EXACT_SCOPE_MEMBERS_LOCK) do
+        old = @atomic MPI_EXACT_SCOPE_MEMBERS.table
+        hit = get(old, key, nothing)
+        backing = members.dict
+        if hit !== nothing && length(hit.members) == length(members)
+            same_members = true
+            for inner in members
+                if !haskey(hit.members, inner)
+                    same_members = false
+                    break
+                end
+            end
+            same_members && (backing = hit.members)
+        end
+        table = hit === nothing && length(old) >= 256 ? Dict{UInt,MPIExactScopeMembers}() : copy(old)
+        # Refresh the tuple reference for this constructor. Equivalent tuples
+        # share immutable identity, but comparing distinct large tuple objects
+        # recursively on every task would restore a rank-count-dependent cost.
+        table[key] = MPIExactScopeMembers(scope.scopes, backing)
+        @atomic MPI_EXACT_SCOPE_MEMBERS.table = table
+        return backing
+    end
+end
+@inline function mpi_exact_scope_members(scope::Dagger.UnionScope)
+    key = mpi_exact_scope_key(scope)
+    hit = get((@atomic MPI_EXACT_SCOPE_MEMBERS.table), key, nothing)
+    hit !== nothing && hit.scopes === scope.scopes && return hit.members
+    return mpi_exact_scope_members_slow(scope)
+end
+@noinline function mpi_exact_scope_members_slow(scope::Dagger.UnionScope)
+    for inner in scope.scopes
+        inner isa Dagger.ExactScope || return nothing
+    end
+    members = Set{Dagger.AbstractScope}(scope.scopes)
+    return record_mpi_exact_scope_members!(scope, members)
+end
 
 # Drop every cached uniform listing for `comm`, across all scopes.
 function invalidate_uniform_cache!(comm::MPI.Comm)
     for key in collect(keys(MPIUniformProcsCache))
         key[1] == comm && delete!(MPIUniformProcsCache, key)
+    end
+    for key in collect(keys(MPIThreadScopesCache))
+        key[1] == comm && delete!(MPIThreadScopesCache, key)
+    end
+    lock(MPI_EXACT_SCOPE_MEMBERS_LOCK) do
+        old = @atomic MPI_EXACT_SCOPE_MEMBERS.table
+        table = copy(old)
+        for (key, entry) in old
+            for inner in entry.scopes
+                proc = inner.processor
+                if proc isa MPIProcessor && proc.comm == comm
+                    delete!(table, key)
+                    break
+                end
+            end
+        end
+        @atomic MPI_EXACT_SCOPE_MEMBERS.table = table
     end
 end
 
@@ -2527,6 +2607,11 @@ function mpi_execute_bcast_plan(f, args, proc::MPIProcessor)
 end
 
 # --- Running a task on a free thread of its rank --------------------------------------
+
+function Dagger.task_processor(proc::MPIProcessor{ThreadProc})
+    inner = ThreadProc(proc.innerProc.owner, Threads.threadid())
+    return MPIProcessor(inner, proc.comm, proc.rank)
+end
 #
 # `execute!(::ThreadProc)` binds the function to the processor's thread, so an MPI task
 # waits behind anything that occupies that thread without yielding (a long kernel, a
@@ -2537,46 +2622,49 @@ end
 # Datadeps and explicit pinning use, or a union of only some threads) did ask for one:
 # it stays on the thread of the processor the scheduler picked within that scope.
 
+function mpi_thread_scopes(proc::MPIProcessor)
+    key = (proc.comm, proc.rank)
+    while true
+        @lock MPI_PROC_CACHE_LOCK begin
+            haskey(MPIThreadScopesCache, key) && return MPIThreadScopesCache[key]
+        end
+        children = ensure_children!(proc.comm)
+        scopes = Dagger.ExactScope[]
+        for inner in children
+            inner isa ThreadProc || continue
+            push!(scopes, Dagger.ExactScope(MPIProcessor(inner, proc.comm, proc.rank)))
+        end
+        @lock MPI_PROC_CACHE_LOCK begin
+            # A processor callback may have refreshed children while these
+            # scopes were built outside the registry lock. Retry that snapshot.
+            if get(MPIClusterProcChildren, proc.comm, nothing) === children
+                return get!(MPIThreadScopesCache, key, scopes)
+            end
+        end
+    end
+end
+
 # Does `scope` leave out a thread of the rank of `proc`?
 function mpi_thread_requested(proc::MPIProcessor, scope)
     (scope === nothing || scope isa Dagger.AnyScope || scope === Dagger.DefaultScope()) && return false
-    nthreads = count(p -> p isa Dagger.ThreadProc, ensure_children!(proc.comm))
-    if scope isa Dagger.UnionScope
-        # A union of `ExactScope`s (what `scope(mpi_rank=...)` builds) is the common shape: count
-        # the distinct threads of this rank it names instead of testing every thread against it
-        named = 0
-        for sub in scope.scopes
-            if sub isa Dagger.ExactScope && sub.processor isa MPIProcessor{Dagger.ThreadProc}
-                p = sub.processor
-                (p.rank == proc.rank && p.comm == proc.comm) && (named += 1)
-            else
-                return mpi_thread_requested_slow(proc, scope)
-            end
+    thread_scopes = mpi_thread_scopes(proc)
+    # The scheduler has already established that this processor is eligible.
+    # On a one-thread rank there is no other CPU thread a scope could exclude.
+    length(thread_scopes) <= 1 && return false
+    members = scope isa Dagger.UnionScope ? mpi_exact_scope_members(scope) : nothing
+    if members !== nothing
+        for candidate in thread_scopes
+            haskey(members, candidate) || return true
         end
-        return named < nthreads
+        return false
     end
-    return mpi_thread_requested_slow(proc, scope)
+    return mpi_thread_requested_slow(thread_scopes, scope)
 end
-function mpi_thread_requested_slow(proc::MPIProcessor, scope)
-    for inner in ensure_children!(proc.comm)
-        inner isa Dagger.ThreadProc || continue
-        Dagger.proc_in_scope(MPIProcessor(inner, proc.comm, proc.rank), scope) || return true
+function mpi_thread_requested_slow(thread_scopes, scope)
+    for candidate in thread_scopes
+        Dagger.proc_in_scope(candidate.processor, scope) || return true
     end
     return false
-end
-
-# The task that runs `execute!` is a pooled, migratable task with its TLS in place, so
-# the function can simply be called: Julia runs it on whichever thread is free
-function mpi_run_unbound(f, args...; kwargs...)
-    if Dagger.task_logging_enabled()
-        Dagger.TimespanLogging.prof_task_put!(Dagger.get_tls().sch_handle.thunk_id.id)
-    end
-    try
-        return @invokelatest f(args...; kwargs...)
-    catch err
-        err isa InterruptException && rethrow()
-        rethrow(CapturedException(err, catch_backtrace()))
-    end
 end
 
 # Start the task of an MPI processor already pinned to the thread of its inner processor.
@@ -2596,7 +2684,7 @@ end
 function mpi_execute_inner(proc::MPIProcessor, f, args...; kwargs...)
     if proc.innerProc isa ThreadProc && Dagger.in_task() &&
        !mpi_thread_requested(proc, Dagger.get_tls().task_spec.scope)
-        return mpi_run_unbound(f, args...; kwargs...)
+        return Dagger.execute_thread_function(f, args...; kwargs...)
     end
     return execute!(proc.innerProc, f, args...; kwargs...)
 end
@@ -2641,7 +2729,9 @@ function mpi_execute_body(proc::MPIProcessor, f, args...; kwargs...)
         elseif local_rank == from_space.rank
             first(processors(from_space.innerSpace))
         else
-            ThreadProc(myid(), 1)
+            # The first default-pool thread; thread 1 is interactive
+            # whenever an interactive thread exists.
+            ThreadProc(myid(), Dagger.first_default_tid())
         end
         execute!(local_proc, f, raw_args...; kwargs...)
         space = memory_space(nothing, proc)::MPIMemorySpace
@@ -2775,8 +2865,6 @@ function initialize_acceleration!(a::MPIAcceleration)
         a.comm in comms
     end
     already && return
-    # Tiles crossing ranks are libc buffers allocated and freed per region: keep their pages in the heap
-    Dagger.tune_malloc!()
     if !MPI.Initialized()
         MPI.Init(;threadlevel=:multiple)
     end

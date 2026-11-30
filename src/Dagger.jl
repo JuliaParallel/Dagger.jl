@@ -222,7 +222,11 @@ function __init__()
             end
         end
     end
-    for tid in 1:Threads.nthreads()
+    # Not `1:Threads.nthreads()`: that counts the default pool but numbers it
+    # from 1, which is wrong whenever an interactive thread exists (it takes
+    # thread 1). We would then run tasks on the interactive thread and never
+    # on the last default thread.
+    for tid in default_pool_tids()
         add_processor_callback!("__cpu_thread_$(tid)__") do
             ThreadProc(myid(), tid)
         end

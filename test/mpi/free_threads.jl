@@ -3,9 +3,67 @@
 hog_busy(seconds::Float64) = (t0 = time(); while time() - t0 < seconds; end; 1)   # does not yield
 free_quick(x::Int) = x + 1
 free_where() = Threads.threadid()
+free_reported_where() = (Threads.threadid(), Dagger.task_processor().innerProc.tid)
+free_scope_value() = Dagger.UnionScope(Dagger.ProcessorTypeScope(Dagger.ThreadProc))
+
+@testset "MPI CPU processor reports the executing thread" begin
+    tasks = [Dagger.@spawn free_reported_where() for _ in 1:32]
+    @test all(pair -> first(pair) == last(pair), fetch.(tasks))
+end
+
+@testset "Exact-scope union membership metadata" begin
+    cpus = filter(p -> p.innerProc isa Dagger.ThreadProc, mpi_procs())
+    all_threads = Dagger.UnionScope(map(Dagger.ExactScope, cpus))
+    members = MPIExt.mpi_exact_scope_members(all_threads)
+    @test members isa Dict{Dagger.AbstractScope,Nothing}
+    @test length(members) == length(cpus)
+    reordered = Dagger.UnionScope(reverse(map(Dagger.ExactScope, cpus)))
+    @test all_threads == reordered
+    @test hash(all_threads) == hash(reordered)
+    @test Dict(all_threads => true)[reordered]
+    fresh = Dagger.UnionScope(map(Dagger.ExactScope, cpus))
+    @test fresh === all_threads
+    @test MPIExt.mpi_exact_scope_members(fresh) === members
+    accel = Dagger.current_acceleration()
+    procs = unique(Dagger.Processor[Dagger.get_parent(p) for p in cpus])
+    a = Dagger.Sch.compatible_processors_cached(accel, all_threads, procs)
+    b = Dagger.Sch.compatible_processors_cached(accel, fresh, procs)
+    @test a === b
+    @test a == Set(cpus)
+    for proc in cpus
+        @test !MPIExt.mpi_thread_requested(proc, all_threads)
+    end
+    mixed = Dagger.UnionScope(Dagger.ExactScope(first(cpus)), Dagger.AnyScope())
+    @test MPIExt.mpi_exact_scope_members(mixed) === nothing
+    @test !MPIExt.mpi_thread_requested(first(cpus), mixed)
+    cached = MPIExt.mpi_thread_scopes(first(cpus))
+    lock(MPIExt.MPI_PROC_CACHE_LOCK) do
+        MPIExt.invalidate_uniform_cache!(comm)
+    end
+    @test MPIExt.mpi_thread_scopes(first(cpus)) !== cached
+    @test MPIExt.mpi_exact_scope_members(all_threads) !== members
+end
+
+@testset "Serialized MPI scopes retain local identity and hash contracts" begin
+    cpus = filter(p -> p.innerProc isa Dagger.ThreadProc, mpi_procs())
+    original = Dagger.UnionScope(Dagger.ExactScope(first(cpus)))
+    io = IOBuffer(); Dagger.Serialization.serialize(io, original); seekstart(io)
+    received = Dagger.Serialization.deserialize(io)
+    fresh = Dagger.UnionScope(received.scopes)
+    @test received === fresh
+    @test hash(received) == hash(fresh)
+    @test Dict(received => true)[fresh]
+    # The non-owner receives this scope over MPI's serialized value path.
+    owner = first(filter(p -> p.rank == 0, cpus))
+    portable = fetch(Dagger.@spawn(scope=Dagger.ExactScope(owner), return_type=Dagger.UnionScope, free_scope_value()))
+    @test portable === Dagger.UnionScope(portable.scopes)
+    @test portable == free_scope_value()
+    @test hash(portable) == hash(free_scope_value())
+    @test Dict(portable => true)[free_scope_value()]
+end
 
 @testset "Free MPI threads" begin
-    if Threads.nthreads() >= 3
+    if Threads.nthreads() >= 2
         cpus = filter(p -> p.innerProc isa Dagger.ThreadProc, mpi_procs())
         rank0 = sort(filter(p -> p.rank == 0, cpus); by=p -> p.innerProc.tid)
         # Warm up first: the first fetch of a task compiles for a second on slow nodes, which would be measured otherwise
@@ -100,6 +158,13 @@ end
     else
         fetch(Dagger.@spawn(scope=Dagger.ExactScope(first(filter(p -> p.rank == 0, cpus))), free_where()))
     end
+    # A one-member union names a subset on two-thread ranks as well. Exercise
+    # the union membership cache and pinned pool without requiring three threads.
+    target = first(sort(filter(p -> p.rank == 0, cpus); by=p -> p.innerProc.tid))
+    subset = Dagger.UnionScope(Dagger.ExactScope(target))
+    @test MPIExt.mpi_thread_requested(target, subset) == (nthr > 1)
+    @test tid_for(target, spec(subset)) == (rank == 0 && nthr > 1 ? target.innerProc.tid : nothing)
+    @test fetch(Dagger.@spawn(scope=subset, free_where())) == target.innerProc.tid
     MPI.Barrier(comm)
 end
 
@@ -115,7 +180,7 @@ if nranks == 1
     end
 end
 
-# The acceleration keeps freed tile memory in the heap (glibc mallopt); it is a no-op elsewhere
+# Explicit allocator tuning keeps freed tile memory in the heap (glibc mallopt); it is a no-op elsewhere
 @testset "tune_malloc!" begin
     ok = Dagger.tune_malloc!()
     @test ok isa Bool

@@ -20,6 +20,10 @@ Base.:(==)(ts1::TaintScope, ts2::TaintScope) =
     length(ts1.taints) == length(ts2.taints) &&
     all(collect(ts1.taints) .== collect(ts2.taints))
 
+# Equality compares taint contents; the backing Set's identity is immaterial.
+Base.hash(scope::TaintScope, h::UInt) =
+    hash(scope.taints, hash(scope.scope, hash(TaintScope, h)))
+
 struct DefaultEnabledTaint <: AbstractScopeTaint end
 
 "Default scope that contains the set of `default_enabled` processors."
@@ -29,9 +33,20 @@ const DEFAULT_SCOPE_INSTANCE = TaintScope(AnyScope(),
                                           Set{AbstractScopeTaint}([DefaultEnabledTaint()]))
 DefaultScope() = DEFAULT_SCOPE_INSTANCE
 
+"""
+    record_union_scope_members!(scope, members) -> nothing
+
+Acceleration hook called by `UnionScope` after flattening and deduplicating its
+members. `members::Set{AbstractScope}` is temporary constructor-owned membership
+data; an implementation may retain it or its backing storage without mutating
+it. The default does nothing. Implementations return `nothing`.
+"""
+record_union_scope_members!(::AbstractScope, ::Set{AbstractScope}) = nothing
+
 "Union of two or more scopes."
 struct UnionScope <: AbstractScope
     scopes::Tuple
+    membership_hash::UInt
     function UnionScope(scopes::Tuple)
         scope_set = Set{AbstractScope}()
         for scope in scopes
@@ -46,13 +61,32 @@ struct UnionScope <: AbstractScope
         if isempty(scope_set)
             throw(ArgumentError("Cannot construct UnionScope with no inner scopes"))
         end
-        return new((collect(scope_set)...,))
+        membership_hash = zero(UInt)
+        for inner in scope_set
+            membership_hash ⊻= hash(inner)::UInt
+        end
+        result = new((collect(scope_set)...,), membership_hash)
+        record_union_scope_members!(result, scope_set)
+        return result
     end
 end
 UnionScope(scopes...) = UnionScope((scopes...,))
 UnionScope(scopes::Vector{<:AbstractScope}) = UnionScope((scopes...,))
 UnionScope(s::AbstractScope) = UnionScope((s,))
 UnionScope() = UnionScope(())
+# Equality ignores member order. Hash the tuple contents commutatively without
+# constructing another set. The retained UInt adds no mutable identity to the
+# scope: equivalent tuple constructions still share Sch objectid/=== cache keys.
+Base.hash(scope::UnionScope, h::UInt) = hash(scope.membership_hash, hash(UnionScope, h))
+# Derived hashes depend on the receiving process's member identities. Send
+# normalized members only and rebuild metadata/cache registration on receipt.
+function Serialization.serialize(s::AbstractSerializer, scope::UnionScope)
+    Serialization.serialize_type(s, UnionScope)
+    Serialization.serialize(s, scope.scopes)
+end
+Serialization.deserialize(s::AbstractSerializer, ::Type{UnionScope}) =
+    UnionScope(Serialization.deserialize(s))
+
 proc_in_scope(proc::Processor, scope::UnionScope) =
     any(subscope->proc_in_scope(proc, subscope), scope.scopes)
 
