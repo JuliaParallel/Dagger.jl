@@ -386,6 +386,18 @@ function _show_plan(io::IO, t::Union{Thunk,DTask}, logs::Vector{Timespan}; times
 end
 
 Dagger.show_logs(io::IO, t::Union{Thunk,DTask}, ::Val{:graphviz_simple}) = _show_plan(io, t)
+"""
+    Dagger.show_logs(io, spans::Vector{Timespan}, :graphviz_simple; times_digits=3)
+
+Write captured execution spans as a Graphviz DOT graph. Load `Colors` to enable
+this renderer. `times_digits` controls the decimal places of the displayed
+nanosecond/microsecond/millisecond/second durations.
+
+Use the span vector from `TimespanLogging.LocalEventLog`; the consumer dictionary
+returned by `Dagger.fetch_logs!` uses the separate `:graphviz` renderer. A legacy
+`Thunk` plan can also be rendered directly. A `DTask` alone is rejected because
+its upstream tasks may have been recycled; use captured spans for that graph.
+"""
 Dagger.show_logs(io::IO, logs::Vector{Timespan}, ::Val{:graphviz_simple}; times_digits::Integer=3) = _show_plan(io, logs; times_digits=times_digits)
 Dagger.show_logs(io::IO, t::Union{Thunk,DTask}, logs::Vector{Timespan}, ::Val{:graphviz_simple}; times_digits::Integer=3) = _show_plan(io, t, logs; times_digits=times_digits)
 
