@@ -353,7 +353,16 @@ end
         @test_throws Dagger.DTaskFailedException Dagger.spawn_datadeps() do
             task = Dagger.@spawn tf_boom!(Dagger.InOut(data))
         end
-        @test_throws Dagger.DTaskFailedException Dagger.ThunkSyncdep(task)
+        ordinary_failure = Dagger.@spawn error("ordinary syncdep failure")
+        @test_throws Dagger.DTaskFailedException fetch(ordinary_failure)
+        for failed in (ordinary_failure, task)
+            deps = Set{Dagger.ThunkSyncdep}([Dagger.ThunkSyncdep(failed)])
+            dependent = Dagger.with_options(syncdeps=deps) do
+                Dagger.@spawn identity(10)
+            end
+            @test dependent isa Dagger.DTask
+            @test_throws Dagger.DTaskFailedException fetch(dependent)
+        end
     finally
         Dagger.owner_computes_regions!(old)
     end

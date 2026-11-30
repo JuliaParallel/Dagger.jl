@@ -148,11 +148,17 @@ function Base.show(io::IO, t::DTask)
     print(io, "DTask ($status)")
 end
 istask(t::DTask) = true
+_tile_rethrow_syncdep(error) = throw(error)
 function Base.convert(::Type{ThunkSyncdep}, task::Dagger.DTask)
     if task.stub isa TileStub
-        # Lowered tasks have completed futures but no scheduler thunk. Resolve
-        # failure now; success contributes no edge to a future scheduler task.
-        fetch(task; move_value=false, unwrap=false)
+        # Lowered tasks have completed futures but no scheduler thunk. Success
+        # needs no edge. A failed ordinary proxy preserves normal syncdep
+        # semantics: construction succeeds and the later dependent fails.
+        try
+            fetch(task; move_value=false, unwrap=false)
+        catch error
+            return ThunkSyncdep(spawn(_tile_rethrow_syncdep, error))
+        end
         return ThunkSyncdep()
     end
     return ThunkSyncdep(ThunkID(task.uid, isdefined(task, :thunk_ref) ? task.thunk_ref : nothing))
