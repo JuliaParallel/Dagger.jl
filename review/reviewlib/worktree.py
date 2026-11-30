@@ -12,14 +12,18 @@ the repository's git config (`dagger-review.prefix`), not in this code.
 from __future__ import annotations
 
 import datetime
+import hashlib
 import json
 import os
+from pathlib import Path
 import subprocess
+import tempfile
 
 from . import answers as answers_mod
 from .gitutil import GitError, git
 
 STATE_DIR = ".review"
+FALLBACK_OUT = os.path.join("review", "out")
 PR_FILE = "pr.json"
 PREFIX_KEY = "dagger-review.prefix"
 
@@ -228,43 +232,87 @@ def start(repo: str, number: int, *, prefix: str | None = None, branch: str | No
     return record, notes
 
 
+def register_output(repo: str, out: str) -> None:
+    """Remember a custom --out alongside the repository's shared Git metadata."""
+    root, folder = Path(repo).resolve(), Path(out).resolve()
+    if folder in (root / STATE_DIR, root / FALLBACK_OUT):
+        return
+    record = json.dumps({"worktree": str(root), "output": str(folder)}, ensure_ascii=False)
+    registry = Path(common_dir(repo)) / "dagger-review-outputs"
+    registry.mkdir(exist_ok=True)
+    key = hashlib.sha256(record.encode()).hexdigest()
+    target = registry / (key + ".json")
+    if not target.is_file():
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=registry, delete=False) as fh:
+            tmp = Path(fh.name)
+            try:
+                fh.write(record + "\n")
+                fh.close()
+                tmp.replace(target)
+            finally:
+                tmp.unlink(missing_ok=True)
+
+
+def registered_outputs(repo: str) -> dict[Path, list[Path]]:
+    registry = Path(common_dir(repo)) / "dagger-review-outputs"
+    outputs: dict[Path, list[Path]] = {}
+    for path in sorted(registry.glob("*.json")):
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+            root, folder = Path(record["worktree"]), Path(record["output"])
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        if root.is_absolute() and folder.is_absolute():
+            outputs.setdefault(root, []).append(folder)
+    return outputs
+
+
+def load_report(out: str | Path) -> dict | None:
+    try:
+        with open(os.path.join(out, "report.validated.json"), encoding="utf-8") as fh:
+            return json.load(fh)
+    except FileNotFoundError:
+        return None
+
+
+def status_row(w: dict, pr: dict, rep: dict | None, sdir: str | Path) -> dict:
+    """The local review stage and maintainer questions for one output directory."""
+    row = {"number": pr.get("number"), "title": pr.get("title") or "", "path": w["path"], "branch": w["branch"],
+           "state": pr.get("state", "?"), "stage": "started", "verdicts": None, "open_questions": None,
+           "unapplied_answers": None}
+    if os.path.isfile(os.path.join(sdir, "evidence.json")):
+        row["stage"] = "collected"
+    frag_dir = os.path.join(sdir, "fragments")
+    if os.path.isdir(frag_dir) and any(f.endswith(".json") and not f.startswith("_") for f in os.listdir(frag_dir)):
+        row["stage"] = "reviewing"
+    if rep is not None:
+        row["stage"] = "briefed"
+        counts: dict[str, int] = {}
+        for entry in (rep.get("categories") or {}).values():
+            counts[entry.get("verdict", "?")] = counts.get(entry.get("verdict", "?"), 0) + 1
+        row["verdicts"] = counts
+    # Questions and answers as they stand now, not as the brief recorded them: the maintainer answers
+    # after reading the brief, and `status` is how they see that `rerun` is still to do.
+    try:
+        given = answers_mod.load_answers(sdir, record=False)
+        new, withdrawn = answers_mod.pending(sdir, given)
+    except ValueError as err:
+        row["answers_error"] = str(err)
+        given, new, withdrawn = [], [], []
+    if rep is not None:
+        answered = {a["question"] for a in given if a["question"]}
+        row["open_questions"] = sum(1 for q in rep.get("questions") or []
+                                    if not q.get("answered") and q.get("ref") not in answered)
+    row["unapplied_answers"] = len(new) + len(withdrawn)
+    return row
+
+
 def status(repo: str) -> list[dict]:
     """Every review worktree of this repository, with where its review stands."""
     out = []
     for w in worktrees(repo):
         pr = load_pr(w["path"])
-        if not pr:
-            continue
-        sdir = state_dir(w["path"])
-        row = {"number": pr["number"], "title": pr.get("title") or "", "path": w["path"], "branch": w["branch"],
-               "state": pr.get("state", "?"), "stage": "started", "verdicts": None, "open_questions": None,
-               "unapplied_answers": None}
-        if os.path.isfile(os.path.join(sdir, "evidence.json")):
-            row["stage"] = "collected"
-        frag_dir = os.path.join(sdir, "fragments")
-        if os.path.isdir(frag_dir) and any(f.endswith(".json") and not f.startswith("_") for f in os.listdir(frag_dir)):
-            row["stage"] = "reviewing"
-        validated = os.path.join(sdir, "report.validated.json")
-        if os.path.isfile(validated):
-            with open(validated, encoding="utf-8") as fh:
-                rep = json.load(fh)
-            row["stage"] = "briefed"
-            counts: dict[str, int] = {}
-            for entry in (rep.get("categories") or {}).values():
-                counts[entry.get("verdict", "?")] = counts.get(entry.get("verdict", "?"), 0) + 1
-            row["verdicts"] = counts
-        # Questions and answers as they stand now, not as the brief recorded them: the maintainer answers
-        # after reading the brief, and `status` is how they see that `rerun` is still to do.
-        try:
-            given = answers_mod.load_answers(sdir, record=False)
-            new, withdrawn = answers_mod.pending(sdir, given)
-        except ValueError as err:
-            row["answers_error"] = str(err)
-            given, new, withdrawn = [], [], []
-        if os.path.isfile(validated):
-            answered = {a["question"] for a in given if a["question"]}
-            row["open_questions"] = sum(1 for q in rep.get("questions") or []
-                                        if not q.get("answered") and q.get("ref") not in answered)
-        row["unapplied_answers"] = len(new) + len(withdrawn)
-        out.append(row)
+        if pr:
+            sdir = state_dir(w["path"])
+            out.append(status_row(w, pr, load_report(sdir), sdir))
     return sorted(out, key=lambda r: r["number"])
