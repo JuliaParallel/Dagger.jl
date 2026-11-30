@@ -234,10 +234,16 @@ end
         @test Dagger.processors(space) == before
         # Concurrent cold publication and reads must preserve every space.
         spaces = [space_for_rank(r) for r in 0:nranks-1]
+        expected = Dict(target => Dagger.processors(target) for target in spaces)
         @sync for i in 1:16
             Threads.@spawn begin
+                # Exercise the derived cache's generation handshake while
+                # callbacks remain fixed. Their actual removal is checked below.
+                if isodd(i)
+                    Threads.atomic_add!(Dagger.PROCESSOR_GENERATION, UInt(1))
+                end
                 target = spaces[mod1(i, length(spaces))]
-                @test all(p -> p.rank == target.rank, Dagger.processors(target))
+                @test Dagger.processors(target) == expected[target]
             end
         end
         cb_name = Symbol("__cpu_thread_$(Threads.nthreads())__")
