@@ -976,3 +976,25 @@ end
         @test_skip run_many(300)    # one thread: nothing else can run while do_tasks sleeps
     end
 end
+
+struct CountedScopeValues
+    data::Vector{Int}
+    visited::Base.RefValue{Int}
+end
+Base.values(values::CountedScopeValues) = values
+function Base.iterate(values::CountedScopeValues, idx::Int=1)
+    idx > length(values.data) && return nothing
+    values.visited[] += 1
+    return values.data[idx], idx + 1
+end
+@testset "Scope sharing has a bounded search on unrelated spaces" begin
+    values = CountedScopeValues(collect(1:1024), Ref(0))
+    cache = (; cache=values)
+    @test Dagger.share_equal_scope(cache, -1) == -1
+    # Iteration may obtain the next element before checking the bound.
+    @test values.visited[] <= Dagger.SCOPE_SHARE_SCAN_LIMIT + 1
+    values.data[1] = -1
+    values.visited[] = 0
+    @test Dagger.share_equal_scope(cache, -1) == -1
+    @test values.visited[] == 1
+end

@@ -270,10 +270,15 @@ end
 # Every processor of a memory space gets an equal union scope (the scope does not depend on `our_proc`
 # beyond its space), but `get!` builds one object per processor. The scheduler's compatible-set lookup
 # then compares up to 64 member-by-member equal scopes (22 us at 64 threads on our cluster) where one shared
-# object is a pointer comparison. Return the cached scope equal to `scope` if there is one.
+# object is a pointer comparison. Sharing is best-effort: bound the scan so a
+# new space never searches every unrelated worker/device scope in the cache.
+const SCOPE_SHARE_SCAN_LIMIT = 16
 function share_equal_scope(cache, scope)
+    checked = 0
     for existing in values(cache.cache)
+        checked >= SCOPE_SHARE_SCAN_LIMIT && break
         existing === scope && return existing
+        checked += 1
     end
     return scope
 end
