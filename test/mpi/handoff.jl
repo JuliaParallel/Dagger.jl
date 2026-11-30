@@ -1,3 +1,6 @@
+struct HandoffDisplayError <: Exception end
+Base.showerror(::IO, ::HandoffDisplayError) = error("producer exception display failed")
+
 # Exercise the same handoff contract on WORLD and on a registered subgroup.
 function test_mpi_handoff(handoff, comm)
     me, P = MPI.Comm_rank(comm), MPI.Comm_size(comm)
@@ -32,11 +35,12 @@ function test_mpi_handoff(handoff, comm)
         end
         @test all(c -> Dagger.chunktype(c) == Int, opaque)
         @test fetch.(opaque) == collect(1:P)
-        for failure in (:producer, :type, :foreign, :opaque)
+        for failure in (:producer, :type, :foreign, :opaque, :display)
             msg = try
                 handoff(Int) do
                     if me == 0
                         failure === :producer && error("asymmetric producer failure")
+                        failure === :display && throw(HandoffDisplayError())
                         failure === :type && return "wrong type"
                         if failure === :foreign
                             # A world chunk cannot be relabelled as a rank-local result.
