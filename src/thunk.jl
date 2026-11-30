@@ -732,6 +732,14 @@ function spawn(f, args...; kwargs...)
 
     return _spawn_owned(f, task_options, args, kwargs)
 end
+"""
+    typed_spawn(f, [options::Options], args...; kwargs...) -> DTask
+
+Submit a task with typed argument storage, with the same options and dependency
+semantics as [`spawn`](@ref). Unlike `@spawn`, this entry point keeps typed
+submission for calls with more than eight positional arguments. It may incur
+additional compilation for each new argument tuple type.
+"""
 function typed_spawn(f, args...; kwargs...)
     # Merge all passed options
     if length(args) >= 1 && first(args) isa Options
