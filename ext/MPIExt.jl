@@ -2757,7 +2757,13 @@ function mpi_precompile_workload()
 end
 # `MPI_Init` aborts in a process that an MPI launcher started as a rank but that is not meant to be one (this is
 # the case when the extension is precompiled inside `mpiexec`/`prterun`): skip the workload there.
-mpi_launched() = any(k -> haskey(ENV, k), ("PMI_RANK", "PMIX_RANK", "OMPI_COMM_WORLD_RANK", "MPI_LOCALRANKID"))
+function mpi_launched(env=ENV)
+    # Precompile children inherit launcher state even when they are not ranks.
+    # Recognize launcher families, including scheduler/PMI size-only variants,
+    # rather than relying on one vendor-specific rank variable being present.
+    prefixes = ("PMI_", "PMIX_", "OMPI_", "MPI_LOCAL", "PALS_", "ALPS_", "SLURM_", "I_MPI_")
+    return any(k -> any(prefix -> startswith(k, prefix), prefixes), keys(env))
+end
 @compile_workload begin
     if mpi_launched()
         @warn "MPIExt precompile workload skipped: precompiling under an MPI launcher"
