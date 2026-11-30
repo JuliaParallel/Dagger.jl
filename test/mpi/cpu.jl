@@ -258,6 +258,8 @@ end
     end
 end
 
+include("replicas.jl")
+
 @testset "Dependency checks ignore local chunk wrapper identity" begin
     if nranks > 1
         chunk = Dagger.tochunk(zeros(4), proc_for_rank(0), space_for_rank(0))

@@ -1286,7 +1286,7 @@ end
 end
 
 @everywhere read_only_sum(X) = (sum(X); nothing)
-@testset "A copied replica is not copied again" begin
+@testset "A copied replica is not copied again, hierarchical=$hierarchical" for hierarchical in (false, true)
     # A copy leaves the history holding only the copy into its destination, so
     # a reader in the *other* space used to see "the owner is over there" and
     # copy the unchanged data back, and again forward for the next reader.
@@ -1296,7 +1296,7 @@ end
         @test w_home != w_other
         A = rand(4, 4)
         logs = with_logs() do
-            Dagger.spawn_datadeps() do
+            Dagger.spawn_datadeps(; hierarchical) do
                 for i in 1:6
                     w = isodd(i) ? w_other : w_home
                     Dagger.@spawn scope=Dagger.scope(worker=w) read_only_sum(In(A))
@@ -1318,7 +1318,7 @@ end
         # A write invalidates the other replica: the next reader there copies again.
         B = zeros(4, 4)
         logs = with_logs() do
-            Dagger.spawn_datadeps() do
+            Dagger.spawn_datadeps(; hierarchical) do
                 Dagger.@spawn scope=Dagger.scope(worker=w_other) read_only_sum(In(B))
                 Dagger.@spawn scope=Dagger.scope(worker=w_home) mut_V!(InOut(B))
                 Dagger.@spawn scope=Dagger.scope(worker=w_other) read_only_sum(In(B))
