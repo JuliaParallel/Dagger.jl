@@ -1217,3 +1217,20 @@ this section verbatim). Each entry is one bullet starting with `- `.
     the protocol alone is not enough for them. Test with a remote reader
     *and* a remote writer, in both orders: in one process every slot is the
     argument itself, so none of this is visible.
+
+109. **Planning timers belong to regions, and phase pairs belong to tasks.**
+    A synchronous planner can still run concurrently with another caller or
+    with its own partition planners. Destructively draining process-wide typed
+    logs therefore merges regions, and pairing only by phase name merges
+    overlapping partition flushes. Keep a region-owned capture inherited by
+    its planning children, and pair phase markers with the planning task's
+    identity; a thread ID cannot identify a task that migrates. Bounded buffers
+    also need an explicit incomplete-result signal when they drop events.
+
+    Reading the captured region through `ScopedValue[]` allocated a 16-byte
+    wrapper per emitted event on Julia 1.13, even with a concrete value type.
+    Cache that lookup once per planning task with `TaskLocalValue`, and always
+    enter a region through `with_hier_timing_region`, which restores both the
+    scope and the cache. Without that restoration, a nested region or reused
+    task can route later events into an earlier region. The warmed event probe
+    emits 1000 events with zero allocations after caching.

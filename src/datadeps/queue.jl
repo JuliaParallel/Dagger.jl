@@ -88,11 +88,7 @@ function spawn_datadeps(f::Base.Callable; static::Bool=true,
             # aliasing info from Phase 1, from every slot, and from the write-back
             # epilogue, and each answer costs a round-trip to the owner.
             with(CHUNK_AINFO_MEMO => ChunkAinfoMemo()) do
-                if hierarchical
-                    distribute_tasks_hierarchical!(queue)
-                else
-                    distribute_tasks!(queue)
-                end
+                distribute_timed_region!(queue, hierarchical)
             end
         end
         if launch_wait
@@ -121,6 +117,10 @@ const DATADEPS_THUNK_ID = ScopedValue{Int64}(0)
 # Deterministic, rank-agreed task tag for uniform execution. Only invoked when
 # `uniform_execution()` holds (i.e. under MPIExt), which provides the method.
 function to_tag end
+
+@inline function _plan_datadeps_region!(queue, hierarchical::Bool)
+    return hierarchical ? distribute_tasks_hierarchical!(queue) : distribute_tasks!(queue)
+end
 
 function distribute_tasks!(queue::DataDepsTaskQueue)
     #= TODO: Improvements to be made:

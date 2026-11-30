@@ -288,15 +288,10 @@ const DATADEPS_UNIFORM_DEFER = Ref(true)
 # hot loops.
 #
 # Built on TimespanLogging's typed categories (`LogHierPhase`/`LogHierSlot`/
-# `LogHierAinfo` in `logging-categories.jl`) for their lock-free per-thread
-# storage, which is what makes leaving this on cheap -- but gated by
-# `HIER_TIMING` rather than the shared `enable!`/`enable_logging!` bits:
-# planning cost is a standing question independent of whatever else logging is
-# on for, and `Dagger.disable_logging!()` should not silently turn it off.
-# `TimespanLogging.steal_typed` drains exactly the events produced since the
-# last steal, which is exactly this region's as long as one region plans at a
-# time (true today -- `distribute_tasks_hierarchical!` runs synchronously on
-# its caller); concurrent regions would interleave into one report.
+# `LogHierAinfo` in `logging-categories.jl`) with bounded, region-owned storage.
+# Captures are independent of scheduler logging: ordinary log collection cannot
+# consume a planner's events, and `disable_logging!` does not disable timings.
+# Planning tasks inherit their region's buffer through ScopedValues.
 
 const HIER_TIMING = Ref(false)
 "Whether `HIER_TIMING` also logs each region's report (vs. only recording it)."
@@ -305,8 +300,88 @@ const HIER_TIMING_REPORT = Ref(true)
 # other's process-wide policy. The counter avoids a scope lookup while off.
 const HIER_TIMING_SCOPES = ScopedValue{Tuple}(())
 const HIER_TIMING_SCOPE_COUNT = Threads.Atomic{Int}(0)
+const HierPhaseEvents = Vector{TimespanLogging.event_type(LogHierPhase)}
+const HierSlotEvents = Vector{TimespanLogging.event_type(LogHierSlot)}
+const HierAinfoEvents = Vector{TimespanLogging.event_type(LogHierAinfo)}
+const HierSectionEvents = Vector{TimespanLogging.event_type(LogHierSection)}
+
+# A planner owns its typed event buffers, including events emitted by its child
+# planning tasks. Ordinary log consumers cannot steal these events, and a failed
+# planner simply drops its own buffers instead of contaminating the next report.
+mutable struct HierTimingRegion
+    const lock::ReentrantLock
+    const phase::HierPhaseEvents
+    const slot::HierSlotEvents
+    const ainfo::HierAinfoEvents
+    const section::HierSectionEvents
+    const limits::NamedTuple{(:phase, :slot, :ainfo, :section),NTuple{4,Int}}
+    dropped_events::Int
+    const report::Bool
+end
+function HierTimingRegion(; event_limit::Union{Int,Nothing}=nothing, report::Bool=hier_timing_report())
+    limit(C) = event_limit === nothing ?
+        TimespanLogging.CHUNK_CAPACITY * (TimespanLogging.max_chunks(C) + 1) : event_limit
+    limits = (;phase=limit(LogHierPhase), slot=limit(LogHierSlot),
+              ainfo=limit(LogHierAinfo), section=limit(LogHierSection))
+    return HierTimingRegion(ReentrantLock(), HierPhaseEvents(), HierSlotEvents(),
+                            HierAinfoEvents(), HierSectionEvents(), limits, 0, report)
+end
+const HIER_TIMING_REGION = ScopedValue{Union{HierTimingRegion,Nothing}}(nothing)
+# ScopedValue lookup boxes a wrapper on current Julia. Cache it once per
+# planning task; explicit region entry/restoration also covers reused tasks.
+const HIER_TIMING_REGION_CACHE = TaskLocalValue{Union{HierTimingRegion,Nothing}}(() -> HIER_TIMING_REGION[])
+@inline hier_timing_region() = HIER_TIMING_REGION_CACHE[]::Union{HierTimingRegion,Nothing}
+function with_hier_timing_region(f::F, region::HierTimingRegion) where F
+    previous = hier_timing_region()
+    HIER_TIMING_REGION_CACHE[] = region
+    try
+        return with(f, HIER_TIMING_REGION => region)
+    finally
+        HIER_TIMING_REGION_CACHE[] = previous
+    end
+end
+const HIER_TIMING_REGION_COUNT = Threads.Atomic{Int}(0)
+
 @inline hier_timing_enabled() = HIER_TIMING[] ||
-    (HIER_TIMING_SCOPE_COUNT[] > 0 && !isempty(HIER_TIMING_SCOPES[]))
+    ((HIER_TIMING_SCOPE_COUNT[] > 0 || HIER_TIMING_REGION_COUNT[] > 0) &&
+     (hier_timing_region() !== nothing || !isempty(HIER_TIMING_SCOPES[])))
+
+for (C, field) in ((LogHierPhase, :phase), (LogHierSlot, :slot),
+                   (LogHierAinfo, :ainfo), (LogHierSection, :section))
+    @eval hier_buffer(region::HierTimingRegion, ::Type{$C}) = getfield(region, $(QuoteNode(field)))
+    @eval hier_limit(region::HierTimingRegion, ::Type{$C}) = getfield(region.limits, $(QuoteNode(field)))
+end
+function record_hier_event!(region::HierTimingRegion, ::Type{C}, phase::UInt8, id, data) where C
+    buffer = hier_buffer(region, C)
+    @lock region.lock begin
+        if length(buffer) >= hier_limit(region, C)
+            region.dropped_events += 1
+            return nothing
+        end
+        E = eltype(buffer)
+        push!(buffer, E(phase, time_ns(), id, data))
+    end
+    return nothing
+end
+function hier_events(::Type{C}) where C
+    region = hier_timing_region()
+    region === nothing && return TimespanLogging.steal_typed(C)
+    # Planning children have joined before the report is built.
+    return sort!(hier_buffer(region, C); by=ev -> ev.timestamp)
+end
+
+@inline function distribute_timed_region!(queue, hierarchical::Bool)
+    hier_timing_enabled() || return _plan_datadeps_region!(queue, hierarchical)
+    region = HierTimingRegion()
+    Threads.atomic_add!(HIER_TIMING_REGION_COUNT, 1)
+    try
+        return with_hier_timing_region(region) do
+            _plan_datadeps_region!(queue, hierarchical)
+        end
+    finally
+        Threads.atomic_sub!(HIER_TIMING_REGION_COUNT, 1)
+    end
+end
 function hier_timing_report()
     scopes = HIER_TIMING_SCOPES[]
     return isempty(scopes) ? HIER_TIMING_REPORT[] : last(scopes).report
@@ -314,8 +389,13 @@ end
 
 "Record `id`/`data` under category `C` when `HIER_TIMING[]` is set."
 @inline function hier_log!(::Type{C}, phase::UInt8, id, data) where C <: TimespanLogging.LogCategory
-    hier_timing_enabled() || return nothing
-    TimespanLogging._emit(C, phase, id, data)
+    (HIER_TIMING[] || HIER_TIMING_SCOPE_COUNT[] > 0 || HIER_TIMING_REGION_COUNT[] > 0) || return nothing
+    region = hier_timing_region()
+    if region !== nothing
+        record_hier_event!(region, C, phase, id, data)
+    elseif HIER_TIMING[] || !isempty(HIER_TIMING_SCOPES[])
+        TimespanLogging._emit(C, phase, id, data)
+    end
     return nothing
 end
 
@@ -330,16 +410,17 @@ macro hier_phase(field, ex)
     end
 end
 
-"Pair up `LogHierPhase` start/finish events (one region, single-threaded) into total ns per phase."
+"Pair phase events by planning task, including interleaved partition phases, into total ns per phase."
 function _hier_phase_ns(events)
-    open = Dict{Symbol,UInt64}()
+    open = Dict{Tuple{Symbol,UInt},UInt64}()
     ns = Dict{Symbol,UInt64}()
     for ev in events
         phase = ev.id.phase
+        key = (phase, ev.id.task)
         if ev.phase == 0x00
-            open[phase] = ev.timestamp
+            open[key] = ev.timestamp
         else
-            ns[phase] = get(ns, phase, UInt64(0)) + (ev.timestamp - get(open, phase, ev.timestamp))
+            ns[phase] = get(ns, phase, UInt64(0)) + (ev.timestamp - pop!(open, key, ev.timestamp))
         end
     end
     return ns
@@ -355,17 +436,18 @@ const HIER_SECTIONS = (:schedule, :scope, :populate, :history, :copy_to, :syncde
 """
     report_hier_stats(ntasks, nargs, npartitions; planner=:hierarchical)
 
-Steal this region's `LogHier*` events (recorded only when `HIER_TIMING[]`),
+Read this region's private typed `LogHier*` events,
 print a breakdown (unless `HIER_TIMING_REPORT[]` is false), and record it in
 `LAST_HIER_STATS[]` (and in every `with_datadeps_timing` call in progress) for
-programmatic inspection. No-op unless `HIER_TIMING[]`. Called at the end of every
+programmatic inspection. No-op unless timing is enabled in the current scope
+or session. Called at the end of every
 region, flat (`planner=:flat`) or hierarchical, so a region's events never end up
 in the next region's report.
 """
 function report_hier_stats(ntasks::Int, nargs::Int, npartitions::Int; planner::Symbol=:hierarchical)
     hier_timing_enabled() || return nothing
 
-    phase_ns = _hier_phase_ns(TimespanLogging.steal_typed(LogHierPhase))
+    phase_ns = _hier_phase_ns(hier_events(LogHierPhase))
     ns(phase) = get(phase_ns, phase, UInt64(0))
 
     slot_ns = UInt64(0); slot_count = 0
@@ -373,7 +455,7 @@ function report_hier_stats(ntasks::Int, nargs::Int, npartitions::Int; planner::S
     samespace_ns = UInt64(0); samespace_count = 0
     # Per-event durations (ns), for distribution rather than just totals.
     slot_samples = Dict{Symbol,Vector{UInt64}}()
-    for ev in TimespanLogging.steal_typed(LogHierSlot)
+    for ev in hier_events(LogHierSlot)
         kind, d = ev.id.kind, ev.data
         push!(get!(Vector{UInt64}, slot_samples, kind), d)
         if kind === :total
@@ -387,7 +469,7 @@ function report_hier_stats(ntasks::Int, nargs::Int, npartitions::Int; planner::S
 
     ainfo_ns = UInt64(0); ainfo_count = 0
     ainfo_samples = UInt64[]
-    for ev in TimespanLogging.steal_typed(LogHierAinfo)
+    for ev in hier_events(LogHierAinfo)
         this_ns, this_count = ev.data
         ainfo_ns += this_ns; ainfo_count += this_count
         push!(ainfo_samples, this_ns)
@@ -397,7 +479,7 @@ function report_hier_stats(ntasks::Int, nargs::Int, npartitions::Int; planner::S
     # Per-section totals of `distribute_task!`; one `:schedule` event per planned task
     section_ns = Dict{Symbol,UInt64}()
     section_tasks = 0
-    for ev in TimespanLogging.steal_typed(LogHierSection)
+    for ev in hier_events(LogHierSection)
         section = ev.id.section
         section_ns[section] = get(section_ns, section, UInt64(0)) + ev.data
         section === :schedule && (section_tasks += 1)
@@ -416,7 +498,8 @@ function report_hier_stats(ntasks::Int, nargs::Int, npartitions::Int; planner::S
             push!(capture.stats, stats)
         end
     end
-    hier_timing_report() && _print_hier_stats(stats)
+    region = hier_timing_region()
+    (region === nothing ? hier_timing_report() : region.report) && _print_hier_stats(stats)
     return stats
 end
 
@@ -459,7 +542,8 @@ every region records where its planning time went (per phase, and per section of
 the per-task planning step; see [`Dagger.last_datadeps_timing`](@ref)) and, with
 `report=true`, logs a breakdown once per region. Off by default; for a single call,
 see [`Dagger.with_datadeps_timing`](@ref). The switch is process-wide, so regions
-planned concurrently by other tasks are timed too and their numbers can mix.
+planned concurrently by other tasks are timed too. Each region owns its events,
+independently of scheduler log collection.
 """
 function datadeps_timing!(on::Bool=true; report::Bool=true)
     lock(HIER_STATS_LOCK) do
