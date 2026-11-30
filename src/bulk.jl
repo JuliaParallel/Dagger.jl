@@ -126,7 +126,21 @@ workers are done and the task keeps its processor meanwhile; from a task, prefer
 """
 function dynamic_for(f, n::Integer, args...; kwargs...)
     tasks = dynamic_for_async(f, n, args...; kwargs...)
-    return Int[fetch(t) for t in tasks]
+    try
+        return Int[fetch(t) for t in tasks]
+    catch err
+        err isa InterruptException && rethrow()
+        # A failure must not leave sibling workers touching the caller's data
+        # after this blocking loop returns. Preserve the first fetch failure.
+        for task in tasks
+            try
+                wait(task)
+            catch wait_err
+                wait_err isa InterruptException && rethrow()
+            end
+        end
+        rethrow(err)
+    end
 end
 
 

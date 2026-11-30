@@ -1232,3 +1232,10 @@ this section verbatim). Each entry is one bullet starting with `- `.
     total). A chunk larger than the whole loop is equivalent to the loop
     length. Clamp it before converting to Int; this also handles a positive
     BigInt chunk without a needless conversion error.
+
+111. **A blocking loop must join sibling workers before rethrowing a failure.**
+    A comprehension of `fetch` calls stops at its first exception. Other
+    workers can then keep touching the caller's data after the blocking API
+    has returned. Preserve the fast success path, but wait for every worker
+    on the failure path before rethrowing the original exception. A gated
+    sibling makes the premature return deterministic in a regression test.

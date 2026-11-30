@@ -69,6 +69,44 @@ end
     @testset "failure propagates" begin
         @test_throws Exception Dagger.dynamic_for(i -> i == 7 ? error("boom") : nothing, 100)
     end
+    @testset "failure waits for every worker" begin
+        if Threads.nthreads() >= 2
+            procs = sort!([p for p in Dagger.get_processors(Dagger.OSProc())
+                           if p isa Dagger.ThreadProc]; by=p -> p.tid)
+            first_proc = first(procs)
+            started, release = Base.Event(), Base.Event()
+            active = Threads.Atomic{Bool}(false)
+            finished = Threads.Atomic{Bool}(false)
+            work(i) = if Dagger.task_processor() == first_proc
+                wait(started)
+                error("first worker fails")
+            else
+                active[] = true
+                notify(started)
+                wait(release)
+                finished[] = true
+            end
+            task = Threads.@spawn try
+                Dagger.dynamic_for(work, 2; workers=2, chunk=1,
+                    scope=Dagger.AbstractScope[Dagger.ExactScope(p) for p in procs[1:2]])
+            catch err
+                err
+            end
+            try
+                @test timedwait(() -> active[], 20) === :ok
+                sleep(0.2)
+                @test !istaskdone(task)
+            finally
+                notify(started)
+                notify(release)
+            end
+            @test timedwait(() -> istaskdone(task), 20) === :ok
+            if istaskdone(task)
+                @test fetch(task) isa Exception
+                @test finished[]
+            end
+        end
+    end
     # The workers of a loop are bound one per thread. Placed by load and then stolen, the second of two workers could run behind the
     # first on one thread, so one thread took every index
     @testset "workers run concurrently, one per thread" begin
