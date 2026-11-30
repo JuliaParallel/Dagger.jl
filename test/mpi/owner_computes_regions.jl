@@ -240,7 +240,9 @@ end
 
 @testset "Failed lowered synchronization dependencies retain MPI propagation" begin
     old = Dagger.OWNER_COMPUTES_REGIONS[]
+    old_checks = Dagger.CHECK_UNIFORMITY[]
     try
+        Dagger.check_uniformity!(true)
         Dagger.owner_computes_regions!(true)
         data = zeros(4)
         failed = nothing
@@ -255,5 +257,6 @@ end
         @test_throws Dagger.DTaskFailedException fetch(dependent)
     finally
         Dagger.owner_computes_regions!(old)
+        Dagger.check_uniformity!(old_checks)
     end
 end
