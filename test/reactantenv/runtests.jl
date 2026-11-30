@@ -18,5 +18,6 @@ Reactant.set_default_backend("cpu")
 
 @test Dagger.reactant_available()
 
+include("benchmark_helpers.jl")
 include("inner.jl")
 include("full.jl")

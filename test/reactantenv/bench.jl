@@ -34,7 +34,8 @@ program involved has been compiled and cached.
 inputs.
 """
 function measure(prepare, run!; reps::Int)
-    first_time = @elapsed run!(prepare())
+    state = prepare()
+    first_time = @elapsed run!(state)
     best = Inf
     for _ in 1:reps
         state = prepare()
@@ -47,8 +48,9 @@ const RESULTS = Tuple{String,String,Float64,Float64,Bool}[]
 
 function run_variant!(algorithm::String, variant::String, prepare, run!, check; reps::Int)
     Dagger.reactant_cache_clear!()
-    correct = check(run!(prepare()))
+    # Measure the cold call before the correctness run can populate the cache.
     first_time, best = measure(prepare, run!; reps)
+    correct = check(run!(prepare()))
     push!(RESULTS, (algorithm, variant, first_time, best, correct))
     @printf("  %-26s %8.3fs first  %8.3fs best%s\n",
             variant, first_time, best, correct ? "" : "   [WRONG RESULT]")
@@ -70,7 +72,11 @@ function bench_cholesky(n, bs, reps)
     X = X * X' + n * I
     reference = cholesky(copy(X)).U
 
-    prepare() = distribute(copy(X), Blocks(bs, bs))
+    prepare() = begin
+        array = distribute(copy(X), Blocks(bs, bs))
+        wait(array)
+        array
+    end
     check(chol) = isapprox(collect(chol.U), reference; rtol=1e-6)
 
     run_variant!("cholesky", "Dagger", prepare, chol_dagger, check; reps)
@@ -132,6 +138,7 @@ function bench_pipeline(n, bs, reps)
     reference = pipeline(X)
 
     DA = distribute(X, Blocks(bs, bs))
+    wait(DA)
     prepare() = DA
     check(total) = isapprox(total, reference; rtol=1e-6)
 
