@@ -176,18 +176,39 @@ using Dagger, Test, Random
         @test returned_task isa DTask
         @test fetch(returned_task) == 5
         failed_handle = Dagger.@spawn error("returned task failure")
+        # Establish the already-failed fixture separately: its first ordinary
+        # error path may compile, while the handle bridge keeps its 5 s bound.
+        @test_throws Dagger.DTaskFailedException fetch(await(failed_handle; secs=60))
         returned_failure = tfetch(ltd(@light (() -> failed_handle)()))
         @test returned_failure isa DTask
-        @test_throws Exception fetch(returned_failure)
+        @test returned_failure === failed_handle
+        @test_throws Dagger.DTaskFailedException fetch(returned_failure)
+        gate = Base.Event()
+        pending_handle = Dagger.@spawn (() -> begin
+            # Yield the processor while gated so the bridge can run with one
+            # default thread too; the producer cannot fail before release.
+            Dagger.Sch.thunk_yield() do
+                wait(gate)
+            end
+            error("pending returned task failure")
+        end)()
+        try
+            returned_pending = tfetch(ltd(@light (() -> pending_handle)()))
+            @test returned_pending === pending_handle
+            @test !istaskdone(pending_handle)
+        finally
+            notify(gate)
+        end
+        @test_throws Dagger.DTaskFailedException fetch(await(pending_handle; secs=60))
         chunk = Dagger.tochunk([1, 2])
         chunk_task = ltd(@light (() -> chunk)())
         @test fetch(await(chunk_task); raw=true) == chunk
         @test fetch(chunk_task) == [1, 2]
         # failures cross the boundary in both directions
         dbad = Dagger.@spawn error("dtask boom")
-        @test_throws Exception tfetch(@light identity(dbad))
+        @test_throws CapturedException tfetch(@light identity(dbad))
         lbad = @light error("light boom")
-        @test_throws Exception tfetch(ltd(lbad))
+        @test_throws Dagger.DTaskFailedException tfetch(ltd(lbad))
         # chain through both kinds, compared with the sequential value
         acc = @light identity(0)
         for i in 1:20
