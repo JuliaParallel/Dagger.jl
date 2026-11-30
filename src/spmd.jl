@@ -137,7 +137,7 @@ function spmd_reduce(op, value::AbstractArray; kwargs...)
 end
 function spmd_reduce!(op, value::AbstractArray; kwargs...)
     Dvalue = view(value, Blocks(size(value)...))
-    Dvalues = spmd_exchange(Dvalue)
+    Dvalues = map(fetch, spmd_exchange(Dvalue))
     if spmd_rank() == 1
         # Only one rank needs to schedule the reduction
         Dagger.with_options(;scope=spmd_scope()) do
@@ -153,8 +153,8 @@ function allreduce!(op::Function, xs::Vector{<:DArray};
     # Split each chunk along the selected dimension
     x1 = first(xs)::DArray
     chunk_size = cld(size(x1, split_dim), num_splits)
-    chunk_dist = Blocks(ntuple(i->i == split_dim ? chunk_size : size(x, i), N))
-    chunk_ds = partition(chunk_dist, x.subdomains[1])
+    chunk_dist = Blocks(ntuple(i->i == split_dim ? chunk_size : size(x1, i), ndims(x1)))
+    chunk_ds = partition(chunk_dist, domain(x1))
     num_par_chunks = length(xs)
 
     # Allocate temporary buffer
