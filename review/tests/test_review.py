@@ -8,11 +8,12 @@ import sys
 import tempfile
 import textwrap
 import unittest
+from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
-from reviewlib import calibrate, collect, config, julia_static as js, render, tasks, validate  # noqa: E402
+from reviewlib import answers, calibrate, collect, config, julia_static as js, render, tasks, validate  # noqa: E402
 from reviewlib.gitutil import WORKTREE, changes  # noqa: E402
 
 
@@ -684,6 +685,29 @@ class TestValidate(Fixture):
                         "cites": [{"file": "src/Mini.jl", "lines": [21, 21], "quote": "tilecount(x) = length(x)"}]}]}
         self.assertIn("E031", self.codes(r))
 
+    def test_tested_pass_requires_passing_checks_or_coverage(self):
+        report = self.good_report()
+        tested = report["categories"]["tested"]
+        tested.update(verdict="pass", summary="CI ran successfully.", claims=[
+            {"text": "The applicable tests pass.", "basis": "measured", "evidence": ["/checks"]},
+        ])
+        tested["flags"][0].update(disposition="benign", note="assume the flag was reviewed for this fixture")
+        report["findings"] = [f for f in report["findings"] if f["id"] != "F5"]
+        head = self.ev["repo"]["head"]
+        for status, commit, passes in (("IN_PROGRESS", head, False), ("SKIPPED", head, False),
+                                      ("FAILURE", head, False), ("SUCCESS", self.base, False),
+                                      ("SUCCESS", head, True)):
+            with self.subTest(status=status, commit=commit):
+                checks = collect._checks_section({"commit": commit, "checks": [{"name": "suite", "status": status}]}, head)
+                ev = {**self.ev, "checks": checks}
+                errors = validate.validate(report, ev, self.repo).errors
+                self.assertEqual([e.code for e in errors], [] if passes else ["E031"])
+
+        tested["claims"][0]["evidence"] = ["/coverage"]
+        pending = collect._checks_section([{"name": "suite", "status": "IN_PROGRESS"}])
+        ev = {**self.ev, "checks": pending, "coverage": {"changed_line_coverage": 1.0}}
+        self.assertEqual(validate.validate(report, ev, self.repo).errors, [])
+
     def test_concern_must_mark_its_problem(self):
         r = self.good_report()
         del r["categories"]["necessity"]["claims"][0]["problem"]
@@ -988,6 +1012,22 @@ class TestRenderAndTasks(Fixture):
         r["categories"]["scalable"]["claims"] = [{"text": "Probably fine.", "basis": "inferred"}]
         r["categories"]["scalable"]["explain"] = [{"question": "Q?", "answer": "A.", "claims": [0]}]
         self.assertIn("E071", self.codes(r))
+
+    def test_extra_explanations_are_available_in_both_brief_formats(self):
+        final = self.final()
+        final["explained"] = [
+            {"category": "necessity", "question": f"Question {i}?", "answer": f"Answer {i}."}
+            for i in range(1, 5)
+        ]
+        text = render.brief(final, self.ev)
+        self.assertIn("Question 3?", text)
+        self.assertNotIn("Question 4?", text)
+        self.assertIn("1 more (`review.py render --verbose`)", text)
+        verbose = render.brief(final, self.ev, verbose=True)
+        self.assertIn("Question 4?", verbose)
+        markdown = render.brief(final, self.ev, fmt="md")
+        self.assertLess(markdown.index("Question 3?"), markdown.index("More explanations (1)"))
+        self.assertLess(markdown.index("More explanations (1)"), markdown.index("Question 4?"))
 
     def test_nits_are_hidden_unless_asked(self):
         r = self.good_report()
@@ -1516,6 +1556,79 @@ class TestAnswerLoop(Fixture):
         code, text = self.run_cli("holds")
         self.assertEqual(code, 0, text)
         self.assertNotIn("STALE", text)
+
+    def test_ordinary_bindings_need_no_toml_prefix_parses(self):
+        text = '[[hold]] # keep this comment\nfinding = 1\nuntil = "Alice"\n'
+        write(self.out, answers.ANSWERS_FILE, text)
+        finding = {"id": "F1", "title": "Original finding", "severity": "should-fix"}
+        with mock.patch.object(answers, "_at_toml_boundary", side_effect=AssertionError("parsed a prefix")):
+            holds = answers.bind(self.out, {"findings": [finding]})["hold"]
+        self.assertEqual(holds[0]["finding"], finding)
+        self.assertIsNotNone(holds[0]["entry"]["binding"])
+
+    def test_multiline_answer_cannot_retarget_a_hold(self):
+        path = os.path.join(self.out, answers.ANSWERS_FILE)
+        feedback = '[[answer]]\ntext = """An example header:\n[[hold]]\n"""\n'
+        previous_hold = '\n[[hold]] # original\nfinding = 1\nuntil = "Alice confirms it"\n'
+        current_hold = '\n[[hold]] # remaining\nfinding = 1\nuntil = "Bob confirms it"\n'
+        previous = {"id": "F1", "title": "Original finding", "severity": "should-fix"}
+        current = {"id": "F2", "title": "New finding", "severity": "blocker"}
+        write(self.out, answers.ANSWERS_FILE, feedback + previous_hold)
+        before = {"findings": [previous]}
+        self.assertEqual(answers.bind(self.out, before)["hold"][0]["finding"], previous)
+
+        with open(path, "a") as fh:
+            fh.write(current_hold)
+        after = {"findings": [current, previous]}
+        holds = answers.bind(self.out, after)["hold"]
+        self.assertEqual([hold["finding"] for hold in holds], [previous, current])
+
+        with open(path) as fh:
+            body = fh.read()
+        start = body.index("\n[[hold]] # original")
+        end = body.index("\n[[hold]] # remaining")
+        with open(path, "w") as fh:
+            fh.write(body[:start] + body[end:])
+        holds = answers.bind(self.out, after)["hold"]
+        self.assertEqual([hold["finding"] for hold in holds], [current])
+        self.assertEqual(body[:start], feedback)
+
+    def test_binding_example_after_a_hold_header_is_preserved(self):
+        text = '[[hold]]\nfinding = 1\nuntil = """An example field:\nbinding = "placeholder"\n"""\n'
+        write(self.out, answers.ANSWERS_FILE, text)
+        finding = {"id": "F1", "title": "Original finding", "severity": "should-fix"}
+        holds = answers.bind(self.out, {"findings": [finding]})["hold"]
+        self.assertIsNotNone(holds[0]["entry"]["binding"])
+        self.assertEqual(answers.load_holds(self.out)[0]["until"], 'An example field:\nbinding = "placeholder"')
+
+    def test_deleting_a_quoted_entry_preserves_the_other_binding(self):
+        first = {"id": "F1", "title": "Original finding", "severity": "should-fix"}
+        second = {"id": "F2", "title": "New finding", "severity": "blocker"}
+        for kind, quoted, field in (("hold", '"hold"', "until"), ("change", "'change'", "solution")):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as out:
+                path = Path(out) / answers.ANSWERS_FILE
+                header = f"[[ {quoted} ]]"
+                feedback = f'[[answer]]\ntext = """An example header:\n{header}\n"""\n'
+                path.write_text(feedback + f'\n{header} # original\nfinding = 1\n{field} = "Alice"\n',
+                                encoding="utf-8")
+                entries = answers.bind(out, {"findings": [first]})[kind]
+                self.assertEqual(entries[0]["finding"], first)
+                self.assertIsNotNone(entries[0]["entry"]["binding"])
+
+                later_header = f"\n{header} # remaining"
+                with path.open("a", encoding="utf-8") as fh:
+                    fh.write(later_header + f'\nfinding = 1\n{field} = "Bob"\n')
+                final = {"findings": [second, first]}
+                entries = answers.bind(out, final)[kind]
+                self.assertEqual([row["finding"] for row in entries], [first, second])
+                later_tag = entries[1]["entry"]["binding"]
+                self.assertIsNotNone(later_tag)
+                body = path.read_text(encoding="utf-8")
+                self.assertTrue(body.startswith(feedback))
+                path.write_text(feedback + body[body.index(later_header):], encoding="utf-8")
+                remaining, = answers.bind(out, final)[kind]
+                self.assertEqual(remaining["finding"], second)
+                self.assertEqual(remaining["entry"]["binding"], later_tag)
 
     def test_rebind_confirms_only_its_own_kind(self):
         self.assertEqual(self.run_cli("submit")[0], 0)
