@@ -21,7 +21,6 @@ using TimespanLogging
 
 include("lib/util.jl")
 include("utils/dagdebug.jl")
-include("utils/find-thunk.jl")
 
 # Distributed data
 include("options.jl")
@@ -30,6 +29,7 @@ include("scopes.jl")
 include("eager_thunk.jl")
 include("queue.jl")
 include("thunk.jl")
+include("utils/find-thunks.jl")
 include("submission.jl")
 include("chunks.jl")
 
