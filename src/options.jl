@@ -26,10 +26,14 @@ Stores per-task options to be passed to the scheduler.
 - `storage_leaf_tag::Union{MemPool.Tag,Nothing}=nothing`: If not `nothing`, specifies the MemPool storage leaf tag to associate with the task's result. This tag can be used by MemPool's storage devices to manipulate their behavior, such as the file name used to store data on disk."
 - `storage_retain::Union{Bool,Nothing}=nothing`: The value of `retain` to pass to `MemPool.poolset` when constructing the result `Chunk`. `nothing` defaults to `false`.
 - `name::Union{String,Nothing}=nothing`: If not `nothing`, annotates the task with a name for logging purposes.
+- `tag::Union{UInt32,Nothing}=nothing`: (Datadeps/MPI) MPI message tag for this task; assigned automatically if `nothing`.
 - `stream_input_buffer_amount::Union{Int,Nothing}=nothing`: (Streaming only) Specifies the amount of slots to allocate for the input buffer of the task. Defaults to 1.
 - `stream_output_buffer_amount::Union{Int,Nothing}=nothing`: (Streaming only) Specifies the amount of slots to allocate for the output buffer of the task. Defaults to 1.
 - `stream_buffer_type::Union{Type,Nothing}=nothing`: (Streaming only) Specifies the type of buffer to use for the input and output buffers of the task. Defaults to `Dagger.ProcessRingBuffer`.
 - `stream_max_evals::Union{Int,Nothing}=nothing`: (Streaming only) Specifies the maximum number of times the task will be evaluated before returning a result. Defaults to infinite evaluations.
+- `acceleration::Union{Acceleration,Nothing}=nothing`: The acceleration backend used to plan and execute this task (e.g. `DistributedAcceleration`, `MPIAcceleration`). When `nothing`, the current acceleration (`Dagger.current_acceleration()`) is used.
+- `writes::Union{Vector{Int},Nothing}=nothing`: (Datadeps, set automatically) Indices, among the positional arguments passed to `execute!`, of the arguments this task writes. Lets asynchronous device backends order their own transfers against only the producers of the data they move. `nothing` means unknown.
+- `return_type::Union{Type,Nothing}=nothing`: The expected return type of the task's function. When set to a concrete type, it is used as the task's `chunktype` before the task has run (e.g. so downstream metadata and, under MPI, cross-rank type uniformity are known ahead of execution). When `nothing`, the type is left unknown until the result is available.
 """
 Base.@kwdef mutable struct Options
     propagates::Union{Vector{Symbol},Nothing} = nothing
@@ -61,10 +65,18 @@ Base.@kwdef mutable struct Options
 
     name::Union{String,Nothing} = nothing
 
+    tag::Union{UInt32,Nothing} = nothing
+
     stream_input_buffer_amount::Union{Int,Nothing} = nothing
     stream_output_buffer_amount::Union{Int,Nothing} = nothing
     stream_buffer_type::Union{Type, Nothing} = nothing
     stream_max_evals::Union{Int,Nothing} = nothing
+
+    acceleration::Union{Acceleration,Nothing} = nothing
+
+    writes::Union{Vector{Int},Nothing} = nothing
+
+    return_type::Union{Type,Nothing} = nothing
 end
 Options(::Nothing) = Options()
 function Options(old_options::NamedTuple)
@@ -77,6 +89,42 @@ function Base.copy(old_options::Options)
     options_merge!(new_options, old_options)
     return new_options
 end
+# Pool of recycled Options (every field is Union{...,Nothing}). Taken by the
+# @spawn macro path (whose Options is provably unaliased) and recycled with
+# the owning Thunk in `recycle_thunk!`; reset uses setfield! directly to skip
+# `setproperty!`'s scope-coupling side effects.
+const OPTIONS_POOL = LockedObject(Vector{Options}())
+const OPTIONS_POOL_CAP = 4096
+@generated function unset_options!(o::Options)
+    exprs = [:(setfield!(o, $(QuoteNode(f)), nothing)) for f in fieldnames(Options)]
+    return quote
+        $(exprs...)
+        return o
+    end
+end
+function take_options!(; kwargs...)
+    o = @safe_lock_spin1 OPTIONS_POOL pool begin
+        isempty(pool) ? nothing : pop!(pool)
+    end
+    o === nothing && return Options(; kwargs...)
+    o = o::Options
+    if !isempty(kwargs)
+        options_merge!(o, values(kwargs))
+        # Mirror the @kwdef constructor's `compute_scope = scope` default
+        if haskey(kwargs, :scope) && !haskey(kwargs, :compute_scope)
+            setfield!(o, :compute_scope, getfield(o, :scope))
+        end
+    end
+    return o
+end
+function recycle_options!(o::Options)
+    unset_options!(o)
+    @safe_lock_spin1 OPTIONS_POOL pool begin
+        length(pool) < OPTIONS_POOL_CAP && push!(pool, o)
+    end
+    return
+end
+
 # Merge b -> a, where b takes precedence
 function options_merge!(options::Options, source; override=true)
     _options_merge!(options, source, override)
@@ -103,14 +151,28 @@ _set_option!(options::Base.Pairs, field, value) = error("Cannot set option in Ba
     end
     return ex
 end
-function Base.setproperty!(options::Options, field::Symbol, value)
-    if field == :scope || field == :compute_scope || field == :result_scope
-        # If the scope is changed, we need to clear the exec_scope as it is no longer valid
-        setfield!(options, :exec_scope, nothing)
+@generated function Base.setproperty!(options::Options, field::Symbol, value)
+    # Build a chain of compile-time known field dispatches to avoid the
+    # O(n) findfirst(==(field), fieldnames(Options)) at runtime.
+    ex = Expr(:block)
+    for (fname, ftype) in zip(fieldnames(Options), fieldtypes(Options))
+        if fname in (:scope, :compute_scope, :result_scope)
+            push!(ex.args, quote
+                if field === $(QuoteNode(fname))
+                    setfield!(options, :exec_scope, nothing)
+                    return setfield!(options, $(QuoteNode(fname)), convert($ftype, value))
+                end
+            end)
+        else
+            push!(ex.args, quote
+                if field === $(QuoteNode(fname))
+                    return setfield!(options, $(QuoteNode(fname)), convert($ftype, value))
+                end
+            end)
+        end
     end
-    fidx = findfirst(==(field), fieldnames(Options))
-    ftype = fieldtypes(Options)[fidx]
-    return setfield!(options, field, convert(ftype, value))
+    push!(ex.args, :(throw(ArgumentError("Options has no field $field"))))
+    return ex
 end
 
 """
@@ -120,42 +182,97 @@ Returns a `Options` with default values filled in for a function call with
 signature `sig`, if the option was previously unspecified in `opts`.
 """
 function populate_defaults!(opts::Options, sig)
-    maybe_default!(opts, Val{:propagates}(), sig)
-    maybe_default!(opts, Val{:processor}(), sig)
-    maybe_default!(opts, Val{:compute_scope}(), sig)
-    maybe_default!(opts, Val{:result_scope}(), sig)
-    maybe_default!(opts, Val{:exec_scope}(), sig)
-    maybe_default!(opts, Val{:single}(), sig)
-    maybe_default!(opts, Val{:proclist}(), sig)
-    maybe_default!(opts, Val{:get_result}(), sig)
-    maybe_default!(opts, Val{:meta}(), sig)
-    maybe_default!(opts, Val{:syncdeps}(), sig)
-    maybe_default!(opts, Val{:time_util}(), sig)
-    maybe_default!(opts, Val{:alloc_util}(), sig)
-    maybe_default!(opts, Val{:occupancy}(), sig)
-    maybe_default!(opts, Val{:checkpoint}(), sig)
-    maybe_default!(opts, Val{:restore}(), sig)
-    maybe_default!(opts, Val{:storage}(), sig)
-    maybe_default!(opts, Val{:storage_root_tag}(), sig)
-    maybe_default!(opts, Val{:storage_leaf_tag}(), sig)
-    maybe_default!(opts, Val{:storage_retain}(), sig)
-    maybe_default!(opts, Val{:name}(), sig)
-    maybe_default!(opts, Val{:stream_input_buffer_amount}(), sig)
-    maybe_default!(opts, Val{:stream_output_buffer_amount}(), sig)
-    maybe_default!(opts, Val{:stream_buffer_type}(), sig)
-    maybe_default!(opts, Val{:stream_max_evals}(), sig)
+    memo = memo_for(SIGNATURE_DEFAULT_MEMO[], sig)
+    maybe_default!(opts, memo, 1, Val{:propagates}(), sig)
+    maybe_default!(opts, memo, 2, Val{:processor}(), sig)
+    maybe_default!(opts, memo, 3, Val{:compute_scope}(), sig)
+    maybe_default!(opts, memo, 4, Val{:result_scope}(), sig)
+    maybe_default!(opts, memo, 5, Val{:exec_scope}(), sig)
+    maybe_default!(opts, memo, 6, Val{:single}(), sig)
+    maybe_default!(opts, memo, 7, Val{:proclist}(), sig)
+    maybe_default!(opts, memo, 8, Val{:get_result}(), sig)
+    maybe_default!(opts, memo, 9, Val{:meta}(), sig)
+    maybe_default!(opts, memo, 10, Val{:syncdeps}(), sig)
+    maybe_default!(opts, memo, 11, Val{:time_util}(), sig)
+    maybe_default!(opts, memo, 12, Val{:alloc_util}(), sig)
+    maybe_default!(opts, memo, 13, Val{:occupancy}(), sig)
+    maybe_default!(opts, memo, 14, Val{:checkpoint}(), sig)
+    maybe_default!(opts, memo, 15, Val{:restore}(), sig)
+    maybe_default!(opts, memo, 16, Val{:storage}(), sig)
+    maybe_default!(opts, memo, 17, Val{:storage_root_tag}(), sig)
+    maybe_default!(opts, memo, 18, Val{:storage_leaf_tag}(), sig)
+    maybe_default!(opts, memo, 19, Val{:storage_retain}(), sig)
+    maybe_default!(opts, memo, 20, Val{:name}(), sig)
+    maybe_default!(opts, memo, 21, Val{:stream_input_buffer_amount}(), sig)
+    maybe_default!(opts, memo, 22, Val{:stream_output_buffer_amount}(), sig)
+    maybe_default!(opts, memo, 23, Val{:stream_buffer_type}(), sig)
+    maybe_default!(opts, memo, 24, Val{:stream_max_evals}(), sig)
     return opts
 end
-function maybe_default!(opts::Options, ::Val{opt}, sig::Signature) where opt
-    if getfield(opts, opt) === nothing
-        default_opt = get!(SIGNATURE_DEFAULT_CACHE[], (sig.hash_nokw, opt)) do
+function cached_default_option(::Val{opt}, sig::Signature) where opt
+    default_opt = get!(SIGNATURE_DEFAULT_CACHE[], (sig.hash_nokw, opt)) do
+        # Julia can splat a Vector{Any} directly, whereas splatting its
+        # view boxes the view and allocates an iteration pair per type.
+        # Most calls have no kwargs: use the original vector in that case.
+        # Keep the kwarg view, without adding a copy on cache hits.
+        if length(sig.sig_nokw) == length(sig.sig)
+            Dagger.default_option(Val{opt}(), sig.sig...)
+        else
             Dagger.default_option(Val{opt}(), sig.sig_nokw...)
         end
-        setfield!(opts, opt, default_opt)
     end
+    return default_opt
+end
+
+# One signature's option defaults, kept in a vector. Filling a task's options used to hash a
+# `(signature, option)` tuple into the LFU cache once per unset option (up to 24 times per task);
+# consecutive tasks mostly share a signature, so the common case is now an array read. A slot is
+# filled on first use from the LFU cache (`cached_default_option`, which stays the source of
+# truth and keeps its eviction behaviour), never from a fresh `default_option` call.
+const DEFAULT_OPTION_UNFILLED = Ref{Nothing}(nothing)   # sentinel, compared by identity
+mutable struct SignatureDefaultMemo
+    hash::UInt
+    valid::Bool
+    const vals::Vector{Any}
+end
+SignatureDefaultMemo() = SignatureDefaultMemo(UInt(0), false, fill!(Vector{Any}(undef, 24), DEFAULT_OPTION_UNFILLED))
+function memo_select!(memo::SignatureDefaultMemo, sig::Signature)
+    if !memo.valid || memo.hash != sig.hash_nokw
+        fill!(memo.vals, DEFAULT_OPTION_UNFILLED)
+        memo.hash = sig.hash_nokw
+        memo.valid = true
+    end
+    return
+end
+function maybe_default!(opts::Options, memo::SignatureDefaultMemo, idx::Int, ::Val{opt}, sig::Signature) where opt
+    if getfield(opts, opt) === nothing
+        v = @inbounds memo.vals[idx]
+        if v === DEFAULT_OPTION_UNFILLED
+            v = cached_default_option(Val{opt}(), sig)
+            @inbounds memo.vals[idx] = v
+        end
+        setfield!(opts, opt, v)
+    end
+    return
 end
 
 const SIGNATURE_DEFAULT_CACHE = TaskLocalValue{BasicLFUCache{Tuple{UInt,Symbol},Any}}(()->BasicLFUCache{Tuple{UInt,Symbol},Any}(256))
+# Several memos per task, picked by the signature's hash: a task that places the tasks of a
+# Cholesky (potrf, trsm, syrk, gemm interleaved by their completions) sees a different signature
+# every few tasks, and a single memo was refilled from the LFU cache (up to 24 hashed lookups) each
+# time (10 us at 16 threads, 17 us at 64, against 2 us for a repeated signature). Two signatures
+# that share a slot still evict each other, exactly as before.
+const SIGNATURE_MEMO_SLOTS = 8
+struct SignatureDefaultMemos
+    slots::Vector{SignatureDefaultMemo}
+end
+SignatureDefaultMemos() = SignatureDefaultMemos([SignatureDefaultMemo() for _ in 1:SIGNATURE_MEMO_SLOTS])
+@inline function memo_for(memos::SignatureDefaultMemos, sig::Signature)
+    memo = @inbounds memos.slots[1 + Int(sig.hash_nokw % UInt(SIGNATURE_MEMO_SLOTS))]
+    memo_select!(memo, sig)
+    return memo
+end
+const SIGNATURE_DEFAULT_MEMO = TaskLocalValue{SignatureDefaultMemos}(SignatureDefaultMemos)
 
 # SchedulerOptions integration
 
@@ -191,6 +308,12 @@ Julia or Dagger tasks spawned by `f()` or its callees (i.e. the options
 propagate).
 """
 function with_options(f, options::NamedTuple)
+    # N.B. `merge(prev, ())` is the identity, so an empty `options` would install
+    # a scope whose `options_context` value equals the enclosing one -- observably
+    # a no-op (nothing else is bound). Returning `f()` directly avoids building a
+    # `ScopedValues` Scope/HAMT per call, which matters because Datadeps regions
+    # spawn with an empty propagated `NamedTuple` for nearly every task.
+    isempty(options) && return f()
     prev_options = options_context[]
     with(options_context => merge(prev_options, options)) do
         f()
@@ -242,7 +365,13 @@ This function may be executed within the scheduler, so it should generally be
 made very cheap to execute. If the function throws an error, the scheduler will
 use whatever the global default value is for that option instead.
 """
-default_option(::Val{name}, Tf, Targs...) where name = nothing
+function default_option(::Val{name}, Tf, Targs...) where name
+    # This fallback never inspects the types; specializing on them constructs
+    # otherwise-unused dispatch types on every dynamically-typed cache miss.
+    # User overrides still dispatch on the original, concrete argument types.
+    @nospecialize Tf Targs
+    return nothing
+end
 default_option(::Val) = throw(ArgumentError("default_option requires a function type and any argument types"))
 
 """

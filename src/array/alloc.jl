@@ -9,52 +9,21 @@ mutable struct AllocateArray{T,N} <: ArrayOp{T,N}
     domain::ArrayDomain{N}
     domainchunks
     partitioning::AbstractBlocks{N}
-    procgrid::Union{AbstractArray{<:Processor, N}, Nothing}
+    procgrid::Union{AbstractProcGrid{N}, Nothing}
+    # Optional concrete tile type for staged `@spawn`s. When `nothing`, leave
+    # `return_type` unset so inference (and MPI `post_stage_array_chunks!`,
+    # which defaults dense tiles to `Array{T,N}`) decide. Sparse allocators
+    # pass e.g. `DSparseArray{T,N}` so MPI does not overwrite with `Array`.
+    return_type::Union{Type,Nothing}
 
-    function AllocateArray(eltype::Type{T}, f, want_index::Bool, d::ArrayDomain{N}, domainchunks, p::AbstractBlocks{N}, assignment::Union{AssignmentType{N},Nothing} = nothing) where {T,N}
+    function AllocateArray(eltype::Type{T}, f, want_index::Bool, d::ArrayDomain{N},
+                           domainchunks, p::AbstractBlocks{N},
+                           assignment::Union{AssignmentType{N},Nothing} = nothing;
+                           return_type::Union{Type,Nothing} = nothing) where {T,N}
         sizeA = map(length, d.indexes)
-        procgrid = nothing
-        availprocs = collect(Dagger.compatible_processors())
-        if !(assignment isa AbstractArray{<:Processor, N})
-            filter!(p -> p isa ThreadProc, availprocs)
-            sort!(availprocs, by = x -> (x.owner, x.tid))
-        end
-        np = length(availprocs)
-        if assignment isa Symbol
-            if assignment == :arbitrary
-                procgrid = nothing
-            elseif assignment == :blockrow
-                q = ntuple(i -> i == 1 ? Int(ceil(sizeA[1] / p.blocksize[1])) : 1, N)
-                rows_per_proc, extra = divrem(Int(ceil(sizeA[1] / p.blocksize[1])), np)
-                counts = [rows_per_proc + (i <= extra ? 1 : 0) for i in 1:np]
-                procgrid = reshape(vcat(fill.(availprocs, counts)...), q)
-            elseif assignment == :blockcol
-                q = ntuple(i -> i == N ? Int(ceil(sizeA[N] / p.blocksize[N])) : 1, N)
-                cols_per_proc, extra = divrem(Int(ceil(sizeA[N] / p.blocksize[N])), np)
-                counts = [cols_per_proc + (i <= extra ? 1 : 0) for i in 1:np]
-                procgrid = reshape(vcat(fill.(availprocs, counts)...), q)
-            elseif assignment == :cyclicrow
-                q = ntuple(i -> i == 1 ? np : 1, N)
-                procgrid = reshape(availprocs, q)
-            elseif assignment == :cycliccol
-                q = ntuple(i -> i == N ? np : 1, N)
-                procgrid = reshape(availprocs, q)
-            else
-                error("Unsupported assignment symbol: $assignment, use :arbitrary, :blockrow, :blockcol, :cyclicrow or :cycliccol")
-            end
-        elseif assignment isa AbstractArray{<:Int, N}
-            missingprocs = filter(q -> q ∉ procs(), assignment)
-            isempty(missingprocs) || error("Specified workers are not available: $missingprocs")
-            procgrid = [ThreadProc(proc, 1) for proc in assignment]
-        elseif assignment isa AbstractArray{<:Processor, N}
-            missingprocs = filter(q -> q ∉ availprocs, assignment)
-            isempty(missingprocs) || error("Specified processors are not available: $missingprocs")
-            procgrid = assignment
-        end
-
-        return new{T,N}(eltype, f, want_index, d, domainchunks, p, procgrid)
+        procgrid = build_procgrid(something(assignment, :arbitrary), Tuple(sizeA), p.blocksize, current_acceleration())
+        return new{T,N}(eltype, f, want_index, d, domainchunks, p, procgrid, return_type)
     end
-
 end
 size(a::AllocateArray) = size(a.domain)
 
@@ -80,27 +49,20 @@ function allocate_array(f, T, sz)
 end
 allocate_array_func(::Processor, f) = f
 function stage(ctx, A::AllocateArray)
-    tasks = Array{DTask,ndims(A.domainchunks)}(undef, size(A.domainchunks)...)
-    Dagger.spawn_datadeps() do
-        default_scope = get_compute_scope()
-        for I in CartesianIndices(A.domainchunks)
-            x = A.domainchunks[I]
-            i = LinearIndices(A.domainchunks)[I]
-
-            if isnothing(A.procgrid)
-                scope = default_scope
-            else
-                scope = ExactScope(A.procgrid[CartesianIndex(mod1.(Tuple(I), size(A.procgrid))...)])
-            end
-
-            if A.want_index
-                task = Dagger.@spawn compute_scope=scope allocate_array(A.f, A.eltype, i, size(x))
-            else
-                task = Dagger.@spawn compute_scope=scope allocate_array(A.f, A.eltype, size(x))
-            end
-            tasks[i] = task
+    tasks = emit_chunk_tasks!(A.domainchunks, A.procgrid, A.eltype,
+        (scope, I, i) -> begin
+        x = A.domainchunks[I]
+        nd = ndims(A.domainchunks)
+        # Default `return_type` is dense `Array`, matching the pre-sparse
+        # allocator. Sparse/GPU callers that produce another tile type pass
+        # `return_type` explicitly (see `spzeros` / `allocate_tiled`).
+        ret_type = something(A.return_type, Array{A.eltype, nd})
+        if A.want_index
+            Dagger.@spawn compute_scope=scope return_type=ret_type allocate_array(A.f, A.eltype, i, size(x))
+        else
+            Dagger.@spawn compute_scope=scope return_type=ret_type allocate_array(A.f, A.eltype, size(x))
         end
-    end
+    end)
     return DArray(A.eltype, A.domain, A.domainchunks, tasks, A.partitioning)
 end
 
@@ -133,20 +95,6 @@ Base.randn(p::BlocksOrAuto, dims::Dims; assignment::AssignmentType = :arbitrary)
     randn(p, Float64, dims; assignment)
 Base.randn(::AutoBlocks, T::Type, dims::Dims; assignment::AssignmentType = :arbitrary) =
     randn(auto_blocks(dims), T, dims; assignment)
-
-function sprand(p::Blocks, T::Type, dims::Dims, sparsity::AbstractFloat; assignment::AssignmentType = :arbitrary)
-    d = ArrayDomain(map(x->1:x, dims))
-    a = AllocateArray(T, (T, _dims) -> sprand(T, _dims..., sparsity), false, d, partition(p, d), p, assignment)
-    return _to_darray(a)
-end
-sprand(p::BlocksOrAuto, T::Type, dims_and_sparsity::Real...; assignment::AssignmentType = :arbitrary) =
-    sprand(p, T, dims_and_sparsity[1:end-1], dims_and_sparsity[end]; assignment)
-sprand(p::BlocksOrAuto, dims_and_sparsity::Real...; assignment::AssignmentType = :arbitrary) =
-    sprand(p, Float64, dims_and_sparsity[1:end-1], dims_and_sparsity[end]; assignment)
-sprand(p::BlocksOrAuto, dims::Dims, sparsity::AbstractFloat; assignment::AssignmentType = :arbitrary) =
-    sprand(p, Float64, dims, sparsity; assignment)
-sprand(::AutoBlocks, T::Type, dims::Dims, sparsity::AbstractFloat; assignment::AssignmentType = :arbitrary) =
-    sprand(auto_blocks(dims), T, dims, sparsity; assignment)
 
 function Base.ones(p::Blocks, T::Type, dims::Dims; assignment::AssignmentType = :arbitrary)
     d = ArrayDomain(map(x->1:x, dims))
@@ -184,6 +132,35 @@ function Base.zero(x::DArray{T,N}) where {T,N}
     return _to_darray(a)
 end
 
+# Weird LinearAlgebra dispatch in `\` needs this. `LinearAlgebra.ldiv`, which
+# `\` calls, stages the right-hand side into a buffer from `_zeros`; for a
+# plain `AbstractVecOrMat` that buffer is a dense `zeros(...)`, so without
+# these the result of `\` comes back as an `Array` with its distribution lost.
+#
+# Julia <= 1.13 passes the width of the factorization as an `Integer`;
+# JuliaLang/LinearAlgebra.jl#1746, in Julia 1.14, changed that third argument
+# to the factorization itself. Both signatures are defined so that one Dagger
+# version spans the change; whichever does not match is simply never called.
+function LinearAlgebra._zeros(::Type{T}, B::DVector, n::Integer) where T
+    m = max(size(B, 1), n)
+    sz = (m,)
+    return zeros(auto_blocks(sz), T, sz)
+end
+function LinearAlgebra._zeros(::Type{T}, B::DMatrix, n::Integer) where T
+    m = max(size(B, 1), n)
+    sz = (m, size(B, 2))
+    return zeros(auto_blocks(sz), T, sz)
+end
+LinearAlgebra._zeros(::Type{T}, B::DVector, F::LinearAlgebra.Factorization) where T =
+    LinearAlgebra._zeros(T, B, size(F, 2))
+LinearAlgebra._zeros(::Type{T}, B::DMatrix, F::LinearAlgebra.Factorization) where T =
+    LinearAlgebra._zeros(T, B, size(F, 2))
+
+# LinearAlgebra 1.14 passes the factorization rather than its column count.
+# Preserve distributed RHS storage through that allocation path as well.
+LinearAlgebra._zeros(::Type{T}, B::DVecOrMat, F::LinearAlgebra.Factorization) where T =
+    LinearAlgebra._zeros(T, B, size(F, 2))
+
 function Base.view(A::AbstractArray{T,N}, p::Blocks{N}) where {T,N}
     d = ArrayDomain(Base.index_shape(A))
     dc = partition(p, d)
@@ -191,4 +168,26 @@ function Base.view(A::AbstractArray{T,N}, p::Blocks{N}) where {T,N}
     # taking views should be very fast
     chunks = [tochunk(view(A, x.indexes...)) for x in dc]
     return DArray(T, d, dc, chunks, p)
+end
+Base.view(A::AbstractArray, ::AutoBlocks) =
+    view(A, auto_blocks(size(A)))
+
+function unsafe_free!(A::DArray)
+    spawn_datadeps() do
+        for chunk in A.chunks
+            scope = UnionScope(map(ExactScope, collect(processors(memory_space(chunk)))))
+            Dagger.@spawn scope=scope unsafe_free!(chunk)
+        end
+    end
+end
+
+# Initializers
+
+function Base.fill!(A::DArray, x)
+    spawn_datadeps() do
+        for chunk in A.chunks
+            Dagger.@spawn fill!(chunk, x)
+        end
+    end
+    return A
 end
