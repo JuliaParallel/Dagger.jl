@@ -1025,9 +1025,9 @@ lesson.
     Julia versions behind rolling CI labels such as `pre`.
 
 99. **Once a copy is skipped on `arg_current`, every entry in it must be exact.**
-    On its own, the Datadeps history over-copies but never under-copies: a copy
-    looks like a write into its destination, so a replica made by a copy gets
-    copied back and forth. `compute_remainder_for_arg!` therefore skips the copy
+    A copy looks like a write into its destination, so the history can make a
+    replica made by a copy get copied back and forth.
+    `compute_remainder_for_arg!` therefore skips the copy
     when `arg_current` lists the target space. That turns `arg_current` from a
     region-end hint (where a wrong entry was hidden by an overlapping argument's
     own write-back) into something a mid-region reader trusts. A wrong entry is
@@ -1038,3 +1038,8 @@ lesson.
     (`origin_holds_latest`). Test with views: write one on another worker, first
     touch an overlapping one afterwards, then read it at its origin mid-region,
     and check the task's result, not just the array after the region.
+    This history check alone does not establish currency across equivalent
+    dependency modifiers: they can describe the same memory while retaining
+    distinct `ArgumentWrapper` records. A write through one must invalidate
+    every equivalent replica before any per-descriptor current set is trusted.
+    Shared ownership and invalidation for that case remain unresolved.
