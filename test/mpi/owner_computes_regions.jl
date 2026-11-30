@@ -208,3 +208,17 @@ end
         Dagger.owner_computes_regions!(old); Dagger.owner_computes_linalg!(oldl)
     end
 end
+
+@testset "Owner-computes retains processor-restricted scopes on the scheduler" begin
+    cpus = filter(p -> p.innerProc isa Dagger.ThreadProc, mpi_procs())
+    proc = first(cpus)
+    @test Dagger.tile_scope_rank(Dagger.ExactScope(proc)) === nothing
+    @test Dagger.tile_scope_rank(Dagger.scope(mpi_rank=proc.rank)) == proc.rank
+    if Threads.threadpoolsize(:default) > 1
+        subset = Dagger.UnionScope(Dagger.ExactScope(proc))
+        @test Dagger.tile_scope_rank(subset) === nothing
+    end
+    other_comm = MPI.Comm_dup(comm)
+    @test Dagger.tile_scope_rank(MPIExt.MPIProcessScope(other_comm, proc.rank)) === nothing
+    MPI.free(other_comm)
+end

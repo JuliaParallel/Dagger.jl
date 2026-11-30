@@ -2797,21 +2797,39 @@ Dagger.tile_post_recv(t::MPITileTransport, arr, source, tag) = tile_register!(MP
 Dagger.tile_chunk_owner(c::Dagger.Chunk{<:Any,<:MPIRef}) = c.handle.rank
 Dagger.tile_chunk_array(c::Dagger.Chunk{<:Any,<:MPIRef}) = c.handle.rank == MPI.Comm_rank(c.handle.comm) ? unwrap(c.handle) : nothing
 Dagger.tile_chunk_transport_ok(t::MPITileTransport, c::Dagger.Chunk{<:Any,<:MPIRef}) = c.handle.comm == t.comm
-# a scope that pins a task to one rank: an ExactScope of an MPIProcessor, or a union of such with one rank
-function Dagger.tile_scope_rank(s::Dagger.ExactScope)
-    p = s.processor
-    return p isa MPIProcessor ? p.rank : nothing
+# An exact processor restriction cannot be represented by a migratable light
+# task. Rank-only scopes are safe only when they admit the entire default CPU
+# pool; a thread subset or any device restriction retains ordinary scheduling.
+Dagger.tile_scope_rank(::Dagger.ExactScope) = nothing
+function Dagger.tile_scope_rank(scope::MPIProcessScope)
+    accel = Dagger.current_acceleration()
+    return accel isa MPIAcceleration && scope.comm == accel.comm ? scope.rank : nothing
 end
-function Dagger.tile_scope_rank(s::Dagger.UnionScope)
-    r = nothing
-    for m in s.scopes
-        m isa Dagger.ExactScope || return nothing
-        q = Dagger.tile_scope_rank(m)
-        q === nothing && return nothing
-        (r === nothing || r == q) || return nothing
-        r = q
+function Dagger.tile_scope_rank(scope::Dagger.UnionScope)
+    accel = Dagger.current_acceleration()
+    accel isa MPIAcceleration || return nothing
+    rank = nothing
+    for member in scope.scopes
+        member isa Dagger.ExactScope || return nothing
+        proc = member.processor
+        (proc isa MPIProcessor && proc.innerProc isa Dagger.ThreadProc && proc.comm == accel.comm) || return nothing
+        (rank === nothing || rank == proc.rank) || return nothing
+        rank = proc.rank
     end
-    return r
+    rank === nothing && return nothing
+    offset = Threads.threadpoolsize(:interactive)
+    for tid in (offset + 1):(offset + Threads.threadpoolsize(:default))
+        admitted = false
+        for member in scope.scopes
+            proc = member.processor::MPIProcessor
+            if proc.innerProc.tid == tid
+                admitted = true
+                break
+            end
+        end
+        admitted || return nothing
+    end
+    return rank
 end
 function Dagger.tile_barrier(t::MPITileTransport)
     req = MPI.Ibarrier(t.comm)
