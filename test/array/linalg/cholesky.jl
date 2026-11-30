@@ -63,3 +63,16 @@
         end
     end
 end
+
+@testset "Mixed precision Cholesky updates" begin
+    for T in (Float32, Float64), Uplo in (LowerTriangular, UpperTriangular), n in (4, 5)
+        G = reshape(T.(1:n^2), n, n) ./ T(n^2)
+        A = G * G' + T(n) * I
+        DA = distribute(A, Blocks(2, 2))
+        precisions = fill(T, size(DA.chunks))
+        factor, info = Dagger.MixedPrecisionChol!(DA, Uplo, precisions)
+        @test info == 0
+        F = Uplo(collect(parent(factor)))
+        @test Uplo === LowerTriangular ? F * F' ≈ A : F' * F ≈ A
+    end
+end
