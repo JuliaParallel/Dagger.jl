@@ -106,7 +106,10 @@ function dynamic_for_async(f, n::Integer, args...; chunk::Union{Nothing,Integer}
     workers >= 1 || throw(ArgumentError("workers must be positive"))
     chunk === nothing || chunk >= 1 || throw(ArgumentError("chunk must be positive"))
     workers = max(1, min(Int(workers), n))
-    chunk = Int(something(chunk, max(1, cld(n, 4 * workers))))
+    # A chunk larger than the whole loop is equivalent to n. Bounding it also
+    # keeps exhausted workers from wrapping the atomic counter for tiny loops
+    # with a very large requested chunk.
+    chunk = Int(min(something(chunk, max(1, cld(n, 4 * workers))), max(n, 1)))
     scope = scope === nothing ? local_scope() : scope
     scope isa AbstractVector || (scope = loop_worker_scopes(scope, workers))
     next = _loop_shared_arg(scope, Threads.Atomic{Int}(0))

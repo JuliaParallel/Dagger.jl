@@ -1225,3 +1225,10 @@ this section verbatim). Each entry is one bullet starting with `- `.
     once in a producer on the target worker and pass that task to every
     consumer, so they resolve one chunk. Test remote scopes as well as local
     shared-memory execution.
+
+110. **Clamp oversized loop chunks before advancing an atomic counter.**
+    With two iterations and `chunk=typemax(Int)`, exhausted workers wrapped
+    the shared counter negative and ran indices twice (six iterations in
+    total). A chunk larger than the whole loop is equivalent to the loop
+    length. Clamp it before converting to Int; this also handles a positive
+    BigInt chunk without a needless conversion error.

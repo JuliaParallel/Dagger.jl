@@ -47,6 +47,12 @@ end
         Dagger.dynamic_for(i -> Threads.atomic_add!(c, 1), 10; chunk=100)       # chunk larger than the loop
         Dagger.dynamic_for(i -> Threads.atomic_add!(c, 1), 0)
         @test c[] == 14
+        for huge_chunk in (typemax(Int), big(typemax(Int)) + 1)
+            hits = zeros(Int, 2)
+            counts = Dagger.dynamic_for(i -> (hits[i] += 1), 2; workers=2, chunk=huge_chunk)
+            @test hits == [1, 1]
+            @test sum(counts) == 2
+        end
         # (a worker that was started with a chunk of 0 would never finish; keep it off the driver's thread so a missing check is a
         # failed test and not a hang)
         away = Dagger.ExactScope(Dagger.ThreadProc(myid(), Threads.nthreads()))
