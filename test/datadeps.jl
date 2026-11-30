@@ -1708,6 +1708,32 @@ end
 Dagger.enqueue!(q::FlatQueueRecorder, p::Dagger.DTaskPair) = (_flat_record!(q, 1); Dagger.enqueue!(Dagger.DefaultTaskQueue(), p))
 Dagger.enqueue!(q::FlatQueueRecorder, ps::Vector{Dagger.DTaskPair}) = (_flat_record!(q, length(ps)); Dagger.enqueue!(Dagger.DefaultTaskQueue(), ps))
 
+struct FlatSingleOnlyQueue <: Dagger.AbstractTaskQueue
+    pairs::Vector{Dagger.DTaskPair}
+end
+Dagger.enqueue!(q::FlatSingleOnlyQueue, p::Dagger.DTaskPair) = (push!(q.pairs, p); nothing)
+
+@testset "Async submission preserves enclosing queue semantics" begin
+    cap = FlatSingleOnlyQueue(Dagger.DTaskPair[])
+    Dagger.with_options(; task_queue=cap) do
+        for i in 1:3
+            Dagger.spawn(identity, i)
+        end
+    end
+    pairs = copy(cap.pairs)
+    empty!(cap.pairs)
+    ordered = Dagger.InOrderTaskQueue(cap)
+    aeq = Dagger.AsyncEnqueueQueue(ordered, ReentrantLock(); limit=2)
+    try
+        foreach(p -> Dagger.enqueue!(aeq, p), pairs)
+    finally
+        Dagger.close_submitter!(aeq)
+    end
+    @test cap.pairs == pairs
+    @test Dagger.ThunkSyncdep(pairs[1].task) in pairs[2].spec.options.syncdeps
+    @test Dagger.ThunkSyncdep(pairs[2].task) in pairs[3].spec.options.syncdeps
+end
+
 @testset "Flat regions submitted asynchronously" begin
     # Regions of DATADEPS_FLAT_ASYNC_MIN tasks and more go through the async submitter (when there
     # is more than one thread). The FORCE switch makes the same path run for small regions and on

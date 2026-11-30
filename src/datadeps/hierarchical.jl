@@ -187,6 +187,17 @@ function AsyncEnqueueQueue(inner::AbstractTaskQueue, lock::ReentrantLock;
     queue.submitter = Threads.@spawn _async_submit_loop(queue)
     return queue
 end
+# Only the default queue promises that a vector has the same semantics as
+# consecutive individual submissions. InOrderTaskQueue deliberately treats a
+# vector as a parallel batch; custom queues may only implement the single form.
+function _enqueue_async_batch!(inner::AbstractTaskQueue, pairs::Vector{DTaskPair})
+    for pair in pairs
+        enqueue!(inner, pair)
+    end
+    return
+end
+_enqueue_async_batch!(inner::DefaultTaskQueue, pairs::Vector{DTaskPair}) = enqueue!(inner, pairs)
+
 function _async_submit_loop(queue::AsyncEnqueueQueue)
     for item in queue.chan
         # Nothing in here may escape: this task is the only thing that notifies
@@ -197,7 +208,7 @@ function _async_submit_loop(queue::AsyncEnqueueQueue)
             if item isa Base.Event
                 notify(item)
             else
-                @lock queue.lock enqueue!(queue.inner, item)
+                @lock queue.lock _enqueue_async_batch!(queue.inner, item)
             end
         catch err
             queue.failure === nothing && (queue.failure = err)
