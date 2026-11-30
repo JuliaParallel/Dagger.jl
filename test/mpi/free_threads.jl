@@ -115,7 +115,7 @@ if nranks == 1
     end
 end
 
-# The acceleration keeps freed tile memory in the heap (glibc mallopt); it is a no-op elsewhere
+# Explicit allocator tuning keeps freed tile memory in the heap (glibc mallopt); it is a no-op elsewhere
 @testset "tune_malloc!" begin
     ok = Dagger.tune_malloc!()
     @test ok isa Bool

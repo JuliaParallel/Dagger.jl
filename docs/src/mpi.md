@@ -199,6 +199,10 @@ with rank information:
 - `MPIMemorySpace` — a rank-stamped [memory space](data-management.md)
   (CPU RAM, or device VRAM) used to track where data resides.
 
+MPI activation leaves process allocator settings unchanged. Applications that
+want glibc to retain freed tile buffers can explicitly call `Dagger.tune_malloc!()`;
+the setting applies to the whole process and persists after MPI deactivation.
+
 You can enumerate the processors of the cluster (useful for building scopes):
 
 ```julia
