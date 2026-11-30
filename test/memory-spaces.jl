@@ -1,3 +1,33 @@
+struct AliasingShiftedMatrix{T} <: AbstractMatrix{T}
+    data::Matrix{T}
+    origin::Tuple{Int,Int}
+end
+Base.size(A::AliasingShiftedMatrix) = size(A.data)
+Base.axes(A::AliasingShiftedMatrix) = ntuple(i -> Base.IdentityUnitRange(A.origin[i]:A.origin[i]+size(A,i)-1), 2)
+Base.getindex(A::AliasingShiftedMatrix, i::Int, j::Int) = A.data[i-A.origin[1]+1, j-A.origin[2]+1]
+Base.strides(A::AliasingShiftedMatrix) = strides(A.data)
+Base.elsize(::Type{AliasingShiftedMatrix{T}}) where T = sizeof(T)
+Base.pointer(A::AliasingShiftedMatrix) = pointer(A.data)
+Base.unsafe_convert(::Type{Ptr{T}}, A::AliasingShiftedMatrix{T}) where T = pointer(A.data)
+
+@testset "Subview aliasing uses parent axes" begin
+    @testset "$origin $T" for origin in ((0,-1), (2,3), (1,1)), T in (Int64, Float64)
+        a = AliasingShiftedMatrix(reshape(T.(1:16), 4, 4), origin)
+        for offset in (0,1)
+            rows = origin[1]+offset:origin[1]+offset+1
+            cols = origin[2]+offset:origin[2]+offset+1
+            v = view(a, rows, cols)
+            info = Dagger.aliasing(v)
+            @test info.ptr.addr == UInt64(pointer(v))
+            @test info.base_ptr.addr == UInt64(pointer(a))
+        end
+        empty_v = view(a, origin[1]:origin[1]-1, origin[2]:origin[2]+1)
+        info = Dagger.aliasing(empty_v)
+        @test info.ptr.addr == UInt64(pointer(a))
+        @test prod(info.lengths) == 0
+    end
+end
+
 @testset "Memory Spaces" begin
     @testset "Object Queries" begin
         # OSProc
