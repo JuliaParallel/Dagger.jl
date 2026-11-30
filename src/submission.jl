@@ -81,6 +81,19 @@ function eager_submit_internal!(payload::AnyPayload)
     tid = 0
     return eager_submit_internal!(ctx, state, task, tid, payload)
 end
+"""
+`LogAddThunk`'s payload used to carry the live `Options` object by reference.
+`options.syncdeps` is a pooled `Set` that queue.jl's datadeps path nulls out
+and returns to the pool (`return_syncdeps_set!`) right after a *synchronous*
+submission consumes it -- so a consumer reading `ev.timeline.options.syncdeps`
+at collect time (rather than eagerly, at log time) would see `nothing` even
+though the dependency really was there. `TaskDependencies` is the only reader
+of this field (checked across the whole tree); snapshot just that field here,
+at log time, instead of aliasing the mutable struct.
+"""
+logged_options(options::Options) =
+    (;syncdeps = options.syncdeps === nothing ? nothing : copy(options.syncdeps))
+
 eager_submit_internal!(ctx, state, task, tid, payload::Tuple{<:AnyPayload}) =
     eager_submit_internal!(ctx, state, task, tid, payload[1])
 @reuse_scope function eager_submit_internal!(ctx, state, task, tid, payload::AnyPayload)
@@ -105,7 +118,7 @@ eager_submit_internal!(ctx, state, task, tid, payload::Tuple{<:AnyPayload}) =
     # Eager DTask uid and Sch thunk id are the same value.
     id = Int(uid)
 
-    @maybelog ctx timespan_start(ctx, :add_thunk, (;thunk_id=id), (;f=fargs[1], args=fargs[2:end], options, uid))
+    @logstart ctx LogAddThunk LogAddThunkId(id) (;f=fargs[1], args=fargs[2:end], options=logged_options(options), uid)
 
     # Keep the *values* of the original arguments alive across edge-wiring: the
     # loop below replaces `fargs` entries holding a `DTask`/`ThunkID`/`Chunk`
@@ -132,8 +145,9 @@ eager_submit_internal!(ctx, state, task, tid, payload::Tuple{<:AnyPayload}) =
     # locking discipline and the lock ordering with `state.equiv_chunks` (which
     # is only ever taken with `thunk_dict` unheld).
     for (idx, arg) in enumerate(fargs)
-        if valuetype(arg) <: DTask
-            arg_tid = Int((value(arg)::DTask).uid)
+        v = arg.value
+        if v isa DTask
+            arg_tid = Int(v.uid)
             lock(state.thunk_dict)
             try
                 d = Dagger.payload(state.thunk_dict)
@@ -141,8 +155,8 @@ eager_submit_internal!(ctx, state, task, tid, payload::Tuple{<:AnyPayload}) =
             finally
                 unlock(state.thunk_dict)
             end
-        elseif valuetype(arg) <: Sch.ThunkID
-            arg_tid = (value(arg)::Sch.ThunkID).id
+        elseif v isa Sch.ThunkID
+            arg_tid = v.id
             lock(state.thunk_dict)
             try
                 d = Dagger.payload(state.thunk_dict)
@@ -150,8 +164,8 @@ eager_submit_internal!(ctx, state, task, tid, payload::Tuple{<:AnyPayload}) =
             finally
                 unlock(state.thunk_dict)
             end
-        elseif valuetype(arg) <: Chunk
-            chunk = find_equivalent_chunk(state, value(arg)::Chunk)
+        elseif v isa Chunk
+            chunk = find_equivalent_chunk(state, v)
             #=FIXME:UNIQUE=#
             # N.B. Stored STRONGLY: the consuming task owns its inputs until
             # its own teardown. Argument chunks were previously weakened here
@@ -292,7 +306,7 @@ eager_submit_internal!(ctx, state, task, tid, payload::Tuple{<:AnyPayload}) =
         Sch.schedule_ready!(state, ready)
 
         @assert options.syncdeps === nothing || all(dep->dep isa Dagger.ThunkSyncdep && dep.thunk isa Dagger.WeakThunk, options.syncdeps)
-        @maybelog ctx timespan_finish(ctx, :add_thunk, (;thunk_id=id), (;f=fargs[1], args=fargs[2:end], options, uid))
+        @logfinish ctx LogAddThunk LogAddThunkId(id) (;f=fargs[1], args=fargs[2:end], options=logged_options(options), uid)
 
         return thunk_id
     end
@@ -373,11 +387,16 @@ end
 # Submission -> Local
 # Convert already-launched DTask args to ThunkID. Eager uid == Sch thunk id, so
 # no side table is needed; `istaskstarted` tells us the task has been submitted.
+# N.B. `isa` on the value, not `<:` on `valuetype(arg)`: `Thunk` and `DTask` are
+# concrete, so `isa` is a pointer comparison, while a subtype query on a runtime
+# type goes through the type-matching machinery (`_compute_sparams`,
+# `exists_subtype`), which made it ~90 % of this function's samples, per argument
+# per task.
 function eager_process_elem_submission_to_local!(arg::Argument)
-    T = valuetype(arg)
-    @assert !(T <: Thunk) "Cannot use `Thunk`s in `@spawn`/`spawn`"
-    if T <: DTask
-        task = value(arg)::DTask
+    v = arg.value
+    @assert !(v isa Thunk) "Cannot use `Thunk`s in `@spawn`/`spawn`"
+    if v isa DTask
+        task = v
         if istaskstarted(task)
             #=FIXME:UNIQUE=#
             arg.value = Sch.ThunkID(Int(task.uid), task.thunk_ref)
@@ -421,21 +440,71 @@ end
 # repeated `(f, arg-types)` shape on the submission hot path.
 const RETURN_TYPE_CACHE = LockedObject(Dict{Type,Type}())
 
-function cached_return_type(@nospecialize(f), @nospecialize(arg_types::Tuple))
-    # `Union{}` (the bottom type) is a legal inferred arg type — it arises when an
-    # upstream task is inferred never to return — but it cannot appear as a tuple
-    # field, so we can't form a `Tuple{...}` cache key for it. Such calls are rare,
-    # so infer them directly rather than caching.
+"""
+    call_signature_key(f, arg_types) -> Type or nothing
+
+The cache key shared by [`cached_return_type`](@ref) and [`cached_nothrow`](@ref).
+`nothing` when no key can be formed, which is the caller's cue to answer without
+consulting a cache.
+
+`Union{}` (the bottom type) is a legal inferred arg type — it arises when an
+upstream task is inferred never to return — but it cannot appear as a tuple
+field, so no `Tuple{...}` key exists for it. Such calls are rare, so they are
+answered directly rather than cached.
+
+Split out so a caller asking both questions about one dispatch builds it once:
+forming it splats `arg_types` into a `Type` and allocates, and the MPI path runs
+this per task, per rank (see `mpi_execute_bcast_plan`).
+"""
+function call_signature_key(@nospecialize(f), @nospecialize(arg_types::Tuple))
     for T in arg_types
-        T === Union{} && return Base.promote_op(f, arg_types...)
+        T === Union{} && return nothing
     end
-    key = Tuple{typeof(f), arg_types...}
-    return lock(RETURN_TYPE_CACHE) do cache
+    return Tuple{typeof(f), arg_types...}
+end
+
+cached_return_type(@nospecialize(f), @nospecialize(arg_types::Tuple)) =
+    cached_return_type(call_signature_key(f, arg_types), f, arg_types)
+function cached_return_type(@nospecialize(key), @nospecialize(f), @nospecialize(arg_types::Tuple))
+    key === nothing && return Base.promote_op(f, arg_types...)
+    # `@safe_lock1`, not `lock(...) do`: the closure captures `key`/`f`/`arg_types`
+    # and reassigns `rt` across the get/infer/store sequence, which puts it in a
+    # heap `Box` on a per-spawn path.
+    @safe_lock1 RETURN_TYPE_CACHE cache begin
         rt = get(cache, key, nothing)
         rt === nothing || return rt
         rt = Base.promote_op(f, arg_types...)
         cache[key] = rt
         return rt
+    end
+end
+
+# Memoizes whether a call is proven non-throwing, with the same rationale and the
+# same staleness caveat as `cached_return_type` above: `infer_effects` is a pure
+# function of the call signature, but answering it runs the compiler.
+#
+# Uniform-execution backends ask this per task per rank, to decide whether the
+# result needs a status broadcast. Uncached, each task dispatch allocated
+# megabytes of inference state on *every* rank; because ranks advance through the
+# task graph in lock-step, the resulting GC pauses do not overlap with anything,
+# and the cost per task is independent of how much work the task does -- so it
+# grew to dominate exactly as chunks got smaller with more ranks.
+const NOTHROW_CACHE = LockedObject(Dict{Type,Bool}())
+
+cached_nothrow(@nospecialize(f), @nospecialize(arg_types::Tuple)) =
+    cached_nothrow(call_signature_key(f, arg_types), f, arg_types)
+function cached_nothrow(@nospecialize(key), @nospecialize(f), @nospecialize(arg_types::Tuple))
+    # No key means `Union{}` among the arg types (see `call_signature_key`);
+    # assume the worst rather than infer.
+    key === nothing && return false
+    # `@safe_lock1` rather than `lock(...) do`, for the reason in
+    # `cached_return_type`: the closure would box `nothrow`.
+    @safe_lock1 NOTHROW_CACHE cache begin
+        nothrow = get(cache, key, nothing)
+        nothrow === nothing || return nothrow
+        nothrow = Core.Compiler.is_nothrow(Base.infer_effects(f, arg_types))
+        cache[key] = nothrow
+        return nothrow
     end
 end
 
@@ -475,9 +544,13 @@ end
 
 chunktype(t::DTask) = t.metadata.return_type
 
-function eager_launch!(pair::DTaskPair)
-    spec = pair.spec
-    task = pair.task
+# N.B. `DTaskPair.spec` is abstractly typed, so every use of it directly (the
+# `is_typed(spec)` and `spec.fargs` / `spec.options` property calls) is a dynamic
+# dispatch that recomputes the spec's type parameters; about half a dozen per task
+# made the call sites ~90 % of this function's samples. One dispatch here, onto the
+# concrete spec type, leaves everything below statically typed.
+eager_launch!(pair::DTaskPair) = _eager_launch!(pair.spec, pair.task)
+function _eager_launch!(spec::DTaskSpec, task::DTask)
 
     # Assign a name, if specified
     eager_assign_name!(spec, task)
@@ -514,12 +587,22 @@ function eager_launch!(pair::DTaskPair)
     task.thunk_ref = thunk_id.ref
 end
 # FIXME: Don't convert Tuple to Vector{Argument}
+# The `Vector{Argument}` of `spec`, with already-launched `DTask` arguments turned into
+# `ThunkID`s; one dynamic dispatch onto the concrete spec type (see `eager_launch!`).
+function _submission_fargs!(spec::DTaskSpec)
+    if is_typed(spec)
+        return Argument[map(Argument, eager_process_args_submission_to_local(spec))...]
+    else
+        eager_process_args_submission_to_local!(spec)
+        return spec.fargs
+    end
+end
 function eager_launch!(pairs::Vector{DTaskPair})
     ntasks = length(pairs)
 
     # Assign a name, if specified
     for pair in pairs
-        eager_assign_name!(pair.spec, pair.task)
+        getfield(getfield(pair.spec, :options), :name) === nothing || eager_assign_name!(pair.spec, pair.task)
     end
 
     #=FIXME:REALLOC_N=#
@@ -529,18 +612,10 @@ function eager_launch!(pairs::Vector{DTaskPair})
     # Get all functions, args/kwargs, and options
     #=FIXME:REALLOC_N=#
     # Lookup DTask -> ThunkID
-    all_fargs = map(pairs) do pair
-        spec = pair.spec
-        if is_typed(spec)
-            return Argument[map(Argument, eager_process_args_submission_to_local(spec))...]
-        else
-            eager_process_args_submission_to_local!(spec)
-            return spec.fargs
-        end
-    end
+    all_fargs = map(pair -> _submission_fargs!(pair.spec), pairs)
     # Propagate DTask return_type into options so created Thunks have chunktype for downstream inference
     all_options = Options[
-        let opts = pair.spec.options
+        let opts = getfield(pair.spec, :options)
             isconcretetype(pair.task.metadata.return_type) ? (o = copy(opts); o.return_type = pair.task.metadata.return_type; o) : opts
         end
         for pair in pairs

@@ -84,10 +84,15 @@ function spawn_datadeps(f::Base.Callable; static::Bool=true,
         # local) so it shows up by name in stacktraces and profiles, which is
         # the boundary between region setup and the whole planning pipeline.
         function run_distribute(queue)
-            if hierarchical
-                distribute_tasks_hierarchical!(queue)
-            else
-                distribute_tasks!(queue)
+            # One aliasing memo per region: planning asks for the same chunks'
+            # aliasing info from Phase 1, from every slot, and from the write-back
+            # epilogue, and each answer costs a round-trip to the owner.
+            with(CHUNK_AINFO_MEMO => ChunkAinfoMemo()) do
+                if hierarchical
+                    distribute_tasks_hierarchical!(queue)
+                else
+                    distribute_tasks!(queue)
+                end
             end
         end
         if launch_wait
@@ -180,7 +185,7 @@ function distribute_tasks!(queue::DataDepsTaskQueue)
             enqueue_remainder_copy_from!(state, origin_space, arg_w, remainder, origin_scope, write_num)
         elseif remainder isa FullCopy
             origin_scope = UnionScope(map(ExactScope, collect(processors(origin_space)))...)
-            enqueue_copy_from!(state, origin_space, arg_w, origin_scope, write_num)
+            enqueue_copy_from!(state, origin_space, arg_w, remainder, origin_scope, write_num)
         else
             @assert remainder isa NoAliasing "Expected NoAliasing, got $(typeof(remainder))"
             @dagdebug nothing :spawn_datadeps "Skipped copy-from (up-to-date): $origin_space"
@@ -190,8 +195,8 @@ function distribute_tasks!(queue::DataDepsTaskQueue)
             ctx = Sch.eager_context()
             if !(ctx.log_sink isa TimespanLogging.NoOpLog)
                 id = rand(UInt)
-                timespan_start(ctx, :datadeps_copy_skip, (;id), (;))
-                timespan_finish(ctx, :datadeps_copy_skip, (;id), (;thunk_id=0, from_space=origin_space, to_space=origin_space, arg_w, from_arg=arg, to_arg=arg))
+                @logstart ctx LogDatadepsCopySkip LogDatadepsCopySkipId(id) nothing
+                @logfinish ctx LogDatadepsCopySkip LogDatadepsCopySkipId(id) (;thunk_id=0, from_space=origin_space, to_space=origin_space, arg_w, from_arg=arg, to_arg=arg)
             end
         end
     end
@@ -231,7 +236,11 @@ function distribute_tasks!(queue::DataDepsTaskQueue)
             haskey(freed, remote_arg) && continue
             freed[remote_arg] = nothing
             free_syncdeps = Set{ThunkSyncdep}()
-            gather_free_syncdeps!(state, remote_space, ainfo, remote_arg, write_num, chunk_to_ainfos, free_syncdeps)
+            buf_ainfo = stored_value_ainfo(obj_cache, remote_space, ainfo)
+            gather_free_syncdeps!(state, remote_space, buf_ainfo, remote_arg, write_num, chunk_to_ainfos, free_syncdeps)
+            # Dependency tracking orders nothing on an identity-less copy, so
+            # wait for every task that used its slot instead.
+            ainfo isa CopyKey && push_copy_users_syncdeps!(state, ainfo, free_syncdeps)
             # `tag` keeps the free task rank-uniform under MPI/uniform execution.
             Dagger.@spawn scope=free_scope syncdeps=free_syncdeps tag=datadeps_task_tag() Dagger.unsafe_free!(remote_arg)
         end
@@ -241,6 +250,23 @@ map_or_ntuple(f, xs::Vector) = map(f, 1:length(xs))
 # N.B. Accept any `Tuple` (typed specs produce heterogeneous tuples of
 # `TypedArgument{T}`, not a homogeneous `NTuple{N,T}`).
 @inline map_or_ntuple(@specialize(f), xs::Tuple) = ntuple(f, Val(length(xs)))
+# Indices, among the positional arguments `execute!` will receive (the function
+# excluded), of the arguments a task writes; see the `writes` option.
+function written_positions(task_arg_ws, deps_vec)
+    writes = nothing
+    npos = 0
+    for idx in 2:length(task_arg_ws)
+        arg_ws = task_arg_ws[idx]
+        ispositional(arg_ws.pos) || continue
+        npos += 1
+        if any(di->deps_vec[di].writedep, arg_deps_range(arg_ws))
+            writes = something(writes, Int[])
+            push!(writes, npos)
+        end
+    end
+    return something(writes, Int[])
+end
+
 function distribute_task!(queue::DataDepsTaskQueue, state::DataDepsState, all_procs, all_scope, spec::DTaskSpec{typed}, task::DTask, fargs, proc_to_scope_lfu, write_num::Int; ownership=nothing) where typed
     @specialize spec fargs
 
@@ -260,10 +286,22 @@ function distribute_task!(queue::DataDepsTaskQueue, state::DataDepsState, all_pr
     @check_uniform(our_proc)
     @check_uniform(our_space)
 
+    # Query once per task: this is also used for tags and occupancy below.
+    uniform = uniform_execution()
+
     # Find the scope for this task (and its copies)
     # N.B. `task_scope` was already computed above for scheduling; the scope a
     # task is scheduled under and the scope its copies run under are the same.
-    if task_scope === DefaultScope()
+    if uniform
+        # Preserve the planner's deterministic thread choice. Widening to the
+        # memory space loses it: the uniform scheduler ignores local capacity
+        # and always picks the first usable processor, and MPI cannot steal.
+        proc_scope = get!(proc_to_scope_lfu, our_proc) do
+            ExactScope(our_proc)
+        end
+        our_scope = proc_in_scope(our_proc, task_scope) ? proc_scope :
+                    InvalidScope(proc_scope, task_scope)
+    elseif task_scope === DefaultScope()
         # Optimize for the common case (no user-specified scope), and cache the
         # proc=>scope mapping. `DefaultScope()` is a shared singleton, so `===`
         # identifies it exactly; the cached value is the same
@@ -343,7 +381,7 @@ function distribute_task!(queue::DataDepsTaskQueue, state::DataDepsState, all_pr
             if remainder isa MultiRemainderAliasing
                 enqueue_remainder_copy_to!(state, our_space, arg_w, remainder, value(f), idx, our_scope, task, write_num)
             elseif remainder isa FullCopy
-                enqueue_copy_to!(state, our_space, arg_w, value(f), idx, our_scope, task, write_num)
+                enqueue_copy_to!(state, our_space, arg_w, remainder, value(f), idx, our_scope, task, write_num)
             else
                 @assert remainder isa NoAliasing "Expected NoAliasing, got $(typeof(remainder))"
                 @dagdebug tid :spawn_datadeps "($(repr(value(f))))[$(idx-1)][$dep_mod] Skipped copy-to (up-to-date): $our_space"
@@ -372,10 +410,6 @@ function distribute_task!(queue::DataDepsTaskQueue, state::DataDepsState, all_pr
     if spec.options.syncdeps === nothing
         spec.options.syncdeps = take_syncdeps_set!()
     end
-    # N.B. Queried once per task and reused below: each call is a task-local
-    # acceleration lookup plus a dynamic dispatch, and it cannot change while
-    # planning a single task.
-    uniform = uniform_execution()
     if spec.options.tag === nothing && uniform
        spec.options.tag = to_tag()
     end
@@ -408,15 +442,16 @@ function distribute_task!(queue::DataDepsTaskQueue, state::DataDepsState, all_pr
     new_spec = DTaskSpec(new_fargs, spec.options)
     new_spec.options.scope = our_scope
     new_spec.options.exec_scope = our_scope
+    new_spec.options.writes = written_positions(task_arg_ws, deps_vec)
     if uniform
         new_spec.options.occupancy = Dict(Any=>0)
     end
     ctx = Sch.eager_context()
-    @maybelog ctx timespan_start(ctx, :datadeps_execute, (;thunk_id=task.uid), (;))
+    @logstart ctx LogDatadepsExecute LogDatadepsExecuteId(task.uid) nothing
     enqueue!(queue.upper_queue, DTaskPair(new_spec, task))
     # N.B. `task_arg_ws`/`remote_args` are per-task scratch buffers, so the
     # logged payload snapshots them (only evaluated when logging is enabled)
-    @maybelog ctx timespan_finish(ctx, :datadeps_execute, (;thunk_id=task.uid), (;space=our_space, deps=logged_task_args(deps_vec, task_arg_ws), args=copy(remote_args)))
+    @logfinish ctx LogDatadepsExecute LogDatadepsExecuteId(task.uid) (;space=our_space, deps=logged_task_args(deps_vec, task_arg_ws), args=copy(remote_args))
 
     # Reclaim the syncdeps set when the (synchronous) submission above has
     # already consumed it — see `syncdeps_consumed` for the guard rationale.

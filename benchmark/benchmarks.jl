@@ -53,9 +53,18 @@
 #                  cholesky, lu, qr, svd, solve)
 #     - "sparse" : sparse distributed linear algebra (spmv, spgemm, and
 #                  iterative Krylov solve)
+#     - "tasks"  : runtime task-graph overhead (CPU only): pinned/unscoped
+#                  spawns, cross-owner dependent hops, fan-in trees and a
+#                  multi-phase exchange step with microsecond task bodies.
+#                  Opt-in (not in the default set); see BENCHMARK_NTASKS.
+#     - "metg"   : Task Bench task graphs (CPU only): a compute-bound kernel
+#                  swept from large tasks to small ones, whose timings give
+#                  METG, the minimum effective task granularity. Opt-in (not in
+#                  the default set); `benchmark/metg.jl` runs it and derives the
+#                  efficiency curve and METG. See BENCHMARK_METG_*.
 #     - "dtable" : DTables data operations (legacy; opt-in, see below)
 #   Available methods: "raw" (non-Dagger), "dagger" (Dagger).
-#   Available accelerations: "cuda", "amdgpu" (require the relevant packages,
+#   Available accelerations: "cuda", "amdgpu", "oneapi", "metal", "opencl" (require the relevant packages,
 #   see below). Defaults to "array:dagger;linalg:dagger;sparse:dagger".
 #
 #   "dtable" is intentionally NOT part of the default set (DTables is not
@@ -70,18 +79,70 @@
 #   estimated peak allocation may use before a size is skipped. Defaults to
 #   "0.2" (conservative). Raise it to allow larger sizes, lower it for more
 #   headroom.
-# - BENCHMARK_BLOCKSIZE: Target square tile size (elements per side) for dense
-#   suites. Defaults to "512".
+# - BENCHMARK_BLOCKSIZE: Target square tile size(s) (elements per side) for dense
+#   suites, given like BENCHMARK_SCALE: an integer or an iterable of integers
+#   (e.g. "512", "[128, 512]"). Each requested tile produces its own benchmark
+#   group per N, keyed by the resulting block; tiles that collapse to the same
+#   block at a given N (both 512 and 256 give 256 at N=256) are emitted once.
+#   Defaults to "512".
+#
+#   Sweeping this matters more than it looks: tile size sets the ratio between
+#   per-tile task overhead and bytes moved per transfer, so a change to data
+#   movement can be a large win at one tile size and a regression at another.
+#   A single tile can only ever see one of those regimes.
 # - BENCHMARK_SPARSE_BLOCKS: Number of blocks per dimension for sparse/banded
 #   operators (keeps tile counts bounded at large N). Defaults to "16".
 # - BENCHMARK_PROCS: Worker/thread topology, as "numprocs:numthreads". This
 #   starts `numprocs` Distributed workers *inside the benchmark worker process*,
 #   each with `numthreads` threads. Defaults to no extra workers (everything
 #   runs on the worker process, which uses the orchestrator's thread count).
+#   On Distributed CPU, the array and linalg suites also run addition into a
+#   cyclic destination and LU! on a fresh cyclic workspace. Their matching
+#   allocating leaves retain the scheduler's placement choices. Run the
+#   optional `benchmark/placement_probe.jl` with the benchmark environment
+#   and `julia -p 3 -t 1` to inspect per-tile owners and allocations across
+#   processes separately from BenchmarkTools' driver-only allocation metrics.
 # - BENCHMARK_REMOTES: Remote hosts on which to start workers, in the format
 #   accepted by `Distributed.addprocs` (colon-separated). Optional.
+# - BENCHMARK_MPI_RANKS: When set to a positive integer, runs the benchmark
+#   worker under `mpiexec -n <ranks>` (via MPI.jl's bundled mpiexec, so no
+#   system MPI install is required) instead of as a plain subprocess, and the
+#   worker calls `Dagger.accelerate!(:mpi)`. Because MPI ranks are SPMD, this
+#   also switches the default worker script from `worker.jl` to
+#   `worker_mpi.jl` (a single flat pass over every benchmark, run identically
+#   on every rank, instead of `worker.jl`'s incremental per-benchmark
+#   request/response protocol -- see `run_all_mpi` vs `run_all_external`).
+#   Defaults to "0" (disabled; plain subprocess, worker.jl).
+# - BENCHMARK_NTASKS: Task count of the flat benchmarks in the "tasks" suite.
+#   Defaults to "256".
+# - BENCHMARK_METG_TYPE: Dependence pattern(s) of the "metg" suite's task
+#   graphs, comma-separated: trivial, no_comm, stencil_1d, stencil_1d_periodic,
+#   fft, nearest, spread, all_to_all. Defaults to "stencil_1d".
+# - BENCHMARK_METG_STEPS: Timesteps of a "metg" task graph. Defaults to "1000"
+#   (Task Bench's); fewer make a cheaper, noisier first look.
+# - BENCHMARK_METG_WIDTH: Tasks per timestep. Defaults to the number of
+#   processors.
+# - BENCHMARK_METG_NGRAPHS: Number of identical "metg" task graphs run at once,
+#   which gives every processor that many tasks per timestep; comma-separated
+#   for a sweep of each (Task Bench charts 1 and 4). Defaults to "1".
+# - BENCHMARK_METG_ITER: Kernel iterations per task of the "metg" sweep, as
+#   exponents of two: a Julia expression evaluating to an integer or an iterable
+#   of integers. Defaults to "8:26": 2^26 down to 2^8, the sweep of most of Task
+#   Bench's METG experiments. The sweep has to reach from tasks large enough to
+#   run efficiently down to tasks too small to; one benchmark is created per
+#   exponent.
+# - BENCHMARK_METG_RADIX: Dependencies per task of the nearest and spread
+#   patterns. Defaults to "5".
+# - BENCHMARK_METG_PLACEMENT: "pinned" (every column of the graph on one
+#   processor, in contiguous blocks) or "unscoped" (the scheduler places every
+#   task). Defaults to "pinned".
+# - BENCHMARK_METG_LAUNCH: "task" (one `Dagger.@spawn` per task) or "bulk"
+#   (each timestep inside `Dagger.spawn_bulk`, which hands it to the scheduler
+#   as one batch). Defaults to "task".
+# - BENCHMARK_METG_NODES, _CORES, _PEAK_FLOPS, _THRESHOLD, _LOGDIR: Settings of
+#   the analysis in `benchmark/metg.jl`; see its header.
 # - BENCHMARK_SECONDS: Time budget (seconds) per benchmark. Defaults to "30".
-# - BENCHMARK_SAMPLES: Max samples per benchmark. Defaults to "5".
+# - BENCHMARK_SAMPLES: Max samples per benchmark. Defaults to "7".
 # - BENCHMARK_PROC_TIMEOUT: Wall-clock seconds to wait for a single benchmark
 #   before assuming the worker is wedged, killing it, and treating it like an
 #   OOM (skip this and larger scales, restart). Defaults to "3600".
@@ -93,13 +154,20 @@
 #
 # GPU acceleration
 # ----------------
-# The "cuda"/"amdgpu" accelerations require `DaggerGPU` plus `CUDA`/`AMDGPU`.
+# GPU accelerations use Dagger extensions from `CUDA`, `AMDGPU`, `oneAPI`,
+# `Metal`, or `OpenCL`.
 # These are intentionally not hard dependencies of the benchmark environment.
 # Make them available to AirspeedVelocity with the `--add` flag, e.g.:
 #
 #     BENCHMARK=linalg:dagger+cuda \
 #         benchpkg Dagger --rev dirty --path . \
-#             --script benchmark/benchmarks.jl -a DaggerGPU,CUDA
+#             --script benchmark/benchmarks.jl -a CUDA
+#
+# Combine with BENCHMARK_PROCS=1:2 for GPU+Distributed, or
+# BENCHMARK_MPI_RANKS=2 for GPU+MPI. Every process/rank uses device 1 in its
+# visible device set; ranks can share one GPU. Fixtures and timed operations
+# use an explicit GPU scope and Float32. For local software-device validation,
+# use opencl with BENCHMARK_OPENCL_SOFTWARE=true and add pocl_jll.
 
 using BenchmarkTools
 import JSON3
@@ -121,7 +189,15 @@ BenchmarkTools.tune!(b::PrecomputedTrial, args...; kwargs...) = b
 const WORKDIR = let d = get(ENV, "BENCHMARK_WORKDIR", "")
     isempty(d) ? mktempdir() : (mkpath(d); abspath(d))
 end
-const WORKER_SCRIPT = get(ENV, "BENCHMARK_WORKER_SCRIPT", joinpath(@__DIR__, "worker.jl"))
+const MPI_RANKS = parse(Int, get(ENV, "BENCHMARK_MPI_RANKS", "0"))
+if MPI_RANKS > 0
+    using MPI
+end
+# Defaults to worker_mpi.jl (the SPMD worker) when BENCHMARK_MPI_RANKS is set,
+# otherwise worker.jl (the incremental request/response worker); overridable
+# either way via BENCHMARK_WORKER_SCRIPT.
+const WORKER_SCRIPT = get(ENV, "BENCHMARK_WORKER_SCRIPT",
+    joinpath(@__DIR__, MPI_RANKS > 0 ? "worker_mpi.jl" : "worker.jl"))
 const JULIA_BIN = first(Base.julia_cmd().exec)
 const NTHREADS = Threads.nthreads()
 const PROC_TIMEOUT = parse(Float64, get(ENV, "BENCHMARK_PROC_TIMEOUT", "3600"))
@@ -139,11 +215,36 @@ end
 
 # Spawn a fresh worker, clearing the stale control files first. Inherits the
 # orchestrator's stdout/stderr (so worker logs are visible) and environment.
+# `run(...; wait=false)` defaults to devnull, so connect both streams explicitly.
 function spawn_worker()
     rm(joinpath(WORKDIR, "ready"); force=true)
     rm(joinpath(WORKDIR, "request.json"); force=true)
     rm(joinpath(WORKDIR, "request.json.tmp"); force=true)
-    return run(worker_cmd(); wait=false)
+    rm(joinpath(WORKDIR, "done"); force=true)
+    rm(joinpath(WORKDIR, "results_mpi_manifest.json"); force=true)
+    for name in readdir(WORKDIR)
+        # A persisted workdir may contain response IDs from a preceding run.
+        # Never accept those as responses from this newly started worker.
+        (startswith(name, "error_mpi_rank_") || startswith(name, "response_") ||
+         startswith(name, "result_")) || continue
+        rm(joinpath(WORKDIR, name); force=true)
+    end
+    if MPI_RANKS > 0
+        # `MPI.mpiexec` only sets up the environment mpiexec needs (library
+        # paths for the bundled MPICH_jll, etc.) for the dynamic extent of the
+        # callback (mirrors test/mpi/run.jl) -- so the actual `run` call must
+        # happen *inside* the `do` block. Extracting the bare executable via
+        # e.g. `MPI.mpiexec(identity)` and running it afterwards drops that
+        # environment and the spawned process dies immediately.
+        local proc
+        MPI.mpiexec() do mpiexec
+            proc = run(pipeline(`$mpiexec -n $MPI_RANKS $(worker_cmd())`;
+                                stdout=stdout, stderr=stderr); wait=false)
+        end
+        return proc
+    else
+        return run(pipeline(worker_cmd(); stdout=stdout, stderr=stderr); wait=false)
+    end
 end
 
 function wait_ready(proc; timeout=600)
@@ -162,7 +263,8 @@ send_request(id, action, keypath) =
                   JSON3.write((; id=id, action=action, keypath=keypath)))
 
 # Wait for a response to request `id`, or for the worker to die / time out.
-# Returns the status string ("ok"/"error"/"missing"/"oom"/"died"/"timeout").
+# Returns an object with `status` and `message` fields. Preserve the worker's
+# error text here: this orchestrator is the only output Airspeed reliably shows.
 function await_response(proc, id)
     resppath = joinpath(WORKDIR, "response_$(id).json")
     t0 = time()
@@ -173,10 +275,13 @@ function await_response(proc, id)
             catch
                 nothing  # caught mid-write; retry
             end
-            resp === nothing || return String(resp.status)
+            resp === nothing || return (;
+                status=String(resp.status),
+                message=hasproperty(resp, :message) ? String(resp.message) : "",
+            )
         end
-        process_running(proc) || return "died"
-        time() - t0 > PROC_TIMEOUT && return "timeout"
+        process_running(proc) || return (; status="died", message="")
+        time() - t0 > PROC_TIMEOUT && return (; status="timeout", message="")
         sleep(POLL)
     end
 end
@@ -186,11 +291,15 @@ function run_all_external()
 
     proc = spawn_worker()
     if !wait_ready(proc)
-        @error "Benchmark worker failed to start; producing empty SUITE."
-        return results
+        process_running(proc) && kill(proc)
+        error("Benchmark worker failed to start")
     end
 
     plan = JSON3.read(read(joinpath(WORKDIR, "plan.json"), String))
+    if isempty(plan)
+        kill(proc)
+        error("Benchmark worker produced an empty benchmark plan")
+    end
     # Process in ascending-N order within each (suite, method) so that, after an
     # OOM at some N, every remaining same-group item is at N >= the failing N and
     # can be skipped.
@@ -212,7 +321,8 @@ function run_all_external()
 
         req_id += 1
         send_request(req_id, "run", it.keypath)
-        status = await_response(proc, req_id)
+        response = await_response(proc, req_id)
+        status = response.status
 
         if status == "ok"
             results[it.keypath] =
@@ -220,7 +330,12 @@ function run_all_external()
         elseif status == "missing"
             @warn "Worker has no such benchmark (capability probe differs?): $(join(it.keypath, " / "))"
         elseif status == "error"
-            @warn "Benchmark errored (skipped): $(join(it.keypath, " / "))"
+            if occursin("+", it.method)
+                kill(proc)
+                try; wait(proc); catch; end
+                error("GPU benchmark failed: $(join(it.keypath, " / ")): $(response.message)")
+            end
+            @warn "Benchmark errored (skipped): $(join(it.keypath, " / "))" message=response.message
         else  # "oom" / "died" / "timeout"
             @warn "Benchmark $(status); skipping this and larger scales of $(it.suite)/$(it.method)" benchmark = join(it.keypath, " / ")
             if it.N >= 0
@@ -246,10 +361,64 @@ function run_all_external()
     return results
 end
 
+# MPI counterpart to `run_all_external`: worker_mpi.jl is SPMD (every rank
+# must run the identical benchmark at the same time), so there is no
+# per-benchmark request/response round trip here -- the worker runs its
+# entire flat pass unattended and signals completion via a `done` sentinel,
+# which this just waits for (bounded by `PROC_TIMEOUT`, same as a single
+# `await_response` would be) before loading whatever it produced.
+function run_all_mpi()
+    results = Dict{Vector{String},BenchmarkTools.Trial}()
+
+    proc = spawn_worker()
+    donepath = joinpath(WORKDIR, "done")
+    completed = false
+    t0 = time()
+    while !isfile(donepath)
+        if !process_running(proc)
+            break
+        end
+        if time() - t0 > PROC_TIMEOUT
+            @warn "MPI benchmark run exceeded $(PROC_TIMEOUT)s; killing and returning partial results."
+            kill(proc)
+            break
+        end
+        sleep(POLL)
+    end
+    completed = isfile(donepath)
+    if process_running(proc)
+        try; wait(proc); catch; end
+    end
+
+    if !completed
+        errorpaths = sort!(filter(name -> startswith(name, "error_mpi_rank_") &&
+                                          endswith(name, ".json"),
+                                  readdir(WORKDIR)))
+        if !isempty(errorpaths)
+            errorpath = joinpath(WORKDIR, first(errorpaths))
+            failure = JSON3.read(read(errorpath, String))
+            error("MPI benchmark rank $(failure.rank) failed while running $(failure.benchmark):\n$(failure.exception)")
+        end
+        error("MPI benchmark worker exited before signaling completion")
+    end
+
+    manifestpath = joinpath(WORKDIR, "results_mpi_manifest.json")
+    isfile(manifestpath) || error("MPI benchmark worker produced no result manifest")
+    manifest = JSON3.read(read(manifestpath, String))
+    isempty(manifest) && error("MPI benchmark worker produced an empty result manifest")
+    for entry in manifest
+        kp = String[string(k) for k in entry.keypath]
+        resultpath = joinpath(WORKDIR, String(entry.file))
+        isfile(resultpath) || continue
+        results[kp] = BenchmarkTools.load(resultpath)[1]
+    end
+    return results
+end
+
 # --- Assemble SUITE from the externally-measured trials ---------------------
 
 const SUITE = BenchmarkGroup()
-for (keypath, trial) in run_all_external()
+for (keypath, trial) in (MPI_RANKS > 0 ? run_all_mpi() : run_all_external())
     SUITE[keypath] = PrecomputedTrial(trial)
 end
 

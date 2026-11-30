@@ -1,0 +1,12 @@
+diff --git a/src/array/darray.jl b/src/array/darray.jl
+index cf6d365..b480110 100644
+--- a/src/array/darray.jl
++++ b/src/array/darray.jl
+@@ -668,7 +668,6 @@ function distribute(x::AbstractArray{T,N}, n::NTuple{N}, assignment::AssignmentT
+     p = map((d, dn)->ceil(Int, d / dn), size(x), n)
+     distribute(x, Blocks(p), assignment)
+ end
+-distribute(x::AbstractVector, n::Int, assignment::AssignmentType{1} = :arbitrary) = distribute(x, (n,), assignment)
+ 
+ 
+ DVector(A::AbstractVector{T}, part::Blocks{1}, assignment::AssignmentType{1} = :arbitrary) where T = distribute(A, part, assignment)
