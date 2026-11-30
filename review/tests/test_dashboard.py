@@ -64,6 +64,24 @@ class DashboardTest(unittest.TestCase):
         sorted_rows = sorted([stale, archived, blocker, should_fix, failing, ready], key=dashboard.merge_order)
         self.assertEqual([row["number"] for row in sorted_rows], [2, 3, 4, 5, 6, 7])
 
+    def test_answer_rerun_prevents_old_brief_from_ranking_as_ready(self):
+        path = self.folder / "report.validated.json"
+        report = {"repo": {"head": self.metadata["head"]}, "categories": {}, "answer_round": 0}
+        path.write_text(json.dumps(report))
+        (self.folder / "brief.md").write_text("# Review")
+        self.assertEqual(dashboard.merge_order(self.row())[0], 0)
+
+        # An answer can be sent and later withdrawn, leaving the same answer
+        # list while the old brief's round is still superseded.
+        answers.save_state(self.folder, {"rounds": 2, "applied": {}})
+        row = self.row()
+        self.assertEqual(row["stage"], "reviewing")
+        self.assertEqual(row["action"], "Finish reviewing the categories affected by answers")
+        self.assertIsNone(row["finding_score"])
+
+        path.write_text(json.dumps({**report, "answer_round": 2}))
+        self.assertEqual(dashboard.merge_order(self.row())[0], 0)
+
     def test_dashboard_does_not_bind_a_maintainer_request(self):
         report = {"repo": {"head": self.metadata["head"]}, "categories": {}, "findings": [
             {"id": "F1", "title": "A finding", "severity": "blocker", "claims": []}

@@ -716,6 +716,7 @@ def cmd_submit(args) -> int:
         # Entries written while the maintainer read the brief being replaced mean findings of *that* brief.
         answers.bind(out, _load(validated))
     final = _with_holds(out, validate.finalize(report, ev, result))
+    final["answer_round"] = answers.load_state(out)["rounds"]
     _dump(validated, final)
     text = render.brief(final, ev, fmt="text")
     with open(os.path.join(out, "brief.txt"), "w", encoding="utf-8") as fh:

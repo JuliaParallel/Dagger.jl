@@ -129,6 +129,8 @@ def action_for(row):
         action = ("Refresh and review the new head" if row["number"] is not None
                   else "Refresh the brief for the collected change")
         return "review", action
+    if row.get("rerun_pending"):
+        return "review", "Finish reviewing the categories affected by answers"
     if row["unresolved"]:
         return "maintainer", RESOLVE_ANSWERS
     if row["open_questions"]:
@@ -172,12 +174,21 @@ def brief_path(folder):
 def status_row(output, remote, fresh):
     w, pr, folder = output.tree, output.pr, output.folder
     local_error = None
-    report, bindings = None, {}
+    report, bindings, rerun_pending = None, {}, False
     try:
         report = worktree.load_report(folder)
         row = worktree.status_row(w, pr, report, folder)
         if report is None and brief_path(folder):
             row["stage"] = "briefed"
+        if report is not None:
+            answer_state = answers.load_state(folder)
+            if "answer_round" in report:
+                rerun_pending = report["answer_round"] != answer_state["rounds"]
+            else:
+                # Briefs written before answer rounds were recorded still carry the applied answers.
+                rerun_pending = (report.get("answers") or []) != list(answer_state["applied"].values())
+            if rerun_pending:
+                row["stage"] = "reviewing"
     except (OSError, ValueError):
         local_error = "Review data is temporarily unreadable."
         row = {"stage": "started", "open_questions": None, "unapplied_answers": None, "verdicts": None}
@@ -207,6 +218,7 @@ def status_row(output, remote, fresh):
         path=w["path"], branch=w.get("branch"), repository=name, live=fresh and remote is not None,
         url=f"https://github.com/{name}/pull/{number}" if name else None,
         state=(remote or {}).get("state") or pr.get("state"), head=head, report_head=report_head, stale=stale,
+        rerun_pending=rerun_pending,
         draft=(remote or {}).get("isDraft"), mergeable=(remote or {}).get("mergeable"), ci=(remote or {}).get("ci"),
         local_error=local_error, unresolved=answers.unresolved(bindings) if report else [],
         whole_hold=any(r["state"] == "review" for r in holds),
@@ -221,7 +233,7 @@ def status_row(output, remote, fresh):
     row["action_url"] = (f"{row['brief']}#{ANSWERS_ANCHOR}"
                          if row["action"] == RESOLVE_ANSWERS and row["brief"] else None)
     row["finding_score"] = (sum(row["findings"][severity] * weight for severity, weight in FINDING_WEIGHTS.items())
-                            if report is not None and not stale and not local_error else None)
+                            if report is not None and not stale and not rerun_pending and not local_error else None)
     return row
 
 
