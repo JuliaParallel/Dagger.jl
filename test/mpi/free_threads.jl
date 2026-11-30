@@ -10,9 +10,30 @@ free_reported_where() = (Threads.threadid(), Dagger.task_processor().innerProc.t
     @test all(pair -> first(pair) == last(pair), fetch.(tasks))
 end
 
+@testset "Exact-scope union membership metadata" begin
+    cpus = filter(p -> p.innerProc isa Dagger.ThreadProc, mpi_procs())
+    all_threads = Dagger.UnionScope(map(Dagger.ExactScope, cpus))
+    @test all_threads.all_exact
+    @test length(all_threads.scope_set) == length(cpus)
+    reordered = Dagger.UnionScope(reverse(map(Dagger.ExactScope, cpus)))
+    @test all_threads == reordered
+    @test hash(all_threads) == hash(reordered)
+    @test Dict(all_threads => true)[reordered]
+    for proc in cpus
+        @test !MPIExt.mpi_thread_requested(proc, all_threads)
+    end
+    mixed = Dagger.UnionScope(Dagger.ExactScope(first(cpus)), Dagger.AnyScope())
+    @test !mixed.all_exact
+    @test !MPIExt.mpi_thread_requested(first(cpus), mixed)
+    cached = MPIExt.mpi_thread_scopes(first(cpus))
+    lock(MPIExt.MPI_PROC_CACHE_LOCK) do
+        MPIExt.invalidate_uniform_cache!(comm)
+    end
+    @test MPIExt.mpi_thread_scopes(first(cpus)) !== cached
+end
 
 @testset "Free MPI threads" begin
-    if Threads.nthreads() >= 3
+    if Threads.nthreads() >= 2
         cpus = filter(p -> p.innerProc isa Dagger.ThreadProc, mpi_procs())
         rank0 = sort(filter(p -> p.rank == 0, cpus); by=p -> p.innerProc.tid)
         # Warm up first: the first fetch of a task compiles for a second on slow nodes, which would be measured otherwise

@@ -336,11 +336,15 @@ const MPIClusterProcChildren = Dict{MPI.Comm, Set{Processor}}()
 # processors the current scope admits (see `uniform_mpi_processors`), not just
 # on the communicator.
 const MPIUniformProcsCache = Dict{Tuple{MPI.Comm, Dagger.AbstractScope}, Vector{Processor}}()
+const MPIThreadScopesCache = Dict{Tuple{MPI.Comm,Int},Vector{Dagger.ExactScope}}()
 
 # Drop every cached uniform listing for `comm`, across all scopes.
 function invalidate_uniform_cache!(comm::MPI.Comm)
     for key in collect(keys(MPIUniformProcsCache))
         key[1] == comm && delete!(MPIUniformProcsCache, key)
+    end
+    for key in collect(keys(MPIThreadScopesCache))
+        key[1] == comm && delete!(MPIThreadScopesCache, key)
     end
 end
 
@@ -2480,30 +2484,46 @@ end
 # Datadeps and explicit pinning use, or a union of only some threads) did ask for one:
 # it stays on the thread of the processor the scheduler picked within that scope.
 
+function mpi_thread_scopes(proc::MPIProcessor)
+    key = (proc.comm, proc.rank)
+    while true
+        @lock MPI_PROC_CACHE_LOCK begin
+            haskey(MPIThreadScopesCache, key) && return MPIThreadScopesCache[key]
+        end
+        children = ensure_children!(proc.comm)
+        scopes = Dagger.ExactScope[]
+        for inner in children
+            inner isa ThreadProc || continue
+            push!(scopes, Dagger.ExactScope(MPIProcessor(inner, proc.comm, proc.rank)))
+        end
+        @lock MPI_PROC_CACHE_LOCK begin
+            # A processor callback may have refreshed children while these
+            # scopes were built outside the registry lock. Retry that snapshot.
+            if get(MPIClusterProcChildren, proc.comm, nothing) === children
+                return get!(MPIThreadScopesCache, key, scopes)
+            end
+        end
+    end
+end
+
 # Does `scope` leave out a thread of the rank of `proc`?
 function mpi_thread_requested(proc::MPIProcessor, scope)
     (scope === nothing || scope isa Dagger.AnyScope || scope === Dagger.DefaultScope()) && return false
-    nthreads = count(p -> p isa Dagger.ThreadProc, ensure_children!(proc.comm))
-    if scope isa Dagger.UnionScope
-        # A union of `ExactScope`s (what `scope(mpi_rank=...)` builds) is the common shape: count
-        # the distinct threads of this rank it names instead of testing every thread against it
-        named = 0
-        for sub in scope.scopes
-            if sub isa Dagger.ExactScope && sub.processor isa MPIProcessor{Dagger.ThreadProc}
-                p = sub.processor
-                (p.rank == proc.rank && p.comm == proc.comm) && (named += 1)
-            else
-                return mpi_thread_requested_slow(proc, scope)
-            end
+    thread_scopes = mpi_thread_scopes(proc)
+    # The scheduler has already established that this processor is eligible.
+    # On a one-thread rank there is no other CPU thread a scope could exclude.
+    length(thread_scopes) <= 1 && return false
+    if scope isa Dagger.UnionScope && scope.all_exact
+        for candidate in thread_scopes
+            candidate in scope.scope_set || return true
         end
-        return named < nthreads
+        return false
     end
-    return mpi_thread_requested_slow(proc, scope)
+    return mpi_thread_requested_slow(thread_scopes, scope)
 end
-function mpi_thread_requested_slow(proc::MPIProcessor, scope)
-    for inner in ensure_children!(proc.comm)
-        inner isa Dagger.ThreadProc || continue
-        Dagger.proc_in_scope(MPIProcessor(inner, proc.comm, proc.rank), scope) || return true
+function mpi_thread_requested_slow(thread_scopes, scope)
+    for candidate in thread_scopes
+        Dagger.proc_in_scope(candidate.processor, scope) || return true
     end
     return false
 end
