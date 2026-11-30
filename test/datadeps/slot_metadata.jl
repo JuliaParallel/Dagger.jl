@@ -36,6 +36,19 @@ end
     @test !Dagger.leaf_metadata_equal(Float64, Int)
     @test !Dagger.leaf_metadata_equal(:left, :right)
     @test !Dagger.leaf_metadata_equal(LeafMetadataBox(Float64, [0.0]), LeafMetadataBox(Int, [0.0]))
+    # Match the span contract even for zero-sized views and triangular tiles.
+    for A in (zeros(0,0), zeros(0,2), zeros(2,0), ones(3,3))
+        for value in (A, view(A,:,:), Diagonal(diag(A)))
+            ainfo = Dagger.aliasing(value)
+            @test Dagger.aliasing_has_memory(ainfo) == !isempty(Dagger.memory_spans(ainfo))
+        end
+        if size(A,1) == size(A,2)
+            for value in (UpperTriangular(A), UnitUpperTriangular(A))
+                ainfo = Dagger.aliasing(value)
+                @test Dagger.aliasing_has_memory(ainfo) == !isempty(Dagger.memory_spans(ainfo))
+            end
+        end
+    end
     if length(procs()) > 1
         worker = first(workers())
         for hierarchical in (false, true)

@@ -1401,6 +1401,32 @@ supports_inplace_move(c::Chunk) = supports_inplace_move(chunktype(c))
 supports_inplace_move(::Type) = true
 supports_inplace_move(::Type{<:Function}) = false
 
+# Ask whether spans exist without constructing their vectors. Preserve the
+# memory_spans extension contract for custom aliasing representations.
+aliasing_has_memory(a::AbstractAliasing) = !isempty(memory_spans(a))
+aliasing_has_memory(::NoAliasing) = false
+aliasing_has_memory(::UnknownAliasing) = true
+aliasing_has_memory(::ObjectAliasing) = true
+aliasing_has_memory(::ContiguousAliasing) = true
+aliasing_has_memory(::CopyKey) = false
+aliasing_has_memory(a::AliasingWrapper) = aliasing_has_memory(a.inner)
+function aliasing_has_memory(a::CombinedAliasing)
+    for child in a.sub_ainfos
+        aliasing_has_memory(child) && return true
+    end
+    return false
+end
+function aliasing_has_memory(a::StridedAliasing{T,N}) where {T,N}
+    N == 0 && return !isempty(memory_spans(a))
+    for i in 2:N
+        a.lengths[i] > 0 || return false
+    end
+    return true
+end
+aliasing_has_memory(a::TriangularAliasing{T}) where T =
+    sizeof(T) > 0 && a.stride > (a.diagonal ? 0 : 1)
+aliasing_has_memory(a::DiagonalAliasing) = a.stride > 0
+
 """
     value_may_alias(arg) -> Bool
 
@@ -1420,7 +1446,7 @@ memoized for the region), so every rank reaches the same answer.
 """
 function value_may_alias(arg)
     ainfo = aliasing(current_acceleration(), arg, identity)
-    may_alias = !isempty(memory_spans(ainfo))
+    may_alias = aliasing_has_memory(ainfo)
     @check_uniform(may_alias)
     return may_alias
 end
