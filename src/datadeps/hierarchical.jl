@@ -182,7 +182,9 @@ mutable struct AsyncEnqueueQueue <: AbstractTaskQueue
 end
 function AsyncEnqueueQueue(inner::AbstractTaskQueue, lock::ReentrantLock;
                            limit::Int=DATADEPS_ASYNC_BATCH_LIMIT[])
-    chan = Channel{Union{Vector{DTaskPair},Base.Event}}(Inf)
+    # At most one batch waits behind the active batch. put! deschedules the
+    # planner under backpressure, so bounded storage does not starve submission.
+    chan = Channel{Union{Vector{DTaskPair},Base.Event}}(1)
     queue = AsyncEnqueueQueue(inner, lock, DTaskPair[], limit, chan, nothing, nothing)
     queue.submitter = Threads.@spawn _async_submit_loop(queue)
     return queue
