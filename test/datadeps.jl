@@ -213,6 +213,62 @@ end
     @test only(clean).complete && only(clean).dropped_events == 0
 end
 
+function escaped_timing_child(unrelated)
+    entered = Channel{Nothing}(1)
+    release = Channel{Nothing}(1)
+    child = Ref{Task}()
+    captured = Dagger.with_datadeps_timing() do
+        child[] = @async begin
+            put!(entered,nothing)
+            take!(release)
+            Dagger.spawn_datadeps(;hierarchical=false) do
+                nothing
+            end
+        end
+        take!(entered)
+    end
+    @test isempty(captured)
+    if unrelated
+        other = Dagger.with_datadeps_timing() do
+            put!(release,nothing)
+            fetch(child[])
+        end
+        @test isempty(other)
+    else
+        put!(release,nothing)
+        fetch(child[])
+    end
+    @test isempty(captured)
+end
+@testset "Escaped children cannot mutate returned captures" begin
+    escaped_timing_child(false)
+    escaped_timing_child(true)
+end
+@testset "Joined children and active outer captures still collect" begin
+    captured = Dagger.with_datadeps_timing() do
+        @sync @async Dagger.spawn_datadeps(;hierarchical=false) do
+            nothing
+        end
+    end
+    @test length(captured) == 1
+    entered = Channel{Nothing}(1); release = Channel{Nothing}(1)
+    child = Ref{Task}(); inner = Ref{Vector{NamedTuple}}()
+    outer = Dagger.with_datadeps_timing() do
+        inner[] = Dagger.with_datadeps_timing() do
+            child[] = @async begin
+                put!(entered,nothing);take!(release)
+                Dagger.spawn_datadeps(;hierarchical=false) do
+                    nothing
+                end
+            end
+            take!(entered)
+        end
+        put!(release,nothing);fetch(child[])
+    end
+    @test length(outer) == 1
+    @test isempty(inner[])
+end
+
 @testset "Datadeps planning timing" begin
     old = (Dagger.HIER_TIMING[], Dagger.HIER_TIMING_REPORT[])
     A = zeros(4, 4); B = ones(4, 4)

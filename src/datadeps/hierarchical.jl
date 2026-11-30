@@ -296,8 +296,20 @@ const DATADEPS_UNIFORM_DEFER = Ref(true)
 const HIER_TIMING = Ref(false)
 "Whether `HIER_TIMING` also logs each region's report (vs. only recording it)."
 const HIER_TIMING_REPORT = Ref(true)
-# Captures are dynamically scoped. Overlapping callers never save/restore each
+# Captures inherit dynamically but collect only while their invocation is active.
+# Overlapping callers never save/restore each
 # other's process-wide policy. The counter avoids a scope lookup while off.
+mutable struct HierTimingCapture
+    const stats::Vector{NamedTuple}
+    @atomic active::Bool
+    const report::Bool
+end
+function has_active_hier_capture(scopes)
+    for capture in scopes
+        (@atomic capture.active) && return true
+    end
+    return false
+end
 const HIER_TIMING_SCOPES = ScopedValue{Tuple}(())
 const HIER_TIMING_SCOPE_COUNT = Threads.Atomic{Int}(0)
 const HierPhaseEvents = Vector{TimespanLogging.event_type(LogHierPhase)}
@@ -345,7 +357,7 @@ const HIER_TIMING_REGION_COUNT = Threads.Atomic{Int}(0)
 
 @inline hier_timing_enabled() = HIER_TIMING[] ||
     ((HIER_TIMING_SCOPE_COUNT[] > 0 || HIER_TIMING_REGION_COUNT[] > 0) &&
-     (hier_timing_region() !== nothing || !isempty(HIER_TIMING_SCOPES[])))
+     (hier_timing_region() !== nothing || has_active_hier_capture(HIER_TIMING_SCOPES[])))
 
 for (C, field) in ((LogHierPhase, :phase), (LogHierSlot, :slot),
                    (LogHierAinfo, :ainfo), (LogHierSection, :section))
@@ -385,7 +397,11 @@ end
 end
 function hier_timing_report()
     scopes = HIER_TIMING_SCOPES[]
-    return isempty(scopes) ? HIER_TIMING_REPORT[] : last(scopes).report
+    for idx in length(scopes):-1:1
+        capture = scopes[idx]
+        (@atomic capture.active) && return capture.report
+    end
+    return HIER_TIMING_REPORT[]
 end
 
 "Record `id`/`data` under category `C` when `HIER_TIMING[]` is set."
@@ -394,7 +410,7 @@ end
     region = hier_timing_region()
     if region !== nothing
         record_hier_event!(region, C, phase, id, data)
-    elseif HIER_TIMING[] || !isempty(HIER_TIMING_SCOPES[])
+    elseif HIER_TIMING[] || has_active_hier_capture(HIER_TIMING_SCOPES[])
         TimespanLogging._emit(C, phase, id, data)
     end
     return nothing
@@ -499,7 +515,7 @@ function report_hier_stats(ntasks::Int, nargs::Int, npartitions::Int; planner::S
     lock(HIER_STATS_LOCK) do
         LAST_HIER_STATS[] = stats
         for capture in (region === nothing ? HIER_TIMING_SCOPES[] : region.captures)
-            push!(capture.stats, stats)
+            (@atomic capture.active) && push!(capture.stats, stats)
         end
     end
     complete || @warn "Datadeps planning timing is incomplete: event buffers reached their limits" dropped_events
@@ -576,7 +592,9 @@ last_datadeps_timing() = lock(() -> LAST_HIER_STATS[], HIER_STATS_LOCK)
 Call `f()` with Datadeps planning timing on and return the timings of every region
 planned during the call, in order (one `NamedTuple` per region, as described for
 [`Dagger.last_datadeps_timing`](@ref)). The process-wide setting is left unchanged. Nested captures also receive their inner regions; independent concurrent captures collect their own regions.
-With `report=true`, each region's breakdown is also logged.
+Only reports published before `f()` returns enter the capture; escaped user tasks
+cannot append to the returned vector. With `report=true`, each region's
+breakdown is also logged.
 
 ```julia
 timings = Dagger.with_datadeps_timing() do
@@ -589,11 +607,17 @@ timings[1].sections.copy_to   # ns spent preparing copies, summed over the regio
 """
 function with_datadeps_timing(f; report::Bool=false)
     collected = NamedTuple[]
-    captures = (HIER_TIMING_SCOPES[]..., (;stats=collected, report))
+    capture = HierTimingCapture(collected, true, report)
+    captures = (HIER_TIMING_SCOPES[]..., capture)
     Threads.atomic_add!(HIER_TIMING_SCOPE_COUNT, 1)
     try
         with(f, HIER_TIMING_SCOPES => captures)
     finally
+        # Serialize closing with publication: the returned vector never changes
+        # after this call returns, even if user tasks escape its dynamic scope.
+        lock(HIER_STATS_LOCK) do
+            @atomic capture.active = false
+        end
         Threads.atomic_sub!(HIER_TIMING_SCOPE_COUNT, 1)
     end
     return collected

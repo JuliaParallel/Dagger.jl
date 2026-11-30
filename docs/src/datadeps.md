@@ -423,7 +423,9 @@ stats.dropped_events      # number of omitted events
 ```
 
 Captures are local to the planning process. Concurrent calls collect their own
-regions; nested captures also include the regions of their inner calls. Each
+regions; nested captures also include the regions of their inner calls. Only
+reports published before the captured call returns are collected. A user task
+that outlives the call cannot append to its returned timings. Each
 region owns its events independently of scheduler log collection. Timing
 buffers are bounded: an incomplete report always emits a warning, even with
 `report=false`, and its recorded totals describe only retained events.

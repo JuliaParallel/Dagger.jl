@@ -1239,3 +1239,10 @@ this section verbatim). Each entry is one bullet starting with `- `.
     `@test_logs` temporarily replaces it. Store a region's capture destinations
     when creating the region, rather than looking them up again while a
     temporary logger is installed at report time.
+
+    A global active-capture count is only a fast-path hint, not capture
+    membership: an escaped user task retains its parent's scope after the
+    parent call returns. Give each capture an explicit active token and close
+    it under the publication lock, so unrelated timing activity cannot revive
+    a returned capture or mutate its result vector. Joined planning children
+    continue using their region binding until the planner finishes.
