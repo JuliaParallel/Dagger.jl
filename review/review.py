@@ -691,6 +691,7 @@ def cmd_submit(args) -> int:
     if not os.path.isfile(ev_path):
         sys.exit(f"no evidence at {ev_path}; run `review.py collect` first")
     ev = _load(ev_path)
+    answer_round = answers.load_state(out)["rounds"]
     path = _report_path(args, out)
     if not os.path.isfile(path):
         sys.exit(f"no report at {path} and no fragments in {out}/fragments")
@@ -716,7 +717,7 @@ def cmd_submit(args) -> int:
         # Entries written while the maintainer read the brief being replaced mean findings of *that* brief.
         answers.bind(out, _load(validated))
     final = _with_holds(out, validate.finalize(report, ev, result))
-    final["answer_round"] = answers.load_state(out)["rounds"]
+    final["answer_round"] = answer_round
     if ev.get("pr"):
         final["pr"] = ev["pr"]
     _dump(validated, final)
