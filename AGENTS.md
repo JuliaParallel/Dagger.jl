@@ -1234,3 +1234,8 @@ this section verbatim). Each entry is one bullet starting with `- `.
     scope and the cache. Without that restoration, a nested region or reused
     task can route later events into an earlier region. The warmed event probe
     emits 1000 events with zero allocations after caching.
+
+    On Julia 1.10 the compatibility scope is carried by `task.logstate`;
+    `@test_logs` temporarily replaces it. Store a region's capture destinations
+    when creating the region, rather than looking them up again while a
+    temporary logger is installed at report time.

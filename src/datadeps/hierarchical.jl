@@ -317,6 +317,7 @@ mutable struct HierTimingRegion
     const limits::NamedTuple{(:phase, :slot, :ainfo, :section),NTuple{4,Int}}
     dropped_events::Int
     const report::Bool
+    const captures::Tuple
 end
 function HierTimingRegion(; event_limit::Union{Int,Nothing}=nothing, report::Bool=hier_timing_report())
     limit(C) = event_limit === nothing ?
@@ -324,7 +325,7 @@ function HierTimingRegion(; event_limit::Union{Int,Nothing}=nothing, report::Boo
     limits = (;phase=limit(LogHierPhase), slot=limit(LogHierSlot),
               ainfo=limit(LogHierAinfo), section=limit(LogHierSection))
     return HierTimingRegion(ReentrantLock(), HierPhaseEvents(), HierSlotEvents(),
-                            HierAinfoEvents(), HierSectionEvents(), limits, 0, report)
+                            HierAinfoEvents(), HierSectionEvents(), limits, 0, report, HIER_TIMING_SCOPES[])
 end
 const HIER_TIMING_REGION = ScopedValue{Union{HierTimingRegion,Nothing}}(nothing)
 # ScopedValue lookup boxes a wrapper on current Julia. Cache it once per
@@ -497,7 +498,7 @@ function report_hier_stats(ntasks::Int, nargs::Int, npartitions::Int; planner::S
              ainfo_ns, ainfo_count, samples=slot_samples)
     lock(HIER_STATS_LOCK) do
         LAST_HIER_STATS[] = stats
-        for capture in HIER_TIMING_SCOPES[]
+        for capture in (region === nothing ? HIER_TIMING_SCOPES[] : region.captures)
             push!(capture.stats, stats)
         end
     end
