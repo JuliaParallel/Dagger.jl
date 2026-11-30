@@ -1924,6 +1924,8 @@ mpi_remap_ainfo(a::Dagger.ContiguousAliasing, owner::Int) =
     Dagger.ContiguousAliasing(mpi_remap_span(a.span, owner))
 mpi_remap_ainfo(a::Dagger.ObjectAliasing, owner::Int) =
     Dagger.ObjectAliasing(mpi_remap_ptr(a.ptr, owner), a.sz)
+mpi_remap_ainfo(a::Dagger.FieldAliasing, owner::Int) =
+    Dagger.FieldAliasing(mpi_remap_ainfo(a.storage, owner))
 function mpi_remap_ainfo(a::Dagger.StridedAliasing{T,N,S}, owner::Int) where {T,N,S}
     base_ptr = mpi_remap_ptr(a.base_ptr, owner)
     return Dagger.StridedAliasing{T,N,typeof(base_ptr.space)}(base_ptr,

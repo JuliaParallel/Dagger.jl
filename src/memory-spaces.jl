@@ -605,6 +605,14 @@ function memory_spans(oa::ObjectAliasing{S}) where S
     return [span]
 end
 
+"A field's storage: divisible alongside its parent, unlike a whole-object container."
+struct FieldAliasing{A<:AbstractAliasing} <: AbstractAliasing
+    storage::A
+end
+memory_spans(fa::FieldAliasing) = memory_spans(fa.storage)
+Base.:(==)(a::FieldAliasing, b::FieldAliasing) = a.storage == b.storage
+Base.hash(a::FieldAliasing, h::UInt) = hash(a.storage, hash(FieldAliasing, h))
+
 # Acceleration entry point used by Datadeps. Unwrap whole-object containers
 # (e.g. views of `DSparseArray`) before computing aliasing. SPMD backends
 # (MPI) overload this for `Chunk`/`ChunkView` to broadcast owner-computed
@@ -635,7 +643,9 @@ function field_aliasing(x::T, field::Symbol) where T
     FT = fieldtype(T, idx)
     if ismutabletype(T) && isbitstype(FT)
         addr = UInt(pointer_from_objref(x)) + UInt(fieldoffset(T, idx))
-        return ObjectAliasing(RemotePtr{Cvoid}(addr, CPURAMMemorySpace(myid())), sizeof(FT))
+        # A field is a splittable part of its parent object, unlike a bare
+        # ObjectAliasing (the contract for indivisible containers).
+        return FieldAliasing(ObjectAliasing(RemotePtr{Cvoid}(addr, CPURAMMemorySpace(myid())), sizeof(FT)))
     end
     return aliasing(getfield(x, field))
 end

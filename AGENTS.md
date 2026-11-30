@@ -1048,3 +1048,13 @@ lesson.
     isbits value's `NoAliasing`, a write to it from another memory space was
     silently lost, and rejecting writes to `NoAliasing` would have broken that
     documented usage outright.
+
+101. **A field span must not look like an indivisible container.** Bare
+     `ObjectAliasing` is the dispatch signal for containers whose storage must
+     be copied as a whole. An inline field also has an object-relative pointer,
+     but is only part of its parent: returning bare `ObjectAliasing` for it
+     makes a field/parent dependency combination hit the whole-container owner
+     assertion. `FieldAliasing` preserves the span while keeping it divisible.
+     An immutable wrapper costs no extra descriptor allocation; wrapping it in
+     a one-element `CombinedAliasing` vector added three allocations (80 bytes)
+     per field query in the isolated warmed probe.

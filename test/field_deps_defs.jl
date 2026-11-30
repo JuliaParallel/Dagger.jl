@@ -19,6 +19,18 @@
     field_set_other!(X::FieldBox, x::Float64) = (X.other = x; nothing)
     field_get_value(X::FieldBox) = X.value
     field_set_ref!(R::Base.RefValue{Int}, x::Int) = (R[] = x; nothing)
+    mutable struct ScalarFieldBox
+        value::Int
+        other::Float64
+    end
+    field_set_value!(X::ScalarFieldBox, x::Int) = (X.value = x; nothing)
+    field_get_value(X::ScalarFieldBox) = X.value
+    function Dagger.move!(::typeof(identity), to_space::Dagger.MemorySpace,
+                          from_space::Dagger.MemorySpace, to::ScalarFieldBox, from::ScalarFieldBox)
+        to.value = from.value
+        to.other = from.other
+        return
+    end
 end
 
 function test_isbits_field_writes(; scope, reader_scope=scope, writeback_visible=true, hierarchical=nothing)
@@ -38,5 +50,22 @@ function test_isbits_field_writes(; scope, reader_scope=scope, writeback_visible
         @test X.value == 42
         @test X.other == 1.5
         @test R[] == 42
+    end
+
+    # A field overlaps the parent, in either access order. Callers place the
+    # writer and reader independently to exercise copies between spaces.
+    for whole_writer in (false, true)
+        X = ScalarFieldBox(0, 0.0)
+        Dagger.spawn_datadeps(; hierarchical) do
+            if whole_writer
+                Dagger.@spawn scope=scope field_set_value!(InOut(X), 42)
+                seen = Dagger.@spawn scope=reader_scope field_get_value(Deps(X, In(:value)))
+            else
+                Dagger.@spawn scope=scope field_set_value!(Deps(X, InOut(:value)), 42)
+                seen = Dagger.@spawn scope=reader_scope field_get_value(In(X))
+            end
+        end
+        @test fetch(seen) == 42
+        writeback_visible && @test X.value == 42
     end
 end
