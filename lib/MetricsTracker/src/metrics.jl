@@ -23,27 +23,31 @@ function with_metrics(f, ms::MetricsSpec, mod::Module, context::Symbol, key, syn
     @debug "Starting metrics collection for ($mod, $context) [$key]"
     result = nothing
     try
-        return @with COLLECTING_METRICS=>true f()
+        result = Some(@with COLLECTING_METRICS=>true f())
+        return something(result)
     finally
         @debug "Finished metrics collection for ($mod, $context) [$key]"
 
-        final_metric_values = reverse(ntuple(length(ms.metrics)) do i
-            m = ms.metrics[length(ms.metrics) - i + 1]
-            if metric_applies(m, Val{context}())
-                if is_result_metric(m) && result !== nothing
-                    return result_metric(m, something(result))
-                else
-                    return stop_metric(m, cross_metric_values[length(ms.metrics) - i + 1])
-                end
-            else
-                return nothing
-            end
-        end)
+        final_metric_values = finish_metric_values(ms, context, cross_metric_values, result)
         set_metric_values!(ms, mod, context, key, sync_loc, final_metric_values)
     end
 end
-function with_metrics(f, ms::Tuple, mod::Module, context::Symbol, sync_loc::SyncLocation, key)
-    with_metrics(f, MetricsSpec(ms...), mod, context, key)
+function finish_metric_values(ms::MetricsSpec, context::Symbol, cross_metric_values::Tuple, result)
+    return reverse(ntuple(length(ms.metrics)) do i
+        m = ms.metrics[length(ms.metrics) - i + 1]
+        if metric_applies(m, Val{context}())
+            if is_result_metric(m)
+                return result === nothing ? nothing : result_metric(m, something(result))
+            else
+                return stop_metric(m, cross_metric_values[length(ms.metrics) - i + 1])
+            end
+        else
+            return nothing
+        end
+    end)
+end
+function with_metrics(f, ms::Tuple, mod::Module, context::Symbol, key, sync_loc::SyncLocation)
+    with_metrics(f, MetricsSpec(ms...), mod, context, key, sync_loc)
 end
 macro with_metrics(ms, context, key, sync_loc, body)
     esc(quote

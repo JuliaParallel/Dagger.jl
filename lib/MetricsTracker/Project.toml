@@ -14,3 +14,9 @@ MacroTools = "0.5.13"
 ScopedValues = "1.2.1"
 Serialization = "1.11.0"
 TaskLocalValues = "0.1.1"
+
+[extras]
+Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
+
+[targets]
+test = ["Test"]
