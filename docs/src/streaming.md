@@ -78,12 +78,11 @@ Dagger.spawn_streaming() do
 end
 ```
 
-If you want to stop the streaming DAG and tear it all down, you can call
-`Dagger.kill!(all_vals[1])` (or `Dagger.kill!(all_vals_written[2])`, etc., the
-kill propagates throughout the DAG).
+To close a streaming task's output stream, call
+`Dagger.cancel_stream!(all_vals[1])` (or another task in the region).
 
 Alternatively, tasks can stop themselves from the inside with
-`finish_streaming`, optionally returning a value that can be `fetch`'d. Let's
+`finish_stream`, optionally returning a result that can be `fetch`'d. Let's
 do this when our randomly-drawn number falls within some arbitrary range:
 
 ```julia
@@ -92,7 +91,7 @@ vals = Dagger.spawn_streaming() do
         x = rand()
         if x < 0.001
             # That's good enough, let's be done
-            return Dagger.finish_streaming("Finished!")
+            return Dagger.finish_stream(; result="Finished!")
         end
         return x
     end
