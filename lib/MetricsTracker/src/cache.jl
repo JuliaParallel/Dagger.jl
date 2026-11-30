@@ -223,7 +223,9 @@ function reset_pending!(cache::MetricsCache)
                 _reset_storage!(s)
             end
         end
-        @atomic cache.generation = UInt64(0)
+        # Keep generations monotonic: a retained active snapshot may otherwise
+        # match the generation after the next writes and expose old values.
+        @atomic cache.generation += UInt64(1)
         return
     end
     return cache
