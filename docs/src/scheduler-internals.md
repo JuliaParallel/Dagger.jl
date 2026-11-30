@@ -81,7 +81,16 @@ Once one or more tasks are ready to be scheduled, the scheduler will begin assig
 - Selecting candidate processors based on the task's combined scope
 - Calculating the cost to move needed data to each candidate processor
 - Adding a "wait time" cost proportional to the estimated run time for all the tasks currently executing on each candidate processor
-- Selecting the least costly candidate processor as the executor for this task
+- Trying the four least costly candidates first; further candidates retain a random rotation order
+
+For eligible tasks whose candidate processors are all CPU threads of this
+process, a short placement path compares estimated queued compute pressure.
+It checks the selected processor's function and argument compatibility before
+reserving pressure. With many candidates it samples two processors rather than
+scanning every candidate. This local path approximates the general cost policy:
+it does not rank threads by their individual measured transfer rates. Tasks
+with explicit resource overrides, restricted input scopes, remote or device
+candidates, or uniform execution use the general path.
 
 After these operations have been performed for each task, the tasks will be
 fired off to their appropriate worker for handling.
