@@ -195,6 +195,29 @@ end
     else
         @test Dagger.gpu_processor(:CUDA) === Dagger.CuArrayDeviceProc
         ndevices = length(collect(CUDA.devices()))
+
+        @testset "Synchronization propagates kernel errors" begin
+            mktempdir() do dir
+                out_path = joinpath(dir, "stdout.log")
+                err_path = joinpath(dir, "stderr.log")
+                cmd = `$(Base.julia_cmd()) --startup-file=no --project=$(dirname(Base.active_project())) $(joinpath(@__DIR__, "cuda_sync_failure.jl"))`
+                process, completion = open(out_path, "w") do out
+                    open(err_path, "w") do err
+                        process = run(pipeline(ignorestatus(cmd); stdout=out, stderr=err); wait=false)
+                        completion = timedwait(() -> process_exited(process), 300)
+                        completion === :ok || kill(process, Base.SIGKILL)
+                        wait(process)
+                        process, completion
+                    end
+                end
+                @test completion === :ok
+                output = read(out_path, String)
+                errors = read(err_path, String)
+                @test !success(process)
+                @test !occursin("DAGGER_SYNC_RETURNED_WITHOUT_EXCEPTION", output)
+                @test occursin(r"KernelException|CUDA error:.*(illegal|launch failure)"s, errors)
+            end
+        end
         gpu_configs = Any[1]
         if ndevices > 1
             push!(gpu_configs, 2)

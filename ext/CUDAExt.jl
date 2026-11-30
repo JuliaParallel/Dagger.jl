@@ -127,9 +127,16 @@ function _sync_with_context(x::Union{Dagger.Processor,Dagger.MemorySpace})
     with_context(x) do
         # Record in the producer's context and wait for this stream prefix on
         # the CPU. Callers may consume host data or switch to another stream.
-        ev = CuEvent()
-        CUDA.record(ev, stream())
-        CUDA.synchronize(ev)
+        @static if isdefined(CUDA, :check_exceptions) && hasmethod(CUDA.check_exceptions, Tuple{})
+            ev = CuEvent(CUDA.EVENT_DISABLE_TIMING)
+            CUDA.record(ev, stream())
+            CUDA.synchronize(ev)
+            # Event waits omit the kernel-exception check done by stream waits.
+            CUDA.check_exceptions()
+        else
+            # Keep CUDA's complete barrier contract if its exception API moves.
+            CUDA.synchronize()
+        end
     end
 end
 function sync_with_context(x::Union{Dagger.Processor,Dagger.MemorySpace})
