@@ -116,3 +116,16 @@ end
         @test !fetch(Dagger.@spawn task_queue_propagated())
     end
 end
+
+@testset "MonitorTaskQueue bounds completed history" begin
+    queue = Dagger.MonitorTaskQueue()
+    completed = Dagger.@spawn identity(1)
+    wait(completed)
+    pending = Dagger.EagerThunk(0, Dagger.ThunkFuture(), completed.finalizer_ref)
+    Dagger.track_monitor_task!(queue, pending)
+    for _ in 1:5000
+        Dagger.track_monitor_task!(queue, completed)
+    end
+    @test length(queue.running_tasks) < 1200
+    @test any(ref -> ref.value === pending, queue.running_tasks)
+end

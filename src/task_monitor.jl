@@ -1,19 +1,34 @@
 using ProgressMeter
 using TaskLocalValues
 
-struct MonitorTaskQueue <: AbstractTaskQueue
+const MONITOR_PRUNE_MIN = 1024
+mutable struct MonitorTaskQueue <: AbstractTaskQueue
     running_tasks::Vector{WeakRef}
-    MonitorTaskQueue() = new(WeakRef[])
+    prune_at::Int
+    MonitorTaskQueue() = new(WeakRef[], MONITOR_PRUNE_MIN)
+end
+
+function monitor_task_pending(task_weak::WeakRef)
+    task = task_weak.value
+    return task !== nothing && !isready(task)
+end
+function track_monitor_task!(queue::MonitorTaskQueue, task)
+    if length(queue.running_tasks) >= queue.prune_at
+        filter!(monitor_task_pending, queue.running_tasks)
+        queue.prune_at = max(MONITOR_PRUNE_MIN, 2 * length(queue.running_tasks))
+    end
+    push!(queue.running_tasks, WeakRef(task))
+    return
 end
 function enqueue!(queue::MonitorTaskQueue, spec::Pair{EagerTaskSpec,EagerThunk})
-    push!(queue.running_tasks, WeakRef(spec[2]))
+    track_monitor_task!(queue, spec[2])
     upper = get_options(:task_queue, EagerTaskQueue())
     enqueue!(upper, spec)
 end
 
 function enqueue!(queue::MonitorTaskQueue, specs::Vector{Pair{EagerTaskSpec,EagerThunk}})
     for (_, task) in specs
-        push!(queue.running_tasks, WeakRef(task))
+        track_monitor_task!(queue, task)
     end
     upper = get_options(:task_queue, EagerTaskQueue())
     enqueue!(upper, specs)
@@ -42,6 +57,7 @@ function monitor()
         sleep(0.01)
     end
     finish!(meter)
+    queue.prune_at = MONITOR_PRUNE_MIN
 
     return
 end
