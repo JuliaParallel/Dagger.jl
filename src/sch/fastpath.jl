@@ -162,15 +162,6 @@ function build_fast_counters!(state, fast::LocalFast)
     return counters
 end
 
-@inline function locked_get(lo::LockedObject, key, default)
-    lock(lo)
-    try
-        return get(Dagger.payload(lo), key, default)
-    finally
-        unlock(lo)
-    end
-end
-
 # The index of the candidate to run on: what the general path's ranking would put first. The
 # counters are read without a lock (they are atomics).
 function pick_fast_candidate(refs::Vector{Threads.Atomic{UInt64}})
@@ -224,18 +215,13 @@ function local_fast_place!(state, task, options, sig, fast::LocalFast, scope)
         Dagger.iscompatible_arg(proc, options, chunktype(value)) || return nothing
     end
 
-    est_time_util = round(UInt64, locked_get(state.signature_time_cost, sig, UInt64(1000^3)))::UInt64
-    est_alloc_util = locked_get(state.signature_alloc_cost, sig, UInt64(0))::UInt64
+    has_cap, est_time_util, est_alloc_util, est_occupancy =
+        has_capacity(state, proc, fast.pid, nothing, nothing, nothing, sig)
+    has_cap || return nothing
 
     counter_ref = @inbounds refs[idx]
-    Threads.atomic_add!(counter_ref, est_time_util)
-    lock(state.running_pressure_refs)
-    try
-        Dagger.payload(state.running_pressure_refs)[task.id] = (counter_ref, est_time_util)
-    finally
-        unlock(state.running_pressure_refs)
-    end
+    reserve_pressure!(state, task.id, counter_ref, est_time_util)
     loc = ScheduleTaskLocation(fast.gproc, proc)
-    spec = ScheduleTaskSpec(task, scope, est_time_util, est_alloc_util, typemax(UInt32))
+    spec = ScheduleTaskSpec(task, scope, est_time_util, est_alloc_util, est_occupancy)
     return (loc, spec)
 end

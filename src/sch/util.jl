@@ -615,6 +615,19 @@ function has_capacity(state, p, gp, time_util, alloc_util, occupancy, sig)
     return true, est_time_util, est_alloc_util, est_occupancy
 end
 
+# Both placement paths reserve through this operation so completion always
+# releases the exact counter and estimate that placement credited.
+function reserve_pressure!(state, task_id::Int, counter_ref::Threads.Atomic{UInt64}, est::UInt64)
+    Threads.atomic_add!(counter_ref, est)
+    lock(state.running_pressure_refs)
+    try
+        Dagger.payload(state.running_pressure_refs)[task_id] = (counter_ref, est)
+    finally
+        unlock(state.running_pressure_refs)
+    end
+    return counter_ref
+end
+
 "Like `sum`, but replaces `nothing` entries with the average of non-`nothing` entries."
 function impute_sum(xs)
     total = 0

@@ -1170,10 +1170,7 @@ concurrently across threads.
                             Threads.Atomic{UInt64}(UInt64(0))
                         end
                     end
-                    Threads.atomic_add!(counter_ref, est_time_util)
-                    lock(state.running_pressure_refs) do rpr
-                        rpr[task.id] = (counter_ref, est_time_util)
-                    end
+                    reserve_pressure!(state, task.id, counter_ref, est_time_util)
                     @dagdebug task :schedule "Scheduling to $gproc -> $proc (pressure: $(counter_ref[]))"
                     # Uniform execution overlaps communicating tasks on a processor
                     # (rank-local shares); avoid serializing them into wait cycles.
