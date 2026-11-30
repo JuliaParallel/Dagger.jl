@@ -30,7 +30,7 @@ function test_gemm!(T, szA, szB, partA, partB)
     DB = distribute(B, partB)
 
     SA = sprand(T, szA..., 0.1)
-    SB = sprand(T, szA..., 0.1)
+    SB = sprand(T, szB..., 0.1)
 
     DSA = distribute(SA, partA)
     DSB = distribute(SB, partB)
