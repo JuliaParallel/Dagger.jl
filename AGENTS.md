@@ -1108,3 +1108,9 @@ this section verbatim). Each entry is one bullet starting with `- `.
     (`mpi_slot_alloc`) rather than copying it afterwards; the copy leaves a
     GC-managed buffer of the same size behind, which for 16 8 MB slots per
     region was 989 MiB of GC allocation and 35 collections over 8 regions.
+
+99. **Disabling interactive threads needs version-specific Julia CLI flags.**
+    Julia 1.10 and 1.11 reject `-t N,0`; their `-t N` already creates only
+    default-pool threads. On Julia 1.12 and later, `-t N` adds an interactive
+    thread, so use `-t N,0` when a subprocess requires no interactive pool.
+    Test the old parser as well as modern pool placement.

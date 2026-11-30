@@ -82,7 +82,8 @@ Dagger.@spawn scope=Dagger.scope(worker=1, thread=2) ThreadPinning.getcpuid()
     That includes the interactive thread 1, which `pinthreads(:affinitymask)`
     leaves unpinned, and leaves out the last default thread. This is being fixed
     in [#841](https://github.com/JuliaParallel/Dagger.jl/pull/841). Until then
-    either start Julia without interactive threads (`-t N,0`), or pin all threads:
+    either start Julia without interactive threads (`-t N` on Julia 1.10/1.11,
+    `-t N,0` on Julia 1.12 and later), or pin all threads:
 
     ```julia
     pinthreads(:affinitymask; threadpool=:all,

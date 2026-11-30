@@ -42,7 +42,10 @@ function run_pinned_child(cpu_list::String, nthreads::Int)
         script = joinpath(dir, "child.jl")
         write(script, PINNING_CHILD_SCRIPT)
         load_path = join(Base.load_path(), ':')
-        cmd = `taskset -c $cpu_list $(Base.julia_cmd()) --startup-file=no -t $nthreads,0 $script`
+        # Julia 1.10/1.11 reject an explicit zero interactive count. Their
+        # single-count form already starts without interactive threads.
+        thread_spec = VERSION < v"1.12" ? string(nthreads) : "$nthreads,0"
+        cmd = `taskset -c $cpu_list $(Base.julia_cmd()) --startup-file=no -t $thread_spec $script`
         cmd = addenv(cmd, "JULIA_LOAD_PATH" => load_path)
         out = IOBuffer()
         proc = run(pipeline(ignorestatus(cmd); stdout=out, stderr=stderr))
