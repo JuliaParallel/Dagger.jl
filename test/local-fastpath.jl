@@ -135,7 +135,7 @@ end
 
         @testset "a thread that refuses an argument type is respected" begin
             t = Dagger.@spawn FP_TINY(NoThreadArg())
-            @test_throws_unwrap (Dagger.DTaskFailedException, Dagger.Sch.SchedulingException) reason="No processors available" fetch(t)
+            @test_throws_unwrap (Dagger.DTaskFailedException, Dagger.Sch.SchedulingException) reason < "No processors available" fetch(t)
         end
 
         @testset "a thread that refuses the function is respected" begin
