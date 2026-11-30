@@ -199,6 +199,12 @@ function _enqueue_async_batch!(inner::AbstractTaskQueue, pairs::Vector{DTaskPair
     return
 end
 _enqueue_async_batch!(inner::DefaultTaskQueue, pairs::Vector{DTaskPair}) = enqueue!(inner, pairs)
+function _enqueue_async_batch!(inner::WaitAllQueue, pairs::Vector{DTaskPair})
+    for pair in pairs
+        push!(inner.tasks, pair.task)
+    end
+    return _enqueue_async_batch!(inner.upper_queue, pairs)
+end
 
 function _async_submit_loop(queue::AsyncEnqueueQueue)
     for item in queue.chan

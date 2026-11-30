@@ -1723,13 +1723,15 @@ Dagger.enqueue!(q::FlatSingleOnlyQueue, p::Dagger.DTaskPair) = (push!(q.pairs, p
     pairs = copy(cap.pairs)
     empty!(cap.pairs)
     ordered = Dagger.InOrderTaskQueue(cap)
-    aeq = Dagger.AsyncEnqueueQueue(ordered, ReentrantLock(); limit=2)
+    waited = Dagger.WaitAllQueue(ordered, Dagger.DTask[])
+    aeq = Dagger.AsyncEnqueueQueue(waited, ReentrantLock(); limit=2)
     try
         foreach(p -> Dagger.enqueue!(aeq, p), pairs)
     finally
         Dagger.close_submitter!(aeq)
     end
     @test cap.pairs == pairs
+    @test waited.tasks == [pair.task for pair in pairs]
     @test Dagger.ThunkSyncdep(pairs[1].task) in pairs[2].spec.options.syncdeps
     @test Dagger.ThunkSyncdep(pairs[2].task) in pairs[3].spec.options.syncdeps
 end
