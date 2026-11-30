@@ -1,0 +1,491 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - master
+    tags: '*'
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  test:
+    name: Julia ${{ matrix.version }} - ${{ matrix.os }} (${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    if: ${{ !contains(github.event.head_commit.message, '[skip tests]') }}
+    env:
+      JULIA_NUM_THREADS: '1'
+      # Distributed's older releases race when used from multiple threads.
+      # Keep stdlib coverage on newer Julia while testing the supported
+      # DistributedNext transport on 1.10/1.11.
+      CI_DISTRIBUTED_PACKAGE: ${{ (matrix.version == '1.10' || matrix.version == '1.11') && 'DistributedNext' || 'Distributed' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {version: '1.10', os: ubuntu-latest, arch: x64}
+          - {version: '1.11', os: ubuntu-latest, arch: x64}
+          - {version: '1.12', os: ubuntu-latest, arch: x64}
+          - {version: '1', os: ubuntu-latest, arch: x64}
+          - {version: '1', os: windows-latest, arch: x64}
+          - {version: '1', os: macos-26, arch: arm64}
+          - {version: 'pre', os: ubuntu-latest, arch: x64}
+          - {version: 'nightly', os: ubuntu-latest, arch: x64}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: julia-actions/setup-julia@v3
+        with:
+          version: ${{ matrix.version }}
+          arch: ${{ matrix.arch }}
+      - uses: julia-actions/cache@v3
+      - name: Develop local TimespanLogging
+        run: julia --project=. -e 'using Pkg; Pkg.develop(path="lib/TimespanLogging")'
+      - name: Instantiate
+        run: julia --project=. -e 'using Pkg; Pkg.instantiate()'
+      - name: Run tests
+        run: julia --code-coverage=user test/runtests.jl -t 2
+      - uses: julia-actions/julia-processcoverage@v1
+      - uses: codecov/codecov-action@v7
+        with:
+          files: lcov.info
+          token: ${{ secrets.CODECOV_TOKEN }}
+          fail_ci_if_error: false
+
+  test-multithreaded:
+    name: Julia ${{ matrix.version }} - ${{ matrix.os }} (${{ matrix.arch }}) (multithreaded)
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    if: ${{ !contains(github.event.head_commit.message, '[skip tests]') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {version: '1.10', os: ubuntu-latest, arch: x64}
+          - {version: '1.11', os: ubuntu-latest, arch: x64}
+          - {version: '1.12', os: ubuntu-latest, arch: x64}
+          - {version: '1', os: ubuntu-latest, arch: x64}
+          - {version: '1', os: windows-latest, arch: x64}
+          - {version: '1', os: macos-26, arch: arm64}
+          - {version: 'pre', os: ubuntu-latest, arch: x64}
+          - {version: 'nightly', os: ubuntu-latest, arch: x64}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: julia-actions/setup-julia@v3
+        with:
+          version: ${{ matrix.version }}
+          arch: ${{ matrix.arch }}
+      - uses: julia-actions/cache@v3
+      - name: Develop local TimespanLogging
+        run: julia --project=. -e 'using Pkg; Pkg.develop(path="lib/TimespanLogging")'
+      - name: Instantiate
+        run: julia --project=. -e 'using Pkg; Pkg.instantiate()'
+      - name: Run tests (multithreaded, no extra workers)
+        run: julia --code-coverage=user -t auto test/runtests.jl -p 0
+      - uses: julia-actions/julia-processcoverage@v1
+      - uses: codecov/codecov-action@v7
+        with:
+          files: lcov.info
+          token: ${{ secrets.CODECOV_TOKEN }}
+          fail_ci_if_error: false
+
+  finch:
+    name: Julia 1.11 (Finch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    if: ${{ !contains(github.event.head_commit.message, '[skip tests]') }}
+    env:
+      JULIA_NUM_THREADS: '1'
+      CI_TEST_FINCH: '1'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: julia-actions/setup-julia@v3
+        with:
+          version: '1.11'
+          arch: x64
+      - uses: julia-actions/cache@v3
+      - name: Develop local TimespanLogging
+        run: julia --project=. -e 'using Pkg; Pkg.develop(path="lib/TimespanLogging")'
+      - name: Instantiate
+        run: julia --project=. -e 'using Pkg; Pkg.instantiate()'
+      - name: Run Finch tests
+        run: julia --code-coverage=user test/runtests.jl
+      - uses: julia-actions/julia-processcoverage@v1
+      - uses: codecov/codecov-action@v7
+        with:
+          files: lcov.info
+          token: ${{ secrets.CODECOV_TOKEN }}
+          fail_ci_if_error: false
+
+  opencl:
+    name: Julia 1.11 (OpenCL)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    if: ${{ !contains(github.event.head_commit.message, '[skip tests]') }}
+    env:
+      JULIA_NUM_THREADS: '1'
+      CI_USE_OPENCL: '1'
+      CI_DISTRIBUTED_PACKAGE: DistributedNext
+    steps:
+      - uses: actions/checkout@v7
+      - uses: julia-actions/setup-julia@v3
+        with:
+          version: '1.11'
+          arch: x64
+      - uses: julia-actions/cache@v3
+      - name: Develop local TimespanLogging
+        run: julia --project=. -e 'using Pkg; Pkg.develop(path="lib/TimespanLogging")'
+      - uses: julia-actions/julia-buildpkg@v1
+      - uses: julia-actions/julia-runtest@v1
+      - uses: julia-actions/julia-processcoverage@v1
+      - uses: codecov/codecov-action@v7
+        with:
+          files: lcov.info
+          token: ${{ secrets.CODECOV_TOKEN }}
+          fail_ci_if_error: false
+
+  timespanlogging:
+    name: Julia 1 - TimespanLogging
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    if: ${{ !contains(github.event.head_commit.message, '[skip tests]') }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: julia-actions/setup-julia@v3
+        with:
+          version: '1'
+          arch: x64
+      - uses: julia-actions/cache@v3
+      - name: Test TimespanLogging
+        run: julia --project=. -e 'using Pkg; Pkg.develop(;path="lib/TimespanLogging"); Pkg.instantiate(); Pkg.test("TimespanLogging")'
+
+  daggerwebdash:
+    name: Julia 1 - DaggerWebDash
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    if: ${{ !contains(github.event.head_commit.message, '[skip tests]') }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: julia-actions/setup-julia@v3
+        with:
+          version: '1'
+          arch: x64
+      - uses: julia-actions/cache@v3
+      - name: Test DaggerWebDash
+        run: julia -e 'using Pkg; Pkg.develop([PackageSpec(path=pwd()), PackageSpec(path="lib/TimespanLogging"), PackageSpec(path="lib/DaggerWebDash")]); include("lib/DaggerWebDash/test/runtests.jl")'
+
+  review-tool:
+    # The review tool (review/) is Python with no dependencies beyond git. Its
+    # tests take a few seconds, so they run on every push rather than behind a
+    # path filter (GitHub can filter only whole workflows by path). They mock
+    # `gh`, so they need no token. 3.11 is the oldest Python the tool supports.
+    name: Review tool (Python unit tests)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: ${{ !contains(github.event.head_commit.message, '[skip tests]') }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Run review/ unit tests
+        run: python3 -m unittest discover -s review/tests
+
+  benchmarks:
+    name: Benchmarks (vs master, ${{ matrix.suite }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    # Each suite compares both revisions on the same free 4-vCPU runner.
+    # Split compilation/setup across jobs without reducing coverage.
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [array, linalg, sparse, stencil]
+    if: ${{ !contains(github.event.head_commit.message, '[skip tests]') && !contains(github.event.head_commit.message, '[skip benchmarks]') }}
+    env:
+      BENCHMARK: '${{ matrix.suite }}:dagger'
+      # `benchmark/ci.jl` compares the working tree ("dirty") against this base
+      # revision and fails the job if any benchmark regresses past the threshold.
+      BENCHMARK_BASE_REV: master
+      BENCHMARK_REGRESSION_THRESHOLD: '0.25'
+      BENCHMARK_CI_THREADS: '4'
+      # Parallelism belongs to Dagger; avoid a separate BLAS pool per process.
+      OPENBLAS_NUM_THREADS: '1'
+      BENCHMARK_OUTPUT_DIR: benchmark_results
+      # Keep the problem sizes/sampling modest: GitHub-hosted runners are shared,
+      # 4 vCPU / ~16 GB, and noisier than dedicated benchmarking hardware. The
+      # orchestrator is OOM-robust, but smaller scales keep wall-clock bounded.
+      BENCHMARK_SCALE: '[256, 1024]'
+      # Tile size matters as much as N here, and one tile is not enough. At 512
+      # alone, N=256 is a *single* chunk (`square_block` returns N when N <= tile)
+      # and N=1024 is only 2x2, so anything touching data distribution or halo
+      # exchange is barely exercised. But small tiles are not simply "better":
+      # tile size sets the ratio of per-tile task overhead to bytes moved per
+      # transfer, and a data-movement change can be a large win at one tile size
+      # and a regression at the other. Measure both regimes.
+      BENCHMARK_BLOCKSIZE: '[128, 512]'
+      # Setup and GC count against this budget; 3 s often yielded one sample.
+      BENCHMARK_SECONDS: '30'
+      BENCHMARK_SAMPLES: '5'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # Full history so the base revision (`master`) is resolvable by
+          # AirspeedVelocity when it checks out the comparison revision.
+          fetch-depth: 0
+      - name: Fetch base revision
+        run: git fetch -f origin "$BENCHMARK_BASE_REV:$BENCHMARK_BASE_REV" || git fetch origin "$BENCHMARK_BASE_REV" || true
+      - uses: julia-actions/setup-julia@v3
+        with:
+          version: '1'
+          arch: x64
+      - uses: julia-actions/cache@v3
+      - name: Test benchmark comparison
+        run: julia --startup-file=no benchmark/compare_tests.jl
+      - name: Run benchmarks (current vs master)
+        run: julia --color=yes benchmark/ci.jl
+      - name: Write job summary
+        if: always()
+        run: |
+          if [ -f "${BENCHMARK_OUTPUT_DIR}/report.md" ]; then
+            # `artifact://` plot refs only render in Buildkite annotations; drop
+            # them here. The plots are still uploaded as job artifacts below.
+            grep -v 'artifact://' "${BENCHMARK_OUTPUT_DIR}/report.md" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No benchmark report was produced." >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Upload benchmark artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: benchmark-results-default-${{ matrix.suite }}
+          path: ${{ env.BENCHMARK_OUTPUT_DIR }}/
+          if-no-files-found: ignore
+      # BenchmarkComments.yml publishes one comment after CI completes.
+
+  benchmarks-distributed:
+    name: Benchmarks (${{ matrix.topology.name }}, vs master, ${{ matrix.suite }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    # Each suite compares both revisions on the same free 4-vCPU runner.
+    # Split compilation/setup across jobs without reducing coverage.
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [array, linalg, sparse, stencil]
+        topology:
+          - {name: Distributed, artifact: distributed, threads: '1', workers: '3:1'}
+          - {name: Distributed+Threads, artifact: distributed-threads, threads: '2', workers: '1:2'}
+    if: ${{ !contains(github.event.head_commit.message, '[skip tests]') && !contains(github.event.head_commit.message, '[skip benchmarks]') }}
+    env:
+      BENCHMARK: '${{ matrix.suite }}:dagger'
+      BENCHMARK_BASE_REV: master
+      # Multiple OS processes on a shared runner are noisier than the
+      # single-process default job, so allow more slack before flagging a
+      # regression.
+      BENCHMARK_REGRESSION_THRESHOLD: '0.35'
+      # Count the driver too: either 4×1 or 2×2, within the free 4-vCPU budget.
+      BENCHMARK_CI_THREADS: '${{ matrix.topology.threads }}'
+      BENCHMARK_PROCS: '${{ matrix.topology.workers }}'
+      # Parallelism belongs to Dagger; avoid a separate BLAS pool per process.
+      OPENBLAS_NUM_THREADS: '1'
+      BENCHMARK_OUTPUT_DIR: benchmark_results_distributed
+      BENCHMARK_SCALE: '[256, 1024]'
+      # See the `benchmarks` job: both tiles, so neither the many-small-chunks
+      # nor the few-large-chunks regime goes unmeasured.
+      BENCHMARK_BLOCKSIZE: '[128, 512]'
+      # Setup and GC count against this budget; 3 s often yielded one sample.
+      BENCHMARK_SECONDS: '30'
+      BENCHMARK_SAMPLES: '5'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Fetch base revision
+        run: git fetch -f origin "$BENCHMARK_BASE_REV:$BENCHMARK_BASE_REV" || git fetch origin "$BENCHMARK_BASE_REV" || true
+      - uses: julia-actions/setup-julia@v3
+        with:
+          version: '1'
+          arch: x64
+      - uses: julia-actions/cache@v3
+      - name: Run benchmarks (current vs master, Distributed)
+        run: julia --color=yes benchmark/ci.jl
+      - name: Write job summary
+        if: always()
+        run: |
+          if [ -f "${BENCHMARK_OUTPUT_DIR}/report.md" ]; then
+            grep -v 'artifact://' "${BENCHMARK_OUTPUT_DIR}/report.md" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No benchmark report was produced." >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Upload benchmark artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: benchmark-results-${{ matrix.topology.artifact }}-${{ matrix.suite }}
+          path: ${{ env.BENCHMARK_OUTPUT_DIR }}/
+          if-no-files-found: ignore
+
+  benchmarks-mpi:
+    name: Benchmarks (${{ matrix.topology.name }}, vs master, ${{ matrix.suite }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    # Each suite compares both revisions on the same free 4-vCPU runner.
+    # Split compilation/setup across jobs without reducing coverage.
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [array, linalg, sparse, stencil]
+        topology:
+          - {name: MPI, artifact: mpi, threads: '1', ranks: '4'}
+          - {name: MPI+Threads, artifact: mpi-threads, threads: '2', ranks: '2'}
+    if: ${{ !contains(github.event.head_commit.message, '[skip tests]') && !contains(github.event.head_commit.message, '[skip benchmarks]') }}
+    env:
+      BENCHMARK: '${{ matrix.suite }}:dagger'
+      BENCHMARK_BASE_REV: master
+      # See benchmarks-distributed: shared-runner multi-process noise.
+      BENCHMARK_REGRESSION_THRESHOLD: '0.35'
+      # 4×1 and 2×2 both use four compute threads. MPI_RANKS selects the SPMD worker.
+      BENCHMARK_CI_THREADS: '${{ matrix.topology.threads }}'
+      BENCHMARK_MPI_RANKS: '${{ matrix.topology.ranks }}'
+      # Parallelism belongs to Dagger; avoid a separate BLAS pool per process.
+      OPENBLAS_NUM_THREADS: '1'
+      BENCHMARK_OUTPUT_DIR: benchmark_results_mpi
+      BENCHMARK_SCALE: '[256, 1024]'
+      # See the `benchmarks` job: both tiles, so neither the many-small-chunks
+      # nor the few-large-chunks regime goes unmeasured.
+      BENCHMARK_BLOCKSIZE: '[128, 512]'
+      # Setup and GC count against this budget; 3 s often yielded one sample.
+      BENCHMARK_SECONDS: '30'
+      BENCHMARK_SAMPLES: '5'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Fetch base revision
+        run: git fetch -f origin "$BENCHMARK_BASE_REV:$BENCHMARK_BASE_REV" || git fetch origin "$BENCHMARK_BASE_REV" || true
+      - uses: julia-actions/setup-julia@v3
+        with:
+          version: '1'
+          arch: x64
+      - uses: julia-actions/cache@v3
+      - name: Run benchmarks (current vs master, MPI)
+        run: julia --color=yes benchmark/ci.jl
+      - name: Write job summary
+        if: always()
+        run: |
+          if [ -f "${BENCHMARK_OUTPUT_DIR}/report.md" ]; then
+            grep -v 'artifact://' "${BENCHMARK_OUTPUT_DIR}/report.md" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No benchmark report was produced." >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Upload benchmark artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: benchmark-results-${{ matrix.topology.artifact }}-${{ matrix.suite }}
+          path: ${{ env.BENCHMARK_OUTPUT_DIR }}/
+          if-no-files-found: ignore
+
+  benchmarks-report:
+    name: Benchmarks (combined summary)
+    needs: [benchmarks, benchmarks-distributed, benchmarks-mpi]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: ${{ always() && github.event_name == 'pull_request' }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Test benchmark report rendering
+        run: node --test .github/scripts/benchmark-report.test.cjs .github/scripts/benchmark-comment.test.cjs
+      - name: Download benchmark results
+        if: always()
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          pattern: benchmark-results-*
+          path: results
+      - name: Add combined benchmark results to job summary
+        run: |
+          node - <<'JS' >> "$GITHUB_STEP_SUMMARY"
+          const { buildReport } = require('./.github/scripts/benchmark-report.cjs');
+          const { GITHUB_SERVER_URL, GITHUB_REPOSITORY, GITHUB_RUN_ID } = process.env;
+          console.log(buildReport('results', `${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}`));
+          JS
+
+  mpi-cpu:
+    name: MPI CPU - Julia ${{ matrix.version }} / ${{ matrix.ranks }} ranks
+    runs-on: ubuntu-latest
+    # 4 ranks has less headroom than 2: a clean local run of test/mpi/cpu.jl at 4
+    # ranks takes ~12-13 minutes on an idle 12-core workstation (matching the
+    # ~12m historical benchmark in c13465a8's commit message, with all 398
+    # tests passing and no hang), but shared/oversubscribed `ubuntu-latest`
+    # runners reportedly take ~40 minutes and occasionally exceed 60 -- a
+    # timeout-margin problem on slower CI hardware, not a reproducible
+    # deadlock. Give the 4-rank job more slack than 2-rank needs.
+    timeout-minutes: ${{ matrix.ranks == 4 && 90 || 60 }}
+    if: ${{ !contains(github.event.head_commit.message, '[skip tests]') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        version:
+          - '1.10'   # LTS
+          - '1.11'
+          - '1.13'
+          - '1.14'
+          - '1'      # latest stable
+        ranks:
+          - 2
+          - 4
+    steps:
+      - uses: actions/checkout@v7
+      - uses: julia-actions/setup-julia@v3
+        with:
+          version: ${{ matrix.version }}
+          include-all-prereleases: ${{ matrix.version == '1.14' }}
+          arch: x64
+      - uses: julia-actions/cache@v3
+      # test/mpi/env pulls MPI (MPICH_jll by default) plus the checked-out Dagger;
+      # no system MPI installation is required. We `develop` the checkout rather
+      # than relying on the `[sources]` entry because `[sources]` is a Julia 1.11+
+      # feature and is silently ignored on 1.10 (LTS), which would otherwise
+      # resolve a stale registered Dagger lacking the MPI API (`accelerate!`).
+      - name: Instantiate CPU MPI environment
+        run: julia --project=test/mpi/env -e 'using Pkg; Pkg.develop([PackageSpec(path=pwd()), PackageSpec(path="lib/TimespanLogging")]); Pkg.instantiate()'
+      - name: Run CPU MPI tests
+        run: julia --project=test/mpi/env test/mpi/run.jl ${{ matrix.ranks }} 2 test/mpi/cpu.jl
+
+  mpi-opencl:
+    # OpenCL runs against a CPU-backed ICD (no physical GPU required), unlike
+    # the other MPI x GPU backends (test/mpi/{cuda,rocm,oneapi,metal}.jl),
+    # which need real hardware and only run on the Buildkite GPU queues (see
+    # .buildkite/pipeline.yml). This mirrors those Buildkite jobs' structure
+    # (Julia 1.11, 2 ranks, 2 threads) but runs here since GitHub-hosted
+    # runners are sufficient.
+    name: Julia 1.11 (OpenCL, MPI)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    if: ${{ !contains(github.event.head_commit.message, '[skip tests]') }}
+    env:
+      CI_USE_OPENCL: '1'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: julia-actions/setup-julia@v3
+        with:
+          version: '1.11'
+          arch: x64
+      - uses: julia-actions/cache@v3
+      - name: Instantiate OpenCL MPI environment
+        run: julia --project=test/openclenv -e 'using Pkg; Pkg.develop([PackageSpec(path=pwd()), PackageSpec(path="lib/TimespanLogging")]); Pkg.instantiate()'
+      - name: Run OpenCL MPI tests
+        run: julia --project=test/openclenv test/mpi/run.jl 2 2 test/mpi/opencl.jl

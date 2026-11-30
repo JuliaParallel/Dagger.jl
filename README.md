@@ -13,7 +13,10 @@
 [build-img]: https://badge.buildkite.com/d8f020afb67a5920709c2b0a29111cf596f3f052099b5b656f.svg?branch=master
 [build-url]: https://buildkite.com/julialang/dagger-dot-jl
 
-At the core of Dagger.jl is a scheduler heavily inspired by [Dask](https://docs.dask.org/en/latest/). It can run computations represented as [directed-acyclic-graphs](https://en.wikipedia.org/wiki/Directed_acyclic_graph) (DAGs) efficiently on many Julia worker processes and threads, as well as GPUs via [DaggerGPU.jl](https://github.com/JuliaGPU/DaggerGPU.jl).
+## What is Dagger?
+Dagger.jl automatically speeds up your Julia code by running tasks in parallel across all your CPU cores, GPUs, and even multiple computers, without you having to manage the complex coordination yourself. Just wrap your function calls with `Dagger.@spawn` (similar to `@async`), and Dagger figures out the optimal way to distribute the work and move data around, making it especially powerful for nested loops, large datasets, and GPU acceleration that would otherwise require extensive manual parallelization.
+
+At the core of Dagger.jl is a scheduler heavily inspired by [Dask](https://docs.dask.org/en/latest/). It can run computations represented as [directed-acyclic-graphs](https://en.wikipedia.org/wiki/Directed_acyclic_graph) (DAGs) efficiently on many Julia worker processes (via Distributed.jl or MPI) and threads, as well as GPUs.
 
 *The **DTable** has been moved out of this repository. You can now find it [here](https://github.com/JuliaParallel/DTables.jl).*
 
@@ -106,17 +109,18 @@ For help and discussion, we suggest asking in the following places:
 
 ## References
 ```bibtex
-@article{dagger1,
-  title={{{Dynamic Task Scheduling with Data Dependency Awareness Using Julia}},
+@inproceedings{alomairy2024dynamic,
+  title={Dynamic Task Scheduling with Data Dependency Awareness Using Julia},
   author={Alomairy, Rabab and Tome, Felipe and Samaroo, Julian and Edelman, Alan},
-  pages={1--6},
+  booktitle={2024 IEEE High Performance Extreme Computing Conference (HPEC)},
+  pages={1--7},
   year={2024},
-  publisher={MIT Open Access Articles}
+  organization={IEEE}
 }
 ```
 ```bibtex
 @article{dagger2,
-  title={{{Efficient Dynamic Task Scheduling in Heterogeneous Environments with Julia}},
+  title={Efficient Dynamic Task Scheduling in Heterogeneous Environments with Julia},
   author={Samaroo, Julian and Alomairy, Rabab and  and Giordano, Mose and Edelman, Alan},
   year={2024},
   publisher={MIT Open Access Articles}

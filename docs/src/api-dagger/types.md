@@ -16,7 +16,6 @@ DTask
 ## Task Options Types
 ```@docs
 Options
-Sch.ThunkOptions
 Sch.SchedulerOptions
 ```
 
@@ -70,4 +69,7 @@ UnitDomain
 Events.BytesAllocd
 Events.ProcessorSaturation
 Events.WorkerSaturation
+Events.GCStats
+Events.LockContentionMetrics
+Events.CompileTimeMetrics
 ```

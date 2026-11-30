@@ -12,9 +12,9 @@ or `spawn` if it's more convenient:
 
 `Dagger.spawn(f, Dagger.Options(options), args...; kwargs...)`
 
-When called, it creates an [`DTask`](@ref) (also known as a "thunk" or
-"task") object representing a call to function `f` with the arguments `args` and
-keyword arguments `kwargs`. If it is called with other thunks as args/kwargs,
+When called, it creates an [`DTask`](@ref) (also known as a "task" or
+"thunk") object representing a call to function `f` with the arguments `args` and
+keyword arguments `kwargs`. If it is called with other tasks as args/kwargs,
 such as in `Dagger.@spawn f(Dagger.@spawn g())`, then, in this example, the
 function `f` gets passed the results of executing `g()`, once that result is
 available. If `g()` isn't yet finished executing, then the execution of `f`
@@ -29,23 +29,16 @@ it'll be passed as-is to the function `f` (with some exceptions).
 
 !!! note "Task / thread occupancy"
     By default, `Dagger` assumes that tasks saturate the thread they are running on and does not try to schedule other tasks on the thread.
-    This default can be controlled by specifying [`Sch.ThunkOptions`](@ref) (more details can be found under [Scheduler and Thunk options](@ref)).
+    This default can be controlled by specifying [`Options`](@ref Dagger.Options) (more details can be found under [Task and Scheduler options](@ref)).
     The section [Changing the thread occupancy](@ref) shows a runnable example of how to achieve this.
 
 ## Options
 
 The [`Options`](@ref Dagger.Options) struct in the second argument position is
 optional; if provided, it is passed to the scheduler to control its
-behavior. [`Options`](@ref Dagger.Options) contains a `NamedTuple` of option
-key-value pairs, which can be any of:
-- Any field in [`Sch.ThunkOptions`](@ref) (see [Scheduler and Thunk options](@ref))
-- `meta::Bool` -- Pass the input [`Chunk`](@ref) objects themselves to `f` and
-  not the value contained in them.
-
-There are also some extra options that can be passed, although they're considered advanced options to be used only by developers or library authors:
-- `get_result::Bool` -- return the actual result to the scheduler instead of [`Chunk`](@ref) objects. Used when `f` explicitly constructs a [`Chunk`](@ref) or when return value is small (e.g. in case of reduce)
-- `persist::Bool` -- the result of this Thunk should not be released after it becomes unused in the DAG
-- `cache::Bool` -- cache the result of this Thunk such that if the thunk is evaluated again, one can just reuse the cached value. If it’s been removed from cache, recompute the value.
+behavior. [`Options`](@ref Dagger.Options) contains option
+key-value pairs, which can be any field in [`Options`](@ref Dagger.Options)
+(see [Task and Scheduler options](@ref)).
 
 ## Simple example
 
@@ -66,7 +59,7 @@ s = Dagger.@spawn combine(p, q, r)
 @assert fetch(s) == 16
 ```
 
-The thunks `p`, `q`, `r`, and `s` have the following structure:
+The tasks `p`, `q`, `r`, and `s` have the following structure:
 
 ![graph](https://user-images.githubusercontent.com/25916/26920104-7b9b5fa4-4c55-11e7-97fb-fe5b9e73cae6.png)
 
@@ -123,23 +116,39 @@ x::DTask
 @assert fetch(x) == 3 # fetch the result of `@spawn`
 ```
 
-This is useful for nested execution, where an `@spawn`'d thunk calls `@spawn`. This is detailed further in [Dynamic Scheduler Control](@ref).
+This is useful for nested execution, where an `@spawn`'d task calls `@spawn`.
+This is detailed further in [Dynamic Scheduler Control](@ref).
+
+## Options
+
+The [`Options`](@ref Dagger.Options) struct in the second argument position is
+optional; if provided, it is passed to the scheduler to control its
+behavior. [`Options`](@ref Dagger.Options) contains a `NamedTuple` of option
+key-value pairs, which can be any of:
+- Any field in [`Options`](@ref Dagger.Options) (see [Task and Scheduler options](@ref))
+- `meta::Bool` -- Pass the input [`Chunk`](@ref) objects themselves to `f` and
+  not the value contained in them.
+
+There are also some extra options that can be passed, although they're considered advanced options to be used only by developers or library authors:
+- `get_result::Bool` -- return the actual result to the scheduler instead of [`Chunk`](@ref) objects. Used when `f` explicitly constructs a [`Chunk`](@ref) or when return value is small (e.g. in case of reduce)
+- `persist::Bool` -- the result of this Thunk should not be released after it becomes unused in the DAG
+- `cache::Bool` -- cache the result of this Thunk such that if the thunk is evaluated again, one can just reuse the cached value. If it’s been removed from cache, recompute the value.
 
 ## Errors
 
-If a thunk errors while running under the eager scheduler, it will be marked as
-having failed, all dependent (downstream) thunks will be marked as failed, and
-any future thunks that use a failed thunk as input will fail. Failure can be
+If a task errors while running under the eager scheduler, it will be marked as
+having failed, all dependent (downstream) tasks will be marked as failed, and
+any future tasks that use a failed task as input will fail. Failure can be
 determined with `fetch`, which will re-throw the error that the
-originally-failing thunk threw. `wait` and `isready` will *not* check whether a
-thunk or its upstream failed; they only check if the thunk has completed, error
+originally-failing task threw. `wait` and `isready` will *not* check whether a
+task or its upstream failed; they only check if the task has completed, error
 or not.
 
 This failure behavior is not the default for lazy scheduling ([Lazy API](@ref)),
-but can be enabled by setting the scheduler/thunk option ([Scheduler and Thunk options](@ref))
+but can be enabled by setting the scheduler/task option ([Task and Scheduler options](@ref))
 `allow_error` to `true`.  However, this option isn't terribly useful for
-non-dynamic usecases, since any thunk failure will propagate down to the output
-thunk regardless of where it occurs.
+non-dynamic usecases, since any task failure will propagate down to the output
+task regardless of where it occurs.
 
 ## Cancellation
 
@@ -168,6 +177,11 @@ specified). Additionally, if Dagger's scheduler needs to be restarted for any
 reason, one can call `Dagger.cancel!(;halt_sch=true)` to stop the scheduler and
 all tasks. The scheduler will be automatically restarted on the next
 `@spawn`/`spawn` call.
+
+Each of these calls logs a warning saying what it cancelled and whether it
+halted the scheduler; a call that did neither (for example, on a task that has
+already finished) logs nothing. Pass `warn=false` to `cancel!` to leave the
+warning out.
 
 ## Lazy API
 
@@ -198,7 +212,7 @@ end
 ```
 
 Alternatively, if you want to compute but not fetch the result of a lazy
-operation, you can call `compute` on the thunk. This will return a `Chunk`
+operation, you can call `compute` on the task. This will return a `Chunk`
 object which references the result (see [Chunks](@ref) for more details):
 
 ```julia
@@ -215,16 +229,14 @@ Note that, as a legacy API, usage of the lazy API is generally discouraged for m
 - Distinct schedulers don't share runtime metrics or learned parameters, thus causing the scheduler to act less intelligently
 - Distinct schedulers can't share work or data directly
 
-## Scheduler and Thunk options
+## Task and Scheduler options
 
 While Dagger generally "just works", sometimes one needs to exert some more
 fine-grained control over how the scheduler allocates work. There are two
-parallel mechanisms to achieve this: Scheduler options (from
-[`Sch.SchedulerOptions`](@ref)) and Thunk options (from
-[`Sch.ThunkOptions`](@ref)). These two options structs contain many shared
-options, with the difference being that Scheduler options operate
-globally across an entire DAG, and Thunk options operate on a thunk-by-thunk
-basis.
+parallel mechanisms to achieve this: Task options (from [`Options`](@ref Dagger.Options)) and
+Scheduler options (from [`Sch.SchedulerOptions`](@ref)). Scheduler
+options operate globally across an entire DAG, and Task options operate on a
+task-by-task basis.
 
 Scheduler options can be constructed and passed to `collect()` or `compute()`
 as the keyword argument `options` for lazy API usage:
@@ -238,7 +250,7 @@ compute(t; options=opts)
 collect(t; options=opts)
 ```
 
-Thunk options can be passed to `@spawn/spawn`, `@par`, and `delayed` similarly:
+Task options can be passed to `@spawn/spawn`, `@par`, and `delayed` similarly:
 
 ```julia
 # Execute on worker 1
@@ -251,8 +263,9 @@ delayed(+; single=1)(1, 2)
 
 ## Changing the thread occupancy
 
-One of the supported [`Sch.ThunkOptions`](@ref) is the `occupancy` keyword.
-This keyword can be used to communicate that a task is not expected to fully saturate a CPU core (e.g. due to being IO-bound).
+One of the supported [`Options`](@ref Dagger.Options) is the `occupancy` keyword.
+This keyword can be used to communicate that a task is not expected to fully
+saturate a CPU core (e.g. due to being IO-bound).
 The basic usage looks like this:
 
 ```julia
@@ -317,4 +330,152 @@ In comparison, the `outer_low_occupancy` snippet should show results like this:
   0.107495 seconds (28.56 k allocations: 1.940 MiB)
   0.109904 seconds (55.03 k allocations: 3.631 MiB)
   0.117239 seconds (87.95 k allocations: 5.372 MiB)
+```
+
+## Different ways to spawn tasks
+
+Beyond the standard function call syntax `Dagger.@spawn f(args...)`, Dagger also supports several other convenient ways to spawn tasks, mirroring Julia's own syntax variations.
+
+### Broadcast
+
+Tasks can be spawned using Julia's broadcast syntax. This is useful for applying an operation element-wise to collections.
+
+```julia
+using Dagger
+A = rand(4)
+B = rand(4)
+
+# Spawn a task to compute A .+ B
+add_task = Dagger.@spawn A .+ B
+@assert fetch(add_task) ≈ A .+ B
+
+x = randn(100)
+abs_task = Dagger.@spawn abs.(x)
+@assert fetch(abs_task) == abs.(x)
+```
+
+### Do block
+
+Dagger supports spawning tasks using Julia's `do` block syntax, which is often used for functions that take another function as an argument, especially anonymous functions.
+
+```julia
+using Dagger
+A = rand(4)
+
+# Spawn a task using a do block with sum
+sum_do_task = Dagger.@spawn sum(A) do a
+    a + 1
+end
+@assert fetch(sum_do_task) ≈ sum(a -> a + 1, A)
+
+# Spawn a task with a function that accepts a do block
+do_f = f -> f(42)
+do_task = Dagger.@spawn do_f() do x
+    x + 1
+end
+@assert fetch(do_task) == 43
+```
+
+### Anonymous direct call
+
+Tasks can be spawned directly from anonymous function definitions.
+
+```julia
+using Dagger
+A = rand(4)
+
+# Spawn a task from an anonymous function
+anon_task = Dagger.@spawn A -> sum(A)
+@assert fetch(anon_task) == sum(A)
+
+# Anonymous function with closed-over arguments
+dims = 1
+anon_kwargs_task = Dagger.@spawn A -> sum(A; dims=dims)
+@assert fetch(anon_kwargs_task) == sum(A; dims=dims)
+```
+
+### Getindex
+
+Spawning tasks that retrieve elements from indexable collections, such as arrays, using index notation is supported.
+
+```julia
+using Dagger
+A = rand(4, 4)
+
+# Spawn a task to get A[1, 2]
+getindex_task1 = Dagger.@spawn A[1, 2]
+@assert fetch(getindex_task1) == A[1, 2]
+
+# Spawn a task to get A[2] (linear indexing)
+getindex_task2 = Dagger.@spawn A[2]
+@assert fetch(getindex_task2) == A[2]
+
+# Getindex from a DTask result
+B_task = Dagger.@spawn rand(4, 4)
+getindex_task_from_dtask = Dagger.@spawn B_task[1, 2]
+@assert fetch(getindex_task_from_dtask) == fetch(B_task)[1, 2]
+
+R = Ref(42)
+# Spawn a task to get R[]
+ref_getindex_task = Dagger.@spawn R[]
+@assert fetch(ref_getindex_task) == 42
+```
+
+### Setindex!
+
+Similarly, tasks can be spawned to modify elements of mutable collections (such as arrays). The object being modified must be running under Datadeps, or wrapped with `Dagger.@mutable`, to ensure that its contents can be mutated correctly.
+
+```julia
+using Dagger
+A = Dagger.@mutable rand(4, 4)
+
+# Spawn a task to set A[1, 2] = 3.0
+setindex_task1 = Dagger.@spawn A[1, 2] = 3.0
+fetch(setindex_task1) # Wait for the setindex! to complete
+@assert fetch(Dagger.@spawn A[1, 2]) == 3.0
+
+# Spawn a task to set A[2] = 4.0 (linear indexing)
+setindex_task2 = Dagger.@spawn A[2] = 4.0
+fetch(setindex_task2)
+@assert fetch(Dagger.@spawn A[2]) == 4.0
+
+R = Dagger.@mutable Ref(42)
+# Spawn a task to set R[] = 43
+ref_setindex_task = Dagger.@spawn R[] = 43
+fetch(ref_setindex_task)
+@assert fetch(Dagger.@spawn R[]) == 43
+```
+
+### NamedTuple
+
+Tasks can be spawned to conveniently create `NamedTuple`s.
+
+```julia
+using Dagger
+
+# Spawn a task to create a NamedTuple
+nt_task = Dagger.@spawn (;a=1, b=2)
+@assert fetch(nt_task) == (;a=1, b=2)
+
+# Spawn a task to create an empty NamedTuple
+empty_nt_task = Dagger.@spawn (;)
+@assert fetch(empty_nt_task) == (;)
+```
+
+### Getproperty
+
+Tasks can be spawned to access properties of `NamedTuple`s (or other objects supporting `getproperty`).
+
+```julia
+using Dagger
+nt = (;a=1, b=2)
+
+# Spawn a task to get nt.b
+getprop_task = Dagger.@spawn nt.b
+@assert fetch(getprop_task) == nt.b
+
+# Getproperty from a DTask result
+nt2_task = Dagger.@spawn (;a=1, b=3)
+getprop_task_from_dtask = Dagger.@spawn nt2_task.b
+@assert fetch(getprop_task_from_dtask) == fetch(nt2_task).b
 ```

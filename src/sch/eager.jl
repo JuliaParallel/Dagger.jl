@@ -1,12 +1,13 @@
 const EAGER_INIT = Threads.Atomic{Bool}(false)
-const EAGER_READY = Base.Event()
-const EAGER_ID_MAP = LockedObject(Dict{UInt64,Int}())
+# Condition variable used to synchronize EAGER_STATE changes.
+# Waiters must hold this lock, check EAGER_STATE[], and wait in a loop.
+const EAGER_STATE_LOCK = Threads.Condition()
 const EAGER_CONTEXT = Ref{Union{Context,Nothing}}(nothing)
 const EAGER_STATE = Ref{Union{ComputeState,Nothing}}(nothing)
 
 function eager_context()
     if EAGER_CONTEXT[] === nothing
-        EAGER_CONTEXT[] = Context([myid(),workers()...])
+        EAGER_CONTEXT[] = Context(procs())
     end
     return EAGER_CONTEXT[]
 end
@@ -16,22 +17,51 @@ function init_eager()
         throw(ConcurrencyViolationError("init_eager can only be called on worker 1"))
     end
     if Threads.atomic_xchg!(EAGER_INIT, true)
-        wait(EAGER_READY)
+        # Secondary path: another caller is initializing or the scheduler is already running.
+        # Wait (under the condition lock) for EAGER_STATE to become non-nothing (ready) or
+        # for EAGER_INIT to become false (scheduler exited without becoming ready).
+        @lock EAGER_STATE_LOCK begin
+            while EAGER_STATE[] === nothing && EAGER_INIT[]
+                wait(EAGER_STATE_LOCK)
+            end
+        end
         if EAGER_STATE[] === nothing
             throw(ConcurrencyViolationError("Eager scheduler failed to start"))
         end
         return
     end
+
+    # Primary path: we won the CAS, so we're responsible for starting the scheduler.
     ctx = eager_context()
-    errormonitor_tracked("eager compute()", Threads.@spawn try
+    # N.B. Built as a `@task` (rather than `@async`) so that its dynamic scope
+    # can be cleared before it starts: `init_eager` runs on whichever task
+    # happened to submit first, which may well be inside a
+    # `Dagger.with_options(...)` block, and this task -- plus every processor
+    # runner, task-executor and helper descending from it -- lives for the rest
+    # of the session. It is kept sticky, exactly as `@async` had it, to prevent
+    # the scheduler task from running on a different thread than the one that
+    # is likely submitting work, as otherwise the scheduler task might sleep
+    # while holding the scheduler lock and prevent work submission until it
+    # wakes up. Further testing is needed.
+    sched_task = @task try
         sopts = SchedulerOptions(;allow_errors=true)
         opts = Dagger.Options((;scope=Dagger.ExactScope(Dagger.ThreadProc(1, 1)),
-                                occupancy=Dict(Dagger.ThreadProc=>0)))
+                                occupancy=Dict(Dagger.ThreadProc=>0),
+                                time_util=Dict(Dagger.ThreadProc=>0)))
         Dagger.compute(ctx, Dagger._delayed(eager_thunk, opts)();
                        options=sopts)
     catch err
         # Scheduler halting is considered normal
         err isa SchedulerHaltedException && return
+        # So is a halt requested by `cancel!(; halt_sch=true)`, which warns about
+        # it on the caller's side. The halt ends the eager task normally; should
+        # a cancellation interrupt it anyway, say so briefly instead of printing
+        # a scheduler error with its backtrace.
+        state = EAGER_STATE[]
+        if state !== nothing && state.halt_cancelled[]
+            @warn "Dagger's eager scheduler task was interrupted while `cancel!` halted the scheduler"
+            return
+        end
 
         iob = IOContext(IOBuffer(), :color=>true)
         println(iob, "Error in eager scheduler:")
@@ -41,26 +71,44 @@ function init_eager()
         seek(iob.io, 0)
         write(stderr, iob)
     finally
-        # N.B. Sequence order matters to ensure that observers can see that we failed to start
-        EAGER_STATE[] = nothing
-        notify(EAGER_READY)
-        reset(EAGER_READY)
-        lock(EAGER_ID_MAP) do id_map
-            empty!(id_map)
+        # Clear EAGER_INIT and EAGER_STATE together under the condition lock.
+        # Doing both atomically under the lock prevents a race where a new
+        # scheduler sets EAGER_STATE between our atomic_xchg! and our lock
+        # acquisition: the new scheduler also needs the lock to set EAGER_STATE,
+        # so it is forced to wait until after our cleanup, guaranteeing that
+        # our EAGER_STATE=nothing write cannot overwrite the new state.
+        @lock EAGER_STATE_LOCK begin
+            Threads.atomic_xchg!(EAGER_INIT, false)
+            EAGER_STATE[] = nothing
+            notify(EAGER_STATE_LOCK; all=true)
         end
-        Threads.atomic_xchg!(EAGER_INIT, false)
-    end)
-    wait(EAGER_READY)
+    end
+    sched_task.sticky = true
+    Dagger.clear_task_scope!(sched_task)
+    errormonitor_tracked("eager compute()", schedule(sched_task))
+
+    # Wait for eager_thunk to set EAGER_STATE[].
+    # Loop to handle spurious wakeups and wakeups from old-scheduler cleanup.
+    @lock EAGER_STATE_LOCK begin
+        while EAGER_STATE[] === nothing && EAGER_INIT[]
+            wait(EAGER_STATE_LOCK)
+        end
+    end
     if EAGER_STATE[] === nothing
         throw(ConcurrencyViolationError("Eager scheduler failed to start"))
     end
 end
+
 function eager_thunk()
     exec!(Dagger.sch_handle()) do ctx, state, task, tid, _
-        EAGER_STATE[] = state
+        # Set EAGER_STATE and notify all waiters under the condition lock so that
+        # init_eager's primary wait loop sees the new state atomically.
+        @lock EAGER_STATE_LOCK begin
+            EAGER_STATE[] = state
+            notify(EAGER_STATE_LOCK; all=true)
+        end
         return
     end
-    notify(EAGER_READY)
     wait(Dagger.Sch.EAGER_STATE[].halt)
 end
 
@@ -73,10 +121,8 @@ function thunk_yield(f)
         h = sch_handle()
         tls = Dagger.get_tls()
         proc = Dagger.task_processor()
-        proc_istate = proc_states(tls.sch_uid) do states
-            states[proc].state
-        end
-        task_occupancy = tls.task_spec[4]
+        proc_istate = proc_state(tls.sch_uid, proc).state
+        task_occupancy = tls.task_spec.est_occupancy
 
         # Decrease our occupancy and inform the processor to reschedule
         lock(proc_istate.queue) do _
@@ -108,29 +154,14 @@ function thunk_yield(f)
     end
 end
 
-eager_cleanup(t::Dagger.DTaskFinalizer) =
-    errormonitor_tracked("eager_cleanup $(t.uid)", Threads.@spawn eager_cleanup(EAGER_STATE[], t.uid))
-function eager_cleanup(state, uid)
-    tid = nothing
-    lock(EAGER_ID_MAP) do id_map
-        if !haskey(id_map, uid)
-            return
-        end
-        tid = id_map[uid]
-        delete!(id_map, uid)
-    end
-    tid === nothing && return
-    lock(state.lock) do
-        # N.B. cache and errored expire automatically
-        delete!(state.thunk_dict, tid)
-    end
-end
-
 function _find_thunk(e::Dagger.DTask)
-    tid = lock(EAGER_ID_MAP) do id_map
-        id_map[e.uid]
-    end
+    # Eager DTask uids share the Sch thunk id counter (`thunk.id = Int(uid)`).
+    tid = Int(e.uid)
     lock(EAGER_STATE[].lock) do
-        unwrap_weak_checked(EAGER_STATE[].thunk_dict[tid])
+        lock(EAGER_STATE[].thunk_dict) do d
+            unwrap_weak_checked(d[tid])
+        end
     end
 end
+# Eager DTask uid and Sch thunk id are the same value.
+Dagger.task_id(t::Dagger.DTask) = Int(t.uid)

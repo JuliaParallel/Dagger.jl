@@ -21,8 +21,8 @@ import Dagger: Chunk
     end
     MulProc() = MulProc(myid())
     Dagger.get_parent(mp::MulProc) = OSProc(mp.owner)
-    Dagger.move(src::MulProc, dest::Dagger.OSProc, x::Function) = Base.:*
-    Dagger.move(src::MulProc, dest::Dagger.ThreadProc, x::Function) = Base.:*
+    Dagger.move(src::MulProc, dest::Dagger.OSProc, ::Function) = Base.:*
+    Dagger.move(src::MulProc, dest::Dagger.ThreadProc, ::Function) = Base.:*
 end
 
 @testset "@par" begin
@@ -49,10 +49,140 @@ end
 end
 
 @testset "@spawn" begin
-    @test_throws_unwrap ConcurrencyViolationError remotecall_fetch(last(workers())) do
-        Dagger.Sch.init_eager()
+    if nprocs() > 1
+        @test_throws_unwrap ConcurrencyViolationError remotecall_fetch(last(workers())) do
+            Dagger.Sch.init_eager()
+        end
     end
+    # The eager scheduler is started lazily, on the first `@spawn`. Return to a
+    # virgin state first (as test/allocations.jl does at its end) so this holds
+    # whichever suites ran before us in this process -- otherwise the assertion
+    # is only valid when this file happens to run first, and any subset run
+    # (e.g. `--test options --test thunk`) fails here for no real reason.
+    Dagger.cancel!(;halt_sch=true)
+    Dagger.Sch.EAGER_CONTEXT[] = nothing
     @test Dagger.Sch.EAGER_CONTEXT[] === nothing
+    @test fetch(Dagger.@spawn 1+1) == 2
+    @test Dagger.Sch.EAGER_CONTEXT[] !== nothing
+    @testset "halting the scheduler by cancellation warns, without a scheduler error" begin
+        # `cancel!(;halt_sch=true)` used to interrupt the eager scheduler's own
+        # task, which was printed as "Error in eager scheduler" with a backtrace;
+        # the halt itself is announced by a warning
+        path, io = mktemp()
+        try
+            elapsed = redirect_stderr(io) do
+                # Nothing was running, so only the halt is reported
+                @test_logs (:warn, r"^Halted Dagger's eager scheduler \(`cancel!` with `halt_sch=true`\)") @elapsed Dagger.cancel!(;halt_sch=true)
+            end
+            close(io)
+            @test !occursin("Error in eager scheduler", read(path, String))
+            # The halt drains running work for at most 5 s, and the root task it
+            # no longer interrupts must not count as running work: waiting for
+            # it ran out the whole timeout on every halt (it takes about 0.1 s)
+            @test elapsed < 3.0
+        finally
+            rm(path; force=true)
+        end
+        Dagger.Sch.EAGER_CONTEXT[] = nothing
+        @test fetch(Dagger.@spawn 1+1) == 2
+        # ...while a real task's cancellation is still drained before the halt:
+        # its result comes from the scheduler, not from the halt's teardown
+        t = Dagger.@spawn sleep(10)
+        sleep(0.5)
+        elapsed = @test_logs (:warn, r"halted Dagger's eager scheduler") @elapsed Dagger.cancel!(;halt_sch=true)
+        err = try fetch(t); nothing catch e; e end
+        @test err isa Dagger.DTaskFailedException
+        @test Dagger.Sch.unwrap_nested_exception(err) isa InterruptException
+        @test elapsed < 3.0
+        Dagger.Sch.EAGER_CONTEXT[] = nothing
+        @test fetch(Dagger.@spawn 1+1) == 2
+    end
+    @testset "cancelling every task leaves the scheduler running" begin
+        # Without `halt_sch`, `cancel!()` cancels the tasks, not the scheduler
+        @test fetch(Dagger.@spawn 1+1) == 2
+        state = Dagger.Sch.EAGER_STATE[]
+        t = Dagger.@spawn sleep(2)
+        sleep(0.5)
+        path, io = mktemp()
+        try
+            redirect_stderr(io) do
+                @test_logs (:warn, r"Cancelled every Dagger task \(`cancel!`\)") Dagger.cancel!()
+                err = try fetch(t); nothing catch e; e end
+                @test Dagger.Sch.unwrap_nested_exception(err) isa InterruptException
+                # The scheduler would stop shortly after its root task was interrupted
+                @test timedwait(() -> Dagger.Sch.EAGER_STATE[] !== state, 2.0) === :timed_out
+            end
+            close(io)
+            @test !occursin("Error in eager scheduler", read(path, String))
+        finally
+            rm(path; force=true)
+        end
+        @test Dagger.Sch.EAGER_STATE[] === state
+        @test fetch(Dagger.@spawn 1+1) == 2
+    end
+    @testset "cancelling one task warns, unless asked not to or already finished" begin
+        t = Dagger.@spawn sleep(2)
+        sleep(0.5)
+        @test_logs (:warn, Regex("Cancelled Dagger task $(Int(t.uid)) \\(`cancel!`\\)")) Dagger.cancel!(t)
+        @test_throws Exception fetch(t)
+        t = Dagger.@spawn sleep(2)
+        sleep(0.5)
+        @test_logs Dagger.cancel!(t; warn=false)
+        @test_throws Exception fetch(t)
+        t = Dagger.@spawn 1+1
+        @test fetch(t) == 2
+        @test_logs Dagger.cancel!(t)   # nothing left to cancel
+    end
+    @testset "cancel! warns only when it cancelled a task or halted the scheduler" begin
+        # The scheduler is live but has nothing to cancel
+        @test fetch(Dagger.@spawn 1+1) == 2
+        @test_logs Dagger.cancel!()
+        # By thunk id: a finished task is not reported, a running one is
+        t = Dagger.@spawn 1+1
+        @test fetch(t) == 2
+        @test_logs Dagger.cancel!(Int(t.uid))
+        t = Dagger.@spawn sleep(2)
+        sleep(0.5)
+        @test_logs (:warn, Regex("^Cancelled Dagger task $(Int(t.uid)) \\(`cancel!`\\)")) Dagger.cancel!(Int(t.uid))
+        @test_throws Exception fetch(t)
+        # Hold the scheduler lock across both requests so the first result
+        # remains pending when the second cancellation runs.
+        started = Base.Event()
+        release = Base.Event()
+        t = Dagger.spawn(Dagger.Options(; scope=Dagger.scope(worker=1))) do
+            notify(started)
+            wait(release)
+        end
+        wait(started)
+        try
+            state = Dagger.Sch.EAGER_STATE[]
+            lock(state.lock) do
+                @test Dagger._cancel!(state, Int(t.uid), false, true, false)
+                @test !Dagger._cancel!(state, Int(t.uid), false, true, false)
+            end
+            err = try fetch(t); nothing catch e; e end
+            @test Dagger.Sch.unwrap_nested_exception(err) isa InterruptException
+        finally
+            notify(release)
+        end
+        t = Dagger.@spawn sleep(2)
+        sleep(0.5)
+        @test_logs Dagger.cancel!(Int(t.uid); warn=false)
+        @test_throws Exception fetch(t)
+        # A halt is always reported, even when the task had already finished
+        t = Dagger.@spawn 1+1
+        @test fetch(t) == 2
+        @test_logs (:warn, r"^Halted Dagger's eager scheduler \(`cancel!` with `halt_sch=true`\)") Dagger.cancel!(t; halt_sch=true)
+        Dagger.Sch.EAGER_CONTEXT[] = nothing
+        @test fetch(Dagger.@spawn 1+1) == 2
+        # ...unless the caller asks for silence
+        t = Dagger.@spawn sleep(2)
+        sleep(0.5)
+        @test_logs Dagger.cancel!(; halt_sch=true, warn=false)
+        @test_throws Exception fetch(t)
+        Dagger.Sch.EAGER_CONTEXT[] = nothing
+        @test fetch(Dagger.@spawn 1+1) == 2
+    end
     @testset "per-call" begin
         x = 2
         a = @spawn x + x
@@ -69,7 +199,7 @@ end
         A = rand(4, 4)
         @test fetch(@spawn sum(A; dims=1)) ≈ sum(A; dims=1)
 
-        @test_throws_unwrap Dagger.DTaskFailedException fetch(@spawn sum(A; fakearg=2))
+        @test_throws_unwrap (Dagger.DTaskFailedException, MethodError) fetch(@spawn sum(A; fakearg=2))
 
         @test fetch(@spawn reduce(+, A; dims=1, init=2.0)) ≈
               reduce(+, A; dims=1, init=2.0)
@@ -139,6 +269,25 @@ end
         @test t isa Dagger.DTask
         @test fetch(t) == 42
     end
+    @testset "setindex!" begin
+        A = Dagger.@mutable rand(4, 4)
+
+        t = @spawn A[1, 2] = 3.0
+        @test t isa Dagger.DTask
+        @test fetch(t) == 3.0
+        @test fetch(@spawn A[1, 2]) == 3.0
+
+        t = @spawn A[2] = 4.0
+        @test t isa Dagger.DTask
+        @test fetch(t) == 4.0
+        @test fetch(@spawn A[2]) == 4.0
+
+        R = Dagger.@mutable Ref(42)
+        t = @spawn R[] = 43
+        @test t isa Dagger.DTask
+        @test fetch(t) == 43
+        @test fetch(@spawn R[]) == 43
+    end
     @testset "NamedTuple" begin
         t = @spawn (;a=1, b=2)
         @test t isa Dagger.DTask
@@ -159,6 +308,13 @@ end
         t = @spawn nt2.b
         @test t isa Dagger.DTask
         @test fetch(t) == fetch(nt2).b
+    end
+    @testset "broadcast" begin
+        x = randn(100)
+
+        t = @spawn abs.(x)
+        @test t isa Dagger.DTask
+        @test fetch(t) == abs.(x)
     end
     @testset "invalid expression" begin
         @test_throws LoadError eval(:(@spawn 1))
@@ -187,7 +343,7 @@ end
             a = @spawn error("Test")
             wait(a)
             @test isready(a)
-            @test_throws_unwrap Dagger.DTaskFailedException fetch(a)
+            @test_throws_unwrap (Dagger.DTaskFailedException, ErrorException) fetch(a)
             b = @spawn 1+2
             @test fetch(b) == 3
         end
@@ -200,8 +356,7 @@ end
             catch err
                 err
             end
-            ex = Dagger.Sch.unwrap_nested_exception(ex)
-            ex_str = sprint(io->Base.showerror(io,ex))
+            ex_str = sprint(io->Base.showerror(io, ex))
             @test occursin(r"^DTaskFailedException:", ex_str)
             @test occursin("Test", ex_str)
             @test !occursin("Root Task", ex_str)
@@ -211,36 +366,47 @@ end
             catch err
                 err
             end
-            ex = Dagger.Sch.unwrap_nested_exception(ex)
-            ex_str = sprint(io->Base.showerror(io,ex))
+            ex_str = sprint(io->Base.showerror(io, ex))
             @test occursin("Test", ex_str)
             @test occursin("Root Task", ex_str)
         end
         @testset "single dependent" begin
             a = @spawn error("Test")
             b = @spawn a+2
-            @test_throws_unwrap Dagger.DTaskFailedException fetch(a)
+            @test_throws_unwrap (Dagger.DTaskFailedException, ErrorException) fetch(a)
         end
         @testset "multi dependent" begin
             a = @spawn error("Test")
             b = @spawn a+2
             c = @spawn a*2
-            @test_throws_unwrap Dagger.DTaskFailedException fetch(b)
-            @test_throws_unwrap Dagger.DTaskFailedException fetch(c)
+            @test_throws_unwrap (Dagger.DTaskFailedException, ErrorException) fetch(b)
+            @test_throws_unwrap (Dagger.DTaskFailedException, ErrorException) fetch(c)
         end
         @testset "dependent chain" begin
             a = @spawn error("Test")
-            @test_throws_unwrap Dagger.DTaskFailedException fetch(a)
+            @test_throws_unwrap (Dagger.DTaskFailedException, ErrorException) fetch(a)
             b = @spawn a+1
-            @test_throws_unwrap Dagger.DTaskFailedException fetch(b)
+            @test_throws_unwrap (Dagger.DTaskFailedException, ErrorException) fetch(b)
             c = @spawn b+2
-            @test_throws_unwrap Dagger.DTaskFailedException fetch(c)
+            @test_throws_unwrap (Dagger.DTaskFailedException, ErrorException) fetch(c)
+        end
+        @testset "dependent chain, only the last task referenced" begin
+            # The upstream tasks can be deleted as soon as they fail
+            function chain()
+                s = @spawn sleep(1)
+                a = @spawn (s->error("Test"))(s)
+                b = @spawn a+1
+                return @spawn b+2
+            end
+            c = chain()
+            GC.gc(); GC.gc()
+            @test_throws_unwrap (Dagger.DTaskFailedException, ErrorException) fetch(c)
         end
         @testset "single input" begin
             a = @spawn 1+1
             b = @spawn (a->error("Test"))(a)
             @test fetch(a) == 2
-            @test_throws_unwrap Dagger.DTaskFailedException fetch(b)
+            @test_throws_unwrap (Dagger.DTaskFailedException, ErrorException) fetch(b)
         end
         @testset "multi input" begin
             a = @spawn 1+1
@@ -248,7 +414,7 @@ end
             c = @spawn ((a,b)->error("Test"))(a,b)
             @test fetch(a) == 2
             @test fetch(b) == 4
-            @test_throws_unwrap Dagger.DTaskFailedException fetch(c)
+            @test_throws_unwrap (Dagger.DTaskFailedException, ErrorException) fetch(c)
         end
         @testset "diamond" begin
             a = @spawn 1+1
@@ -258,65 +424,59 @@ end
             @test fetch(a) == 2
             @test fetch(b) == 3
             @test fetch(c) == 4
-            @test_throws_unwrap Dagger.DTaskFailedException fetch(d)
+            @test_throws_unwrap (Dagger.DTaskFailedException, ErrorException) fetch(d)
         end
     end
-    @testset "remote spawn" begin
-        a = fetch(Distributed.@spawnat 2 Dagger.@spawn 1+2)
-        @test Dagger.Sch.EAGER_INIT[]
-        @test fetch(Distributed.@spawnat 2 !(Dagger.Sch.EAGER_INIT[]))
-        @test a isa Dagger.DTask
-        @test fetch(a) == 3
+    if 2 in workers()
+        @testset "remote spawn" begin
+            a = fetch(Distributed.@spawnat 2 Dagger.@spawn 1+2)
+            @test Dagger.Sch.EAGER_INIT[]
+            @test fetch(Distributed.@spawnat 2 !(Dagger.Sch.EAGER_INIT[]))
+            @test a isa Dagger.DTask
+            @test fetch(a) == 3
 
-        # Mild stress-test
-        @test dynamic_fib(10) == 55
+            # Mild stress-test
+            @test dynamic_fib(10) == 55
 
-        # Errors on remote are correctly scrubbed (#430)
-        t2 = remotecall_fetch(2) do
-            t1 = Dagger.@spawn 1+"fail"
-            Dagger.@spawn t1+1
+            # Errors on remote are correctly scrubbed (#430)
+            t2 = remotecall_fetch(2) do
+                t1 = Dagger.@spawn 1+"fail"
+                Dagger.@spawn t1+1
+            end
+            @test_throws_unwrap (Dagger.DTaskFailedException, MethodError) fetch(t2)
         end
-        @test_throws_unwrap Dagger.DTaskFailedException fetch(t2)
     end
-    @testset "undefined function" begin
-        # Issues #254, #255
+    if nprocs() > 1
+        @testset "undefined function" begin
+            # Issues #254, #255
 
-        # only defined on head node
-        @eval evil_f(x) = x
+            # only defined on head node
+            @eval evil_f(x) = x
 
-        eager_thunks = map(1:10) do i
-            single = isodd(i) ? 1 : first(workers())
-            Dagger.@spawn single=single evil_f(i)
+            eager_thunks = map(1:10) do i
+                single = isodd(i) ? 1 : first(workers())
+                Dagger.@spawn single=single evil_f(i)
+            end
+
+            errored(t) = try
+                fetch(t)
+                false
+            catch
+                true
+            end
+            @test any(t->errored(t), eager_thunks)
+            @test any(t->!errored(t), eager_thunks)
         end
-
-        errored(t) = try
-            fetch(t)
-            false
-        catch
-            true
-        end
-        @test any(t->errored(t), eager_thunks)
-        @test any(t->!errored(t), eager_thunks)
     end
     @testset "function chunks" begin
         @testset "lazy API" begin
             a = delayed(+)(1,2)
             @test !(a.f isa Chunk)
+            @test a.options.scope == nothing
 
             a = delayed(+; scope=NodeScope())(1,2)
-            @test a.f isa Chunk
-            @test a.f.processor isa OSProc
-            @test a.f.scope isa NodeScope
-
-            a = delayed(+; processor=Dagger.ThreadProc(1,1))(1,2)
-            @test a.f isa Chunk
-            @test a.f.processor isa Dagger.ThreadProc
-            @test a.f.scope == DefaultScope()
-
-            a = delayed(+; processor=Dagger.ThreadProc(1,1), scope=NodeScope())(1,2)
-            @test a.f isa Chunk
-            @test a.f.processor isa Dagger.ThreadProc
-            @test a.f.scope isa NodeScope
+            @test !(a.f isa Chunk)
+            @test a.options.scope isa NodeScope
 
             @testset "Scope Restrictions" begin
                 pls = ProcessLockedStruct(Ptr{Int}(42))
@@ -326,32 +486,22 @@ end
                 @test_skip !all(x->x==43, collect(ctx, delayed(vcat)([delayed(pls)(1) for i in 1:10]...)))
                 # Positive tests (no serialization)
                 @test all(x->x==43, collect(ctx, delayed(vcat)([delayed(pls; scope=ProcessScope())(1) for i in 1:10]...)))
-                @test all(x->x==1, collect(ctx, delayed(vcat)([delayed(pls; scope=ProcessScope(first(workers())))(1) for i in 1:10]...)))
+                if nprocs() > 1
+                    @test all(x->x==1, collect(ctx, delayed(vcat)([delayed(pls; scope=ProcessScope(first(workers())))(1) for i in 1:10]...)))
+                end
             end
             @testset "Processor Data Movement" begin
                 @everywhere Dagger.add_processor_callback!(()->MulProc(), :mulproc)
-                @test collect(delayed(+; processor=MulProc())(3,4)) == 12
+                plus_chunk = Dagger.tochunk(+, MulProc())
+                @test collect(delayed(plus_chunk)(3,4)) == 12
                 @everywhere Dagger.delete_processor_callback!(:mulproc)
             end
         end
         @testset "eager API" begin
             _a = Dagger.@spawn scope=NodeScope() 1+2
             a = Dagger.Sch._find_thunk(_a)
-            @test a.f isa Chunk
-            @test a.f.processor isa OSProc
-            @test a.f.scope isa NodeScope
-
-            _a = Dagger.@spawn processor=Dagger.ThreadProc(1,1) 1+2
-            a = Dagger.Sch._find_thunk(_a)
-            @test a.f isa Chunk
-            @test a.f.processor isa Dagger.ThreadProc
-            @test a.f.scope == DefaultScope()
-
-            _a = Dagger.@spawn processor=Dagger.ThreadProc(1,1) scope=NodeScope() 1+2
-            a = Dagger.Sch._find_thunk(_a)
-            @test a.f isa Chunk
-            @test a.f.processor isa Dagger.ThreadProc
-            @test a.f.scope isa NodeScope
+            @test !(a.f isa Chunk)
+            @test a.options.scope isa NodeScope
         end
     end
     @testset "parent fetch child, one thread" begin
