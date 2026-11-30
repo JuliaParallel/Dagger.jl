@@ -285,7 +285,10 @@ raw_field_kind(::Type{F}) where {F} =
 # reflection, which a generated function may not use, so it is decided at run time, once per type.
 function raw_plain_serialize(::Type{T}) where {T}
     try
-        m = which(Serialization.serialize, Tuple{Serialization.AbstractSerializer, T})
+        # MPI.serialize uses an IOBuffer-backed Serializer. Query its actual
+        # dispatch too: a method specialized on Serializer would be invisible
+        # when asking which method accepts AbstractSerializer in general.
+        m = which(Serialization.serialize, Tuple{Serialization.Serializer{IOBuffer}, T})
         p = Base.unwrap_unionall(m.sig).parameters[3]
         return p === Any || p === Tuple
     catch
