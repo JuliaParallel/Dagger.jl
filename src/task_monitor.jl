@@ -23,6 +23,7 @@ end
 function enqueue!(queue::MonitorTaskQueue, spec::Pair{EagerTaskSpec,EagerThunk})
     track_monitor_task!(queue, spec[2])
     upper = get_options(:task_queue, EagerTaskQueue())
+    upper === queue && (upper = EagerTaskQueue())
     enqueue!(upper, spec)
 end
 
@@ -31,6 +32,7 @@ function enqueue!(queue::MonitorTaskQueue, specs::Vector{Pair{EagerTaskSpec,Eage
         track_monitor_task!(queue, task)
     end
     upper = get_options(:task_queue, EagerTaskQueue())
+    upper === queue && (upper = EagerTaskQueue())
     enqueue!(upper, specs)
 end
 

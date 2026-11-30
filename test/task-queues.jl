@@ -129,3 +129,12 @@ end
     @test length(queue.running_tasks) < 1200
     @test any(ref -> ref.value === pending, queue.running_tasks)
 end
+
+@testset "Explicit MonitorTaskQueue submits through its parent" begin
+    queue = Dagger.MonitorTaskQueue()
+    task = Dagger.with_options(;task_queue=queue) do
+        Dagger.@spawn identity(19)
+    end
+    @test fetch(task) == 19
+    @test length(queue.running_tasks) == 1
+end
