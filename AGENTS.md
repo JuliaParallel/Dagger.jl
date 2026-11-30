@@ -1078,3 +1078,11 @@ lesson.
      to cleanup as ordinary task inputs, inspect their owner-local storage
      identities, and let GC own any escaping copy. `NoAliasing` itself cannot
      answer this question because it deliberately hides the buffer's memory.
+
+104. **Rare-copy bookkeeping must be lazy at the store as well as the planner.**
+     Making `DataDepsState.unkeyed_slots` lazy still allocated an empty vector
+     in every `AliasedObjectCacheStore`, even for entirely local regions. Keep
+     the store mutable so it can allocate that vector on first use, and reload
+     the field after `move_rewrap`: a local `nothing` captured before the move
+     is stale once the move records its first copy. The warmed 50-region probe
+     fell from 36,781 allocations /2,030,528 bytes to 35,802 /1,955,776 bytes.

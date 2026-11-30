@@ -417,7 +417,7 @@ struct HistoryEntry
     task::WriterProducer
 end
 
-struct AliasedObjectCacheStore
+mutable struct AliasedObjectCacheStore
     accel::Acceleration
     keys::Vector{AbstractAliasing}
     derived::Dict{AbstractAliasing,AbstractAliasing}
@@ -444,7 +444,7 @@ struct AliasedObjectCacheStore
     # `unkeyed_object!`). They never enter `values`, so the free loop over it
     # cannot see them; `free_unkeyed_copies!` frees them instead. In creation
     # order, which is rank-uniform.
-    unkeyed::Vector{Chunk}
+    unkeyed::Union{Nothing,Vector{Chunk}}
 end
 AliasedObjectCacheStore(accel::Acceleration) =
     AliasedObjectCacheStore(accel,
@@ -455,7 +455,7 @@ AliasedObjectCacheStore(accel::Acceleration) =
                             Dict{MemorySpace,Dict{AbstractAliasing,AbstractAliasing}}(),
                             Set{Tuple{MemorySpace,AbstractAliasing}}(),
                             Vector{Pair{AbstractAliasing,Chunk}}(),
-                            Vector{Chunk}())
+                            nothing)
 
 """
     resolve_pending!(cache) -> Bool
@@ -647,7 +647,11 @@ function add_unkeyed_copy!(cache::AliasedObjectCache, value::Chunk)
     end
     @check_uniform(value)
     cache_raw = unwrap(cache.chunk)::AliasedObjectCacheStore
-    push!(cache_raw.unkeyed, value)
+    copies = cache_raw.unkeyed
+    if copies === nothing
+        copies = cache_raw.unkeyed = Chunk[]
+    end
+    push!(copies, value)
     return
 end
 
@@ -1527,7 +1531,7 @@ the same order.
 function free_unkeyed_copies!(state::DataDepsState, owner_syncdep! = nothing)
     unkeyed = state.unkeyed_slots
     unkeyed === nothing && return
-    copies = state.ainfo_backing.unkeyed
+    copies = state.ainfo_backing.unkeyed::Vector{Chunk}
     for entry in unkeyed.slots
         free_scope = ExactScope(first(processors(entry.space)))
         for i in entry.copies
@@ -1676,7 +1680,7 @@ function generate_slot!(state::DataDepsState, dest_space, data)
     timing = HIER_TIMING[]
     t0 = timing ? time_ns() : UInt64(0)
     unkeyed = state.ainfo_backing.unkeyed
-    n_unkeyed = length(unkeyed)
+    n_unkeyed = unkeyed === nothing ? 0 : length(unkeyed)
     data_chunk = if slot_is_already_in_place(data, orig_space, dest_space)
         # Nothing to move: the slot for data already in `dest_space` is the data
         # itself. Going through `move_rewrap` here would allocate a second Chunk
@@ -1701,7 +1705,8 @@ function generate_slot!(state::DataDepsState, dest_space, data)
     timing && hier_log!(LogHierSlot, 0x01, LogHierSlotId(:total), time_ns() - t0)
     logging && @logfinish ctx LogMove LogMoveId(0, ArgPosition(), to_proc, id) data_chunk
     # Any unkeyed copies made just now belong to this slot alone.
-    if length(unkeyed) > n_unkeyed
+    unkeyed = state.ainfo_backing.unkeyed
+    if unkeyed !== nothing && length(unkeyed) > n_unkeyed
         add_unkeyed_slot!(state, dest_space, data_chunk, (n_unkeyed + 1):length(unkeyed))
     end
     @assert memory_space(data_chunk) == dest_space "space mismatch! $dest_space (dest) != $(memory_space(data_chunk)) (actual) ($(typeof(data)) (data) vs. $(typeof(data_chunk)) (chunk)), spaces ($orig_space -> $dest_space)"

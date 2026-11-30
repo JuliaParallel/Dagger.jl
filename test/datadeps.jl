@@ -1248,7 +1248,7 @@ include("noaliasing_defs.jl")
             proc = first(Dagger.processors(other))
             y = Dagger.aliased_object!(_->Dagger.tochunk(Dagger.unwrap(x), proc, other), other_cache, x)
             @test Dagger.unwrap(y) === Dagger.unwrap(x)
-            @test isempty(store.unkeyed)
+            @test store.unkeyed === nothing
             y = Dagger.aliased_object!(_->Dagger.tochunk(noalias_val(1), proc, other), other_cache, x)
             @test store.unkeyed == [y]
         end
