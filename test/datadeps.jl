@@ -2,6 +2,19 @@ import Dagger: ChunkView, Chunk, AbstractAliasing, MemorySpace, ArgumentWrapper
 import Dagger: aliasing, memory_space
 using LinearAlgebra, Graphs
 
+mutable struct DirectSlotResizableMatrix{T} <: DenseArray{T,2}
+    data::Matrix{T}
+end
+Base.size(A::DirectSlotResizableMatrix) = size(A.data)
+Base.IndexStyle(::Type{<:DirectSlotResizableMatrix}) = IndexLinear()
+Base.getindex(A::DirectSlotResizableMatrix, I...) = getindex(A.data, I...)
+Base.setindex!(A::DirectSlotResizableMatrix, v, I...) = setindex!(A.data, v, I...)
+Base.strides(A::DirectSlotResizableMatrix) = strides(A.data)
+Base.pointer(A::DirectSlotResizableMatrix) = pointer(A.data)
+Dagger.can_alloc_uninit(::Dagger.CPURAMMemorySpace, ::Type{DirectSlotResizableMatrix{T}}) where T = isbitstype(T)
+Dagger.alloc_uninit(::Dagger.CPURAMMemorySpace, ::Type{DirectSlotResizableMatrix{T}}, dims::Dims{2}) where T =
+    DirectSlotResizableMatrix(Matrix{T}(undef, dims))
+
 @testset "Hierarchical timing gates" begin
     # Exercise both the identity slot and the general move_rewrap path. Timing
     # must remain available when enabled, independently of scheduler logging.
@@ -1081,6 +1094,25 @@ function test_datadeps(;args_chunks::Bool,
         M_dense[i:(i+nb-1), j:(j+nb-1)] .= fetch(M[div(i,nb)+1, div(j,nb)+1])
     end
     @test isapprox(M_dense, expected)
+end
+
+@testset "Direct slots require stable source geometry" begin
+    # Metadata only: ThreadProc construction needs no registered remote worker.
+    from_proc, to_proc = Dagger.ThreadProc(1, 1), Dagger.ThreadProc(2, 1)
+    from_space, to_space = Dagger.CPURAMMemorySpace(1), Dagger.CPURAMMemorySpace(2)
+    A = DirectSlotResizableMatrix(zeros(2, 2))
+    chunk = Dagger.tochunk(A)
+    A.data = zeros(3, 3)
+    @test Dagger.alloc_header(A) == (3, 3)
+    @test map(length, Dagger.domain(chunk).indexes) == (2, 2)
+    @test Dagger.direct_uninit_slot(Dagger.DistributedAcceleration(), chunk,
+                                   from_proc, to_proc, from_space, to_space) === nothing
+    for dims in ((2, 2), (2, 2, 2)), T in (Int64, Float64)
+        A = zeros(T, dims)
+        chunk = Dagger.tochunk(A)
+        @test Dagger.direct_uninit_slot(Dagger.DistributedAcceleration(), chunk,
+                                       from_proc, to_proc, from_space, to_space) == (typeof(A), dims)
+    end
 end
 
 @testset "A resized vector chunk gets a slot of its current length" begin

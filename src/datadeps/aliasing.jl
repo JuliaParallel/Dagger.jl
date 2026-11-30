@@ -1532,7 +1532,10 @@ takes part in each step.
 direct_uninit_slot(::Acceleration, data, from_proc, to_proc, from_space, to_space) = nothing
 function direct_uninit_slot(::DistributedAcceleration, data::Chunk, from_proc, to_proc, from_space, to_space)
     T = chunktype(data)
-    isconcretetype(T) && T <: DenseArray || return nothing
+    # Only built-in Array has fixed geometry at N >= 2. Other DenseArray
+    # implementations may replace their backing storage or resize in place,
+    # leaving the Chunk's recorded domain stale even for matrices.
+    isconcretetype(T) && T <: Array || return nothing
     # A vector can be resized after its chunk recorded its domain (by a task of
     # an earlier region, in place on its owner), and a slot sized from that
     # stale domain gets too few or too many elements. Only `move_rewrap`, which
