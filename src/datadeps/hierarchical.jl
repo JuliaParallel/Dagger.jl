@@ -1869,7 +1869,7 @@ function _hierarchical_copy_from!(state::DataDepsState, arg_w::ArgumentWrapper, 
         enqueue_remainder_copy_from!(state, origin_space, arg_w, remainder, origin_scope, write_num)
     elseif remainder isa FullCopy
         origin_scope = UnionScope(map(ExactScope, collect(processors(origin_space)))...)
-        enqueue_copy_from!(state, origin_space, arg_w, origin_scope, write_num)
+        enqueue_copy_from!(state, origin_space, arg_w, remainder, origin_scope, write_num)
     else
         @assert remainder isa NoAliasing "Expected NoAliasing, got $(typeof(remainder))"
         # Emit the same elision event as flat `distribute_tasks!`. Consumers of
@@ -1996,6 +1996,9 @@ function _hierarchical_copy_from_and_free!(partition_states::Vector{DataDepsStat
                 buf_ainfo = stored_value_ainfo(obj_cache, remote_space, ainfo)
                 gather_free_syncdeps!(state, remote_space, buf_ainfo, remote_arg,
                                       write_num, chunk_to_ainfos, free_syncdeps)
+                # Dependency tracking orders nothing on an identity-less copy,
+                # so wait for every task that used its slot instead.
+                ainfo isa CopyKey && push_copy_users_syncdeps!(state, ainfo, free_syncdeps)
                 if registry !== nothing
                     orig = get(state.remote_arg_to_original, remote_arg, nothing)
                     if orig !== nothing
