@@ -5,9 +5,22 @@
 mpi_local_location(i) = (MPI.Comm_rank(MPI.COMM_WORLD), i)
 mpi_local_child(i) = fetch(Dagger.@spawn mpi_local_location(i))
 mpi_local_nested(i) = fetch(Dagger.@spawn mpi_local_child(i))
+struct CachedRankLocalScope <: Dagger.AbstractScope
+    candidates::Set{Dagger.Processor}
+end
+Dagger.compatible_processors(scope::CachedRankLocalScope, ::Vector{<:Dagger.Processor}) =
+    scope.candidates
 
 @testset "Rank-local tasks" begin
     local_accel = Dagger.DistributedAcceleration()
+    # An extension may own and reuse its processor set. Excluding MPI wrappers
+    # must leave that source set available for later uniform placement.
+    local_proc = Dagger.ThreadProc(1, Threads.threadpoolsize(:interactive) + 1)
+    mpi_proc = first(Dagger.compatible_processors())
+    cached = CachedRankLocalScope(Set{Dagger.Processor}([local_proc, mpi_proc]))
+    filtered = Dagger.compatible_processors(local_accel, cached, Dagger.Processor[])
+    @test filtered == Set{Dagger.Processor}([local_proc])
+    @test cached.candidates == Set{Dagger.Processor}([local_proc, mpi_proc])
     for round in 1:2
         # A different number of local tasks on every rank
         n = 2 + 3rank

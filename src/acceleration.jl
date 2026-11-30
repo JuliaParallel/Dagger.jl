@@ -59,10 +59,14 @@ accel_kind(::DistributedAcceleration) = :distributed
 function compatible_processors(accel::Union{Acceleration,Nothing}, scope::AbstractScope, procs::Vector{<:Processor})
     comp = compatible_processors(scope, procs)
     accel === nothing && return comp
-    # The scope lookup returns an owned Set{Processor}; filter it in place
-    # rather than allocating another processor set on every cache miss.
-    filter!(p -> accel_matches_proc(accel, p), comp)
-    return comp
+    # Custom scope methods may return a cached set. Reuse it when no filtering
+    # is needed (the ordinary Distributed path), without ever mutating it.
+    for proc in comp
+        if !accel_matches_proc(accel, proc)
+            return Set{Processor}(p for p in comp if accel_matches_proc(accel, p))
+        end
+    end
+    return comp isa Set{Processor} ? comp : Set{Processor}(comp)
 end
 compatible_processors(accel::Union{Acceleration,Nothing}, scope::AbstractScope=get_compute_scope(), ctx::Context=Sch.eager_context()) =
     compatible_processors(accel, scope, procs(ctx))
