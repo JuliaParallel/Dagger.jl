@@ -582,8 +582,13 @@ none". Two arguments with unknown aliasing may be one object reached through
 different wrappers, which separate copies would silently split. (Dagger's own
 `aliasing` methods throw rather than return it.)
 
-This only decides slot sharing. Dependency tracking skips bare `NoAliasing`
-alone, and is unaffected.
+Datadeps treats such arguments as read-only, by-value inputs: `Out` and `InOut`
+are rejected, a slot in another memory space is a complete `move` copy rather
+than an uninitialized buffer, and no later copy-to or copy-back is scheduled.
+Private copies are released after their readers finish.
+
+Dependency tracking skips bare `NoAliasing` alone. Empty `CombinedAliasing`
+values retain their existing per-argument dependency tracking.
 """
 describes_memory(::AbstractAliasing) = true
 describes_memory(::NoAliasing) = false
