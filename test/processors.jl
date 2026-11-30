@@ -1,4 +1,4 @@
-using Distributed
+using .Distributed
 import Dagger: Context, Options, Processor, OSProc, ThreadProc, get_parent, get_processors
 
 @everywhere begin
@@ -36,9 +36,18 @@ end
     end
     @testset "Processor exhaustion" begin
         opts = Options(proclist=[OptOutProc])
-        @test_throws_unwrap (Dagger.DTaskFailedException, Dagger.Sch.SchedulingException) reason="No processors available, try widening scope" collect(delayed(sum; options=opts)([1,2,3]))
+        @test_throws_unwrap (Dagger.DTaskFailedException, Dagger.Sch.SchedulingException) reason<"No processors available, try widening scope" collect(delayed(sum; options=opts)([1,2,3]))
         opts = Options(proclist=(proc)->false)
-        @test_throws_unwrap (Dagger.DTaskFailedException, Dagger.Sch.SchedulingException) reason="No processors available, try widening scope" collect(delayed(sum; options=opts)([1,2,3]))
+        @test_throws_unwrap (Dagger.DTaskFailedException, Dagger.Sch.SchedulingException) reason<"No processors available, try widening scope" collect(delayed(sum; options=opts)([1,2,3]))
+        # The message names the task and how many candidates were left
+        opts = Options(proclist=(proc)->false)
+        msg = try
+            collect(delayed(sum; options=opts)([1,2,3])); ""
+        catch err
+            sprint(showerror, Dagger.Sch.unwrap_nested_exception(err))
+        end
+        @test occursin("candidate processor(s) after scope", msg)
+        @test occursin("sum", msg)
         opts = Options(proclist=nothing)
         @test collect(delayed(sum; options=opts)([1,2,3])) == 6
     end
@@ -61,7 +70,7 @@ end
     end
 
     @testset "Modify workers in Context" begin
-        ps = addprocs(4, exeflags="--project")
+        ps = addprocs(4, exeflags=`--project=$(Base.active_project())`)
         @everywhere ps using Dagger
 
         ctx = Context(ps[1:2])
