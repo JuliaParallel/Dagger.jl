@@ -23,6 +23,10 @@ jobs:
     if: ${{ !contains(github.event.head_commit.message, '[skip tests]') }}
     env:
       JULIA_NUM_THREADS: '1'
+      # Distributed's older releases race when used from multiple threads.
+      # Keep stdlib coverage on newer Julia while testing the supported
+      # DistributedNext transport on 1.10/1.11.
+      CI_DISTRIBUTED_PACKAGE: ${{ (matrix.version == '1.10' || matrix.version == '1.11') && 'DistributedNext' || 'Distributed' }}
     strategy:
       fail-fast: false
       matrix:
@@ -128,6 +132,7 @@ jobs:
     env:
       JULIA_NUM_THREADS: '1'
       CI_USE_OPENCL: '1'
+      CI_DISTRIBUTED_PACKAGE: DistributedNext
     steps:
       - uses: actions/checkout@v7
       - uses: julia-actions/setup-julia@v3
@@ -175,6 +180,23 @@ jobs:
       - uses: julia-actions/cache@v3
       - name: Test DaggerWebDash
         run: julia -e 'using Pkg; Pkg.develop([PackageSpec(path=pwd()), PackageSpec(path="lib/TimespanLogging"), PackageSpec(path="lib/DaggerWebDash")]); include("lib/DaggerWebDash/test/runtests.jl")'
+
+  review-tool:
+    # The review tool (review/) is Python with no dependencies beyond git. Its
+    # tests take a few seconds, so they run on every push rather than behind a
+    # path filter (GitHub can filter only whole workflows by path). They mock
+    # `gh`, so they need no token. 3.11 is the oldest Python the tool supports.
+    name: Review tool (Python unit tests)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: ${{ !contains(github.event.head_commit.message, '[skip tests]') }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Run review/ unit tests
+        run: python3 -m unittest discover -s review/tests
 
   benchmarks:
     name: Benchmarks (vs master, ${{ matrix.suite }})
@@ -246,10 +268,7 @@ jobs:
           name: benchmark-results-default-${{ matrix.suite }}
           path: ${{ env.BENCHMARK_OUTPUT_DIR }}/
           if-no-files-found: ignore
-      # PR comment posting is handled by the `benchmarks-report` job below,
-      # once this job and its Distributed/MPI siblings have all finished --
-      # a single writer avoids the suite jobs racing to read-modify-write the
-      # same PR comment.
+      # BenchmarkComments.yml publishes one comment after CI completes.
 
   benchmarks-distributed:
     name: Benchmarks (${{ matrix.topology.name }}, vs master, ${{ matrix.suite }})
@@ -376,54 +395,33 @@ jobs:
           if-no-files-found: ignore
 
   benchmarks-report:
-    name: Benchmarks (PR comment)
+    name: Benchmarks (combined summary)
     needs: [benchmarks, benchmarks-distributed, benchmarks-mpi]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     if: ${{ always() && github.event_name == 'pull_request' }}
     permissions:
       contents: read
-      pull-requests: write
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Test benchmark report rendering
         run: node --test .github/scripts/benchmark-report.test.cjs .github/scripts/benchmark-comment.test.cjs
       - name: Download benchmark results
         if: always()
         continue-on-error: true
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v8
         with:
           pattern: benchmark-results-*
           path: results
-      - name: Comment combined results on PR
-        # Best-effort: fork PRs get a read-only token, so the comment will 403;
-        # don't fail the job over it.
-        if: always()
-        continue-on-error: true
-        uses: actions/github-script@v9
-        with:
-          script: |
-            const { buildReport, marker } = require('./.github/scripts/benchmark-report.cjs');
-            const runUrl = `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`;
-            let body = buildReport('results', runUrl);
-            const head = context.payload.pull_request.head.sha;
-            const { mergeCPUReport } = require('./.github/scripts/benchmark-comment.cjs');
-
-            const { owner, repo } = context.repo;
-            const issue_number = context.issue.number;
-            const { data: currentPR } = await github.rest.pulls.get({ owner, repo, pull_number: issue_number });
-            if (currentPR.head.sha !== head) return;
-            const comments = await github.paginate(github.rest.issues.listComments, {
-              owner, repo, issue_number,
-            });
-            const existing = comments.find(c => c.body && c.body.includes(marker));
-            if (existing) {
-              body = mergeCPUReport(body, existing.body, head);
-              await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
-            } else {
-              body = mergeCPUReport(body, null, head);
-              await github.rest.issues.createComment({ owner, repo, issue_number, body });
-            }
+      - name: Add combined benchmark results to job summary
+        run: |
+          node - <<'JS' >> "$GITHUB_STEP_SUMMARY"
+          const { buildReport } = require('./.github/scripts/benchmark-report.cjs');
+          const { GITHUB_SERVER_URL, GITHUB_REPOSITORY, GITHUB_RUN_ID } = process.env;
+          console.log(buildReport('results', `${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}`));
+          JS
 
   mpi-cpu:
     name: MPI CPU - Julia ${{ matrix.version }} / ${{ matrix.ranks }} ranks
@@ -443,8 +441,9 @@ jobs:
         version:
           - '1.10'   # LTS
           - '1.11'
+          - '1.13'
+          - '1.14'
           - '1'      # latest stable
-          - 'pre'    # latest prerelease
         ranks:
           - 2
           - 4
@@ -453,6 +452,7 @@ jobs:
       - uses: julia-actions/setup-julia@v3
         with:
           version: ${{ matrix.version }}
+          include-all-prereleases: ${{ matrix.version == '1.14' }}
           arch: x64
       - uses: julia-actions/cache@v3
       # test/mpi/env pulls MPI (MPICH_jll by default) plus the checked-out Dagger;
