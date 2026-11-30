@@ -221,7 +221,10 @@ if USE_GPU || USE_FINCH || "extlang/python" in to_test
     USE_ONEAPI && push!(optional_packages, "oneAPI")
     USE_METAL && push!(optional_packages, "Metal")
     USE_OPENCL && append!(optional_packages, ["OpenCL", "pocl_jll"])
-    USE_FINCH && push!(optional_packages, "Finch")
+    if USE_FINCH
+        # Exercise each supported major without first installing the newest one.
+        Pkg.add(PackageSpec(name="Finch", version=get(ENV, "CI_FINCH_VERSION", nothing)))
+    end
     if "extlang/python" in to_test
         append!(optional_packages, ["CondaPkg", "PythonCall"])
     end

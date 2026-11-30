@@ -73,6 +73,9 @@ function Dagger._sparse_copyto_view!(mat::Finch.Tensor, Brange, src)
     return _finch_materialize(dense, eltype(mat), size(mat))
 end
 
+# Finch 1 retains its existing contraction path. Finch 2 removed @einsum;
+# its COO output requires each output position to be grouped before reduction.
+@static if isdefined(Finch, Symbol("@einsum"))
 # Compute `C_out += alpha * op(A) * op(B)` via Finch's `@einsum`, choosing the
 # right index pattern for each transpose option. We deliberately use *explicit*
 # index patterns (`A[k,i]`) rather than `Finch.swizzle`, because feeding a
@@ -107,6 +110,101 @@ function _finch_einsum_matmul!(C_out, A, B, transA::Char, transB::Char, alpha)
     return C_out
 end
 
+_finch_accumulate(A, B, beta) = A + beta * B
+
+else
+# Compute a sparse contraction with Finch's explicit loop notation, available
+# in both Finch 1 and Finch 2 (which removed the `@einsum` shorthand).
+# Explicit transpose index patterns avoid lazy SwizzleArray output wrappers.
+function _finch_einsum_matmul!(C_out, A, B, transA::Char, transB::Char, alpha)
+    aT = transA == 'T' || transA == 'C'
+    aC = transA == 'C'
+    bT = transB == 'T' || transB == 'C'
+    bC = transB == 'C'
+    if !aT && !bT
+        Finch.@finch begin
+            C_out .= 0
+            for j = _, i = _, k = _
+                C_out[i,j] += alpha * (A[i,k] * B[k,j])
+            end
+        end
+    elseif !aT && bT
+        if bC
+            Finch.@finch begin
+                C_out .= 0
+                for j = _, i = _, k = _
+                    C_out[i,j] += alpha * (A[i,k] * conj(B[j,k]))
+                end
+            end
+        else
+            Finch.@finch begin
+                C_out .= 0
+                for j = _, i = _, k = _
+                    C_out[i,j] += alpha * (A[i,k] * B[j,k])
+                end
+            end
+        end
+    elseif aT && !bT
+        if aC
+            Finch.@finch begin
+                C_out .= 0
+                for j = _, i = _, k = _
+                    C_out[i,j] += alpha * (conj(A[k,i]) * B[k,j])
+                end
+            end
+        else
+            Finch.@finch begin
+                C_out .= 0
+                for j = _, i = _, k = _
+                    C_out[i,j] += alpha * (A[k,i] * B[k,j])
+                end
+            end
+        end
+    elseif aC && bC
+        Finch.@finch begin
+            C_out .= 0
+            for j = _, i = _, k = _
+                C_out[i,j] += alpha * (conj(A[k,i]) * conj(B[j,k]))
+            end
+        end
+    elseif aC
+        Finch.@finch begin
+            C_out .= 0
+            for j = _, i = _, k = _
+                C_out[i,j] += alpha * (conj(A[k,i]) * B[j,k])
+            end
+        end
+    elseif bC
+        Finch.@finch begin
+            C_out .= 0
+            for j = _, i = _, k = _
+                C_out[i,j] += alpha * (A[k,i] * conj(B[j,k]))
+            end
+        end
+    else
+        Finch.@finch begin
+            C_out .= 0
+            for j = _, i = _, k = _
+                C_out[i,j] += alpha * (A[k,i] * B[j,k])
+            end
+        end
+    end
+    return C_out
+end
+
+function _finch_accumulate(A, B, beta)
+    C = Finch.fspzeros(eltype(A), size(A)...)
+    Finch.@finch begin
+        C .= 0
+        for j = _, i = _
+            C[i,j] = A[i,j] + beta * B[i,j]
+        end
+    end
+    return C
+end
+
+end
+
 function Dagger.matmatmul!(
     C::DSparseMatrix,
     transA::Char,
@@ -136,7 +234,7 @@ function Dagger.matmatmul!(
         # wrapper permits replacing their storage with the Finch result, but
         # accumulation must first bring the previous values into Finch too.
         C_prev = Cm isa Finch.Tensor ? Cm : _finch_materialize(Cm, eltype(Cm), size(Cm))
-        C_out = C_out + beta * C_prev
+        C_out = _finch_accumulate(C_out, C_prev, beta)
     end
     C.mat = C_out
 
