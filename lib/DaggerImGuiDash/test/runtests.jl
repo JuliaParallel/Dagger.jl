@@ -73,5 +73,19 @@ if get(ENV, "DAGGER_IMGUI_NATIVE_TEST", "false") == "true"
         push!(renderer, logs -> (frames[] += 1))
         DaggerImGuiDash._run_gui(renderer, 3)
         @test frames[] == 3
+        bad_renderer = DaggerImGuiDash.Renderer()
+        push!(bad_renderer, logs -> error("native plot failure"))
+        @test_throws ErrorException DaggerImGuiDash._run_gui(bad_renderer, 1)
+        recovered = DaggerImGuiDash.Renderer()
+        recovery_frames = Ref(0)
+        push!(recovered, logs -> (recovery_frames[] += 1))
+        DaggerImGuiDash._run_gui(recovered, 1)
+        @test recovery_frames[] == 1
+        if isdefined(DaggerImGuiDash, :ImGuiGLFWBackend)
+            backend = DaggerImGuiDash.ImGuiGLFWBackend
+            if isdefined(backend, :__GLFW_CONTEXTS)
+                @test isempty(backend.__GLFW_CONTEXTS)
+            end
+        end
     end
 end

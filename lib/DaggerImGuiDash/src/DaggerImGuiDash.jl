@@ -15,8 +15,16 @@ function _run_gui(r::Renderer, frame_limit)
     context = CImGui.CreateContext()
     CImGui.StyleColorsDark()
     frames = Ref(0)
+    # The upstream render loop logs callback exceptions instead of throwing.
+    # Exit it cleanly, then propagate our callback's failure after its cleanup.
+    failure = Ref{Union{Nothing,Some{Any}}}(nothing)
     result = CImGui.render(context; window_title="DaggerImGuiDash") do
-        render_window!(r)
+        try
+            render_window!(r)
+        catch err
+            failure[] = Some{Any}(err)
+            return :imgui_exit_loop
+        end
         yield()
         frames[] += 1
         if frame_limit !== nothing && frames[] >= frame_limit
@@ -27,6 +35,7 @@ function _run_gui(r::Renderer, frame_limit)
     # Some backend versions offer an asynchronous render loop. Preserve the
     # public function's existing blocking behavior and propagate loop failures.
     result isa Task && fetch(result)
+    failure[] === nothing || throw(something(failure[]))
     return
 end
 else
@@ -39,80 +48,69 @@ else
     const OpenGLBackend = ImGuiOpenGLBackend
 end
 function _run_gui(r::Renderer, frame_limit)
-
-frames = 0
-CLEAR_COLOR = Cfloat[0.45, 0.55, 0.60, 1.00]
-
-glsl_version = 130
-
-# setup GLFW error callback
-#? error_callback(err::GLFW.GLFWError) = @error "GLFW ERROR: code $(err.code) msg: $(err.description)"
-#? GLFW.SetErrorCallback(error_callback)
-
-# create window
-window = GLFW.Window(;name="DaggerImGuiDash", windowhints=[], contexthints=[
-    (GLFW.CONTEXT_VERSION_MAJOR, 2),
-    (GLFW.CONTEXT_VERSION_MINOR, 0),
-])
-GLFW.MakeContextCurrent(window)
-GLFW.SwapInterval(1)  # enable vsync
-
-# setup Dear ImGui context
-ctx = CImGui.CreateContext()
-
-# setup Dear ImGui style
-CImGui.StyleColorsDark()
-
-# load Fonts
-fonts = unsafe_load(CImGui.GetIO().Fonts)
-CImGui.AddFontDefault(fonts)
-
-# setup Platform/Renderer bindings
-glfw_ctx = ImGuiGLFWBackend.create_context(window.handle, install_callbacks = true)
-ImGuiGLFWBackend.init(glfw_ctx)
-opengl_ctx = OpenGLBackend.create_context(glsl_version)
-OpenGLBackend.init(opengl_ctx)
-
-try
-    while GLFW.WindowShouldClose(window) == 0
-        GLFW.PollEvents()
-        # start the Dear ImGui frame
-        OpenGLBackend.new_frame(opengl_ctx) #ImGui_ImplOpenGL3_NewFrame()
-        ImGuiGLFWBackend.new_frame(glfw_ctx) #ImGui_ImplGlfw_NewFrame()
-        CImGui.NewFrame()
-
-        render_window!(r)
-
-        # rendering
-        CImGui.Render()
+    window = GLFW.Window(;name="DaggerImGuiDash", windowhints=[], contexthints=[
+        (GLFW.CONTEXT_VERSION_MAJOR, 2), (GLFW.CONTEXT_VERSION_MINOR, 0),
+    ])
+    context = nothing
+    glfw_context = nothing
+    opengl_context = nothing
+    try
         GLFW.MakeContextCurrent(window)
-
-        display_w, display_h = GLFW.GetFramebufferSize(window)
-
-        glViewport(0, 0, display_w, display_h)
-        glClearColor(CLEAR_COLOR...)
-        glClear(GL_COLOR_BUFFER_BIT)
-        OpenGLBackend.render(opengl_ctx) #ImGui_ImplOpenGL3_RenderDrawData(CImGui.GetDrawData())
-
-        GLFW.MakeContextCurrent(window)
-        GLFW.SwapBuffers(window)
-
-        # Let background tasks run
-        yield()
-        frames += 1
-        frame_limit !== nothing && frames >= frame_limit && break
+        GLFW.SwapInterval(1)
+        context = CImGui.CreateContext()
+        CImGui.StyleColorsDark()
+        CImGui.AddFontDefault(unsafe_load(CImGui.GetIO().Fonts))
+        glfw_context = ImGuiGLFWBackend.create_context(window.handle, install_callbacks=true)
+        ImGuiGLFWBackend.init(glfw_context)
+        opengl_context = OpenGLBackend.create_context(130)
+        OpenGLBackend.init(opengl_context)
+        frames = 0
+        while GLFW.WindowShouldClose(window) == 0
+            GLFW.PollEvents()
+            OpenGLBackend.new_frame(opengl_context)
+            ImGuiGLFWBackend.new_frame(glfw_context)
+            CImGui.NewFrame()
+            render_window!(r)
+            CImGui.Render()
+            GLFW.MakeContextCurrent(window)
+            display_w, display_h = GLFW.GetFramebufferSize(window)
+            glViewport(0, 0, display_w, display_h)
+            glClearColor(0.45f0, 0.55f0, 0.60f0, 1.0f0)
+            glClear(GL_COLOR_BUFFER_BIT)
+            OpenGLBackend.render(opengl_context)
+            GLFW.MakeContextCurrent(window)
+            GLFW.SwapBuffers(window)
+            yield()
+            frames += 1
+            frame_limit !== nothing && frames >= frame_limit && break
+        end
+    finally
+        # Cleanup also covers failures during initialization. Nested finally
+        # blocks release remaining resources even if a backend shutdown fails.
+        try
+            opengl_context === nothing || OpenGLBackend.shutdown(opengl_context)
+        finally
+            try
+                if glfw_context !== nothing
+                    try
+                        ImGuiGLFWBackend.shutdown(glfw_context)
+                    finally
+                        if isdefined(ImGuiGLFWBackend, :release_context)
+                            ImGuiGLFWBackend.release_context(glfw_context)
+                        end
+                    end
+                end
+            finally
+                try
+                    context === nothing || CImGui.DestroyContext(context)
+                finally
+                    GLFW.DestroyWindow(window)
+                end
+            end
+        end
     end
-catch e
-    @error "Error in renderloop!" exception=e
-    Base.show_backtrace(stderr, catch_backtrace())
-finally
-    OpenGLBackend.shutdown(opengl_ctx) #ImGui_ImplOpenGL3_Shutdown()
-    ImGuiGLFWBackend.shutdown(glfw_ctx) #ImGui_ImplGlfw_Shutdown()
-    CImGui.DestroyContext(ctx)
-    GLFW.DestroyWindow(window)
+    return
 end
-
-end # function run_gui()
 
 end
 
