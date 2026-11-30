@@ -1,7 +1,7 @@
-import Base.Sort: Forward, Ordering, Algorithm, lt
-using Distributed
+import Base.Sort: Forward, Ordering, lt
 
-using StatsBase
+import StatsBase: sample
+
 
 function getmedians(x, n)
     q,r = divrem(length(x), n+1)
@@ -28,6 +28,7 @@ function sortandsample_array(ord, xs, nsamples, presorted=false)
         chunk = nothing # avoid communicating metadata if already sorted
         samples = chunk[r]
     end
+
     (chunk, samples)
 end
 
@@ -89,7 +90,7 @@ end
 
 function collect_merge(merge, group)
     #delayed((xs...) -> treereduce(merge, Any[xs...]))(group...)
-    t = treereduce(delayed(merge), group)
+    t = treereduce((args...) -> (Dagger.@spawn merge(args...)), group)
 end
 
 # Given sorted chunks, splits each chunk according to splitters
@@ -117,15 +118,15 @@ function splitchunk(c, splitters, by, sub, ord)
         1:j
     end
 
-    between = map((hi, lo) -> delayed(x->sub(x, getbetween(by(x), hi, lo, ord)))(c),
+    between = map((hi, lo) -> Dagger.spawn(x->sub(x, getbetween(by(x), hi, lo, ord)), c),
                   splitters[1:end-1], splitters[2:end])
     hi = splitters[1]
     lo = splitters[end]
 
-    a = delayed(x->sub(x, getlt(by(x), hi, ord)))(c)
+    a = Dagger.spawn(x->sub(x, getlt(by(x), hi, ord)), c)
     b = between
-    c = delayed(x->sub(x, getgt(by(x), lo, ord)))(c)
-    return vcat(a, b, c)
+    c = Dagger.spawn(x->sub(x, getgt(by(x), lo, ord)), c)
+    return map(fetch, vcat(a, b, c))
 
    #[delayed(c->sub(c, getlt(by(c), hi, ord)))(c);
    # between; delayed(c->sub(c, getgt(by(c), lo, ord)))(c)]
@@ -138,15 +139,9 @@ function transpose_vecvec(xs)
     end
 end
 
-const use_shared_array = Ref(true)
 function _promote_array(x::AbstractArray{T}, y::AbstractArray{S}) where {T,S}
     Q = promote_type(T,S)
-    ok = (isa(x, Array) || isa(x, SharedArray)) && (isa(y, Array) || isa(y, SharedArray))
-    if ok && isbitstype(Q) && use_shared_array[] && Distributed.check_same_host([workers()..., 1])
-        return SharedArray{Q}(length(x)+length(y), pids=Distributed.procs())
-    else
-        return similar(x, Q, length(x)+length(y))
-    end
+    similar(x, Q, length(x)+length(y))
 end
 
 function merge_sorted(ord::Ordering, x::AbstractArray, y::AbstractArray)
@@ -263,17 +258,17 @@ function dsort_chunks(cs, nchunks=length(cs), nsamples=2000;
                       sortandsample = (x,ns, presorted)->sortandsample_array(order, x,ns, presorted),
                       affinities=workers(),
                      )
-    if splitters !== nothing
+    if splitters != nothing
         # this means splitters are given beforehand
         nsamples = 0 # no samples needed
     end
 
     # first sort each chunk and sample nsamples elements from each chunk
-    cs1 = map(c->delayed(sortandsample)(c, nsamples, chunks_presorted), cs)
-
+    cs1 = map(c->Dagger.spawn(sortandsample, c, nsamples, chunks_presorted), cs)
     batchsize = max(2, batchsize)
-    # collect the samples
-    xs = collect(treereduce(delayed(vcat), cs1))
+
+    xs = treereduce((cs...)->Dagger.spawn(vcat, cs...), cs1)
+    xs = collect(fetch(xs))
     if length(cs1) == 1
         xs = [xs]
     end
@@ -283,10 +278,9 @@ function dsort_chunks(cs, nchunks=length(cs), nsamples=2000;
         samples = reduce((a,b)->merge_sorted(order, a, b), map(x->x[2], xs))
         splitters = getmedians(samples, nchunks-1)
     end
-
-                       # if first(x) === nothing this means that
-                       # the chunk was already sorted, so just
-                       # use the input chunk as-is
+    # if first(x) === nothing this means that
+    # the chunk was already sorted, so just
+    # use the input chunk as-is
     cs2 = map((x,c) -> x === nothing ? c : x, map(first, xs), cs)
 
     # main sort routine. At this point:
@@ -296,26 +290,6 @@ function dsort_chunks(cs, nchunks=length(cs), nsamples=2000;
                       splitters,
                       batchsize;
         merge=merge, by=by, sub=sub, order=order)
-    #=
-    for (w, c) in zip(Iterators.cycle(affinities), cs)
-        propagate_affinity!(c, Dagger.OSProc(w) => 1)
-    end
-    =#
-end
-
-function propagate_affinity!(c, aff)
-    if !isa(c, Thunk)
-        return
-    end
-    if c.affinity !== nothing
-        push!(c.affinity, aff)
-    else
-        c.affinity = [aff]
-    end
-
-    for t in c.inputs
-        propagate_affinity!(t, aff)
-    end
 end
 
 function Base.sort(v::ArrayOp;
@@ -326,17 +300,14 @@ function Base.sort(v::ArrayOp;
                batchsize=max(2, nworkers()),
                nsamples=2000,
                order::Ordering=default_ord)
-    v1 = compute(v)
+    v1 = fetch(v)
     ord = Base.Sort.ord(lt,by,rev,order)
     nchunks = nchunks === nothing ? length(v1.chunks) : nchunks
     cs = dsort_chunks(v1.chunks, nchunks, nsamples,
                       order=ord, merge=(x,y)->merge_sorted(ord, x,y))
-    foreach(persist!, cs)
-    t=delayed((xs...)->[xs...]; meta=true)(cs...)
-    # `compute(t)` only computes references to materialized version of `cs`
-    # we don't want the scheduler to think that `cs`s' job is done
-    # so we call persist! above
-    chunks = compute(t)
+    t = Dagger.spawn((xs...)->[xs...], cs...)
+    chunks = fetch(t)
     dmn = ArrayDomain((1:sum(length(domain(c)) for c in chunks),))
-    DArray(eltype(v1), dmn, map(domain, chunks), chunks)
+    DArray(eltype(v1), dmn, map(domain, chunks), chunks,
+           v.partitioning, v.concat)
 end

@@ -1,3 +1,5 @@
+import Dagger.Sch: SchedulingException
+
 @everywhere begin
     struct DynamicHistogram
         bins::Vector{Float64}
@@ -37,20 +39,24 @@
     end
 end
 
+@everywhere mutable_update!(x) = x[] = myid()
+
 @testset "Mutation" begin
 
 @testset "@mutable" begin
-    w = first(workers())
-    x = remotecall_fetch(w) do
-        Dagger.@mutable Ref{Int}()
+    if nprocs() > 1
+        w1 = first(workers())
+        for (w, wo) in [(1, w1), (w1, 1)]
+            x = Dagger.@mutable worker=w Ref{Int}()
+            @test fetch(Dagger.@spawn mutable_update!(x)) == w
+            wo_scope = Dagger.ProcessScope(wo)
+            @test_throws_unwrap (Dagger.DTaskFailedException, SchedulingException) fetch(Dagger.@spawn scope=wo_scope mutable_update!(x))
+        end
     end
-    @test fetch(Dagger.@spawn (x->x[] = myid())(x)) == w
-    @test_throws_unwrap Dagger.ThunkFailedException fetch(Dagger.@spawn single=last(workers()) (x->x[] = myid())(x))
 end # @testset "@mutable"
 
 @testset "Shard" begin
-    cs = Dagger.@shard Threads.Atomic{Int}(0)
-    s = fetch(cs; raw=true)
+    s = Dagger.@shard Threads.Atomic{Int}(0)
     ctxprocs = Dagger.Sch.eager_context().procs
     for p in keys(s.chunks)
         @test p isa OSProc
@@ -66,8 +72,7 @@ end # @testset "@mutable"
 
     @testset "procs kwarg" begin
         procs = [OSProc(first(workers()))]
-        cs = Dagger.@shard procs=procs Threads.Atomic{Int}(0)
-        s = fetch(cs; raw=true)
+        s = Dagger.@shard procs=procs Threads.Atomic{Int}(0)
         @test length(keys(s.chunks)) == 1
         p = first(keys(s.chunks))
         @test p isa Dagger.OSProc
@@ -80,8 +85,7 @@ end # @testset "@mutable"
     end
 
     @testset "workers kwarg" begin
-        cs = Dagger.@shard workers=[first(workers())] Threads.Atomic{Int}(0)
-        s = fetch(cs; raw=true)
+        s = Dagger.@shard workers=[first(workers())] Threads.Atomic{Int}(0)
         @test length(keys(s.chunks)) == 1
         p = first(keys(s.chunks))
         @test p isa Dagger.OSProc
@@ -94,8 +98,7 @@ end # @testset "@mutable"
     end
 
     @testset "per_thread kwarg" begin
-        cs = Dagger.@shard per_thread=true Threads.Atomic{Int}(0)
-        s = fetch(cs; raw=true)
+        s = Dagger.@shard per_thread=true Threads.Atomic{Int}(0)
         for p in keys(s.chunks)
             @test p isa Dagger.ThreadProc
             gp = Dagger.get_parent(p)

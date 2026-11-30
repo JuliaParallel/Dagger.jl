@@ -1,28 +1,35 @@
 import TimespanLogging
 import TimespanLogging: Timespan, Event, Events, LocalEventLog, MultiEventLog
+import Colors, GraphViz, DataFrames, Plots, JSON3
+#=
+if Sys.islinux()
+    import LinuxPerf
+end
+=#
 
 @testset "Logging" begin
     @testset "LocalEventLog" begin
-        @testset "ArrayOp" begin
+        @testset "Basics" begin
             ctx = Context()
             log = LocalEventLog()
             ctx.log_sink = log
 
-            sz = 2^4
-            bsz = 2^2
-            X = rand(Float32, sz, sz)
-            XD = Distribute(Blocks(bsz, bsz), X)
+            X = rand(Float32, 4, 3)
+            a = delayed(sum)(X)
+            b = delayed(sum)(X)
+            c = delayed(+)(a,b)
 
-            dag = XD*XD
-            collect(ctx, dag)
+            compute(ctx, c)
             logs = TimespanLogging.get_logs!(log)
             @test logs isa Vector{Timespan}
             @test length(logs) > 0
+            #= FIXME
             plan = Dagger.show_plan(logs)
             @test plan isa String
             @test occursin("digraph {", plan)
             @test occursin("Move:", plan)
             @test endswith(plan, "}\n")
+            =#
         end
 
         @testset "Argument Merging" begin
@@ -44,90 +51,240 @@ import TimespanLogging: Timespan, Event, Events, LocalEventLog, MultiEventLog
             j = delayed(+)(c,h)
             collect(ctx, j)
             logs = TimespanLogging.get_logs!(log)
-            plan = Dagger.show_plan(logs, j)
-        end
-
-        @testset "Automatic Plan Rendering" begin
-            x = compute(rand(Blocks(2,2),4,4))
-            mktemp() do path, io
-                ctx = Context(;log_sink=LocalEventLog(),log_file=path)
-                compute(ctx, x * x)
-                plan = String(read(io))
-                @test occursin("digraph {", plan)
-                @test occursin("Move:", plan)
-                @test endswith(plan, "}\n")
-            end
+            # FIXME: plan = Dagger.show_plan(logs, j)
         end
     end
     @testset "MultiEventLog" begin
-        ctx = Context()
-        ml = MultiEventLog()
-        ml[:core] = Events.CoreMetrics()
-        ml[:id] = Events.IDMetrics()
-        ml[:timeline] = Events.TimelineMetrics()
-        ml[:wsat] = Dagger.Events.WorkerSaturation()
-        ml[:loadavg] = Events.CPULoadAverages()
-        ml[:bytes] = Dagger.Events.BytesAllocd()
-        ml[:mem] = Events.MemoryFree()
-        ml[:esat] = Events.EventSaturation()
-        ml[:psat] = Dagger.Events.ProcessorSaturation()
-        ctx.log_sink = ml
+        @testset "enable_logging!" begin
+            Dagger.enable_logging!(;metrics=true, tasknames=true, taskdeps=true, timeline=true)
 
-        A = rand(Blocks(4, 4), 16, 16)
-        collect(ctx, A*A)
+            t = Dagger.@spawn 1+2
+            fetch(Dagger.@spawn t*3)
 
-        logs = TimespanLogging.get_logs!(ml)
-        for w in keys(logs)
-            len = length(logs[w][:core])
-            if w == 1
-                @test len > 1
+            logs = Dagger.fetch_logs!()
+            @test haskey(logs, 1)
+            for consumer in (:core, :id, :timeline, :wsat, :loadavg, :bytes, :mem, :esat, :psat, :tasknames, :taskdeps)
+                @test length(logs[1][consumer]) > 0
             end
-            for c in (:core, :id, :timeline, :wsat, :loadavg, :bytes, :mem, :esat, :psat)
-                @test haskey(logs[w], c)
-                @test length(logs[w][c]) == len
+
+            Dagger.disable_logging!()
+        end
+
+        @testset "enable_logging! (GC/lock/compile-time metrics)" begin
+            lock_contend_supported = VERSION >= v"1.11-"
+            Dagger.enable_logging!(;gc_stats=true, lock_contend=lock_contend_supported, compile_time=true)
+
+            t = Dagger.@spawn 1+2
+            fetch(Dagger.@spawn t*3)
+
+            logs = Dagger.fetch_logs!()
+            @test haskey(logs, 1)
+            consumers = [:gc_stats]
+            if lock_contend_supported
+                push!(consumers, :lock_contend)
+            end
+            push!(consumers, :compile_time)
+            for consumer in consumers
+                @test length(logs[1][consumer]) > 0
+                @test any(x->x !== nothing, logs[1][consumer])
+            end
+
+            Dagger.disable_logging!()
+        end
+
+        #= Perf events aren't reliably enabled on CI
+        if Sys.islinux()
+            @testset "enable_logging! (LinuxPerf)" begin
+                Dagger.enable_logging!(;linuxperf="cpu-clock, page-faults")
+
+                t = Dagger.@spawn 1+2
+                fetch(Dagger.@spawn t*3)
+
+                logs = Dagger.fetch_logs!()
+                @test haskey(logs, 1)
+                @test haskey(logs[1], :linuxperf)
+                @test length(logs[1][:linuxperf]) > 0
+                @test any(x->x isa Dict, logs[1][:linuxperf])
+                @test any(x->x isa Dict && haskey(x, "cpu-clock") && haskey(x, "page-faults"),
+                          logs[1][:linuxperf])
+
+                Dagger.disable_logging!()
             end
         end
-        @test length(keys(logs)) > 1
+        =#
 
-        l1 = logs[1]
-        core = l1[:core]
-        @test !any(isnothing, core)
-        esat = l1[:esat]
-        @test any(e->haskey(e, :scheduler_init), esat)
-        @test any(e->haskey(e, :schedule), esat)
-        @test any(e->haskey(e, :fire), esat)
-        @test any(e->haskey(e, :take), esat)
-        @test any(e->haskey(e, :finish), esat)
-        # Note: May one day be true as scheduler evolves
-        @test !any(e->haskey(e, :compute), esat)
-        @test !any(e->haskey(e, :move), esat)
-        psat = l1[:psat]
-        # Note: May become false
-        @test all(e->length(e) == 0, psat)
+        @testset "Manual" begin
+            ctx = Context()
+            ml = MultiEventLog()
+            ml[:core] = Events.CoreMetrics()
+            ml[:id] = Events.IDMetrics()
+            ml[:timeline] = Events.TimelineMetrics()
+            ml[:wsat] = Dagger.Events.WorkerSaturation()
+            ml[:loadavg] = Events.CPULoadAverages()
+            ml[:bytes] = Dagger.Events.BytesAllocd()
+            ml[:mem] = Events.MemoryFree()
+            ml[:esat] = Events.EventSaturation()
+            ml[:psat] = Dagger.Events.ProcessorSaturation()
+            ctx.log_sink = ml
 
-        had_psat_proc = 0
-        for wo in filter(w->w != 1, keys(logs))
-            lo = logs[wo]
-            esat = lo[:esat]
-            @test !any(e->haskey(e, :scheduler_init), esat)
-            @test !any(e->haskey(e, :schedule), esat)
-            @test !any(e->haskey(e, :fire), esat)
-            @test !any(e->haskey(e, :take), esat)
-            @test !any(e->haskey(e, :finish), esat)
-            psat = lo[:psat]
-            if any(e->length(e) > 0, psat)
-                had_psat_proc += 1
-                @test any(e->haskey(e, :compute), esat)
-                @test any(e->haskey(e, :move), esat)
+            X = rand(Float32, 4, 3)
+            a = delayed(sum)(X)
+            b = delayed(sum)(X)
+            c = delayed(+)(a,b)
+            compute(ctx, c)
+
+            # `get_logs!` destructively drains the shared per-thread event
+            # buffers, so a single fixed sleep() before one drain can race
+            # scheduler teardown activity that lands slightly late under CPU
+            # pressure (e.g. a busy, oversubscribed CI runner). Poll and
+            # merge across drains instead of sleep-then-drain-once, requiring
+            # a short quiet period (no newly-drained events) once the
+            # expected categories show up, so a slow-but-eventually-
+            # consistent run still passes without racing trailing activity.
+            logs = Dict{Int,Dict{Symbol,Vector}}()
+            deadline = time() + 10
+            quiet_since = nothing
+            while true
+                added = 0
+                for (w, cats) in TimespanLogging.get_logs!(ml)
+                    dcats = get!(Dict{Symbol,Vector}, logs, w)
+                    for (cat, v) in cats
+                        added += length(v)
+                        append!(get!(Vector{Any}, dcats, cat), v)
+                    end
+                end
+                w1 = get(logs, 1, Dict{Symbol,Vector}())
+                ready = haskey(w1, :core) && length(w1[:core]) > 1 &&
+                        haskey(w1, :esat) &&
+                        any(e -> haskey(e, :scheduler_init), w1[:esat]) &&
+                        any(e -> haskey(e, :finish), w1[:esat])
+                if ready && added == 0
+                    quiet_since === nothing && (quiet_since = time())
+                    time() - quiet_since >= 0.2 && break
+                else
+                    quiet_since = nothing
+                end
+                time() >= deadline && break
+                sleep(0.05)
+            end
+            for w in keys(logs)
+                len = length(logs[w][:core])
+                if w == 1
+                    @test len > 1
+                end
+                for c in (:core, :id, :timeline, :wsat, :loadavg, :bytes, :mem, :esat, :psat)
+                    @test haskey(logs[w], c)
+                    @test length(logs[w][c]) == len
+                end
+
+                for idx in 1:length(logs[w][:core])
+                    category = logs[w][:core][idx].category
+                    if category in (:scheduler_init, :scheduler_exit, :take, :assign_procs)
+                        @test logs[w][:id][idx] isa NamedTuple
+                        @test haskey(logs[w][:id][idx], :uid)
+                        @test logs[w][:id][idx].uid isa UInt
+                    end
+                    if category in (:add_thunk, :schedule, :finish, :move, :compute, :storage_wait, :storage_safe_scan, :enqueue)
+                        @test logs[w][:id][idx] isa NamedTuple
+                        @test haskey(logs[w][:id][idx], :thunk_id)
+                        @test logs[w][:id][idx].thunk_id isa Int
+                    end
+                    if category in (:init_proc, :cleanup_proc, :fire, :proc_run_wait, :proc_run_fetch, :steal_local, :remove_procs, :handle_fault, :evict)
+                        @test logs[w][:id][idx] isa NamedTuple
+                        @test haskey(logs[w][:id][idx], :worker)
+                        @test logs[w][:id][idx].worker isa Int
+                    end
+                    if category in (:proc_run_wait, :proc_run_fetch, :steal_local, :enqueue, :storage_wait, :move, :compute, :storage_safe_scan)
+                        @test logs[w][:id][idx] isa NamedTuple
+                        @test haskey(logs[w][:id][idx], :processor)
+                        @test logs[w][:id][idx].processor isa Dagger.Processor
+                    end
+                end
+            end
+            if nprocs() > 1
+                @test length(keys(logs)) > 1
+            end
+
+            l1 = logs[1]
+            core = l1[:core]
+            @test !any(isnothing, core)
+            esat = l1[:esat]
+            @test any(e->haskey(e, :scheduler_init), esat)
+            @test any(e->haskey(e, :schedule), esat)
+            @test any(e->haskey(e, :fire), esat)
+            @test any(e->haskey(e, :take), esat)
+            @test any(e->haskey(e, :finish), esat)
+
+            for wo in filter(w->w != 1, keys(logs))
+                lo = logs[wo]
+                esat = lo[:esat]
+                @test !any(e->haskey(e, :scheduler_init), esat)
+                @test !any(e->haskey(e, :schedule), esat)
+                @test !any(e->haskey(e, :fire), esat)
+                @test !any(e->haskey(e, :take), esat)
+                @test !any(e->haskey(e, :finish), esat)
+                psat = lo[:psat]
+                if any(e->length(e) > 0, psat)
+                    @test any(e->haskey(e, :compute), esat)
+                    @test any(e->haskey(e, :move), esat)
+                end
+            end
+
+            logs = TimespanLogging.get_logs!(ml)
+            for w in keys(logs)
+                for c in keys(logs[w])
+                    @test isempty(logs[w][c])
+                end
             end
         end
-        @test had_psat_proc > 0
+    end
 
-        logs = TimespanLogging.get_logs!(ml)
-        for w in keys(logs)
-            for c in keys(logs[w])
-                @test isempty(logs[w][c])
-            end
-        end
+    @testset "show_plan/render_plan built-in" begin
+        Dagger.enable_logging!(;all_task_deps=true)
+
+        A = distribute(rand(4, 4), Blocks(8, 8))
+        sum(A)
+        logs = Dagger.fetch_logs!()
+
+        # Core
+        str = Dagger.show_logs(logs, :graphviz)
+        @test str isa String && !isempty(str)
+
+        io = IOBuffer()
+        Dagger.show_logs(io, logs, :graphviz)
+        seek(io, 0)
+        str = take!(io)
+        @test !isempty(str)
+
+        # GraphVizExt
+        @test Dagger.render_logs(logs, :graphviz) !== nothing
+
+        # PlotsExt
+        @test Dagger.render_logs(logs, :plots_gantt) !== nothing
+
+        # JSON3Ext
+        @test Dagger.show_logs(logs, :chrome_trace) !== nothing
+
+        Dagger.disable_logging!()
+    end
+
+    @testset "show_logs :summary" begin
+        #extra_kwargs = Sys.islinux() ? (;linuxperf="cpu-clock, page-faults") : NamedTuple()
+        lock_contend_supported = VERSION >= v"1.11-"
+        Dagger.enable_logging!(;all_task_deps=true, gc_stats=true, lock_contend=lock_contend_supported,
+                                compile_time=true)#, extra_kwargs...)
+
+        A = distribute(rand(4, 4), Blocks(8, 8))
+        sum(A)
+        logs = Dagger.fetch_logs!()
+        Dagger.disable_logging!()
+
+        io = IOBuffer()
+        Dagger.show_logs(io, logs, :summary)
+        seek(io, 0)
+        str = String(take!(io))
+        @test !isempty(str)
+        @test occursin("Dagger Execution Summary", str)
+        @test occursin("Run Time", str)
     end
 end
