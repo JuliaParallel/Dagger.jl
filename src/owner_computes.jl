@@ -13,6 +13,20 @@ export TileSpace, TileIn, TileRW, tile_spawn!, tile_sync!, tile_data, tile_stats
 #
 # Transports (`TileTransport`) carry the arrays: `LocalTileTransport` (one process, nothing to send) is the default; MPIExt provides one for MPI.
 
+"""
+    TileTransport
+
+Backend interface for owner-computes tile transfers. Implement `tile_rank` and
+`tile_nranks`, plus `tile_post_send`/`tile_post_recv` returning waitable handles
+whose completion means the buffer is safe to reuse. Requests must retain their
+buffers and communication context until completion; `tile_wait_type` declares
+the concrete handle type (default: `Base.Event`).
+
+Implement `tile_barrier` with cooperative waits that really deschedule after
+bounded polling. A transport using message matching must isolate this traffic
+from ordinary tasks and implement `tile_space_transport` to provide a private
+matching context for each simultaneously live `TileSpace`.
+"""
 abstract type TileTransport end
 "One process, one rank: every tile is local and nothing is ever sent."
 struct LocalTileTransport <: TileTransport end

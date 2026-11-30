@@ -264,9 +264,23 @@ function _region_storage_overlaps(tr, tiles)
     return tile_allreduce_max(tr, Int(overlap)) != 0
 end
 
-# Publish the same ordinary result representation as scheduler execution.
-# MPI specializes this to create an owner chunk and matching remote placeholders.
+"""
+    owner_computes_result(accel, rank, value, metadata, uid) -> Chunk
+
+Publish a lowered task's ordinary result representation after physical work
+finishes. Every rank calls this with the same task `uid` and `(type, domain)`
+metadata; `value` exists only on the executing rank. Distributed backends must
+create an owner Chunk and matching remote placeholders with uniform metadata,
+using `accel` rather than ambient task options. The local default calls `tochunk`.
+"""
 owner_computes_result(::Acceleration, rank, value, metadata, uid) = tochunk(value)
+"""
+    owner_computes_results_supported(accel) -> Bool
+
+Whether `accel` can publish ordinary lowered-task Chunk results. A backend must
+return `false` for unsupported storage contexts so the region retains ordinary
+planning. MPI currently admits only `COMM_WORLD`, matching its result storage.
+"""
 owner_computes_results_supported(::Acceleration) = true
 
 # Every rank needs the dimensions of every tile (to allocate receive buffers), but a chunk of another rank is only a placeholder. Each rank sends the
