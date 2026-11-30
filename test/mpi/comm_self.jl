@@ -239,3 +239,8 @@ within(120, "Datadeps inside a rank-local graph") do
     MPI.Barrier(comm)
 end
 end
+
+include("handoff.jl")
+within(120, "rank-local handoff failures") do
+    test_mpi_handoff(Dagger.per_rank, MPI.COMM_WORLD)
+end

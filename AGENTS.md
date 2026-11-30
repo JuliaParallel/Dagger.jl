@@ -1217,3 +1217,12 @@ this section verbatim). Each entry is one bullet starting with `- `.
     the protocol alone is not enough for them. Test with a remote reader
     *and* a remote writer, in both orders: in one process every slot is the
     argument itself, so none of this is visible.
+
+
+47. **A collective handoff must exchange owner metadata and failures together.**
+    Never construct remote placeholders from the caller's local result: result types,
+    domains, processor kinds, memory spaces and scopes can differ by rank. Validate the
+    actual owned value and its source communicator locally, serialize a status even on
+    failure, and drain every producer's report before any rank returns or throws. Encode
+    communicator-bearing scopes without process-local MPI handles and rebuild them on
+    the destination communicator.
