@@ -324,7 +324,9 @@ end
         output = zeros(4)
         before = Dagger.OWNER_COMPUTES_REGION_RUNS[]
         Dagger.spawn_sequential() do
-            Dagger.@spawn tf_alias_write!(data)
+            Dagger.with_options(scope=Dagger.scope(worker=1)) do
+                Dagger.@spawn tf_alias_write!(data)
+            end
             Dagger.spawn_datadeps() do
                 Dagger.@spawn copyto!(Dagger.Out(output), Dagger.In(data))
             end
