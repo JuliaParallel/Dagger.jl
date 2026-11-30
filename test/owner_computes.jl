@@ -76,3 +76,14 @@ end
     @test tr.tags == [1, 1]
     @test all(iszero, space.pairseq)
 end
+
+@testset "Tile spaces inside an outer threaded loop" begin
+    values = zeros(Int, 4)
+    Threads.@threads for i in eachindex(values)
+        space = Dagger.TileSpace(1, _ -> 0, _ -> (1,), _ -> [i])
+        Dagger.tile_spawn!(space, x -> (x[1] += 1), Dagger.TileRW(1); at=0)
+        Dagger.tile_restore!(space)
+        values[i] = Dagger.tile_data(space, 1)[1]
+    end
+    @test values == collect(2:5)
+end

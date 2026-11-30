@@ -88,7 +88,7 @@ function TileSpace(ntiles::Int, own::Function, tsize::Function, init::Function; 
     end
     # first touch by many threads: on a NUMA machine the creating thread would otherwise put every tile in one domain
     tl = Vector{Any}(undef, length(mine))
-    Threads.@threads :static for i in eachindex(mine)
+    Threads.@threads for i in eachindex(mine)
         tl[i] = init(mine[i])
     end
     for (i, id) in enumerate(mine); sp.tiles[id] = LocalTile(tl[i], false, nothing, Any[]); sp.origs[id] = tl[i]; end
@@ -382,7 +382,7 @@ function tile_restore!(sp::TileSpace; throw_errors::Bool=true)
     anyfail = max(anyfail, anyfail2)
     ids = [id for id in 1:n if (sp.homes[id] >> sp.me) & 1 == 1 && sp.origs[id] !== nothing && sp.tiles[id] !== nothing &&
                                (sp.tiles[id]::LocalTile).arr !== sp.origs[id]]
-    Threads.@threads :static for i in eachindex(ids)
+    Threads.@threads for i in eachindex(ids)
         id = ids[i]
         copyto!(sp.origs[id], (sp.tiles[id]::LocalTile).arr)
     end
