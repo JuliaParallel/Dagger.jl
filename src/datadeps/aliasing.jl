@@ -827,7 +827,7 @@ mutable struct DataDepsState
     scratch_remote::Vector{Any}
 
     # Slot buffers allocated ahead of need (see `SlotPool`)
-    slot_pool::SlotPool
+    slot_pool::Union{SlotPool,Nothing}
 
     function DataDepsState()
         arg_to_chunk = IdDict{Any,Any}()
@@ -857,7 +857,7 @@ mutable struct DataDepsState
 
         return new(arg_to_chunk, sparse_arg_wrap, arg_origin, remote_args, remote_arg_to_original, remote_arg_w, ainfo_arg, arg_history, arg_owner, arg_current, arg_overlaps, ainfo_backing_chunk,
                    supports_inplace_cache, ainfo_cache, ainfos_lookup, ainfos_overlaps, ainfos_owner, ainfos_readers,
-                   TaskArgInfo[], DataDepsTaskDependency[], Any[], SlotPool())
+                   TaskArgInfo[], DataDepsTaskDependency[], Any[], nothing)
     end
 end
 
@@ -1635,8 +1635,8 @@ and memoizing it, so that planning does not pay another round trip to ask.
 With `pool` enabled, a dense CPU slot instead comes out of an arena on its
 destination, with no round trip at all once the arena is reserved.
 """
-function alloc_slot_with_aliasing!(pool::SlotPool, to_proc, to_space, ::Type{T}, header) where T
-    if pool.enabled && _arena_slot_type(T, to_space)
+function alloc_slot_with_aliasing!(pool::Union{SlotPool,Nothing}, to_proc, to_space, ::Type{T}, header) where T
+    if pool !== nothing && pool.enabled && _arena_slot_type(T, to_space)
         return _arena_slot!(pool, to_proc, to_space, T, header)
     end
     wid = root_worker_id(to_proc)
@@ -1769,6 +1769,7 @@ function prefill_slot_pool!(state::DataDepsState, pairs::Vector{DTaskPair}, sche
     accel isa DistributedAcceleration || return
     # Arenas are only safe where a region will free them
     DATADEPS_REGION_ARENAS[] === nothing && return
+    state.slot_pool === nothing && (state.slot_pool = SlotPool())
     state.slot_pool.enabled = true
     bytes = Dict{CPURAMMemorySpace,Int}()
     seen = Set{Tuple{UInt,MemorySpace}}()

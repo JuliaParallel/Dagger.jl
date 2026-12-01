@@ -81,7 +81,7 @@ function spawn_datadeps(f::Base.Callable; static::Bool=true,
     # free task run. When the region succeeds, `wait_all` has waited for them
     # all; when a task fails, it rethrows right away, possibly with others
     # still running, so the arenas are freed in the background once those end.
-    arenas = RegionSlotArenas()
+    arenas = current_acceleration() isa DistributedAcceleration ? RegionSlotArenas() : nothing
     ok = false
     try
         result = with(DATADEPS_REGION_ARENAS => arenas) do
@@ -90,13 +90,18 @@ function spawn_datadeps(f::Base.Callable; static::Bool=true,
         ok = true
         return result
     finally
-        ok ? free_region_arenas!(arenas) : free_region_arenas_when_done!(arenas)
+        if arenas !== nothing
+            ok ? free_region_arenas!(arenas) : free_region_arenas_when_done!(arenas)
+        end
     end
 end
 function _spawn_datadeps_region(f, scheduler, launch_wait, hierarchical)
     wait_all(; check_errors=true) do
         # Every task the region launches joins this queue
-        DATADEPS_REGION_ARENAS[].tasks = (get_options(:task_queue)::WaitAllQueue).tasks
+        arenas = DATADEPS_REGION_ARENAS[]
+        if arenas !== nothing
+            arenas.tasks = (get_options(:task_queue)::WaitAllQueue).tasks
+        end
         scheduler = something(scheduler, DATADEPS_SCHEDULER[], RoundRobinScheduler())
         launch_wait = something(launch_wait, DATADEPS_LAUNCH_WAIT[], false)::Bool
         hierarchical = something(hierarchical, DATADEPS_HIERARCHICAL[], true)::Bool
