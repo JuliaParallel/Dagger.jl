@@ -13,41 +13,65 @@ end
 # Factorization callbacks return only status (their factors remain in A), so
 # stage wrapped device tiles once for the whole operation and copy back even
 # when a checked factorization reports a numerical failure.
+function _drain_factorization_tasks!(queue::WaitAllQueue)
+    drained = true
+    for task in queue.tasks
+        if istaskstarted(task)
+            wait(task) # Wait for completion without rethrowing task failures.
+        else
+            # A deferred/async submitter can still launch this user later.
+            # Retain ordinary managed buffers rather than freeing its memory.
+            drained = false
+        end
+    end
+    return drained
+end
+
 function maybe_copy_factorization_buffered(f, arg::Pair{<:DArray,<:Blocks})
     A, part = arg
     if !(darray_tiletype(A) <: GPUArraysCore.WrappedGPUArray)
         return maybe_copy_buffered(f, arg)
     end
     buffer = allocate_copy_buffer(part, A)
-    initialized = false
-    completed = false
-    try
-        copyto!(buffer, A)
-        initialized = true
-        result = f(buffer)
-        completed = true
-        return result
-    finally
-        if completed
-            try
-                copyto!(A, buffer)
-            finally
-                unsafe_free!(buffer)
-            end
-        else
-            # A checked factorization's numerical exception remains primary
-            # even if copying back its partial result or releasing it fails.
-            if initialized
-                try
-                    copyto!(A, buffer)
-                catch err
-                    @error "Failed to copy back a failed factorization's buffer" exception=(err, catch_backtrace())
+    # Inner wait_all(check_errors=true) can throw on one failed task while a
+    # sibling still uses the buffer. Capture every forwarded task independently
+    # so both initial copy and factorization users are done before cleanup.
+    queue = WaitAllQueue(get_options(:task_queue, DefaultTaskQueue()), DTask[])
+    return with_options(; task_queue=queue) do
+        initialized = false
+        completed = false
+        try
+            copyto!(buffer, A)
+            initialized = true
+            result = f(buffer)
+            completed = true
+            return result
+        finally
+            if _drain_factorization_tasks!(queue)
+                if completed
+                    try
+                        copyto!(A, buffer)
+                    finally
+                        _drain_factorization_tasks!(queue) && unsafe_free!(buffer)
+                    end
+                else
+                    # Preserve the original numerical exception through any
+                    # copyback/free failures, after all sibling users finish.
+                    if initialized
+                        try
+                            copyto!(A, buffer)
+                        catch err
+                            @error "Failed to copy back a failed factorization's buffer" exception=(err, catch_backtrace())
+                        end
+                    end
+                    if _drain_factorization_tasks!(queue)
+                        try
+                            unsafe_free!(buffer)
+                        catch err
+                            @error "Failed to free a failed factorization's buffer" exception=(err, catch_backtrace())
+                        end
+                    end
                 end
-            end
-            try
-                unsafe_free!(buffer)
-            catch err
-                @error "Failed to free a failed factorization's buffer" exception=(err, catch_backtrace())
             end
         end
     end
