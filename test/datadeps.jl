@@ -542,3 +542,12 @@ end
     @test !Dagger.equivalent_structure(c(a,a),c(a,b))
     @test !Dagger.equivalent_structure(c(a,b),c(a,a))
 end
+
+@testset "Cached schedules respect current processor candidates" begin
+    first=Dagger.ThreadProc(1,1); second=Dagger.ThreadProc(1,2)
+    schedule=Dagger.DAGSpecSchedule();schedule.id_to_proc[1]=first
+    @test Dagger.datadeps_schedule_available(schedule,Dagger.Processor[first,second])
+    @test !Dagger.datadeps_schedule_available(schedule,Dagger.Processor[second])
+    schedule.id_to_proc[1]=second
+    @test Dagger.datadeps_schedule_available(schedule,Dagger.Processor[second])
+end

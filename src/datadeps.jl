@@ -192,6 +192,16 @@ struct DAGSpecSchedule
     DAGSpecSchedule() = new(Dict{Int, Processor}())
 end
 
+# A structurally matching graph can be submitted under a different processor
+# scope. Cached placements are usable only while every selected processor remains
+# a current candidate; otherwise the normal planner must build a fresh schedule.
+function datadeps_schedule_available(schedule::DAGSpecSchedule, all_procs)
+    for proc in values(schedule.id_to_proc)
+        proc in all_procs || return false
+    end
+    return true
+end
+
 #const DAG_SPECS = Vector{DAGSpec}()
 const DAG_SPECS = Vector{Pair{DAGSpec, DAGSpecSchedule}}()
 
@@ -676,7 +686,7 @@ function distribute_tasks!(queue::DataDepsTaskQueue)
     if DATADEPS_SCHEDULE_REUSABLE[]
         # Find any matching DAG specs and reuse their schedule
         for (other_spec, spec_schedule) in DAG_SPECS
-            if other_spec == state.dag_spec
+            if other_spec == state.dag_spec && datadeps_schedule_available(spec_schedule, all_procs)
                 @dagdebug nothing :spawn_datadeps "Found matching DAG spec!"
                 #spec_schedule = DAG_SCHEDULE_CACHE[other_spec]
                 schedule = Dict{DTask, Processor}()
