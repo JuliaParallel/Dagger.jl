@@ -220,12 +220,14 @@ or argument's compatibility requirements.
 
 ### Schedule reuse and current limitations
 
-The current cache compares graph structure and checks that recorded processors
-remain among the candidates. It does not distinguish scheduler identities or
-automatically invalidate a plan after changing metrics or task options. The hook
-can consequently be bypassed even after changing the `scheduler` keyword.
-Disable reuse when fresh policy decisions are required. Cached graphs and plans
-have no eviction bound; this section does not choose a retention policy.
+The current cache reuses a plan only for the same scheduler object (`===`), a
+matching graph structure, and recorded processors that remain current candidates.
+Distinct mutable scheduler objects have separate plans, even if their types match;
+stateless built-in scheduler values can still reuse their plans. Mutating an
+already-used scheduler or changing metrics/task options does not automatically
+invalidate its cached plans. Disable reuse when fresh policy decisions are
+required. Cached graphs, plans, and their scheduler references have no eviction
+bound; this section does not choose a retention policy.
 
 [Task metrics](metrics.md) records what the experimental optimizer can query.
 Its optional JuMP model currently has no processor capacity/non-overlap

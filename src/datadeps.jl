@@ -189,7 +189,8 @@ end
 
 struct DAGSpecSchedule
     id_to_proc::Dict{Int, Processor}
-    DAGSpecSchedule() = new(Dict{Int, Processor}())
+    scheduler::Any
+    DAGSpecSchedule(scheduler=nothing) = new(Dict{Int, Processor}(), scheduler)
 end
 
 # A structurally matching graph can be submitted under a different processor
@@ -646,8 +647,9 @@ when experimenting with this prototype.
 The hook is called only on a schedule-cache miss, after dependency metadata is
 prepared and before this prefix is launched. Exceptions propagate to
 `spawn_datadeps`; earlier prefixes are not rolled back. Structural schedule reuse
-can bypass the hook, and the current cache does not distinguish scheduler
-identities or automatically invalidate plans when metrics/options change. Disable
+can bypass the hook for the same scheduler object (`===`). Changing to a distinct
+scheduler object builds its own plan; mutating an already-used scheduler or changing
+metrics/options does not automatically invalidate its plans. Disable
 reuse with `Dagger.with(Dagger.DATADEPS_SCHEDULE_REUSABLE => false) do ... end` when
 each region must call the selected scheduler. The cache and state layouts remain
 experimental internals, not a serialization contract for outside packages.
@@ -732,7 +734,8 @@ function distribute_tasks!(queue::DataDepsTaskQueue)
     if DATADEPS_SCHEDULE_REUSABLE[]
         # Find any matching DAG specs and reuse their schedule
         for (other_spec, spec_schedule) in DAG_SPECS
-            if other_spec == state.dag_spec && datadeps_schedule_available(spec_schedule, all_procs)
+            if spec_schedule.scheduler === queue.scheduler &&
+               other_spec == state.dag_spec && datadeps_schedule_available(spec_schedule, all_procs)
                 @dagdebug nothing :spawn_datadeps "Found matching DAG spec!"
                 #spec_schedule = DAG_SCHEDULE_CACHE[other_spec]
                 schedule = Dict{DTask, Processor}()
@@ -766,7 +769,7 @@ function distribute_tasks!(queue::DataDepsTaskQueue)
 
         if DATADEPS_SCHEDULE_REUSABLE[]
             # Cache the schedule
-            spec_schedule = DAGSpecSchedule()
+            spec_schedule = DAGSpecSchedule(queue.scheduler)
             for (task, proc) in schedule
                 id = state.dag_spec.uid_to_id[task.uid]
                 spec_schedule.id_to_proc[id] = proc

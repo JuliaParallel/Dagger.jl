@@ -551,3 +551,49 @@ end
     schedule.id_to_proc[1]=second
     @test Dagger.datadeps_schedule_available(schedule,Dagger.Processor[second])
 end
+
+# Mutable policies of the same type must not consume one another's cached plan.
+mutable struct CacheOwnerTestScheduler
+    calls::Int
+end
+function Dagger.datadeps_create_schedule(s::CacheOwnerTestScheduler, state, specs_tasks)
+    s.calls += 1
+    return Dict{Dagger.DTask,Dagger.Processor}(
+        task => first(state.all_procs) for (_, task) in specs_tasks)
+end
+cache_owner_test_touch!(x) = (x .+= 1; nothing)
+function cache_owner_test_region(scheduler)
+    x = zeros(Int, 4)
+    Dagger.spawn_datadeps(;scheduler) do
+        Dagger.@spawn cache_owner_test_touch!(Dagger.InOut(x))
+    end
+    return x
+end
+
+@testset "Cached schedules belong to the selected scheduler" begin
+    a = CacheOwnerTestScheduler(0)
+    b = CacheOwnerTestScheduler(0)
+    @test cache_owner_test_region(a) == ones(Int, 4)
+    @test a.calls == 1
+    @test cache_owner_test_region(b) == ones(Int, 4)
+    @test b.calls == 1
+    @test cache_owner_test_region(a) == ones(Int, 4)
+    @test a.calls == 1
+    @test cache_owner_test_region(b) == ones(Int, 4)
+    @test b.calls == 1
+    @test Dagger.DAGSpecSchedule().scheduler === nothing
+    @test Dagger.DAGSpecSchedule(a).scheduler === a
+
+    before = length(Dagger.DAG_SPECS)
+    @test cache_owner_test_region(Dagger.RoundRobinScheduler()) == ones(Int, 4)
+    @test length(Dagger.DAG_SPECS) == before + 1
+    @test cache_owner_test_region(Dagger.RoundRobinScheduler()) == ones(Int, 4)
+    @test length(Dagger.DAG_SPECS) == before + 1
+
+    Dagger.with(Dagger.DATADEPS_SCHEDULE_REUSABLE => false) do
+        @test cache_owner_test_region(b) == ones(Int, 4)
+        @test cache_owner_test_region(b) == ones(Int, 4)
+    end
+    @test b.calls == 3
+    @test length(Dagger.DAG_SPECS) == before + 1
+end
