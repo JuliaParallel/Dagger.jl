@@ -2,6 +2,19 @@ import Dagger: ChunkView, Chunk, AbstractAliasing, MemorySpace, ArgumentWrapper
 import Dagger: aliasing, memory_space
 using LinearAlgebra, Graphs
 
+mutable struct DirectSlotResizableMatrix{T} <: DenseArray{T,2}
+    data::Matrix{T}
+end
+Base.size(A::DirectSlotResizableMatrix) = size(A.data)
+Base.IndexStyle(::Type{<:DirectSlotResizableMatrix}) = IndexLinear()
+Base.getindex(A::DirectSlotResizableMatrix, I...) = getindex(A.data, I...)
+Base.setindex!(A::DirectSlotResizableMatrix, v, I...) = setindex!(A.data, v, I...)
+Base.strides(A::DirectSlotResizableMatrix) = strides(A.data)
+Base.pointer(A::DirectSlotResizableMatrix) = pointer(A.data)
+Dagger.can_alloc_uninit(::Dagger.CPURAMMemorySpace, ::Type{DirectSlotResizableMatrix{T}}) where T = isbitstype(T)
+Dagger.alloc_uninit(::Dagger.CPURAMMemorySpace, ::Type{DirectSlotResizableMatrix{T}}, dims::Dims{2}) where T =
+    DirectSlotResizableMatrix(Matrix{T}(undef, dims))
+
 @testset "Hierarchical timing gates" begin
     # Exercise both the identity slot and the general move_rewrap path. Timing
     # must remain available when enabled, independently of scheduler logging.
@@ -78,6 +91,73 @@ end
                 @test aliasing(Dagger.current_acceleration(), arg_w.arg, arg_w.dep_mod) === cached
             end
         end
+    end
+end
+
+@testset "Flat prefetch of chunk aliasing" begin
+    # Every remote chunk the tasks name, directly or as a finished DTask's
+    # result, is resolved in one batch per owner and memoized under the key
+    # `aliasing` itself would look up. Local chunks are left to `aliasing`, and
+    # unfinished DTasks too: fetching one would block. Each remote chunk is
+    # named under two dep_mods, so its owner's batch must carry its `DRef` once
+    # (the same `DRef` twice in one message used to hang the owner).
+    remote = Chunk[remotecall_fetch(Dagger.tochunk, wid, zeros(4, 4))
+                   for wid in procs() if wid != myid()]
+    done = Dagger.@spawn scope=Dagger.scope(worker=last(procs())) zeros(4, 4)
+    wait(done)
+    done_chunk = fetch(done; raw=true)
+    local_chunk = Dagger.tochunk(zeros(4, 4))
+    unlaunched = Dagger.DTask(rand(UInt), Dagger.ThunkFuture(), Dagger.DTaskMetadata(Any))
+    task = Dagger.DTask(rand(UInt), Dagger.ThunkFuture(), Dagger.DTaskMetadata(Any))
+    pair(fargs) = Dagger.DTaskPair(Dagger.DTaskSpec(fargs, Dagger.Options()), task)
+    pairs = [pair(Dagger.Argument[Dagger.Argument(1, identity), Dagger.Argument(2, In(c)),
+                                  Dagger.Argument(3, Deps(c, InOut(UpperTriangular)))])
+             for c in remote]
+    # A typed spec, as `@spawn` builds for concretely-typed arguments
+    push!(pairs, pair((Dagger.TypedArgument(1, identity), Dagger.TypedArgument(2, InOut(done)),
+                       Dagger.TypedArgument(3, In(local_chunk)), Dagger.TypedArgument(4, In(unlaunched)))))
+    expected = Dict{Tuple{Chunk,Any},AbstractAliasing}((c, dep_mod) => aliasing(c, dep_mod)
+                                                       for c in remote for dep_mod in (identity, UpperTriangular))
+    # With no other workers (`-p 0`) the finished task ran here, so its result
+    # is local and left alone, like every other chunk
+    if Dagger.root_worker_id(done_chunk.processor) != myid()
+        expected[(done_chunk, identity)] = aliasing(done_chunk, identity)
+    end
+    memo = Dagger.ChunkAinfoMemo()
+    Dagger.with(Dagger.CHUNK_AINFO_MEMO => memo) do
+        Dagger.prefetch_chunk_aliasing!(pairs)
+        @test length(memo.entries) == length(expected)
+        for ((c, dep_mod), ainfo) in expected
+            key = Dagger.ainfo_memo_key(c, dep_mod)
+            # A cache miss must fail, not silently recompute the same answer.
+            cached = Dagger.memoized_ainfo(() -> error("prefetch did not memoize"), key)
+            @test cached == ainfo
+        end
+    end
+end
+
+@testset "Slot arenas are freed when a region fails" begin
+    # A region frees its slot arenas once all of its tasks are done, in the
+    # background when one fails. Freeing them from a task depending on the
+    # slots' users leaked them whenever one failed, since the scheduler fails a
+    # task's dependents outright.
+    if nprocs() >= 3
+        arenas_alive() = sum(w -> remotecall_fetch(() -> length(Dagger.SLOT_ARENAS), w), procs())
+        arenas_made() = sum(w -> remotecall_fetch(() -> Int(Dagger.SLOT_ARENA_NEXT_ID[]), w), procs())
+        chunks = [remotecall_fetch(Dagger.tochunk, w, rand(16, 16)) for w in procs()]
+        made = arenas_made()
+        @test_throws Exception Dagger.with(Dagger.DATADEPS_SCHEDULER => Dagger.RoundRobinScheduler(),
+                                           Dagger.DATADEPS_HIERARCHICAL => false) do
+            Dagger.spawn_datadeps() do
+                for _ in 1:2, c in chunks
+                    Dagger.@spawn (x -> (x .+= 1; nothing))(InOut(c))
+                end
+                Dagger.@spawn (x -> error("failing on purpose"))(InOut(first(chunks)))
+            end
+        end
+        # RoundRobin moved tasks off their chunks' owners, so arenas were used
+        @test arenas_made() > made
+        @test timedwait(() -> arenas_alive() == 0, 60; pollint=0.5) === :ok
     end
 end
 
@@ -1083,6 +1163,57 @@ function test_datadeps(;args_chunks::Bool,
     @test isapprox(M_dense, expected)
 end
 
+@testset "Direct slots require stable source geometry" begin
+    # Metadata only: ThreadProc construction needs no registered remote worker.
+    from_proc, to_proc = Dagger.ThreadProc(1, 1), Dagger.ThreadProc(2, 1)
+    from_space, to_space = Dagger.CPURAMMemorySpace(1), Dagger.CPURAMMemorySpace(2)
+    A = DirectSlotResizableMatrix(zeros(2, 2))
+    chunk = Dagger.tochunk(A)
+    A.data = zeros(3, 3)
+    @test Dagger.alloc_header(A) == (3, 3)
+    @test map(length, Dagger.domain(chunk).indexes) == (2, 2)
+    @test Dagger.direct_uninit_slot(Dagger.DistributedAcceleration(), chunk,
+                                   from_proc, to_proc, from_space, to_space) === nothing
+    for dims in ((2, 2), (2, 2, 2)), T in (Int64, Float64)
+        A = zeros(T, dims)
+        chunk = Dagger.tochunk(A)
+        @test Dagger.direct_uninit_slot(Dagger.DistributedAcceleration(), chunk,
+                                       from_proc, to_proc, from_space, to_space) == (typeof(A), dims)
+    end
+end
+
+@testset "A resized vector chunk gets a slot of its current length" begin
+    # A slot allocated from the chunk's recorded domain kept the length the
+    # vector had when it was chunked, so a later region on another worker read
+    # 10 elements of a vector resized to 5 and failed its write-back.
+    if nprocs() >= 2
+        @testset "resize to $n" for n in (5, 15)
+            c = Dagger.tochunk(collect(1.0:10.0))
+            Dagger.spawn_datadeps() do
+                Dagger.@spawn scope=Dagger.scope(worker=1) ((x, n) -> begin
+                    old_length = length(x)
+                    resize!(x, n)
+                    # Growing a vector leaves its new entries uninitialized.
+                    # Initialize them before comparing sums across workers.
+                    n > old_length && fill!(view(x, old_length+1:n), 0.0)
+                    nothing
+                end)(Dagger.InOut(c), n)
+            end
+            v = copy(fetch(c))
+            @test length(v) == n
+            local t
+            Dagger.spawn_datadeps() do
+                t = Dagger.@spawn scope=Dagger.scope(worker=2) (x -> (length(x), sum(x)))(Dagger.In(c))
+            end
+            @test fetch(t) == (n, sum(v))
+            Dagger.spawn_datadeps() do
+                Dagger.@spawn scope=Dagger.scope(worker=2) (x -> (x .+= 1; nothing))(Dagger.InOut(c))
+            end
+            @test fetch(c) == v .+ 1
+        end
+    end
+end
+
 @testset "Read-only data is copied once per space" begin
     # A copy only adds a replica; only a write makes other replicas stale.
     # Copies used to be decided from the write history alone, which records a
@@ -1340,6 +1471,114 @@ end
     end
 end
 
+@testset "Local AOT slots do not reserve duplicate arenas" begin
+    proc = first(filter(p -> p isa Dagger.ThreadProc,
+                        collect(Dagger.get_processors(Dagger.OSProc()))))
+    space = only(Dagger.memory_spaces(proc))
+    c = Dagger.tochunk(ones(8, 8), proc, space)
+    task = Dagger.DTask(rand(UInt), Dagger.ThunkFuture(), Dagger.DTaskMetadata(Nothing))
+    spec = Dagger.DTaskSpec((Dagger.TypedArgument(1, identity),
+                            Dagger.TypedArgument(2, Dagger.InOut(c))), Dagger.Options())
+    pairs = [Dagger.DTaskPair(spec, task)]
+    schedule = Dict{Dagger.DTask,Dagger.Processor}(task => proc)
+    state = Dagger.DataDepsState()
+    region = Dagger.RegionSlotArenas()
+    before = Dagger.SLOT_ARENA_NEXT_ID[]
+    try
+        Dagger.with(Dagger.DATADEPS_REGION_ARENAS => region) do
+            Dagger.prefill_slot_pool!(state, pairs, schedule)
+        end
+        @test Dagger.slot_is_already_in_place(c, space, space)
+        @test Dagger.SLOT_ARENA_NEXT_ID[] == before
+        @test isempty(region.arenas)
+    finally
+        Dagger.free_region_arenas!(region)
+    end
+end
+
+
+struct FailingArenaSubmitQueue <: Dagger.AbstractTaskQueue end
+Dagger.enqueue!(::FailingArenaSubmitQueue, ::Vector{Dagger.DTaskPair}) = error("intentional submission failure")
+@testset "Failed asynchronous flush still closes and drains" begin
+    queue = Dagger.AsyncEnqueueQueue(FailingArenaSubmitQueue(),ReentrantLock();limit=1)
+    task = Dagger.DTask(rand(UInt),Dagger.ThunkFuture(),Dagger.DTaskMetadata(Nothing))
+    pair = Dagger.DTaskPair(Dagger.DTaskSpec((Dagger.TypedArgument(1,identity),),Dagger.Options()),task)
+    try
+        Dagger.enqueue!(queue,pair)
+        @test timedwait(()->queue.failure!==nothing,10) == :ok
+        @test_throws ErrorException Dagger.finish_submitter!(queue)
+        @test !isopen(queue.chan)
+        @test istaskdone(queue.submitter)
+    finally
+        isopen(queue.chan) && close(queue.chan)
+        wait(queue.submitter)
+    end
+end
+struct UnknownArenaQueue <: Dagger.AbstractTaskQueue end
+@testset "Arena eligibility follows eager outer queues" begin
+    default = Dagger.DefaultTaskQueue()
+    lazy = Dagger.LazyTaskQueue()
+    @test Dagger._slot_arenas_eager_queue(default)
+    @test Dagger._slot_arenas_eager_queue(Dagger.WaitAllQueue(default,Dagger.DTask[]))
+    @test Dagger._slot_arenas_eager_queue(Dagger.InOrderTaskQueue(default))
+    @test !Dagger._slot_arenas_eager_queue(lazy)
+    @test !Dagger._slot_arenas_eager_queue(Dagger.WaitAllQueue(lazy,Dagger.DTask[]))
+    @test !Dagger._slot_arenas_eager_queue(Dagger.InOrderTaskQueue(lazy))
+    @test !Dagger._slot_arenas_eager_queue(UnknownArenaQueue())
+end
+
+if !Dagger.uniform_execution() && length(Dagger.procs()) > 1
+    @testset "Deferred outer queues retain ordinary slots with their users" begin
+        owner = last(Dagger.workers())
+        chunk = Dagger.remotecall_fetch(owner) do
+            Dagger.tochunk(ones(4,4))
+        end
+        for wrapped in (false,true)
+            lazy = Dagger.LazyTaskQueue()
+            outer = wrapped ? Dagger.WaitAllQueue(lazy,Dagger.DTask[]) : lazy
+            before = Dagger.SLOT_ARENA_NEXT_ID[]
+            disabled = Ref(false)
+            failure = try
+                Dagger.with_options(;task_queue=outer) do
+                    Dagger.spawn_datadeps(;hierarchical=false) do
+                        disabled[] = Dagger.DATADEPS_REGION_ARENAS[] === nothing
+                        Dagger.@spawn scope=Dagger.scope(;worker=Dagger.myid()) identity(Dagger.In(chunk))
+                    end
+                end
+                nothing
+            catch err
+                err
+            end
+            try
+                @test failure isa ConcurrencyViolationError
+                @test disabled[]
+                @test Dagger.SLOT_ARENA_NEXT_ID[] == before
+                @test !isempty(lazy.tasks)
+                @test all(pair->!istaskstarted(pair.task),lazy.tasks)
+                arena_refs = Any[]
+                slots = Any[]
+                for pair in lazy.tasks, arg in pair.spec.fargs
+                    value = Dagger.value(arg)
+                    value isa Dagger.Chunk || continue
+                    if value.handle isa Dagger.ArenaRef
+                        push!(arena_refs,value.handle)
+                    elseif Dagger.root_worker_id(value) == Dagger.myid() && Dagger.chunktype(value) <: Array
+                        push!(slots,value)
+                    end
+                end
+                @test isempty(arena_refs)
+                @test count(pair->Dagger.value(first(pair.spec.fargs)) === Dagger.unsafe_free!,lazy.tasks) == 1
+                @test !isempty(slots)
+                # Inspect only registered ordinary buffers. Never dereference or
+                # launch an ArenaRef if this regression fails on an old tree.
+                @test any(slot->Dagger.is_libc_allocated(Dagger.unwrap(slot)),slots)
+            finally
+                empty!(lazy.tasks)
+            end
+        end
+    end
+end
+
 
 @testset "Collective alias arguments follow first encounter order" begin
     A=ones(2,2)
@@ -1366,6 +1605,75 @@ end
     @test length(ordered)==length(unique_args)
     @test ordered!=collect(values(unique_args))
 end
+
+if !Dagger.uniform_execution() && length(Dagger.procs()) > 1
+    @testset "AOT arena reservations share the physical alias key" begin
+        owner = last(Dagger.workers())
+        chunks = Dagger.remotecall_fetch(owner) do
+            A = ones(4, 4)
+            [Dagger.tochunk(A) for _ in 1:3]
+        end
+        proc = first(filter(p -> p isa Dagger.ThreadProc,
+                            collect(Dagger.get_processors(Dagger.OSProc()))))
+        space = only(Dagger.memory_spaces(proc))
+        state = Dagger.DataDepsState()
+        region = Dagger.RegionSlotArenas()
+        task = Dagger.DTask(rand(UInt), Dagger.ThunkFuture(), Dagger.DTaskMetadata(Nothing))
+        spec = Dagger.DTaskSpec((Dagger.TypedArgument(1, identity),
+            Dagger.TypedArgument(2, Dagger.In(chunks[1])),
+            Dagger.TypedArgument(3, Dagger.In(chunks[2])),
+            Dagger.TypedArgument(4, Dagger.Deps(chunks[3], Dagger.In(UpperTriangular)))), Dagger.Options())
+        try
+            Dagger.with(Dagger.DATADEPS_REGION_ARENAS => region) do
+                Dagger.prefill_slot_pool!(state, [Dagger.DTaskPair(spec, task)],
+                                        Dict{Dagger.DTask,Dagger.Processor}(task => proc))
+                slots = [Dagger.generate_slot!(state, space, chunk) for chunk in chunks]
+                arenas = state.slot_pool.arenas[space]
+                @test length(unique(map(Dagger._identity_hash, chunks))) == 3
+                @test length(unique(map(slot -> slot.handle, slots))) == 1
+                @test sum(arena.capacity for arena in arenas) == 128
+                @test sum(arena.used for arena in arenas) == 128
+            end
+        finally
+            Dagger.free_region_arenas!(region)
+        end
+    end
+end
+
+if !Dagger.uniform_execution() && length(Dagger.procs()) > 1
+    @testset "Batched remote alias prefetch and scratch lifetime" begin
+        owner = last(Dagger.workers())
+        chunk = Dagger.remotecall_fetch(owner) do
+            Dagger.tochunk(ones(4,4))
+        end
+        pair_for(args...) = Dagger.DTaskPair(
+            Dagger.DTaskSpec((Dagger.TypedArgument(1,identity),
+                map(((i,arg),)->Dagger.TypedArgument(i+1,arg),enumerate(args))...),Dagger.Options()),
+            Dagger.DTask(rand(UInt),Dagger.ThunkFuture(),Dagger.DTaskMetadata(Nothing)))
+        expected = Dagger.remotecall_fetch(owner,chunk) do c
+            [Dagger.aliasing_unwrapped(Dagger.unwrap(c),f) for f in (identity,UpperTriangular)]
+        end
+        memo = Dagger.ChunkAinfoMemo()
+        Dagger.with(Dagger.CHUNK_AINFO_MEMO=>memo) do
+            pair = pair_for(In(chunk),Deps(chunk,In(UpperTriangular)),In(chunk))
+            Dagger.prefetch_chunk_aliasing!([pair])
+            @test length(memo.entries)==2
+            for (f,ainfo) in zip((identity,UpperTriangular),expected)
+                actual=memo.entries[Dagger.ainfo_memo_key(chunk,f)]
+                @test typeof(actual)===typeof(ainfo)
+                @test Dagger.memory_spans(actual)==Dagger.memory_spans(ainfo)
+            end
+            @test isempty(Dagger.PREFETCH_ALIASING_CANDIDATES[])
+            @test isempty(Dagger.PREFETCH_ALIASING_SEEN[])
+            invalid = pair_for(In(chunk),Deps(chunk,In(:missing_field)))
+            @test_throws CompositeException Dagger.prefetch_chunk_aliasing!([invalid])
+            @test isempty(Dagger.PREFETCH_ALIASING_CANDIDATES[])
+            @test isempty(Dagger.PREFETCH_ALIASING_SEEN[])
+        end
+    end
+end
+
+
 
 @testset "Hierarchical metadata preserves argument and value dependencies" begin
     for typed in (false, true)

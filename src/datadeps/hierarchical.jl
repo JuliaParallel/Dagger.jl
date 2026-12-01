@@ -252,6 +252,16 @@ maybe_flush_batch!(beq::BatchedEnqueueQueue) = flush_batch!(beq)
 maybe_flush_batch!(aeq::AsyncEnqueueQueue) = flush_batch!(aeq)
 maybe_flush_batch!(::AbstractTaskQueue) = nothing
 
+# Closing an async queue drains accepted submissions even after flushing fails.
+# Arena teardown must never race a submitter that can still launch its users.
+function finish_submitter!(queue::AbstractTaskQueue)
+    try
+        maybe_flush_batch!(queue)
+    finally
+        close_submitter!(queue)
+    end
+end
+
 """Maximum tasks buffered by a synchronous submitter.
 
 Keep this small enough to start short regions before planning reaches their
@@ -1500,6 +1510,9 @@ function schedule_partition_full!(queue::DataDepsTaskQueue,
         end
         filtered
     end
+    # Arenas for this partition's slots, in the spaces its plan uses (see
+    # `SlotPool`); freed by the epilogue of `distribute_tasks_hierarchical!`.
+    prefill_slot_pool!(state, partition_pairs, schedule)
 
     # N.B. If this partition throws partway through (e.g. from
     # `distribute_task!`), any of our vertices that haven't yet been
@@ -1600,6 +1613,8 @@ function schedule_partitions_sequential!(queue::DataDepsTaskQueue,
     local_scopes = Vector{AbstractScope}(undef, n_partitions)
     proc_to_scope_lfus = [BasicLFUCache{Processor,AbstractScope}(1024) for _ in 1:n_partitions]
     shared_state = DataDepsState()
+    # Arenas for the region's slots (see `SlotPool`); freed by the epilogue
+    prefill_slot_pool!(shared_state, seen_tasks, schedule)
     write_num = 1
 
     # Uniform execution inverts `BatchedEnqueueQueue`'s latency/throughput
@@ -1676,8 +1691,7 @@ function schedule_partitions_sequential!(queue::DataDepsTaskQueue,
                     proc_to_scope_lfus[pid], write_num, ownership)
             end
         finally
-            maybe_flush_batch!(submit_queue)
-            close_submitter!(submit_queue)
+            finish_submitter!(submit_queue)
         end
     end
 
@@ -2197,6 +2211,8 @@ function _hierarchical_copy_from_and_free!(partition_states::Vector{DataDepsStat
                 is_original(obj_cache, remote_space, ainfo) && continue
                 haskey(freed, remote_arg) && continue
                 freed[remote_arg] = nothing
+                # A slot in an arena is freed with it, when the region ends
+                freed_with_its_arena(remote_arg) && continue
                 free_syncdeps = Set{ThunkSyncdep}()
                 buf_ainfo = stored_value_ainfo(obj_cache, remote_space, ainfo)
                 gather_free_syncdeps!(state, remote_space, buf_ainfo, remote_arg,
