@@ -412,6 +412,10 @@ struct HierarchicalTaskMeta
     # arguments (e.g. `In(t1)`). These cannot be `fetch`'d during the
     # pre-scan because they are not launched yet; they become hard DAG edges.
     value_deps::Vector{Int}
+    # An unresolved mutable result can overlap any argument in the region.
+    # These effects supplement the known spans until distribute_task! resolves it.
+    unresolved_read::Bool
+    unresolved_write::Bool
 end
 
 ### Cross-partition chunk ownership ###
@@ -742,6 +746,8 @@ function _collect_task_meta!(spec::DTaskSpec, pair::DTaskPair, task_idx::Int,
 
     all_deps = HierarchicalTaskInfo[]
     value_deps = Int[]
+    unresolved_read = false
+    unresolved_write = false
     first_chunk = nothing
     task_may_alias = false
     task_inplace = false
@@ -755,7 +761,10 @@ function _collect_task_meta!(spec::DTaskSpec, pair::DTaskPair, task_idx::Int,
         arg_chunk = _collect_arg_meta!(all_deps, value_deps, unique_arg_ws,
                                        supports_cache, raw_arg_cache, cache_lock,
                                        task_to_idx, task_idx, fargs[arg_idx])
-        if arg_chunk !== nothing && first_chunk === nothing
+        if arg_chunk isa UnresolvedArgAccess
+            unresolved_read |= arg_chunk.readdep
+            unresolved_write |= arg_chunk.writedep
+        elseif arg_chunk !== nothing && first_chunk === nothing
             first_chunk = arg_chunk
             task_may_alias = true
             task_inplace = true
@@ -763,12 +772,23 @@ function _collect_task_meta!(spec::DTaskSpec, pair::DTaskPair, task_idx::Int,
     end
 
     return HierarchicalTaskMeta(
-        pair, first_chunk, task_may_alias, task_inplace, all_deps, value_deps
+        pair, first_chunk, task_may_alias, task_inplace, all_deps, value_deps,
+        unresolved_read, unresolved_write
     )
 end
 
-# Per-argument body of `_collect_task_meta!`. Returns the argument's `Chunk` (or
-# raw handle) when it aliases and supports in-place move, else `nothing`.
+# A small result marker carries unresolved effects across the argument barrier
+# without allocating a mutable accumulator for every task.
+struct UnresolvedArgAccess
+    readdep::Bool
+    writedep::Bool
+end
+const UNRESOLVED_ARG_READ = UnresolvedArgAccess(true, false)
+const UNRESOLVED_ARG_WRITE = UnresolvedArgAccess(false, true)
+const UNRESOLVED_ARG_READWRITE = UnresolvedArgAccess(true, true)
+
+# Per-argument body of `_collect_task_meta!`. Returns a known aliasing argument,
+# unresolved access flags, or `nothing` when the argument cannot alias.
 function _collect_arg_meta!(all_deps::Vector{HierarchicalTaskInfo}, value_deps::Vector{Int},
                             unique_arg_ws::Dict{ArgumentWrapper,ArgumentWrapper},
                             supports_cache::IdDict{Any,Bool}, raw_arg_cache::IdDict{Any,Any},
@@ -783,19 +803,26 @@ function _collect_arg_meta!(all_deps::Vector{HierarchicalTaskInfo}, value_deps::
     # which `build_dependency_dag` turns into a hard edge; aliasing of its
     # result is picked up in `distribute_task!`.
     #
-    # N.B. An unlaunched producer from *outside* the region (`pred_idx == 0`,
-    # reachable when the region is nested inside a `spawn_bulk` that has not
-    # flushed) is skipped entirely: no value dep and no aliasing entry.
-    # `distribute_task!` still fetches and tracks it, so the task itself is
-    # correct, but it contributes no DAG edges -- so if another in-region task
-    # aliases the same underlying data, the dependency between them is missed.
-    # Handling this needs the pre-scan to be able to wait on out-of-region
-    # producers.
+    # Preserve possible conflicts without fetching the result. Only an isbits
+    # return type proves it cannot alias. This covers out-of-region producers
+    # too, although submitting one is still its enclosing queue's job.
     if arg_pre_unwrap isa DTask
         if !istaskstarted(arg_pre_unwrap)
             pred_idx = get(task_to_idx, arg_pre_unwrap, 0)
             if pred_idx != 0 && pred_idx != task_idx
                 push!(value_deps, pred_idx)
+            end
+            if !isbitstype(arg_pre_unwrap.metadata.return_type)
+                reads = false
+                writes = false
+                for (_, readdep, writedep) in deps
+                    reads |= readdep
+                    writes |= writedep
+                end
+                # Share the flag states across the argument barrier without a
+                # mutable accumulator allocated for every task.
+                return reads ? (writes ? UNRESOLVED_ARG_READWRITE : UNRESOLVED_ARG_READ) :
+                               (writes ? UNRESOLVED_ARG_WRITE : nothing)
             end
             return nothing
         end
@@ -1110,7 +1137,153 @@ function build_dependency_dag(task_metas::Vector{HierarchicalTaskMeta},
         write_num += 1
     end
 
+    add_syncdep_edges!(dag, task_metas)
+    add_unresolved_alias_edges!(dag, task_metas)
     return dag
+end
+
+# Explicit synchronization also constrains submission: the eager scheduler
+# resolves its IDs when a task is submitted, so its predecessors must exist.
+function add_syncdep_edges!(dag::SimpleDiGraph, task_metas::Vector{HierarchicalTaskMeta})
+    has_syncdeps = false
+    for meta in task_metas
+        deps = meta.pair.spec.options.syncdeps
+        has_syncdeps |= deps !== nothing && !isempty(deps)
+    end
+    has_syncdeps || return dag
+    uid_to_idx = @reusable_dict :hierarchical_syncdep_vertices UInt Int UInt(0) 0 32
+    for (v, meta) in enumerate(task_metas)
+        uid_to_idx[meta.pair.task.uid] = v
+    end
+    for (v, meta) in enumerate(task_metas)
+        deps = meta.pair.spec.options.syncdeps
+        deps === nothing && continue
+        for dep in deps
+            dep.id === nothing && continue
+            pred = get(uid_to_idx, UInt(dep.id.id), 0)
+            pred != 0 && pred != v && add_edge!(dag, pred, v)
+        end
+    end
+    return dag
+end
+
+# Unknown result spans obey the same RAW/WAR/WAW rules as known spans, but
+# potentially overlap every mutable argument. Read-only branches remain
+# independent. An unknown writer starts a new epoch: it depends on every
+# earlier access, so its successors need only that writer and later accesses.
+function add_unresolved_alias_edges!(dag::SimpleDiGraph,
+                                     task_metas::Vector{HierarchicalTaskMeta})
+    any_unknown = false
+    for meta in task_metas
+        any_unknown |= meta.unresolved_read | meta.unresolved_write
+    end
+    any_unknown || return dag
+
+    readers = @reusable_vector :unresolved_alias_readers Int 0 32
+    writers = @reusable_vector :unresolved_alias_writers Int 0 32
+    unknown_readers = @reusable_vector :unresolved_alias_unknown_readers Int 0 32
+    # A prefix means every unknown reader up to that position already reaches
+    # this node. Existing predecessors can carry that coverage through WAW
+    # chains, without adding another reader-by-writer cross product.
+    coverage = @reusable_vector :unresolved_alias_coverage Int 0 32
+    coverage_epoch = @reusable_vector :unresolved_alias_coverage_epoch Int 0 32
+    resize!(coverage, length(task_metas)); fill!(coverage, 0)
+    resize!(coverage_epoch, length(task_metas)); fill!(coverage_epoch, 0)
+    unknown_writer = 0
+    for (v, meta) in enumerate(task_metas)
+        covered = 0
+        if !isempty(unknown_readers)
+            for pred in inneighbors(dag, v)
+                if pred < v && coverage_epoch[pred] == unknown_writer
+                    covered = max(covered, coverage[pred])
+                end
+            end
+        end
+        reads = false
+        writes = false
+        for dep in meta.deps
+            reads |= dep.readdep
+            writes |= dep.writedep
+        end
+        if unknown_writer != 0 &&
+           (reads || writes || meta.unresolved_read || meta.unresolved_write)
+            add_edge!(dag, unknown_writer, v)
+        end
+        if meta.unresolved_write
+            for pred in readers
+                add_edge!(dag, pred, v)
+            end
+            for pred in writers
+                add_edge!(dag, pred, v)
+            end
+            for pred in unknown_readers
+                add_edge!(dag, pred, v)
+            end
+            empty!(readers)
+            empty!(writers)
+            empty!(unknown_readers)
+            unknown_writer = v
+            coverage_epoch[v] = v
+        else
+            if meta.unresolved_read
+                for pred in writers
+                    add_edge!(dag, pred, v)
+                end
+            end
+            if writes
+                for i in (covered + 1):length(unknown_readers)
+                    add_edge!(dag, unknown_readers[i], v)
+                end
+                covered = length(unknown_readers)
+            end
+            coverage_epoch[v] = unknown_writer
+            coverage[v] = covered
+            if meta.unresolved_read && covered == length(unknown_readers)
+                # A node reaches itself, but does not cover unrelated readers.
+                coverage[v] += 1
+            end
+            reads && push!(readers, v)
+            writes && push!(writers, v)
+            meta.unresolved_read && push!(unknown_readers, v)
+        end
+    end
+    return dag
+end
+
+"""
+    datadeps_launch_order(dag, has_value_deps) -> Vector{Int}
+
+Keep the existing DFS traversal for buffer-only regions. For value-dependent
+regions, use a FIFO topological frontier: independent producers are prepared
+before newly unlocked consumers can block planning by fetching their results.
+This is a submission order, not an execution barrier between graph levels.
+The DAG must include conservative edges for unresolved mutable result aliases.
+Vertex and neighbor order are deterministic so MPI ranks replay the same plan.
+"""
+function datadeps_launch_order(dag::SimpleDiGraph, has_value_deps::Bool)
+    if !has_value_deps
+        return topological_sort_by_dfs(dag)
+    end
+    n = nv(dag)
+    remaining = @reusable_vector :datadeps_launch_indegrees Int 0 32
+    resize!(remaining, n)
+    order = Int[]
+    sizehint!(order, n)
+    for v in vertices(dag)
+        remaining[v] = length(inneighbors(dag, v))
+        remaining[v] == 0 && push!(order, v)
+    end
+    head = 1
+    while head <= length(order)
+        v = order[head]
+        for succ in outneighbors(dag, v)
+            remaining[succ] -= 1
+            remaining[succ] == 0 && push!(order, succ)
+        end
+        head += 1
+    end
+    length(order) == n || throw(ArgumentError("Datadeps dependency graph contains a cycle"))
+    return order
 end
 
 """
@@ -1405,11 +1578,7 @@ function schedule_partition_full!(queue::DataDepsTaskQueue,
     proc_to_scope_lfu = BasicLFUCache{Processor,AbstractScope}(1024)
 
     vert_set = Set{Int}(partition_verts)
-    topo = try
-        topological_sort_by_dfs(dag)
-    catch
-        collect(vertices(dag))
-    end
+    topo = datadeps_launch_order(dag, !isempty(value_dep_verts))
     ordered_verts = filter(v -> v in vert_set, topo)
 
     # N.B. Each partition gets its own fresh scheduler shard via `similar`
@@ -1581,11 +1750,7 @@ function schedule_partitions_sequential!(queue::DataDepsTaskQueue,
         temp_queues[pid] = DataDepsTaskQueue(submit_queue; scheduler=similar(queue.scheduler))
     end
 
-    topo = try
-        topological_sort_by_dfs(dag)
-    catch
-        collect(vertices(dag))
-    end
+    topo = datadeps_launch_order(dag, !isempty(value_dep_verts))
 
     # Copy tasks spawned from within `distribute_task!` go through the same queue
     # as the tasks they serve, so that they are held (or not) alongside them.

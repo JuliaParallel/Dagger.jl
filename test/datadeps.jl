@@ -32,6 +32,8 @@ using SparseArrays
     @test populate_dep!(read_dep) === first_dep
 end
 
+include("datadeps/launch_order.jl")
+
 @testset "Hierarchical timing gates" begin
     # Exercise both the identity slot and the general move_rewrap path. Timing
     # must remain available when enabled, independently of scheduler logging.
