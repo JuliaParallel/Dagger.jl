@@ -121,3 +121,7 @@ Dagger.MetricsTracker.load_metrics!
 Dagger.MetricsTracker.save_metrics!
 Dagger.MetricsTracker.compact_journal!
 ```
+
+Task ids may restart after loading saved measurements. Folding a new task replaces
+Dagger-owned fields under that id, removing omitted optional measurements while
+preserving custom metrics. Journal tombstones preserve these removals on replay.

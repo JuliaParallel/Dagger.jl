@@ -9,7 +9,7 @@ end
 using Dagger
 import Dagger: JuMPScheduler, DAGSpec, datadeps_schedule_dag_aot!,
                proc_in_scope, DefaultScope,
-               _eft_runtime_ns, _milp_edge_size_bytes, _milp_transfer_time_ns,
+               _eft_runtime_ns, _eft_fill_task_times!, _milp_edge_size_bytes, _milp_transfer_time_ns,
                GREEDY_DEFAULT_RUNTIME_NS,
                ScheduleState, greedy_schedule!,
                _propagate_aot_time_util!
@@ -19,6 +19,44 @@ import Dagger.Sch
 # top-level package this extension could `import` on its own.
 import Dagger.MetricsTracker as MT
 import Graphs: nv, outdegree, edges, src, dst
+
+# Last completed solve diagnostics for the serial research harnesses. The
+# lock protects the shared tuple when independent regions plan concurrently.
+const _MILP_SOLVE_INFO_LOCK = ReentrantLock()
+const _LAST_MILP_SOLVE_INFO = Ref{Tuple{String,Float64}}(("NONE", NaN))
+
+"""Reset the extension's last-solve diagnostic before a benchmark cell."""
+function _reset_milp_solve_info!()
+    lock(_MILP_SOLVE_INFO_LOCK) do
+        _LAST_MILP_SOLVE_INFO[] = ("NONE", NaN)
+    end
+    return
+end
+"""Read the last solve's termination status and incumbent objective, if any."""
+function _read_milp_solve_info()
+    return lock(_MILP_SOLVE_INFO_LOCK) do
+        _LAST_MILP_SOLVE_INFO[]
+    end
+end
+"""Publish one completed solve; absent incumbents have a NaN objective."""
+function _record_milp_solve_info!(status, objective::Float64)
+    lock(_MILP_SOLVE_INFO_LOCK) do
+        _LAST_MILP_SOLVE_INFO[] = (string(status), objective)
+    end
+    return
+end
+
+"""Bound one serial schedule including each edge's worst transfer penalty."""
+function _milp_time_horizon(task_times, edge_times)
+    horizon = 0.0
+    for k in axes(task_times, 1)
+        horizon += maximum(view(task_times, k, :))
+    end
+    for times in values(edge_times)
+        horizon += maximum(times)
+    end
+    return max(horizon, 1.0)
+end
 
 function _milp_compatible_procs(spec, all_procs::Vector{Dagger.Processor})
     task_scope = @something(spec.options.compute_scope, spec.options.scope, DefaultScope())
@@ -51,6 +89,7 @@ end
 const JUMP_MAX_ASSIGNMENT_VARS = 10_000
 
 function Dagger.datadeps_schedule_dag_aot!(sched::JuMPScheduler, schedule, dag_spec, all_procs, all_scope)
+    _reset_milp_solve_info!()
     n_tasks = nv(dag_spec.g)
     n_tasks == 0 && return
 
@@ -72,21 +111,8 @@ function Dagger.datadeps_schedule_dag_aot!(sched::JuMPScheduler, schedule, dag_s
     # optimises against an identical cost model.
     task_times = zeros(Float64, n_tasks, nprocs)
     proc_compatible = falses(n_tasks, nprocs)
-    @inbounds for k in 1:n_tasks
-        spec = dag_spec.id_to_spec[k]
-        compatible = _milp_compatible_procs(spec, all_procs)
-        if isempty(compatible)
-            throw(Sch.SchedulingException("JuMPScheduler: no compatible processor for task $k"))
-        end
-        for (w, proc) in enumerate(all_procs)
-            if proc in compatible
-                proc_compatible[k, w] = true
-                task_times[k, w] = _eft_runtime_ns(spec, proc)
-            else
-                task_times[k, w] = Float64(GREEDY_DEFAULT_RUNTIME_NS)
-            end
-        end
-    end
+    incompatible = _eft_fill_task_times!(task_times, proc_compatible, dag_spec, all_procs; require_compatible=true)
+    incompatible == 0 || throw(Sch.SchedulingException("JuMPScheduler: no compatible processor for task $incompatible"))
 
     edge_list = [(src(e), dst(e)) for e in edges(dag_spec.g)]
     γ = Dict{Tuple{Int, Int}, Matrix{Float64}}()
@@ -107,11 +133,11 @@ function Dagger.datadeps_schedule_dag_aot!(sched::JuMPScheduler, schedule, dag_s
     seed_state = ScheduleState()
     greedy_schedule!(seed_state, snap, dag_spec, all_procs)
 
-    # Big-M = sum_k max_w c_{kw} is a provable upper bound on any feasible
-    # makespan (all-serial on slowest procs). Tighter than DagScheduler.jl's
-    # 1.5× multiplier, improves the LP relaxation.
-    big_m = sum(maximum(view(task_times, k, :)) for k in 1:n_tasks; init=0.0)
-    big_m = max(big_m, 1.0)
+    # A serial schedule can pay both computation and every edge's transfer.
+    # Include worst-case transfers so nonempty DAGs are not made infeasible by
+    # a compute-only start/makespan cap. Ordinary edgeless captures keep the
+    # same compute-only bound; the broader MILP/EFT model remains unchanged.
+    big_m = _milp_time_horizon(task_times, γ)
 
     model = Model(sched.optimizer)
     JuMP.set_silent(model)
@@ -184,6 +210,7 @@ function Dagger.datadeps_schedule_dag_aot!(sched::JuMPScheduler, schedule, dag_s
     optimize!(model)
 
     status = termination_status(model)
+    _record_milp_solve_info!(status, has_values(model) ? Float64(objective_value(model)) : NaN)
     if !(status == MOI.OPTIMAL || status == MOI.TIME_LIMIT)
         throw(Sch.SchedulingException("JuMPScheduler: solver returned $status; no feasible schedule found"))
     end

@@ -2473,31 +2473,40 @@ end
             @test milp_cost <= greedy_cost
         end
 
-        @testset "Parallelism: MILP uses parallel processors when no precedence" begin
-            # Two independent tasks on ≥2 procs must land on distinct procs
-            # (makespan = single-task cost, not 2×). Regression guard.
-            A1 = rand(64); B1 = rand(64)
-            A2 = rand(64); B2 = rand(64)
-
-            sched = Dagger.JuMPScheduler(HiGHS.Optimizer; time_limit_sec=30.0)
-            cache = datadeps_schedule_cache(sched); empty!(cache)
-
-            Dagger.with(DATADEPS_SCHEDULER => sched) do
-                Dagger.spawn_datadeps() do
-                    Dagger.@spawn add!(InOut(A1), In(B1))
-                    Dagger.@spawn add!(InOut(A2), In(B2))
+        @testset "Parallelism follows explicit positive processor runtimes" begin
+            # Independent tasks only favor separate processors when their costs
+            # justify it. Earlier end-to-end tests learn unequal add! runtimes;
+            # reusing that signature made an otherwise valid fast-CPU schedule
+            # fail the old unconditional two-processor assertion.
+            procs = Dagger.Processor[Dagger.ThreadProc(1,1), Dagger.ThreadProc(1,2)]
+            for (tag, costs, expected_distinct) in
+                    ((Val(:milp_parallel_equal), (1_000_000,1_000_000),2),
+                     (Val(:milp_parallel_unequal), (1_000_000,1_000_000_000),1))
+                dag = DAGSpec()
+                args = Dagger.Argument[Dagger.Argument(1,identity), Dagger.Argument(2,tag)]
+                spec = Dagger.DTaskSpec(args,Dagger.Options())
+                sig = Dagger._eft_task_signature(spec)
+                # Unique Val types keep the fixture independent of learned
+                # production signatures without clearing the global summary.
+                for (proc,cost) in zip(procs,costs), _ in 1:2
+                    Dagger.summarize_task_metrics!(Dagger.global_cost_summary(),sig.hash,proc,1;
+                                                   kernel_ns=UInt64(cost))
                 end
-            end
-
-            @test !isempty(cache)
-            spec_schedule = first(cache).second
-            assigned_procs = collect(values(spec_schedule.id_to_proc))
-            @test length(assigned_procs) == 2
-            # Multi-proc machines: distinct procs; single-proc: sharing is fine.
-            n_distinct_procs = length(unique(assigned_procs))
-            n_available_procs = length(Dagger.all_processors())
-            if n_available_procs >= 2
-                @test n_distinct_procs == 2
+                for id in 1:2
+                    Dagger.add_vertex!(dag.g)
+                    dag.id_to_spec[id] = Dagger.DTaskSpec(copy(args),Dagger.Options())
+                    dag.id_to_task[id] = Dagger.DTask(UInt(id),Dagger.ThunkFuture(),Dagger.DTaskMetadata(Any))
+                end
+                times=zeros(2,2); compatible=falses(2,2)
+                Dagger._eft_fill_task_times!(times,compatible,dag,procs)
+                @test times == [costs[1] costs[2]; costs[1] costs[2]]
+                @test all(compatible)
+                schedule=Dict{Dagger.DTask,Dagger.Processor}()
+                sched=Dagger.JuMPScheduler(HiGHS.Optimizer;time_limit_sec=30.0)
+                Dagger.datadeps_schedule_dag_aot!(sched,schedule,dag,procs,
+                    Dagger.UnionScope(map(Dagger.ExactScope,procs)))
+                @test length(schedule)==2
+                @test length(unique(values(schedule)))==expected_distinct
             end
         end
 
@@ -2737,6 +2746,8 @@ end
 
 module BenchmarkSweepRegression
 include(joinpath(@__DIR__, "..", "..", "bench", "datadeps_schedulers", "driver.jl"))
+struct ColdPlanner <: Dagger.DataDepsScheduler end
+Dagger.datadeps_plan_informed(::ColdPlanner, dag_spec)=false
 end
 
 using Logging: with_logger, NullLogger
@@ -2825,4 +2836,216 @@ Dagger.datadeps_schedule_task(s::CustomJITSeed,args...)=s.proc
  @test only(values(schedule))==p1
  s=Dagger.IteratedGreedyScheduler(CustomSeed(Dagger.ThreadProc(9,1),calls);n_iters=0)
  @test_throws Dagger.Sch.SchedulingException Dagger.datadeps_schedule_dag_aot!(s,schedule,dag,ps,scope)
+end
+
+@testset "Benchmark wrappers preserve scheduler matching and plan status" begin
+    wrapper=BenchmarkSweepRegression.TimedScheduler(Dagger.GreedyScheduler())
+    arg=Dagger.DatadepsArgSpec(1,Vector{Float64},identity,Dagger.aliasing(zeros(4)))
+    @test Dagger.datadeps_argspec_equivalent(wrapper,arg,arg)
+    @test Dagger.datadeps_ainfo_equivalent(wrapper,arg.ainfo,arg.ainfo)
+    cold=BenchmarkSweepRegression.TimedScheduler(BenchmarkSweepRegression.ColdPlanner())
+    @test !Dagger.datadeps_plan_informed(cold,Dagger.DAGSpec())
+    @test similar(wrapper).last_aot_ns===wrapper.last_aot_ns
+end
+
+struct ReentrantEquivalentScheduler <: Dagger.DataDepsScheduler
+    inner_args::Vector{Dagger.DatadepsArgSpec}
+end
+function Dagger.datadeps_argspec_equivalent(s::ReentrantEquivalentScheduler,
+                                           a::Dagger.DatadepsArgSpec,b::Dagger.DatadepsArgSpec)
+    inner=Dagger.GreedyScheduler()
+    return Dagger._argspecs_equivalent(inner,s.inner_args,s.inner_args) &&
+           Dagger.datadeps_argspec_equivalent(inner,a,b)
+end
+@testset "Word-mask argspec matching handles duplicates and reentry" begin
+    scheduler=Dagger.GreedyScheduler()
+    a=Dagger.DatadepsArgSpec(1,Vector{Float64},identity,Dagger.aliasing(zeros(4)))
+    b=Dagger.DatadepsArgSpec(1,Vector{Float64},identity,Dagger.aliasing(zeros(5)))
+    args(xs...)=Dagger.DatadepsArgSpec[xs...]
+    @test Dagger._argspecs_equivalent(scheduler,args(),args())
+    @test !Dagger._argspecs_equivalent(scheduler,args(a),args())
+    @test @inferred(Dagger._argspecs_equivalent(scheduler,args(a),args(a)))
+    @test Dagger._argspecs_equivalent(scheduler,args(a,a,b),args(b,a,a))
+    @test !Dagger._argspecs_equivalent(scheduler,args(a,a,b),args(b,b,a))
+    for n in (8sizeof(UInt)-1,8sizeof(UInt),8sizeof(UInt)+1)
+        first=fill(a,n);first[end]=b;other=reverse(first)
+        @test Dagger._argspecs_equivalent(scheduler,first,other)
+        other[1]=a
+        @test !Dagger._argspecs_equivalent(scheduler,first,other)
+    end
+    recursive=ReentrantEquivalentScheduler(args(a,b))
+    @test Dagger._argspecs_equivalent(recursive,args(a,a,b),args(b,a,a))
+end
+
+@static if Base.find_package("JuMP") !== nothing && Base.find_package("HiGHS") !== nothing
+    @testset "MILP benchmark solve diagnostics" begin
+        extension=Base.get_extension(Dagger,:JuMPExt)
+        extension._reset_milp_solve_info!()
+        status,objective=extension._read_milp_solve_info()
+        @test status=="NONE" && isnan(objective)
+        scheduler=Dagger.JuMPScheduler(HiGHS.Optimizer;time_limit_sec=10.0)
+        empty!(Dagger.datadeps_schedule_cache(scheduler))
+        A=zeros(4)
+        Dagger.spawn_datadeps(;scheduler=scheduler,hierarchical=false) do
+            Dagger.@spawn fill!(Dagger.InOut(A),1.0)
+        end
+        status,objective=extension._read_milp_solve_info()
+        @test A==ones(4)
+        @test status=="OPTIMAL"
+        @test isfinite(objective)
+    end
+end
+
+@static if Base.find_package("JuMP") !== nothing && Base.find_package("HiGHS") !== nothing
+    @testset "MILP horizon includes nonempty-graph transfers" begin
+        extension=Base.get_extension(Dagger,:JuMPExt)
+        task_times=ones(2,2);transfers=Dict((1,2)=>[0.0 10.0;10.0 0.0])
+        @test extension._milp_time_horizon(task_times,transfers)>=12.0
+        @test extension._milp_time_horizon(task_times,Dict())==2.0
+        @test extension._milp_time_horizon(zeros(0,2),Dict())==1.0
+    end
+end
+
+@testset "Cached task ids and uniform processor encoding" begin
+    capture=SeedCapture(Dagger.DTaskPair[])
+    Dagger.with_options(task_queue=capture) do
+        Dagger.@spawn identity(1)
+        Dagger.@spawn identity(2)
+        Dagger.@spawn identity(3)
+    end
+    dag=Dagger.DAGSpec()
+    for (spec,task) in capture.tasks;Dagger.dag_add_task!(dag,spec,task);end
+    procs=Dagger.Processor[Dagger.ThreadProc(1,i) for i in 1:5]
+    cached=Dagger.DAGSpecSchedule();cached.id_to_proc[1]=procs[1];cached.id_to_proc[3]=procs[5]
+    schedule=Dict{Dagger.DTask,Dagger.Processor}()
+    Dagger._schedule_cache_replay!(schedule,cached,dag)
+    @test schedule[dag.id_to_task[1]]==procs[1]
+    @test schedule[dag.id_to_task[3]]==procs[5]
+    @test !haskey(schedule,dag.id_to_task[2])
+    @test Dagger._schedule_processors_available(cached,procs)
+    @test !Dagger._schedule_processors_available(cached,procs[1:4])
+    encoded=zeros(Int32,3)
+    @test Dagger._encode_aot_schedule!(encoded,schedule,capture.tasks,procs)==Int32[1,0,5]
+    @test Dagger._encode_aot_schedule!(encoded,schedule,capture.tasks,vcat(procs,procs))==Int32[1,0,5]
+    @test Dagger._encode_aot_schedule!(encoded,schedule,capture.tasks,procs[1:4])==Int32[1,0,0]
+    large=Dagger.Processor[Dagger.ThreadProc(1,i) for i in 1:1024]
+    schedule[dag.id_to_task[1]]=last(large)
+    @test Dagger._encode_aot_schedule!(encoded,schedule,capture.tasks,large)==Int32[1024,0,5]
+end
+
+@testset "Benchmark fixture ownership uses explicit candidates" begin
+    target=Dagger.ThreadProc(Dagger.myid(),1)
+    candidates=Dagger.Processor[target]
+    for workload in (:cholesky,:matmul,:lu,:random_dag)
+        inputs=BenchmarkSweepRegression.build_inputs(workload,2,2;placement_procs=candidates)
+        tiles=workload===:cholesky ? vec(inputs.M) :
+              workload===:matmul ? vcat(vec(inputs.A),vec(inputs.B),vec(inputs.C)) :
+              workload===:lu ? vec(inputs.A) : vcat(inputs.tiles,[inputs.initial_A,inputs.initial_B])
+        @test all(tile->Dagger.processor(tile)==target,tiles)
+        @test all(tile->Dagger.root_worker_id(tile)==Dagger.myid(),tiles)
+    end
+end
+
+struct SignaturePreparationFixture end
+(::SignaturePreparationFixture)(x)=x
+function _signature_row_fixture(spec)
+    dag=Dagger.DAGSpec();Dagger.add_vertex!(dag.g);dag.id_to_spec[1]=spec
+    return dag
+end
+@testset "Prepared runtime signatures preserve values and candidate scopes" begin
+    p1=Dagger.ThreadProc(1,1);p2=Dagger.ThreadProc(1,2);procs=Dagger.Processor[p1,p2]
+    array=zeros(4);chunk=Dagger.tochunk(array)
+    for arg in (1,Dagger.InOut(array),Dagger.In(chunk))
+        spec=Dagger.DTaskSpec(Dagger.Argument[Dagger.Argument(1,SignaturePreparationFixture()),Dagger.Argument(2,arg)],Dagger.Options())
+        raw=first(Dagger.unwrap_inout(arg))
+        expected=Dagger.Sch.signature(Dagger.Argument(1,SignaturePreparationFixture()),Dagger.Argument[Dagger.Argument(2,raw)])
+        actual=Dagger._eft_task_signature(spec)
+        @test actual.sig==expected.sig && actual.hash==expected.hash
+        for _ in 1:2
+            Dagger.summarize_task_metrics!(Dagger.global_cost_summary(),expected.hash,p1,1;kernel_ns=UInt64(200))
+        end
+        for _ in 1:2
+            Dagger.summarize_task_metrics!(Dagger.global_cost_summary(),expected.hash,p2,1;kernel_ns=UInt64(400))
+        end
+        times=zeros(1,2);compatible=falses(1,2)
+        @test Dagger._eft_fill_task_times!(times,compatible,_signature_row_fixture(spec),procs)==0
+        @test times==[200.0 400.0]
+        @test compatible==trues(1,2)
+        @test Dagger._eft_runtime_ns(spec,p1)==Dagger._eft_runtime_ns(actual,p1)==200.0
+    end
+    spec=Dagger.DTaskSpec(Dagger.Argument[Dagger.Argument(1,SignaturePreparationFixture()),Dagger.Argument(2,1)],Dagger.Options(;scope=Dagger.ExactScope(p1)))
+    times=zeros(1,2);compatible=falses(1,2);dag=_signature_row_fixture(spec)
+    @test Dagger._eft_fill_task_times!(times,compatible,dag,procs)==0
+    @test compatible==Bool[true false]
+    @test times[1,2]==Float64(Dagger.GREEDY_DEFAULT_RUNTIME_NS)
+    @test Dagger._eft_fill_task_times!(zeros(1,0),falses(1,0),dag,Dagger.Processor[];require_compatible=true)==1
+end
+
+@testset "AOT runtime hints preserve explicit and shared options" begin
+    proc=Dagger.ThreadProc(1,1);T=typeof(proc)
+    provided=Dict{Type,Any}(T=>0.5)
+    spec=Dagger.DTaskSpec(Dagger.Argument[],Dagger.Options(;time_util=provided))
+    Dagger._propagate_aot_time_util!(spec,proc,1e6)
+    @test spec.options.time_util[T]===0.5
+    @test provided[T]===0.5
+    @test spec.options.time_util===provided
+    shared=Dict{Type,Any}(Dagger.OSProc=>0.25)
+    spec1=Dagger.DTaskSpec(Dagger.Argument[],Dagger.Options(;time_util=shared))
+    spec2=Dagger.DTaskSpec(Dagger.Argument[],Dagger.Options(;time_util=shared))
+    Dagger._propagate_aot_time_util!(spec1,proc,1e6)
+    @test !haskey(shared,T)
+    @test spec2.options.time_util===shared
+    @test spec1.options.time_util!==shared
+    @test spec1.options.time_util[T]===0.001
+    @test spec1.options.time_util[Dagger.OSProc]===0.25
+    empty_shared=Dict{Type,Any}()
+    spec=Dagger.DTaskSpec(Dagger.Argument[],Dagger.Options(;time_util=empty_shared))
+    Dagger._propagate_aot_time_util!(spec,proc,2e6)
+    @test isempty(empty_shared)
+    @test spec.options.time_util[T]===0.002
+    spec=Dagger.DTaskSpec(Dagger.Argument[],Dagger.Options())
+    Dagger._propagate_aot_time_util!(spec,proc,3e6)
+    @test spec.options.time_util[T]===0.003
+    for invalid in (0.0,-1.0,NaN,Inf)
+        spec=Dagger.DTaskSpec(Dagger.Argument[],Dagger.Options())
+        Dagger._propagate_aot_time_util!(spec,proc,invalid)
+        @test spec.options.time_util===nothing
+    end
+end
+
+mutable struct ReplaySlotCapacityFixture <: Dagger.Processor
+    slots::Int
+end
+Dagger.proc_concurrency(proc::ReplaySlotCapacityFixture)=proc.slots
+@testset "Replay slots retain storage and refresh custom capacity" begin
+    state=Dagger.ScheduleState();proc=ReplaySlotCapacityFixture(2)
+    slots=state.proc_slots[proc]=[4.0,8.0]
+    for capacity in (2,4,1,0,-1)
+        proc.slots=capacity
+        Dagger._reset_replay_slots!(state)
+        @test state.proc_slots[proc]===slots
+        @test length(slots)==max(1,capacity)
+        @test all(iszero,slots)
+    end
+end
+
+@testset "Schedule replay reuses processor slot vectors" begin
+    procs=Dagger.Processor[Dagger.ThreadProc(1,1),Dagger.ThreadProc(1,2)]
+    dag=Dagger.DAGSpec()
+    for id in 1:4
+        Dagger.add_vertex!(dag.g)
+        dag.id_to_spec[id]=Dagger.DTaskSpec(Dagger.Argument[Dagger.Argument(1,identity),Dagger.Argument(2,Val(:slot_reuse))],Dagger.Options())
+        dag.id_to_task[id]=Dagger.DTask(UInt(id),Dagger.ThunkFuture(),Dagger.DTaskMetadata(Any))
+    end
+    snap=Dagger.MT.snapshot(Dagger.MT.global_metrics_cache())
+    cache=Dagger._build_eft_cost_cache(snap,dag,procs)
+    state=Dagger.ScheduleState()
+    for id in 1:4;state.task_proc[id]=procs[mod1(id,2)];end
+    destroyed=Set{Int}()
+    Dagger._replay_schedule!(state,snap,dag,procs,destroyed,cache)
+    finish=copy(state.task_finish_ns)
+    slots=copy(state.proc_slots)
+    Dagger._replay_schedule!(state,snap,dag,procs,destroyed,cache)
+    @test state.task_finish_ns==finish
+    for proc in procs;@test state.proc_slots[proc]===slots[proc];end
 end

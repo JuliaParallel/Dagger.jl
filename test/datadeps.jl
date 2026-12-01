@@ -2,6 +2,19 @@ import Dagger: ChunkView, Chunk, AbstractAliasing, MemorySpace, ArgumentWrapper
 import Dagger: aliasing, memory_space
 using LinearAlgebra, Graphs
 
+mutable struct DirectSlotResizableMatrix{T} <: DenseArray{T,2}
+    data::Matrix{T}
+end
+Base.size(A::DirectSlotResizableMatrix) = size(A.data)
+Base.IndexStyle(::Type{<:DirectSlotResizableMatrix}) = IndexLinear()
+Base.getindex(A::DirectSlotResizableMatrix, I...) = getindex(A.data, I...)
+Base.setindex!(A::DirectSlotResizableMatrix, v, I...) = setindex!(A.data, v, I...)
+Base.strides(A::DirectSlotResizableMatrix) = strides(A.data)
+Base.pointer(A::DirectSlotResizableMatrix) = pointer(A.data)
+Dagger.can_alloc_uninit(::Dagger.CPURAMMemorySpace, ::Type{DirectSlotResizableMatrix{T}}) where T = isbitstype(T)
+Dagger.alloc_uninit(::Dagger.CPURAMMemorySpace, ::Type{DirectSlotResizableMatrix{T}}, dims::Dims{2}) where T =
+    DirectSlotResizableMatrix(Matrix{T}(undef, dims))
+
 @testset "Hierarchical timing gates" begin
     # Exercise both the identity slot and the general move_rewrap path. Timing
     # must remain available when enabled, independently of scheduler logging.
@@ -1150,6 +1163,25 @@ function test_datadeps(;args_chunks::Bool,
     @test isapprox(M_dense, expected)
 end
 
+@testset "Direct slots require stable source geometry" begin
+    # Metadata only: ThreadProc construction needs no registered remote worker.
+    from_proc, to_proc = Dagger.ThreadProc(1, 1), Dagger.ThreadProc(2, 1)
+    from_space, to_space = Dagger.CPURAMMemorySpace(1), Dagger.CPURAMMemorySpace(2)
+    A = DirectSlotResizableMatrix(zeros(2, 2))
+    chunk = Dagger.tochunk(A)
+    A.data = zeros(3, 3)
+    @test Dagger.alloc_header(A) == (3, 3)
+    @test map(length, Dagger.domain(chunk).indexes) == (2, 2)
+    @test Dagger.direct_uninit_slot(Dagger.DistributedAcceleration(), chunk,
+                                   from_proc, to_proc, from_space, to_space) === nothing
+    for dims in ((2, 2), (2, 2, 2)), T in (Int64, Float64)
+        A = zeros(T, dims)
+        chunk = Dagger.tochunk(A)
+        @test Dagger.direct_uninit_slot(Dagger.DistributedAcceleration(), chunk,
+                                       from_proc, to_proc, from_space, to_space) == (typeof(A), dims)
+    end
+end
+
 @testset "A resized vector chunk gets a slot of its current length" begin
     # A slot allocated from the chunk's recorded domain kept the length the
     # vector had when it was chunked, so a later region on another worker read
@@ -1158,7 +1190,14 @@ end
         @testset "resize to $n" for n in (5, 15)
             c = Dagger.tochunk(collect(1.0:10.0))
             Dagger.spawn_datadeps() do
-                Dagger.@spawn scope=Dagger.scope(worker=1) resize!(Dagger.InOut(c), n)
+                Dagger.@spawn scope=Dagger.scope(worker=1) ((x, n) -> begin
+                    old_length = length(x)
+                    resize!(x, n)
+                    # Growing a vector leaves its new entries uninitialized.
+                    # Initialize them before comparing sums across workers.
+                    n > old_length && fill!(view(x, old_length+1:n), 0.0)
+                    nothing
+                end)(Dagger.InOut(c), n)
             end
             v = copy(fetch(c))
             @test length(v) == n
@@ -1538,4 +1577,31 @@ if !Dagger.uniform_execution() && length(Dagger.procs()) > 1
             end
         end
     end
+end
+
+
+@testset "Collective alias arguments follow first encounter order" begin
+    A=ones(2,2)
+    B=Float32[1,2]
+    C=ComplexF64[1+im 2;3 4-im]
+    a,b,c = Dagger.tochunk(A),Dagger.tochunk(B),Dagger.tochunk(C)
+    wrappers = Dagger.ArgumentWrapper[
+        Dagger.ArgumentWrapper(a,identity),
+        Dagger.ArgumentWrapper(a,UpperTriangular),
+        Dagger.ArgumentWrapper(a,LowerTriangular),
+        Dagger.ArgumentWrapper(b,identity),
+        Dagger.ArgumentWrapper(c,identity)]
+    unique_args=Dict(w=>w for w in wrappers)
+    # Deliberately choose a task walk different from this Dict's iteration.
+    expected=reverse(collect(values(unique_args)))
+    task=Dagger.DTask(rand(UInt),Dagger.ThunkFuture(),Dagger.DTaskMetadata(Nothing))
+    pair=Dagger.DTaskPair(Dagger.DTaskSpec((Dagger.TypedArgument(1,identity),),Dagger.Options()),task)
+    dependencies(ws)=[Dagger.HierarchicalTaskInfo(w,true,false) for w in ws]
+    metas=Dagger.HierarchicalTaskMeta[
+        Dagger.HierarchicalTaskMeta(pair,nothing,true,true,dependencies(expected[1:3]),Int[]),
+        Dagger.HierarchicalTaskMeta(pair,nothing,true,true,dependencies(expected[[1,4,2,5]]),Int[])]
+    ordered=@inferred Dagger.ordered_aliasing_args(unique_args,metas)
+    @test ordered==expected
+    @test length(ordered)==length(unique_args)
+    @test ordered!=collect(values(unique_args))
 end

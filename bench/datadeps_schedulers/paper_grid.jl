@@ -39,11 +39,11 @@ end
 
 milp_ext() = Base.get_extension(Dagger, :JuMPExt)
 function reset_milp_info!()
-    ext = milp_ext(); ext === nothing || (ext.LAST_MILP_SOLVE[] = ("NONE", NaN))
+    ext = milp_ext(); ext === nothing || ext._reset_milp_solve_info!()
 end
 function read_milp_info()
     ext = milp_ext(); ext === nothing && return ("NA", NaN)
-    return ext.LAST_MILP_SOLVE[]
+    return ext._read_milp_solve_info()
 end
 
 # n_tasks (full-DAG K) captured once per (workload, nt, bs): deterministic in
@@ -61,6 +61,7 @@ Dagger.datadeps_schedule_task(s::NTCap, a...) = Dagger.datadeps_schedule_task(s.
 # See the note on `TimedScheduler` in driver.jl: without this the wrapper
 # silently turns AOT planning off.
 Dagger.datadeps_uses_aot(s::NTCap) = Dagger.datadeps_uses_aot(s.inner)
+Dagger.datadeps_plan_informed(s::NTCap, dag_spec) = Dagger.datadeps_plan_informed(s.inner, dag_spec)
 Dagger.datadeps_schedule_cache(s::NTCap) = Dagger.datadeps_schedule_cache(s.inner)
 Base.similar(s::NTCap) = NTCap(similar(s.inner), s.maxn)
 function capture_ntasks(wl, nt, bs)
@@ -137,6 +138,9 @@ function main()
     nts       = smoke ? [parse(Int, get(ENV,"SMOKE_NT","4"))] : NTS
     seeds     = smoke ? (1:1)       : SEEDS
 
+    completed_cells = Ref(0)
+    failed_cells = Ref(0)
+
     open(outcsv, "w") do io
         println(io, CSV_HDR); flush(io)
         for wl in workloads, nt in nts
@@ -159,13 +163,17 @@ function main()
                 r = run_cell(regime, wl, nt, bs, name, seed, ntk)
                 println(io, csv_row(r)); flush(io)
                 gate = get(RESID_GATE, wl, 1e-8)
+                completed_cells[] += 1
+                (r.failed || !isfinite(r.residual) || r.residual > gate) && (failed_cells[] += 1)
                 flag = r.failed ? "  *** FAILED ***" :
-                       (isfinite(r.residual) && r.residual > gate ? "  *** RESIDUAL GATE ***" : "")
+                       (!isfinite(r.residual) || r.residual > gate ? "  *** RESIDUAL GATE ***" : "")
                 @printf("  %-28s seed=%d wall=%.1fms aot=%.1fms resid=%.1e%s\n",
                         name, seed, r.wall_ms, r.aot_ms, r.residual, flag); flush(stdout)
             end
         end
     end
+    completed_cells[] > 0 || error("paper_grid produced no measured cells")
+    failed_cells[] == 0 || error("paper_grid finished with $(failed_cells[]) failed or invalid cells")
     (smoke && get(ENV,"TIMECAP","1")!="0") && verify_time_cap()
     println("paper_grid DONE -> $outcsv")
 end

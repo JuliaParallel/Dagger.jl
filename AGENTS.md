@@ -978,3 +978,14 @@ lesson.
     deferred or unknown queues need the ordinary per-slot allocation/free
     path, which keeps buffers alive with their queued users. Datadeps' own
     launch batching is different: it flushes before the region waits.
+
+79. **A task id is unique within a session, not across persisted metrics or precompile warmup.** A new ordinary task can reuse an old copy task's id while omitting its optional kernel/transfer/move measurements. Updating only present fields then combines the new runtime with stale copy metadata and invents bandwidth. Replace omitted Dagger-owned fields when folding a reused row, while preserving unrelated custom metrics. Persist removals as journal tombstones too: deleting only from memory lets replay of an older base resurrect them.
+
+80. **Equivalence hooks may re-enter cache matching.** Per-task reusable scratch is shared by every nested call on that task. An extension's argument-equivalence method can recursively compare another argument list and overwrite an outer match bitmap. A word-sized local mask avoids allocations for ordinary lists while keeping each frame independent; larger lists need private or explicitly stacked scratch, not a single task-local vector.
+
+81. **Index allocation probes must exceed Julia's small-integer cache.** Returning an integer from an abstract-key dictionary lookup can box the result, but indices below the runtime's cache hide that cost. A 32-processor control showed no per-task boxes; 1024 processors exposed one per encoded task. Returning a concrete mutable index cell and reading its Int field locally keeps lookup results as existing objects. Measure both small and larger indices before claiming allocation-free lookup.
+
+
+109. **MPI batch indices must follow the task walk, not a Dict's iteration.** `batch_ainfos` broadcasts answers by vector index. Chunk and argument hashes may include process-local type hashes, so collecting `values(unique_arg_ws)` can put different owners at the same index on different ranks. A two-rank copy followed by `collect` reproduced reciprocal missing-alias answers on master. Reconstruct first-seen argument order from the already ordered task metadata, using reusable membership scratch only for deduplication. Mixed element types and several dependency modifiers for the same chunk must share that ordering too.
+
+110. **Task option dictionaries can be shared with callers and sibling tasks.** AOT planning must preserve an explicit `time_util` entry for a processor type. Adding an estimated entry for another type requires copying the supplied dictionary first, even when it is empty; mutating it in place can change another task's options while another partition is reading them. Keep the default `nothing` path direct and profile it separately from supplied-map augmentation.
