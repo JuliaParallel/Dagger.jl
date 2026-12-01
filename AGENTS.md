@@ -1251,3 +1251,17 @@ this section verbatim). Each entry is one bullet starting with `- `.
     raw transport. Query `Core.Typeof(T)` instead. For a type-valued header,
     distinguish its exact serializer key from its runtime type passed to
     deserialization, and retain custom-codec guards and world invalidation.
+
+111. **Type values are serialized graphs, not scalar metadata.** The standard
+    DataType codec serializes each parameter, and a custom codec for an
+    isbits parameter can recover a raw array from a registry. Check parameter
+    codecs before treating a type-valued header as atomic. Include the outer
+    value's type, which MPI sends alongside its header, and the serialized
+    type of every header value, even an empty dictionary. Visit actual Type
+    keys/values in dictionaries instead of skipping them by their field type.
+    Keep function metadata, whole type definitions and unsupported type
+    representations in the ordinary stream. Cache codec checks by both
+    serializer key and the type passed to deserialization when they differ.
+    Memoize atomic metadata per method world too: a shared type DAG such as
+    `T = Tuple{T,T}` has linear serialized size, but an uncached recursive
+    validation walks exponentially many parameter occurrences.

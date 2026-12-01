@@ -328,6 +328,9 @@ function raw_collect!(parts, vals, sizes, checks, ::Type{T}, x) where {T}
 end
 function raw_all_plain(::Type{T}) where {T}
     (raw_plain_serialize(T) && raw_plain_deserialize(T)) || return false
+    # MPI sends the reconstructed value's type alongside its header too.
+    # A type parameter's codec can reach an array outside the value's fields.
+    (raw_header_known(T) && raw_header_atomic(T)) || return false
     for i in 1:fieldcount(T)
         F = fieldtype(T, i)
         kind = raw_field_kind(F)
@@ -337,7 +340,8 @@ function raw_all_plain(::Type{T}) where {T}
     return true
 end
 const RAW_ENABLED = Dict{DataType,Bool}()
-const RAW_HEADER_KNOWN = Dict{Type,Bool}()
+const RAW_HEADER_KNOWN = Dict{Tuple{Type,Type},Bool}()
+const RAW_TYPE_ATOMIC = Dict{Type,Bool}()
 const RAW_ENABLED_LOCK = ReentrantLock()
 const RAW_ENABLED_WORLD = Ref{UInt}(0)
 # Both eligibility caches depend on the current Serialization method table.
@@ -346,6 +350,7 @@ function raw_refresh_world!()
     if RAW_ENABLED_WORLD[] != world
         empty!(RAW_ENABLED)
         empty!(RAW_HEADER_KNOWN)
+        empty!(RAW_TYPE_ATOMIC)
         RAW_ENABLED_WORLD[] = world
     end
 end
@@ -367,7 +372,8 @@ end
 function raw_header_type_known(::Type{T}, ::Type{D}=T) where {T,D}
     lock(RAW_ENABLED_LOCK) do
         raw_refresh_world!()
-        known = get(RAW_HEADER_KNOWN, T, nothing)
+        key = (T, D)
+        known = get(RAW_HEADER_KNOWN, key, nothing)
         known === nothing || return known
         trusted = try
             serializer = which(Serialization.serialize, Tuple{Serialization.Serializer{IOBuffer}, T})
@@ -382,6 +388,11 @@ function raw_header_type_known(::Type{T}, ::Type{D}=T) where {T,D}
         catch
             false
         end
+        if trusted && D === T
+            # The value's codec serializes its type before its fields. Check
+            # that metadata too, including a Dict's declared key/value types.
+            trusted = raw_header_known(T) && raw_header_atomic(T)
+        end
         if trusted && isbitstype(T) && !isprimitivetype(T)
             # Atomic bits headers can themselves contain a custom-coded bits
             # field; those fields are skipped by the runtime graph walk.
@@ -389,7 +400,7 @@ function raw_header_type_known(::Type{T}, ::Type{D}=T) where {T,D}
                 raw_header_type_known(fieldtype(T, i)) || (trusted = false; break)
             end
         end
-        RAW_HEADER_KNOWN[T] = trusted
+        RAW_HEADER_KNOWN[key] = trusted
         return trusted
     end
 end
@@ -401,13 +412,66 @@ raw_header_known(x::Type{T}) where {T} = raw_header_type_known(Core.Typeof(x), t
 @generated raw_candidate(::T) where {T} = raw_has_array(T)    # decided at compile time: no lock for the common values
 inplace_mpi_parts(x::T) where {T} = raw_candidate(x) && raw_enabled(T) ? raw_parts(x) : nothing
 
-raw_header_scalar_type(::Type{T}) where {T} = isbitstype(T) || T <: Union{String,Symbol,Type,Module}
+raw_header_scalar_type(::Type{T}) where {T} =
+    !(T <: Type) && (isbitstype(T) || T <: Union{String,Symbol,Module})
 raw_header_atomic(x) = raw_header_scalar_type(typeof(x))
+# A nominal DataType is serialized by name and then by parameter value.
+# Custom parameter codecs can hide raw arrays; whole type definitions and
+# other type representations retain the ordinary stream conservatively.
+function raw_header_atomic(x::Type)
+    x isa DataType || return false
+    x <: Function && return false
+    @lock RAW_ENABLED_LOCK begin
+        raw_refresh_world!()
+        known = get(RAW_TYPE_ATOMIC, x, nothing)
+        known === nothing || return known
+        # Recursive metadata keeps the ordinary stream. Publish true only
+        # after the complete DAG is validated, once per method world.
+        RAW_TYPE_ATOMIC[x] = false
+        atomic = raw_type_metadata_atomic(x)
+        RAW_TYPE_ATOMIC[x] = atomic
+        return atomic
+    end
+end
+function raw_type_metadata_atomic(x::DataType)
+    by_name = try
+        !Serialization.should_send_whole_type(nothing, x)
+    catch
+        false
+    end
+    by_name || return false
+    for value in x.parameters
+        raw_type_parameter_atomic(value) || return false
+    end
+    return true
+end
+raw_type_parameter_atomic(x) = raw_header_known(x) && raw_header_atomic(x)
+function raw_type_parameter_atomic(x::Tuple)
+    raw_header_known(x) || return false
+    for value in x
+        raw_type_parameter_atomic(value) || return false
+    end
+    return true
+end
 # Dict serializes its entries, not its backing arrays. Scalar key/value types
 # cannot carry raw parts; avoid a visited set for ordinary Symbol/Int metadata.
-raw_header_atomic(x::Dict{K,V}) where {K,V} =
-    raw_header_scalar_type(K) && raw_header_scalar_type(V) &&
-    raw_header_type_known(K) && raw_header_type_known(V)
+function raw_header_atomic(x::Dict{K,V}) where {K,V}
+    scalar_keys = raw_header_scalar_type(K)
+    scalar_values = raw_header_scalar_type(V)
+    if scalar_keys && scalar_values
+        return raw_header_type_known(K) && raw_header_type_known(V)
+    end
+    type_keys = K <: Type
+    type_values = V <: Type
+    ((scalar_keys || type_keys) && (scalar_values || type_values)) || return false
+    scalar_keys && !raw_header_type_known(K) && return false
+    scalar_values && !raw_header_type_known(V) && return false
+    for (key, value) in x
+        type_keys && !(raw_header_known(key) && raw_header_atomic(key)) && return false
+        type_values && !(raw_header_known(value) && raw_header_atomic(value)) && return false
+    end
+    return true
+end
 raw_header_array(x) = x isa Array
 @static if isdefined(Core, :Memory)
     raw_header_array(x::Core.Memory) = true
@@ -415,6 +479,7 @@ end
 function raw_header_disjoint(x, parts, seen)
     raw_header_known(x) || return false
     raw_header_atomic(x) && return true
+    x isa Type && return false
     if x isa AbstractArray || raw_header_array(x)
         for part in parts
             (part === x || Base.mightalias(part, x)) && return false
@@ -483,6 +548,7 @@ function raw_headers_disjoint(vals, parts)
     for value in vals
         raw_header_known(value) || return false
         raw_header_atomic(value) && continue
+        value isa Type && return false
         flat = raw_flat_header_disjoint(value, parts)
         flat === true && continue
         flat === false && return false

@@ -36,6 +36,17 @@ struct RawTypeHeaderRoot
     a::Vector{Float64}
     header::Type
 end
+struct ParametricRawHeader{H}
+end
+struct ParametricRawRoot{H}
+    a::Vector{Float64}
+end
+parametric_raw_make(::Int) = begin
+    a = ones(3)
+    RAW_HEADER_REGISTRY[1] = a
+    ParametricRawRoot{RegistryRawHeader(1)}(a)
+end
+parametric_raw_check(x) = x.a === RAW_HEADER_REGISTRY[typeof(x).parameters[1].key]
 
 struct RegistryModuleRawHeader
     key::Int
@@ -86,9 +97,12 @@ end
     # The initial reflection answer must not survive a later codec definition.
     late = RegistryRawRoot(a, LateRawHeader(1))
     @test Dagger.inplace_mpi_parts(late) !== nothing
+    late_parameter = RawTypeHeaderRoot(a, ParametricRawHeader{LateRawHeader(1)})
+    @test Dagger.inplace_mpi_parts(late_parameter) !== nothing
     @eval Serialization.serialize(s::Serialization.AbstractSerializer, h::LateRawHeader) =
         (Serialization.serialize_type(s, LateRawHeader); Serialization.serialize(s, h.key))
     @test Dagger.inplace_mpi_parts(late) === nothing
+    @test Dagger.inplace_mpi_parts(late_parameter) === nothing
 
     # Type{T} describes equality, while the runtime's exact type-value
     # dispatch key can be narrower (Core.TypeEgal on Julia 1.14+).
@@ -101,9 +115,39 @@ end
     @test Dagger.inplace_mpi_parts(typed) === nothing
     @test_throws ErrorException local_roundtrip(typed)
 
+    # Standard type codecs serialize parameters, which can themselves have
+    # custom codecs. Type metadata is also sent for the outer raw value.
+    RAW_HEADER_REGISTRY[1] = a
+    for parameter in (RegistryRawHeader(1), (RegistryRawHeader(1),))
+        header = ParametricRawHeader{parameter}
+        value = RawTypeHeaderRoot(a, header)
+        @test Dagger.inplace_mpi_parts(value) === nothing
+        result = local_roundtrip(value)
+        key = result.header.parameters[1]
+        key = key isa Tuple ? only(key) : key
+        @test result.a === RAW_HEADER_REGISTRY[key.key]
+    end
+    dictionary = HeaderGraphSharing(a, Dict(:type => ParametricRawHeader{RegistryRawHeader(1)}))
+    @test Dagger.inplace_mpi_parts(dictionary) === nothing
+    result = local_roundtrip(dictionary)
+    @test result.a === RAW_HEADER_REGISTRY[result.header[:type].parameters[1].key]
+    declared = HeaderGraphSharing(a, Dict{ParametricRawHeader{RegistryRawHeader(1)},Int}())
+    @test Dagger.inplace_mpi_parts(declared) === nothing
+    result = local_roundtrip(declared)
+    parameter = keytype(typeof(result.header)).parameters[1]
+    @test result.a === RAW_HEADER_REGISTRY[parameter.key]
+    outer = parametric_raw_make(0)
+    @test Dagger.inplace_mpi_parts(outer) === nothing
+    @test parametric_raw_check(local_roundtrip(outer))
+    @test Dagger.inplace_mpi_parts(RawTypeHeaderRoot(a, ParametricRawHeader{Int})) !== nothing
+    @test Dagger.inplace_mpi_parts(HeaderGraphSharing(a, Dict(:type => Int))) !== nothing
+    @test Dagger.inplace_mpi_parts((a = a, flag = 1)) !== nothing
+
     cpus = filter(p -> p.innerProc isa Dagger.ThreadProc, mpi_procs())
     pin(r) = Dagger.ExactScope(last(filter(p -> p.rank == r, cpus)))
     source = Dagger.@spawn scope=pin(0) return_type=RegistryRawRoot{RegistryRawHeader{Int}} registry_raw_make(0)
     @test fetch(Dagger.@spawn(scope=pin(nranks - 1), return_type=Bool, registry_raw_check(source)))
+    parametric = Dagger.@spawn scope=pin(0) parametric_raw_make(0)
+    @test fetch(Dagger.@spawn(scope=pin(nranks - 1), return_type=Bool, parametric_raw_check(parametric)))
     MPI.Barrier(comm)
 end
