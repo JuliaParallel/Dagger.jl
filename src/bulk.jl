@@ -186,7 +186,8 @@ order, and the chunk results are folded in chunk order starting from `init`. So 
 worker took which chunk, on the number of workers, or on timing: a floating-point sum is bitwise the same on every
 run (and on every rank that computes it). It does depend on `chunk`, as any reduction tree does: keep it fixed
 when states are compared byte for byte. `op` need not be commutative; `n == 0` returns `init` (an `ArgumentError`
-without one). `f` must be thread-safe.
+without one). The returned result completes only after every worker finishes,
+even if a worker fails; the first failure is then rethrown. `f` must be thread-safe.
 """
 function dynamic_reduce_async(f, op, n::Integer, args...; init=NoLoopInit(), chunk::Union{Nothing,Integer}=nothing,
                               workers::Integer=Threads.nthreads(), scope=nothing)
@@ -205,9 +206,30 @@ function dynamic_reduce_async(f, op, n::Integer, args...; init=NoLoopInit(), chu
     next = _loop_shared_arg(scope, Threads.Atomic{Int}(0))
     parts = _loop_shared_arg(scope, Vector{Any}(undef, nchunks))
     tasks = DTask[Dagger.@spawn(scope=_worker_scope(scope, w), _dynamic_reduce_worker(next, parts, f, op, n, chunk, nchunks, args...)) for w in 1:workers]
-    return Dagger.@spawn(scope=_worker_scope(scope, 1), _dynamic_reduce_finish(op, parts, init, tasks...))
+    # Carry handles as values: ordinary failed dependencies would fail this
+    # task before the remaining workers finish touching the caller's data.
+    state = Returns((op, parts, init, tasks))
+    return Dagger.@spawn(scope=_worker_scope(scope, 1), _dynamic_reduce_joined(state))
 end
-# The tasks are arguments only to order this after them
+
+_loop_value(x) = x
+_loop_value(x::Union{DTask,Chunk}) = fetch(x)
+function _dynamic_reduce_joined(state)
+    op, parts, init, workers = state()
+    first_error = nothing
+    for worker in workers
+        try
+            fetch(worker; raw=true)
+        catch err
+            err isa InterruptException && rethrow()
+            first_error === nothing && (first_error = err)
+        end
+    end
+    first_error === nothing || throw(first_error)
+    return _dynamic_reduce_finish(_loop_value(op), _loop_value(parts), _loop_value(init))
+end
+
+# Worker completion has already been joined by `_dynamic_reduce_joined`.
 function _dynamic_reduce_finish(op, parts::Vector{Any}, init, _workers...)
     acc = init isa NoLoopInit ? parts[1] : op(init, parts[1])
     for c in 2:length(parts)

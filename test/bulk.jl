@@ -240,6 +240,44 @@ end
                                         scope=remote_scope) == 5050
         end
     end
+    @testset "dynamic_reduce failure joins every worker" begin
+        if Threads.nthreads() >= 2
+            procs = sort!([p for p in Dagger.get_processors(Dagger.OSProc())
+                           if p isa Dagger.ThreadProc]; by=p -> p.tid)
+            started, release = Base.Event(), Base.Event()
+            started_flag = Threads.Atomic{Bool}(false)
+            finished = Threads.Atomic{Bool}(false)
+            work(i) = if Dagger.task_processor() == first(procs)
+                wait(started)
+                error("first reduction worker fails")
+            else
+                started_flag[] = true
+                notify(started)
+                wait(release)
+                finished[] = true
+                i
+            end
+            result = Dagger.dynamic_reduce_async(work, +, 2; workers=2, chunk=1,
+                scope=Dagger.AbstractScope[Dagger.ExactScope(p) for p in procs[1:2]])
+            try
+                @test timedwait(() -> started_flag[], 20) === :ok
+                @test timedwait(() -> istaskdone(result), 0.2) === :timed_out
+                @test !finished[]
+            finally
+                notify(started)
+                notify(release)
+            end
+            failure = bounded(() -> try
+                fetch(result)
+                nothing
+            catch err
+                err
+            end)
+            @test failure isa Dagger.DTaskFailedException
+            @test finished[]
+        end
+    end
+
     @testset "dynamic_reduce: fixed combination order" begin
         # floating-point sum: bitwise the same for every worker count and run, and equal to the chunked fold in order
         x = [1 / (1 + i)^1.1 * (iseven(i) ? -1 : 1) for i in 1:5000]
