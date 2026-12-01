@@ -159,7 +159,7 @@ struct DeferralState
                    cond, ready, tasks)
     end
 end
-struct DataDepsState{State<:Union{DataDepsAliasingState,DataDepsNonAliasingState}}
+mutable struct DataDepsState{State<:Union{DataDepsAliasingState,DataDepsNonAliasingState}}
     # Whether aliasing is being analyzed
     aliasing::Bool
 
@@ -170,7 +170,7 @@ struct DataDepsState{State<:Union{DataDepsAliasingState,DataDepsNonAliasingState
     remote_args::Dict{MemorySpace,IdDict{Any,Any}}
 
     # The state for deferring tasks
-    deferral_state::DeferralState
+    deferral_state::Union{DeferralState,Nothing}
 
     # The aliasing analysis state
     alias_state::State
@@ -178,7 +178,7 @@ struct DataDepsState{State<:Union{DataDepsAliasingState,DataDepsNonAliasingState
     function DataDepsState(aliasing::Bool)
         dependencies = Pair{DTask,Vector{Tuple{Bool,Bool,<:AbstractAliasing,<:Any,<:Any}}}[]
         remote_args = Dict{MemorySpace,IdDict{Any,Any}}()
-        deferral_state = DeferralState()
+        deferral_state = nothing
         if aliasing
             state = DataDepsAliasingState()
         else
@@ -187,6 +187,12 @@ struct DataDepsState{State<:Union{DataDepsAliasingState,DataDepsNonAliasingState
         return new{typeof(state)}(aliasing, dependencies, remote_args,
                                   deferral_state, state)
     end
+end
+
+function get_deferral_state!(state::DataDepsState)::DeferralState
+    dstate = state.deferral_state
+    dstate === nothing && return (state.deferral_state = DeferralState())
+    return dstate
 end
 
 function aliasing(astate::DataDepsAliasingState, arg, dep_mod)
@@ -265,6 +271,7 @@ function fetch_ready(arg::DTask)
     @assert istaskdone(arg) "Task is not yet ready"
     return fetch(arg; raw=true)
 end
+
 # Inspect annotation values without allocating dependency descriptions.
 datadeps_arg_value(arg) = arg
 datadeps_arg_value(arg::Union{In,Out,InOut,Deps}) = arg.x
@@ -280,15 +287,16 @@ function has_pending_datadeps_args(queue::DataDepsTaskQueue)
 end
 "Checks if a `DTask` is waiting on unfinished tasks, and must be deferred."
 function must_defer!(state::DataDepsState, spec::DTaskSpec, task::DTask)
-    upstreams = Set{DTask}()
+    upstreams = nothing
     for (_, arg) in spec.args
-        arg, _ = unwrap_inout(arg)
-        if arg isa DTask && !istaskdone(arg)
-            push!(upstreams, arg)
+        value = datadeps_arg_value(arg)
+        if value isa DTask && !istaskdone(value)
+            upstreams === nothing && (upstreams = Set{DTask}())
+            push!(upstreams, value)
         end
     end
-    if !isempty(upstreams)
-        dstate = state.deferral_state
+    if upstreams !== nothing
+        dstate = get_deferral_state!(state)
         dstate.waiting_upstream[task] = upstreams
         for upstream in upstreams
             push!(get!(Set{DTask}, dstate.waiting_downstream, upstream), task)
@@ -302,6 +310,7 @@ function must_defer!(state::DataDepsState, spec::DTaskSpec, task::DTask)
     end
 end
 "Tries to start watching for the completion of `task`."
+try_watch_deferred!(::Nothing, task) = nothing
 function try_watch_deferred!(dstate, task)
     if haskey(dstate.tasks, task)
         # Already watching this task
@@ -336,6 +345,7 @@ end
 "Waits for deferred tasks to become unblocked."
 function wait_deferrals!(state::DataDepsState)
     dstate = state.deferral_state
+    dstate === nothing && return
 
     @label wait
 
