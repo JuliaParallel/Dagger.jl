@@ -1242,3 +1242,11 @@ this section verbatim). Each entry is one bullet starting with `- `.
     in a nested `finally` so a registry-cleanup exception cannot skip it. Test
     cancellation through the public task API with registration deliberately
     contended, then require a later ordinary task to complete.
+
+112. **Add public option defaults to both the fill list and its memo.** A new
+    `Options` field is automatically copied, pooled, and accepted by `@spawn`,
+    but `populate_defaults!` has an explicit list and `SignatureDefaultMemo`
+    has a matching capacity. Omitting either silently ignores a user's
+    `@option`/`default_option` method or writes outside the memo's storage.
+    Extend both together and exercise real tasks, keyword signatures, memo
+    hits, explicit overrides, and a recycled Options object.
