@@ -2839,6 +2839,35 @@ end
     @test similar(wrapper).last_aot_ns===wrapper.last_aot_ns
 end
 
+struct ReentrantEquivalentScheduler <: Dagger.DataDepsScheduler
+    inner_args::Vector{Dagger.DatadepsArgSpec}
+end
+function Dagger.datadeps_argspec_equivalent(s::ReentrantEquivalentScheduler,
+                                           a::Dagger.DatadepsArgSpec,b::Dagger.DatadepsArgSpec)
+    inner=Dagger.GreedyScheduler()
+    return Dagger._argspecs_equivalent(inner,s.inner_args,s.inner_args) &&
+           Dagger.datadeps_argspec_equivalent(inner,a,b)
+end
+@testset "Word-mask argspec matching handles duplicates and reentry" begin
+    scheduler=Dagger.GreedyScheduler()
+    a=Dagger.DatadepsArgSpec(1,Vector{Float64},identity,Dagger.aliasing(zeros(4)))
+    b=Dagger.DatadepsArgSpec(1,Vector{Float64},identity,Dagger.aliasing(zeros(5)))
+    args(xs...)=Dagger.DatadepsArgSpec[xs...]
+    @test Dagger._argspecs_equivalent(scheduler,args(),args())
+    @test !Dagger._argspecs_equivalent(scheduler,args(a),args())
+    @test @inferred(Dagger._argspecs_equivalent(scheduler,args(a),args(a)))
+    @test Dagger._argspecs_equivalent(scheduler,args(a,a,b),args(b,a,a))
+    @test !Dagger._argspecs_equivalent(scheduler,args(a,a,b),args(b,b,a))
+    for n in (8sizeof(UInt)-1,8sizeof(UInt),8sizeof(UInt)+1)
+        first=fill(a,n);first[end]=b;other=reverse(first)
+        @test Dagger._argspecs_equivalent(scheduler,first,other)
+        other[1]=a
+        @test !Dagger._argspecs_equivalent(scheduler,first,other)
+    end
+    recursive=ReentrantEquivalentScheduler(args(a,b))
+    @test Dagger._argspecs_equivalent(recursive,args(a,a,b),args(b,a,a))
+end
+
 @static if Base.find_package("JuMP") !== nothing && Base.find_package("HiGHS") !== nothing
     @testset "MILP benchmark solve diagnostics" begin
         extension=Base.get_extension(Dagger,:JuMPExt)

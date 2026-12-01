@@ -197,6 +197,7 @@ function _argspecs_equivalent(scheduler::DataDepsScheduler,
     length(as1) == length(as2) || return false
     n = length(as1)
     n == 0 && return true
+    n <= 8sizeof(UInt) && return _argspecs_equivalent_mask(scheduler, as1, as2, n)
     matched = falses(n)
     @inbounds for a1 in as1
         found = false
@@ -204,6 +205,29 @@ function _argspecs_equivalent(scheduler::DataDepsScheduler,
             matched[j] && continue
             if datadeps_argspec_equivalent(scheduler, a1, as2[j])
                 matched[j] = true
+                found = true
+                break
+            end
+        end
+        found || return false
+    end
+    return true
+end
+
+# A word-sized local mask makes common cache comparisons allocation-free and
+# remains safe if an extension re-enters equivalence matching on the same task.
+# Large lists retain a private BitVector so recursive hooks cannot alias scratch.
+function _argspecs_equivalent_mask(scheduler::DataDepsScheduler,
+                                   as1::Vector{DatadepsArgSpec},
+                                   as2::Vector{DatadepsArgSpec}, n::Int)
+    matched = zero(UInt)
+    @inbounds for a1 in as1
+        found = false
+        for j in 1:n
+            bit = one(UInt) << (j - 1)
+            (matched & bit) != 0 && continue
+            if datadeps_argspec_equivalent(scheduler, a1, as2[j])
+                matched |= bit
                 found = true
                 break
             end
