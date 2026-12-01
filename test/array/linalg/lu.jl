@@ -47,7 +47,7 @@ end
         @test ipiv[1] == 3
         info[] = 0
         Dagger.update_ipiv!(ipiv, info, [1, 1], T[2, 0], 2, 2, 1)
-        @test info[] == 2
+        @test info[] == 3
         @test ipiv[1] == 3
     end
 end
@@ -93,6 +93,16 @@ end
         else
             @test_throws LinearAlgebra.SingularException Dagger._lu_generic_lufact!(copy(singular),pivot)
             @test Dagger._lu_generic_lufact!(copy(singular),pivot;allowsingular=true).info > 0
+        end
+    end
+end
+
+@testset "LU info retains the first global zero column" begin
+    for T in (Float32,Float64,ComplexF32,ComplexF64)
+        for (k,p,initial,expected) in ((1,1,0,1),(1,2,0,2),(2,1,0,3),(2,2,0,4),(2,1,1,1))
+            info=Ref(initial);ipiv=zeros(Int,2)
+            Dagger.update_ipiv!(ipiv,info,ones(Int,k),zeros(T,k),k,2,p)
+            @test info[]==expected
         end
     end
 end

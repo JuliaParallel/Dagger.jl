@@ -86,8 +86,8 @@ end
 function update_ipiv!(ipivl::AbstractVector{Int}, info::Ref{Int}, piv_idx::AbstractVector{Int}, piv_val::AbstractVector{T}, k::Int, nb::Int, p::Int) where T
     max_piv_idx = LinearAlgebra.BLAS.iamax(piv_val[k:end])
     max_piv_val = piv_val[k-1+max_piv_idx]
-    if iszero(max_piv_val)
-        info[] = k
+    if iszero(max_piv_val) && info[] == 0
+        info[] = (k-1)*nb + p
     end
     ipivl[p] = (max_piv_idx+k-2)*nb + piv_idx[k-1+max_piv_idx]
 end
