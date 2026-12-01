@@ -7,9 +7,46 @@ Base.similar(s::DataDepsScheduler) = typeof(s)()
 
 mutable struct RoundRobinScheduler <: DataDepsScheduler
     proc_idx::Int
-    RoundRobinScheduler() = new(1)
+    driver_procs::Union{Nothing,AbstractVector{<:Processor}}
+    driver_uniform::Bool
+    avoid_driver::Bool
+    RoundRobinScheduler() = new(1, nothing, false, false)
 end
 Base.similar(::RoundRobinScheduler) = RoundRobinScheduler()
+"""
+    is_driver_thread_proc(proc::Processor) -> Bool
+
+Whether `proc` is reserved for the usual driver thread during uniform
+Datadeps planning. Unscoped round-robin work prefers enabled processors that
+are unmarked when any exist; an explicit scope keeps its requested processors.
+MPIExt marks CPU thread 1 of each rank and delegates other processor kinds to
+their inner hook. The main task normally plans on thread 1. With an interactive
+pool that thread may be absent from Dagger's CPU list, so all listed CPU
+threads remain eligible. Planning on another thread keeps this fixed policy.
+"""
+is_driver_thread_proc(::Processor) = false
+
+# Processor vectors are region snapshots. Recompute for a new snapshot or
+# execution mode, including a scheduler explicitly reused across regions.
+function roundrobin_avoid_driver!(sched::RoundRobinScheduler, all_procs)
+    uniform = uniform_execution()
+    if sched.driver_procs !== all_procs || sched.driver_uniform != uniform
+        sched.driver_procs = all_procs
+        sched.driver_uniform = uniform
+        avoid = false
+        if uniform
+            for proc in all_procs
+                if default_enabled(proc) && !is_driver_thread_proc(proc)
+                    avoid = true
+                    break
+                end
+            end
+        end
+        sched.avoid_driver = avoid
+    end
+    return sched.avoid_driver
+end
+
 function datadeps_schedule_task(sched::RoundRobinScheduler, state::DataDepsState, all_procs, all_scope, task_scope, spec::DTaskSpec, task::DTask)
     proc_idx = sched.proc_idx
     our_proc = all_procs[proc_idx]
@@ -22,9 +59,16 @@ function datadeps_schedule_task(sched::RoundRobinScheduler, state::DataDepsState
         # `InvalidScope` and the compatibility check is skippable; all that
         # remains of `proc_in_scope(proc, DefaultScope())` is its lone
         # `DefaultEnabledTaint`, i.e. `default_enabled(proc)`.
-        while !default_enabled(our_proc)
+        # Under uniform execution the driver thread is skipped as well (see
+        # `is_driver_thread_proc`), unless the list holds nothing else (one thread per
+        # rank), where skipping would funnel every task to one rank. A task with a
+        # scope of its own keeps whatever it names.
+        avoid = roundrobin_avoid_driver!(sched, all_procs)
+        skipped = 0
+        while !default_enabled(our_proc) || (avoid && skipped < length(all_procs) - 1 && is_driver_thread_proc(our_proc))
             proc_idx = mod1(proc_idx + 1, length(all_procs))
             our_proc = all_procs[proc_idx]
+            skipped += 1
         end
     else
         if isa(constrain(task_scope, all_scope), InvalidScope)
