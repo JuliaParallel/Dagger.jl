@@ -42,7 +42,18 @@ end
 # The long-lived default must not capture whichever scoped queue first needs it.
 const MONITOR_QUEUE = TaskLocalValue{MonitorTaskQueue}(() -> MonitorTaskQueue(EagerTaskQueue()))
 
-"Monitors and displays the progress of any still-executing tasks."
+"""
+    monitor() -> nothing
+
+Wait for the current Julia task's monitored submissions while displaying progress.
+Keep the returned task handles alive while monitoring them. Direct submissions
+and the standard bulk, sequential and wait-all helpers use the default monitor;
+custom task queues must forward to that monitor to be included. Submissions made
+by other Julia tasks, including nested Dagger tasks, have their own monitors.
+
+Completed or collected handles are removed. This function does not fetch results
+or rethrow task failures; use `fetch` on the returned handles to check results.
+"""
 function monitor()
     queue = MONITOR_QUEUE[]
     running_tasks = queue.running_tasks

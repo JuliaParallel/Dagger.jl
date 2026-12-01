@@ -13,6 +13,7 @@ Pages = ["functions.md"]
 spawn
 delayed
 @par
+monitor
 ```
 
 ## Task Options Functions/Macros

@@ -114,6 +114,24 @@ x::EagerThunk
 
 This is useful for nested execution, where an `@spawn`'d thunk calls `@spawn`. This is detailed further in [Dynamic Scheduler Control](@ref).
 
+## Monitoring progress
+
+Keep the returned task handles and call [`Dagger.monitor`](@ref) to wait for
+the current Julia task's submissions with a progress display:
+
+```julia
+tasks = [Dagger.@spawn sqrt(i) for i in 1:100]
+Dagger.monitor()
+values = fetch.(tasks)
+```
+
+The default monitor includes direct submissions and the standard bulk,
+sequential and wait-all helpers. Each Julia task has its own monitor, so this
+does not include work submitted by other Julia tasks or by nested Dagger tasks.
+A custom task queue is included only if it forwards submissions to the default
+monitor. `monitor()` returns `nothing` and does not report task failures;
+`fetch` checks results and propagates their errors.
+
 ## Errors
 
 If a thunk errors while running under the eager scheduler, it will be marked as
