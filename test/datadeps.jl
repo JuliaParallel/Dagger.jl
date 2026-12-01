@@ -376,8 +376,21 @@ end
 
     track!(original, identity)
     track!(other, identity)
-    @test state.remote_arg_to_original[original] === other
+    # Transpose rebuilds a wrapper around its shared parent; it no longer acts
+    # as a leaf that replaces the parent's reverse mapping.
+    @test state.remote_arg_to_original[original] === original
+    @test state.remote_arg_to_original[other] === other
 
+    # A shared leaf slot can last have belonged to another argument. Set up
+    # that stale-map precondition explicitly, independently of wrapper layout.
+    # Repeating identity must refresh it even on a dependency-memo hit.
+    memo = state.dep_memo[original]
+    state.remote_arg_to_original[original] = other
+    track!(original, identity)
+    @test state.dep_memo[original] === memo
+    @test state.remote_arg_to_original[original] === original
+
+    state.remote_arg_to_original[original] = other
     track!(original, UpperTriangular)
     @test state.remote_arg_to_original[original] === original
 end
