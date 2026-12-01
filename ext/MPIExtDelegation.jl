@@ -445,7 +445,6 @@ function lend_service_loop(st::LendState)
     comm = st.comm
     rank = MPI.Comm_rank(comm)
     idle = 0
-    may_backoff = Threads.nthreads() > 1
     while st.running[]
         try
             MPI.Finalized() && break
@@ -471,11 +470,10 @@ function lend_service_loop(st::LendState)
                 continue
             end
             idle += 1
-            if idle <= LEND_SPIN_ITERS || !may_backoff
+            if idle <= LEND_SPIN_ITERS
                 yield()
             else
-                Libc.systemsleep(LEND_IDLE_SLEEP)
-                yield()
+                sleep(LEND_IDLE_SLEEP)
             end
         catch err
             (st.running[] && !MPI.Finalized()) || break
