@@ -1452,8 +1452,10 @@ Starts from the inner scheduler's full schedule, then repeats: destroy a
 random fraction of task assignments, reinsert them in topological order via
 `greedy_assign_task!`, and keep the new schedule iff its `cost_of_schedule`
 improves on the best-so-far. The inner scheduler is consulted only to build
-the seed schedule; per-iteration reinsertion always uses the greedy primitive
-so the iteration cost is `O(K · W)`.
+the seed schedule through its AOT hook and per-task fallback; per-iteration
+reinsertion always uses the greedy primitive. Missing AOT placements use the
+inner scheduler's JIT hook. Unavailable or scope-incompatible placements are
+rejected before refinement. The iteration cost is `O(K · W)`.
 
 The best-so-far result only improves. The current search incumbent may accept
 worsening neighbors with a constant-temperature probability, allowing the
@@ -1601,7 +1603,7 @@ end
 # to evaluate ΔC against the schedule's true makespan.
 function _replay_schedule!(state::ScheduleState, snap::MT.MetricsSnapshot,
                             dag_spec::DAGSpec, all_procs::Vector{Processor},
-                            destroyed::AbstractSet{Int},
+                            destroyed::Union{AbstractSet{Int},Nothing},
                             cache::EFTCostCache;
                             rng::Union{Nothing,Random.AbstractRNG}=nothing,
                             alpha::Float64=IG_DEFAULT_ALPHA)
@@ -1626,7 +1628,7 @@ function _replay_schedule!(state::ScheduleState, snap::MT.MetricsSnapshot,
     # exactly what the seed did and IG/SA compare like with like.
     copies = _eft_copies(cache)
     @inbounds for idx in 1:nv(dag_spec.g)
-        if idx in destroyed
+        if destroyed !== nothing && idx in destroyed
             if rng === nothing
                 greedy_assign_task!(state, snap, dag_spec, all_procs, idx, cache; copies)
             else
@@ -1780,6 +1782,40 @@ function iterated_greedy_schedule!(state::ScheduleState, snap::MT.MetricsSnapsho
     return best_state
 end
 
+# Keep the common Greedy seed direct: it can reuse the already-built EFT
+# cache instead of building a second cost table through the generic AOT hook.
+_ig_seed!(::GreedyScheduler, state::ScheduleState, snap, dag::DAGSpec,
+          procs::Vector{Processor}, scope, cache::EFTCostCache) =
+    greedy_schedule!(state, snap, dag, procs; cache)
+
+function _ig_seed!(inner::DataDepsScheduler, state::ScheduleState, snap, dag::DAGSpec,
+                    procs::Vector{Processor}, scope, cache::EFTCostCache)
+    seed = Dict{DTask,Processor}()
+    if datadeps_uses_aot(inner)
+        datadeps_schedule_dag_aot!(inner, seed, dag, procs, scope)
+    end
+    jit_state = DataDepsState()
+    for idx in 1:nv(dag.g)
+        task = dag.id_to_task[idx]
+        spec = dag.id_to_spec[idx]
+        proc = get(seed, task, nothing)
+        if proc === nothing
+            any(@view cache.proc_compatible[idx, :]) ||
+                throw(Sch.SchedulingException("IteratedGreedyScheduler: no compatible seed processor for task $idx"))
+            task_scope = @something(spec.options.compute_scope, spec.options.scope, DefaultScope())
+            proc = datadeps_schedule_task(inner, jit_state, procs, scope, task_scope, spec, task)
+        end
+        w = get(cache.proc_to_idx, proc, 0)
+        if w == 0 || !cache.proc_compatible[idx, w]
+            throw(Sch.SchedulingException("IteratedGreedyScheduler: inner selected an unavailable or incompatible processor for task $idx"))
+        end
+        state.task_proc[idx] = proc
+    end
+    # Cost the provider's placements under the same model as every later IG
+    # candidate; `nothing` means no assignments are destroyed during replay.
+    return _replay_schedule!(state, snap, dag, procs, nothing, cache)
+end
+
 function datadeps_schedule_dag_aot!(scheduler::IteratedGreedyScheduler,
                                     schedule, dag_spec, all_procs, all_scope)
     n_tasks = nv(dag_spec.g)
@@ -1790,7 +1826,7 @@ function datadeps_schedule_dag_aot!(scheduler::IteratedGreedyScheduler,
     cache = _build_eft_cost_cache(snap, dag_spec, all_procs)
 
     state = ScheduleState()
-    greedy_schedule!(state, snap, dag_spec, all_procs; cache=cache)
+    _ig_seed!(scheduler.inner, state, snap, dag_spec, all_procs, all_scope, cache)
 
     state = iterated_greedy_schedule!(state, snap, dag_spec, all_procs;
                                       time_limit_sec=scheduler.time_limit_sec,
