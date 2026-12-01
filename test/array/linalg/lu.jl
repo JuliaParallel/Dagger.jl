@@ -34,6 +34,10 @@ function test_lu(AT)
     
     @testset "$T with $pivot" for T in (Float32, Float64, ComplexF32, ComplexF64), pivot in (NoPivot(), RowMaximum())
         A = rand(T, 128, 128)
+        # NoPivot is unstable on unrestricted random matrices, particularly in
+        # Float32. Keep all solve/reconstruction assertions with a controlled,
+        # strictly diagonally dominant host fixture before backend conversion.
+        pivot == NoPivot() && (A[diagind(A)] .+= T(2size(A, 1)))
         B = copy(A)
         DA = view(AT(A), Blocks(64, 64))
     
@@ -98,6 +102,7 @@ function test_lu(AT)
     
         # Non-square block sizes
         A_nonsq = rand(T, 128, 128)
+        pivot == NoPivot() && (A_nonsq[diagind(A_nonsq)] .+= T(2size(A_nonsq, 1)))
         DA_nonsq = view(AT(A_nonsq), Blocks(64, 32))
         lu_nonsq = lu(DA_nonsq, pivot)
         @test lu_nonsq isa LU{T,DMatrix{T},DVector{Int}}
