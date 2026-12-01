@@ -145,13 +145,19 @@ function memory_spans(ca::CombinedAliasing)
 end
 function equivalent_structure(ainfo1::CombinedAliasing,
                               ainfo2::CombinedAliasing)
+    length(ainfo1.sub_ainfos) == length(ainfo2.sub_ainfos) || return false
+    # Match structural classes with their multiplicities. Counting avoids scratch
+    # allocations, including when CombinedAliasing values are nested recursively.
     for sub_ainfo1 in ainfo1.sub_ainfos
-        for sub_ainfo2 in ainfo2.sub_ainfos
-            if equivalent_structure(sub_ainfo1, sub_ainfo2)
-                break
-            end
+        count1 = 0
+        count2 = 0
+        for other in ainfo1.sub_ainfos
+            count1 += equivalent_structure(sub_ainfo1, other)
         end
-        return false
+        for other in ainfo2.sub_ainfos
+            count2 += equivalent_structure(sub_ainfo1, other)
+        end
+        count1 == count2 || return false
     end
     return true
 end

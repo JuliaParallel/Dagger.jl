@@ -528,3 +528,17 @@ end
         end
     end
 end
+
+@testset "Combined aliasing structural matching" begin
+    c(xs...) = Dagger.CombinedAliasing(Dagger.AbstractAliasing[xs...])
+    a=Dagger.NoAliasing(); b=Dagger.UnknownAliasing()
+    @test Dagger.equivalent_structure(c(a),c(a))
+    @test Dagger.equivalent_structure(c(a,b),c(b,a))
+    @test Dagger.equivalent_structure(c(c(a,b)),c(c(b,a)))
+    @test Dagger.equivalent_structure(c(),c())
+    @test !Dagger.equivalent_structure(c(a),c(b))
+    @test !Dagger.equivalent_structure(c(a),c())
+    @test !Dagger.equivalent_structure(c(),c(a))
+    @test !Dagger.equivalent_structure(c(a,a),c(a,b))
+    @test !Dagger.equivalent_structure(c(a,b),c(a,a))
+end
