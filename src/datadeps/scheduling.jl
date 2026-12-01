@@ -248,6 +248,76 @@ struct DAGSpecSchedule
     DAGSpecSchedule(provisional::Bool=false) = new(Dict{Int, Processor}(), provisional)
 end
 
+# Small candidate sets use bounded scans. Larger sets use per-task reusable
+# indices, emptied before returning (and before any MPI communication wait).
+function _processor_indices!(indices::Dict{Processor,Int}, all_procs)
+    for (i, proc) in enumerate(all_procs)
+        get!(indices, proc, i) # preserve findfirst semantics for duplicates
+    end
+    return indices
+end
+function _schedule_processors_available(found::DAGSpecSchedule, all_procs)
+    if length(all_procs) <= 4
+        for proc in values(found.id_to_proc)
+            proc in all_procs || return false
+        end
+        return true
+    end
+    indices = @reusable_dict :schedule_candidate_indices Processor Int nothing 0 32
+    try
+        _processor_indices!(indices, all_procs)
+        for proc in values(found.id_to_proc)
+            haskey(indices, proc) || return false
+        end
+        return true
+    finally
+        empty!(indices)
+    end
+end
+function _encode_aot_schedule!(encoded::Vector{Int32}, schedule::Dict{DTask,Processor},
+                               pairs::Vector{DTaskPair}, all_procs)
+    if length(all_procs) <= 4
+        for (i, pair) in enumerate(pairs)
+            proc = get(schedule, pair.task, nothing)
+            idx = 0
+            if proc !== nothing
+                for j in eachindex(all_procs)
+                    if all_procs[j] == proc
+                        idx = j
+                        break
+                    end
+                end
+            end
+            encoded[i] = Int32(idx)
+        end
+        return encoded
+    end
+    indices = @reusable_dict :aot_encoding_indices Processor Int nothing 0 32
+    try
+        _processor_indices!(indices, all_procs)
+        for (i, pair) in enumerate(pairs)
+            proc = get(schedule, pair.task, nothing)
+            encoded[i] = proc === nothing ? Int32(0) : Int32(get(indices, proc, 0))
+        end
+    finally
+        empty!(indices)
+    end
+    return encoded
+end
+
+# Cache ids refer to the current graph's tasks. Re-scanning UID pairs per id
+# makes a whole-region cache hit quadratic even though this map is available.
+function _schedule_cache_replay!(schedule::Dict{DTask,Processor},
+                                  found::DAGSpecSchedule, dag_spec::DAGSpec)
+    for (id, proc) in found.id_to_proc
+        schedule[dag_spec.id_to_task[id]] = proc
+    end
+    return schedule
+end
+
+
+
+
 """
     datadeps_plan_informed(scheduler, dag_spec) -> Bool
 

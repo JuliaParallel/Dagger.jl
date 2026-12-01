@@ -2896,3 +2896,27 @@ end
         @test extension._milp_time_horizon(zeros(0,2),Dict())==1.0
     end
 end
+
+@testset "Cached task ids and uniform processor encoding" begin
+    capture=SeedCapture(Dagger.DTaskPair[])
+    Dagger.with_options(task_queue=capture) do
+        Dagger.@spawn identity(1)
+        Dagger.@spawn identity(2)
+        Dagger.@spawn identity(3)
+    end
+    dag=Dagger.DAGSpec()
+    for (spec,task) in capture.tasks;Dagger.dag_add_task!(dag,spec,task);end
+    procs=Dagger.Processor[Dagger.ThreadProc(1,i) for i in 1:5]
+    cached=Dagger.DAGSpecSchedule();cached.id_to_proc[1]=procs[1];cached.id_to_proc[3]=procs[5]
+    schedule=Dict{Dagger.DTask,Dagger.Processor}()
+    Dagger._schedule_cache_replay!(schedule,cached,dag)
+    @test schedule[dag.id_to_task[1]]==procs[1]
+    @test schedule[dag.id_to_task[3]]==procs[5]
+    @test !haskey(schedule,dag.id_to_task[2])
+    @test Dagger._schedule_processors_available(cached,procs)
+    @test !Dagger._schedule_processors_available(cached,procs[1:4])
+    encoded=zeros(Int32,3)
+    @test Dagger._encode_aot_schedule!(encoded,schedule,capture.tasks,procs)==Int32[1,0,5]
+    @test Dagger._encode_aot_schedule!(encoded,schedule,capture.tasks,vcat(procs,procs))==Int32[1,0,5]
+    @test Dagger._encode_aot_schedule!(encoded,schedule,capture.tasks,procs[1:4])==Int32[1,0,0]
+end

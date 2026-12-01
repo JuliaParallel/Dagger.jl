@@ -1684,12 +1684,7 @@ function _hierarchical_schedule_cache_lookup(scheduler::DataDepsScheduler,
     found === nothing && return dag_spec, nothing, stale
     @dagdebug nothing :spawn_datadeps "Found matching hierarchical DAG spec!"
     schedule = Dict{DTask,Processor}()
-    for (id, proc) in found.id_to_proc
-        uid = dag_spec.id_to_uid[id]
-        idx = findfirst(pair -> pair.task.uid == uid, seen_tasks)
-        idx === nothing && continue
-        schedule[seen_tasks[idx].task] = proc
-    end
+    _schedule_cache_replay!(schedule, found, dag_spec)
     return dag_spec, schedule, nothing
 end
 
