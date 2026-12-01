@@ -95,12 +95,18 @@ end
 # `mpi_deadlock_detect` fires.
 #
 # Use the top of the MPI tag space (`MPI.tag_ub()`): `take_ref_id!` asserts every
-# ordinary tag is strictly `< MPI.tag_ub()`, so this value provably cannot
+# ordinary tag is below the top two reserved tags, so this value cannot
 # collide with one. `tag_ub()` is a valid tag (the MPI standard allows tags in
 # `0:MPI_TAG_UB`) and is a library constant identical on every rank, which the
 # cross-rank uniformity sends/receives require. (Computed lazily rather than as a
 # load-time `const`, since MPI is not yet initialized at module load.)
 compare_all_mpi_tag() = UInt32(MPI.tag_ub())
+# Keep both uniformity checks and collective rounds outside ordinary task tags.
+ordinary_mpi_tag_limit() = MPI.tag_ub() - 1
+@inline function ordinary_mpi_tag(tag::Integer)
+    @assert !MPI.Initialized() || 0 <= tag < ordinary_mpi_tag_limit() "MPI task tag $tag is outside the ordinary tag range"
+    return tag
+end
 
 function compare_all(value, comm)
     rank = MPI.Comm_rank(comm)
@@ -745,7 +751,7 @@ function to_tag()
         opts = Dagger.get_tls().task_spec.options
         tag = opts.tag
         if tag !== nothing
-            return tag
+            return ordinary_mpi_tag(tag)
         end
         # Tasks spawned outside the datadeps queue may not have a tag option;
         # derive a uniform tag from the thunk ID instead
@@ -756,7 +762,7 @@ function to_tag()
     @assert !Dagger.Sch.SCHED_MOVE[] "We should not create a tag during Sch move"
     return to_tag(take_ref_id!())
 end
-to_tag(id::MPIRefID) = id.generic ? id.id : id.tid
+to_tag(id::MPIRefID) = ordinary_mpi_tag(id.generic ? id.id : id.tid)
 
 # DATADEPS_THUNK_ID (current task uid for deterministic MPIRefID generation) is owned by
 # core Dagger (src/datadeps/queue.jl) and imported below; core datadeps sets it
@@ -863,7 +869,7 @@ function take_ref_id!()
     end
     # Only the tag-relevant component must fit in an MPI tag
     # N.B. Skip when MPI is uninitialized (e.g. pure-Distributed callers)
-    @assert !MPI.Initialized() || (generic == true ? id : tid) < MPI.tag_ub()
+    ordinary_mpi_tag(generic == true ? id : tid)
     return MPIRefID(tid, generic, id)
 end
 

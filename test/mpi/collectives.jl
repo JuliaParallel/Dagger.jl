@@ -252,6 +252,10 @@ end
     @testset "tags do not collide with uniformity checks" begin
         @test MPIExt.allgather_rounds_tag() != MPIExt.compare_all_mpi_tag()
         @test MPIExt.allgather_rounds_tag() < UInt32(MPI.tag_ub())
+        limit = MPIExt.ordinary_mpi_tag_limit()
+        @test MPIExt.to_tag(MPIExt.MPIRefID(0, true, limit - 1)) == limit - 1
+        @test_throws AssertionError MPIExt.to_tag(MPIExt.MPIRefID(0, true, limit))
+        @test_throws AssertionError MPIExt.to_tag(MPIExt.MPIRefID(limit, false, 1))
         # a task runs rounds-allgathers on the world communicator while the driver keeps doing uniformity checks on it
         ts = [Dagger.@spawn(scope=coll_last_thread(r), return_type=Int,
                             sum(length(Dagger.allgather(fill(q, 50 + q))) for q in 1:40)) for r in 0:nranks-1]
