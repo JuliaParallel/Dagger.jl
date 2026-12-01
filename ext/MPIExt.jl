@@ -2555,7 +2555,9 @@ end
 # waits behind anything that occupies that thread without yielding (a long kernel, a
 # rank-local task), whichever thread the scheduler happened to name. A task whose scope
 # leaves every thread of its rank open did not ask for a thread: the choice is the
-# runtime's and need not be kept, so it runs on whichever thread of its rank is free.
+# runtime's and need not be kept, so it runs on whichever eligible thread of its rank is free.
+# Custom function/argument compatibility that excludes a CPU thread also pins execution
+# to the processor selected by the scheduler.
 # A task whose scope excludes some thread of its rank (an `ExactScope`, which is what
 # Datadeps and explicit pinning use, or a union of only some threads) did ask for one:
 # it stays on the thread of the processor the scheduler picked within that scope.
@@ -2605,6 +2607,22 @@ function mpi_thread_requested_slow(thread_scopes, scope)
     return false
 end
 
+# A broad scope does not override extension compatibility constraints. A
+# custom function/argument predicate may support only some CPU threads, so
+# every physical candidate must be eligible before Julia may migrate the task.
+function mpi_task_thread_requested(proc::MPIProcessor, task::Dagger.Sch.TaskSpec, scope=task.scope)
+    mpi_thread_requested(proc, scope) && return true
+    options = task.options::Dagger.Options
+    for scope in mpi_thread_scopes(proc)
+        candidate = scope.processor::MPIProcessor{ThreadProc}
+        Dagger.iscompatible_func(candidate, options, task.Tf) || return true
+        for idx in 2:length(task.data)
+            Dagger.iscompatible_arg(candidate, options, chunktype(task.data[idx])) || return true
+        end
+    end
+    return false
+end
+
 # Start the task of an MPI processor already pinned to the thread of its inner processor.
 # Without this the task is migratable, and `execute!(::ThreadProc)` then misses its inline
 # fast path: it creates a second task pinned to the thread, schedules it and waits, which
@@ -2615,13 +2633,13 @@ end
 # of chunk arguments), the same one `mpi_execute_inner` looks at.
 function Dagger.Sch.task_tid_for_processor(proc::MPIProcessor{Dagger.ThreadProc}, task)
     proc.rank == MPI.Comm_rank(proc.comm) || return nothing
-    mpi_thread_requested(proc, task.scope) || return nothing
+    mpi_task_thread_requested(proc, task) || return nothing
     return Dagger.Sch.task_tid_for_processor(proc.innerProc)
 end
 
 function mpi_execute_inner(proc::MPIProcessor, f, args...; kwargs...)
     if proc.innerProc isa ThreadProc && Dagger.in_task() &&
-       !mpi_thread_requested(proc, Dagger.get_tls().task_spec.scope)
+       !mpi_task_thread_requested(proc, Dagger.get_tls().task_spec)
         return Dagger.execute_thread_function(f, args...; kwargs...)
     end
     return execute!(proc.innerProc, f, args...; kwargs...)

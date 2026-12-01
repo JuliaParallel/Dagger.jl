@@ -142,7 +142,14 @@ end
     mine = first(sort(filter(p -> p.rank == rank, cpus); by=p -> p.innerProc.tid))
     others = filter(p -> p.rank != rank, cpus)
     tid_for = Dagger.Sch.task_tid_for_processor
-    spec(scope) = (; scope = scope)    # the hook only reads `task.scope`
+    function spec(scope)
+        task = Dagger.Sch.TaskSpec()
+        task.scope = scope
+        task.options = Dagger.Options()
+        task.Tf = typeof(free_where)
+        push!(task.data, Dagger.Argument(1, free_where))
+        return task
+    end
     # (a rank with one thread has none to choose from: its exact scope leaves nothing out)
     nthr = count(p -> p.rank == rank, cpus)
     @test tid_for(mine, spec(Dagger.ExactScope(mine))) == (nthr > 1 ? mine.innerProc.tid : nothing)
@@ -190,4 +197,49 @@ end
     A = Dagger.alloc_libc_array(Float64, (256, 256))
     A .= 1.0
     @test sum(A) == 256 * 256
+end
+
+# Compatibility can constrain physical execution even when scope leaves a
+# whole rank open. These hooks intentionally support only its last CPU thread.
+free_filtered_where() = Threads.threadid()
+struct FreeFilteredArgument end
+free_filtered_argument(::FreeFilteredArgument) = Threads.threadid()
+Dagger.iscompatible_func(p::MPIExt.MPIProcessor{Dagger.ThreadProc}, ::Dagger.Options,
+                         ::Type{typeof(free_filtered_where)}) =
+    p.innerProc.tid == last(Dagger.default_pool_tids())
+Dagger.iscompatible_arg(p::MPIExt.MPIProcessor{Dagger.ThreadProc}, ::Dagger.Options,
+                        ::Type{FreeFilteredArgument}) =
+    p.innerProc.tid == last(Dagger.default_pool_tids())
+
+@testset "Free MPI execution respects compatibility hooks" begin
+    cpus = filter(p -> p.rank == 0 && p.innerProc isa Dagger.ThreadProc, mpi_procs())
+    target = only(filter(p -> p.innerProc.tid == last(Dagger.default_pool_tids()), cpus))
+    scope = Dagger.scope(mpi_rank=0)
+    spec = Dagger.Sch.TaskSpec()
+    spec.scope = scope
+    spec.options = Dagger.Options()
+    spec.Tf = typeof(free_filtered_where)
+    push!(spec.data, Dagger.Argument(1, free_filtered_where))
+    @test MPIExt.mpi_task_thread_requested(target, spec) == (length(cpus) > 1)
+    spec.Tf = typeof(free_filtered_argument)
+    spec.data[1].value = free_filtered_argument
+    push!(spec.data, Dagger.Argument(2, FreeFilteredArgument()))
+    @test MPIExt.mpi_task_thread_requested(target, spec) == (length(cpus) > 1)
+    # A busy eligible thread must still execute these tasks itself; another
+    # free CPU thread may not bypass the function/argument predicate.
+    foreach(fetch, Dagger.with_options(; scope) do
+        [Dagger.@spawn(free_filtered_where()),
+         Dagger.@spawn(free_filtered_argument(FreeFilteredArgument()))]
+    end)
+    warm = Dagger.@spawn scope=Dagger.ExactScope(target) hog_busy(0.01)
+    wait(warm)
+    blocker = Dagger.@spawn scope=Dagger.ExactScope(target) hog_busy(1.0)
+    sleep(0.1)
+    tasks = Dagger.with_options(; scope) do
+        [Dagger.@spawn(free_filtered_where()),
+         Dagger.@spawn(free_filtered_argument(FreeFilteredArgument()))]
+    end
+    @test fetch.(tasks) == fill(target.innerProc.tid, 2)
+    wait(blocker)
+    MPI.Barrier(comm)
 end

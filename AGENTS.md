@@ -1266,3 +1266,11 @@ this section verbatim). Each entry is one bullet starting with `- `.
     becomes sticky; do not unset sticky while its children may still rely on
     the affinity. Close its channel before publishing readiness, and replace
     closed slots on dispatch, so a new payload cannot be lost during retirement.
+
+113. **Free-thread execution still needs processor compatibility.** A broad
+    MPI scope does not imply that an extension's `iscompatible_func` or
+    `iscompatible_arg` accepts every CPU thread. Before making a task
+    migratable, check those predicates across its rank's CPU candidates with
+    the scheduler's function/argument types. Otherwise a logically compatible
+    selected processor can execute on an incompatible physical thread. Test
+    restrictive hooks while their sole eligible thread is busy.
