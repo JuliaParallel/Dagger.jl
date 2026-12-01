@@ -1,5 +1,20 @@
 ## Adjacency list storage
 
+"""
+    AbstractAdjListStorage{T,D}
+
+Internal prototype storage interface for an `AdjList`: `T` is the vertex integer
+type and `D` is the directedness flag. Storage implementations provide an empty
+`Storage{T,D}()` constructor, `Base.copy`, `Base.length`, and iteration yielding
+`Graphs.Edge{T}` entries. The length must agree with iteration.
+
+Implement `Graphs.add_edge!(storage, edge)` and `Graphs.has_edge(storage, edge)`
+for an edge convertible to a `(src,dst)` tuple. Insertion returns `true` only
+for a new entry and `false` for a duplicate. The generic `add_edges!` loops over
+this insertion hook and returns the number inserted; with `all=true` it stops
+at the first duplicate. This interface is internal to the unfinished graph
+storage prototype and is not yet a stable extension API.
+"""
 abstract type AbstractAdjListStorage{T,D} end
 Base.IteratorSize(::Type{<:AbstractAdjListStorage}) = Base.HasLength()
 Base.IteratorEltype(::Type{<:AbstractAdjListStorage}) = Base.HasEltype()
