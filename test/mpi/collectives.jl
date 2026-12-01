@@ -185,6 +185,7 @@ end
     # the task form: the results of tasks that live on different ranks, gathered without moving them first
     coll_task_value(r::Int) = r == 1 ? Float64[] : fill(Float64(r), 100 * (r + 1))     # sizes differ, rank 1's is empty
     coll_task_fail(r::Int) = error("task of rank $r failed")
+    coll_task_exception_value(r::Int) = CapturedException(ErrorException("value of rank $r"), catch_backtrace())
     coll_task_maybe_fail(r::Int) = r == nranks - 1 ? coll_task_fail(r) : r
     coll_task_list(f) = [Dagger.@spawn(scope=coll_last_thread(r), return_type=Any, f(r)) for r in 0:nranks-1]
 
@@ -202,6 +203,11 @@ end
             # several tasks per rank, in an order that interleaves the owners
             ts = [Dagger.@spawn(scope=coll_last_thread((i + 1) % nranks), return_type=Int, identity(i)) for i in 0:2nranks-1]
             @test Dagger.allgather(ts, Int) == collect(0:2nranks-1)
+            # An exception object can itself be a successful task result.
+            ts = coll_task_list(coll_task_exception_value)
+            exception_values = Dagger.allgather_tasks(ts)
+            @test all(x -> x isa CapturedException, exception_values)
+            @test [x.ex.msg for x in exception_values] == ["value of rank $r" for r in 0:nranks-1]
             # an empty list
             @test Dagger.allgather_tasks(Dagger.DTask[]) == []
         end

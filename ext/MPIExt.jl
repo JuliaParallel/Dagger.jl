@@ -3046,7 +3046,7 @@ function Dagger.allgather_tasks(accel::MPIAcceleration, tasks::AbstractVector)
     rank = MPI.Comm_rank(comm)
     # The value of every task whose result this rank owns, or the failure it saw. Read from the task's future, not by
     # `fetch(task)`: nothing here may take a task or reference id.
-    mine = Pair{Int,Any}[]
+    mine = Tuple{Int,Bool,Any}[]
     for (i, t) in enumerate(tasks)
         try
             raw = fetch(t.future; move_value=false, unwrap=false, uniform=false)
@@ -3054,17 +3054,17 @@ function Dagger.allgather_tasks(accel::MPIAcceleration, tasks::AbstractVector)
                 error("Dagger.allgather_tasks needs tasks whose results are MPI chunks, got $(typeof(raw))")
             h = raw.handle
             h.comm == comm || error("Dagger.allgather_tasks: a task belongs to another communicator than the current one")
-            h.rank == rank && push!(mine, i => poolget(h; uniform=false))
+            h.rank == rank && push!(mine, (i, false, poolget(h; uniform=false)))
         catch err
             err isa InterruptException && rethrow()
-            push!(mine, i => CapturedException(err, catch_backtrace()))
+            push!(mine, (i, true, CapturedException(err, catch_backtrace())))
         end
     end
     values = Vector{Any}(undef, length(tasks))
     filled = fill(false, length(tasks))
     failure = nothing
-    for part in Dagger.allgather(accel, mine; comm), (i, v) in part
-        if v isa CapturedException
+    for part in Dagger.allgather(accel, mine; comm), (i, failed, v) in part
+        if failed
             (failure === nothing || i < failure[1]) && (failure = (i, v))
         else
             values[i] = v; filled[i] = true
@@ -3072,7 +3072,7 @@ function Dagger.allgather_tasks(accel::MPIAcceleration, tasks::AbstractVector)
     end
     failure === nothing || throw(failure[2])
     all(filled) || error("Dagger.allgather_tasks: no process owned the result of task $(findfirst(!, filled))")
-    return values
+    return Any[v for v in values]
 end
 
 # One blob per rank from a vector with one element per rank; a wrong length or an element that cannot be sent becomes an
