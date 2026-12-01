@@ -3,9 +3,9 @@ module IntelExt
 export oneArrayDeviceProc
 
 import Dagger, MemPool
-import Dagger: CPURAMMemorySpace, Chunk, unwrap
+import Dagger: CPURAMMemorySpace, Chunk, unwrap, oneArrayDeviceProc
 import MemPool: DRef, poolget
-import Distributed: myid, remotecall_fetch
+import Dagger: myid, remotecall_fetch
 import LinearAlgebra
 using KernelAbstractions, Adapt
 
@@ -20,18 +20,8 @@ import oneAPI: ZeDevice, ZeDriver, ZeContext, oneArray, oneAPIBackend
 import oneAPI: driver, driver!, device, device!, context, context!
 #import oneAPI: CUBLAS, CUSOLVER
 
-using UUIDs
-
-"Represents a single Intel GPU device."
-struct oneArrayDeviceProc <: Dagger.Processor
-    owner::Int
-    device_id::Int
-end
-Dagger.get_parent(proc::oneArrayDeviceProc) = Dagger.OSProc(proc.owner)
-Dagger.root_worker_id(proc::oneArrayDeviceProc) = proc.owner
-Base.show(io::IO, proc::oneArrayDeviceProc) =
-    print(io, "oneArrayDeviceProc(worker $(proc.owner), device $(proc.device_id))")
-Dagger.short_name(proc::oneArrayDeviceProc) = "W: $(proc.owner), oneAPI: $(proc.device_id)"
+# oneArrayDeviceProc is defined in Dagger so IntelSparseArraysExt can dispatch
+# on it without reaching into this extension (load order is unspecified).
 Dagger.@gpuproc(oneArrayDeviceProc, oneArray)
 
 "Represents the memory space of a single Intel GPU's VRAM."
@@ -70,8 +60,38 @@ function Dagger.unsafe_free!(x::oneArray)
     return
 end
 
-Dagger.memory_spaces(proc::oneArrayDeviceProc) = Set([IntelVRAMMemorySpace(proc.owner, proc.device_id)])
-Dagger.processors(space::IntelVRAMMemorySpace) = Set([oneArrayDeviceProc(space.owner, space.device_id)])
+# N.B. The returned `Set`s are cached and shared (mirroring the CPU caches in
+# `src/memory-spaces.jl`); callers must not mutate them. No invalidation
+# needed: a worker's device topology is fixed for the process lifetime.
+const MEMORY_SPACES_CACHE = Dagger.LockedObject(Dict{oneArrayDeviceProc,Set{IntelVRAMMemorySpace}}())
+function Dagger.memory_spaces(proc::oneArrayDeviceProc)
+    Dagger.@safe_lock1 MEMORY_SPACES_CACHE cache begin
+        value = get(cache, proc, nothing)
+        if value === nothing
+            value = Set([IntelVRAMMemorySpace(proc.owner, proc.device_id)])
+            cache[proc] = value
+        end
+        return value
+    end
+end
+const SPACE_PROCESSORS_CACHE = Dagger.LockedObject(Dict{IntelVRAMMemorySpace,Set{oneArrayDeviceProc}}())
+function Dagger.processors(space::IntelVRAMMemorySpace)
+    Dagger.@safe_lock1 SPACE_PROCESSORS_CACHE cache begin
+        value = get(cache, space, nothing)
+        if value === nothing
+            value = Set([oneArrayDeviceProc(space.owner, space.device_id)])
+            cache[space] = value
+        end
+        return value
+    end
+end
+
+# A Chunk already resident on this exact GPU unwraps via a local `poolget`
+# with no GPU API calls, so its scheduler move may run inline (like a local
+# CPU move). Everything else — host values, CPU or other-device Chunks —
+# stays async so uploads/transfers can overlap.
+Dagger.argument_move_may_inline(to_proc::oneArrayDeviceProc, @nospecialize(value)) =
+    value isa Dagger.Chunk && Dagger.processor(value) == to_proc
 
 function to_device(proc::oneArrayDeviceProc)
     @assert Dagger.root_worker_id(proc) == myid()
@@ -93,6 +113,7 @@ function with_context!(space::IntelVRAMMemorySpace)
 end
 Dagger.with_context!(proc::oneArrayDeviceProc) = with_context!(proc)
 Dagger.with_context!(space::IntelVRAMMemorySpace) = with_context!(space)
+Dagger.with_context(f, x::Union{oneArrayDeviceProc,IntelVRAMMemorySpace}) = with_context(f, x)
 function with_context(f, x)
     old_drv = driver()
     old_dev = device()
@@ -159,13 +180,28 @@ function Dagger.move!(to_space::Dagger.CPURAMMemorySpace, from_space::IntelVRAMM
         sync_with_context(from_space)
         with_context!(from_space)
     end
-    copyto!(to, from)
+    if from isa DenseArray
+        copyto!(to, from)
+    else
+        # A strided device view: gather it with a kernel first, since
+        # `copyto!` would index it element by element from the host
+        dense = similar(from, size(from))
+        dense .= from
+        copyto!(to, Array(dense))
+    end
     # N.B. DtoH will synchronize
     return
 end
 function Dagger.move!(to_space::IntelVRAMMemorySpace, from_space::Dagger.CPURAMMemorySpace, to::AbstractArray{T,N}, from::AbstractArray{T,N}) where {T,N}
     with_context!(to_space)
-    copyto!(to, from)
+    if to isa DenseArray
+        copyto!(to, from)
+    else
+        # A strided device view: upload densely, then scatter with a kernel
+        dense = oneArray{T,N}(undef, size(from))
+        copyto!(dense, from isa DenseArray ? from : collect(from))
+        to .= dense
+    end
     return
 end
 function Dagger.move!(to_space::IntelVRAMMemorySpace, from_space::IntelVRAMMemorySpace, to::AbstractArray{T,N}, from::AbstractArray{T,N}) where {T,N}
@@ -195,6 +231,10 @@ function Dagger.move(from_proc::CPUProc, to_proc::oneArrayDeviceProc, x::Chunk)
     to_w = Dagger.root_worker_id(to_proc)
     @assert myid() == to_w
     cpu_data = remotecall_fetch(unwrap, from_w, x)
+    # A chunk labelled with a host processor can already hold device memory:
+    # Datadeps rebuilding a view of a host array on a GPU passes the parent
+    # it already moved there. Treating that as host memory throws.
+    cpu_data isa oneArray && return Dagger.move(from_proc, to_proc, cpu_data)
     with_context(to_proc) do
         if cpu_data isa DenseArray && isbitstype(eltype(cpu_data))
             Dagger.pin_buffer!(:oneAPI, cpu_data)
@@ -413,18 +453,13 @@ Dagger.mpi_device_direct(x::oneAPI.oneStridedArray) = mpi_gpu_direct_enabled()
 Dagger.mpi_device_sync(x::oneArray) = oneAPI.synchronize()
 Dagger.mpi_device_sync(::IntelVRAMMemorySpace) = oneAPI.synchronize()
 
-# Same-node device IPC via Level Zero zeMem*IpcHandle. Stage into a dedicated
-# device_alloc (not the array pool) so the handle stays valid across processes.
-# DAGGER_IPC=0 disables the path.
-const GPU_IPC = Ref{Union{Nothing,Bool}}(nothing)
-function ipc_enabled()
-    v = GPU_IPC[]
-    v !== nothing && return v
-    v = something(tryparse(Bool, get(ENV, "DAGGER_IPC", "true")), true)
-    GPU_IPC[] = v
-    return v
-end
-Dagger.ipc_eligible(::IntelVRAMMemorySpace, ::IntelVRAMMemorySpace) = ipc_enabled()
+# Level Zero export/import primitives. Stage into a dedicated device allocation
+# so an imported mapping does not depend on the original array's lifetime.
+# Level Zero's opaque handle contains a process-local file descriptor. MPI's
+# serialized metadata transports the integer, not the descriptor (SCM_RIGHTS),
+# so zeMemOpenIpcHandle on the receiver cannot import it. Use host staging until
+# the transport supports descriptor passing; DAGGER_IPC cannot make this safe.
+Dagger.ipc_eligible(::IntelVRAMMemorySpace, ::IntelVRAMMemorySpace) = false
 
 const oneL0 = oneAPI.oneL0
 
@@ -449,7 +484,9 @@ function Dagger.ipc_copyto!(dest::oneAPI.oneStridedArray{T,N}, info::ZeIpcInfo{T
     with_context!(Dagger.memory_space(dest))
     ctx = oneAPI.context()
     dev = oneAPI.device()
-    ptr_ref = Ref{Ptr{Cvoid}}()
+    # The generated wrapper types the out-param as `Ptr{PtrOrZePtr{Cvoid}}`; a
+    # `Ref{Ptr{Cvoid}}` fails `unsafe_convert` against that (oneAPI 2.x).
+    ptr_ref = Ref{oneL0.PtrOrZePtr{Cvoid}}()
     oneL0.zeMemOpenIpcHandle(ctx, dev, info.handle, UInt32(0), ptr_ref)
     try
         src_ptr = reinterpret(oneL0.ZePtr{T}, ptr_ref[])

@@ -2,7 +2,8 @@
 # Buildkite entrypoint for the benchmark regression job.
 #
 # Runs benchmark/ci.jl (which compares the current checkout against `master`,
-# prints a table, renders plots, and exits non-zero on a >25% regression), then
+# prints time and allocation tables, renders plots, and exits non-zero on a
+# median-time or allocation regression beyond the configured thresholds), then
 # uploads the results as artifacts, posts a Buildkite annotation with the table
 # and inline plots, and optionally comments the table on the GitHub PR.
 #
@@ -28,7 +29,7 @@ if command -v buildkite-agent >/dev/null 2>&1; then
     if [ -f "${OUTPUT_DIR}/report.md" ]; then
         STYLE="success"
         [ "$CODE" -ne 0 ] && STYLE="error"
-        buildkite-agent annotate --style "$STYLE" --context benchmarks \
+        buildkite-agent annotate --style "$STYLE" --context "${BENCHMARK_OUTPUT_DIR}" \
             < "${OUTPUT_DIR}/report.md" || true
     fi
 fi
@@ -37,7 +38,7 @@ fi
 # pull-request write access; silently skipped otherwise. Plots are not inlined
 # here (GitHub can't render Buildkite `artifact://` refs) -- we link to the
 # Buildkite build instead, where the annotation shows the plots inline.
-if [ -n "${GITHUB_TOKEN:-}" ] && [ "${BUILDKITE_PULL_REQUEST:-false}" != "false" ]; then
+if [ "${BENCHMARK_SKIP_COMMENT:-0}" != "1" ] && [ -n "${GITHUB_TOKEN:-}" ] && [ "${BUILDKITE_PULL_REQUEST:-false}" != "false" ]; then
     echo "--- Commenting on GitHub PR #${BUILDKITE_PULL_REQUEST}"
     REPO_SLUG="$(echo "${BUILDKITE_REPO:-}" | sed -E 's#.*github.com[:/]##; s#\.git$##')"
     if [ -n "$REPO_SLUG" ] && [ -f "${OUTPUT_DIR}/report.md" ]; then

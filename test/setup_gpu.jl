@@ -1,4 +1,4 @@
-# Optional GPU packages are resolved before Dagger and workers in runtests.jl.
+# Optional packages are installed in runtests.jl before workers and imports.
 @everywhere begin
     if $USE_CUDA
         using CUDA
@@ -8,6 +8,8 @@
     end
 
     if $USE_ROCM
+        # Use modern AMD codegen even when the environment resolves AMDGPU 2.1.
+        using AMDGPU_LLVM_Backend_jll
         using AMDGPU
     elseif !$IN_CI
         try using AMDGPU

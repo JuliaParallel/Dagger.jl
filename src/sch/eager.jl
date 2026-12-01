@@ -33,11 +33,17 @@ function init_eager()
 
     # Primary path: we won the CAS, so we're responsible for starting the scheduler.
     ctx = eager_context()
-    # N.B. We use @async here to prevent the scheduler task from running on a
-    # different thread than the one that is likely submitting work, as otherwise
-    # the scheduler task might sleep while holding the scheduler lock and
-    # prevent work submission until it wakes up. Further testing is needed.
-    errormonitor_tracked("eager compute()", @async try
+    # N.B. Built as a `@task` (rather than `@async`) so that its dynamic scope
+    # can be cleared before it starts: `init_eager` runs on whichever task
+    # happened to submit first, which may well be inside a
+    # `Dagger.with_options(...)` block, and this task -- plus every processor
+    # runner, task-executor and helper descending from it -- lives for the rest
+    # of the session. It is kept sticky, exactly as `@async` had it, to prevent
+    # the scheduler task from running on a different thread than the one that
+    # is likely submitting work, as otherwise the scheduler task might sleep
+    # while holding the scheduler lock and prevent work submission until it
+    # wakes up. Further testing is needed.
+    sched_task = @task try
         sopts = SchedulerOptions(;allow_errors=true)
         opts = Dagger.Options((;scope=Dagger.ExactScope(Dagger.ThreadProc(1, 1)),
                                 occupancy=Dict(Dagger.ThreadProc=>0),
@@ -47,6 +53,15 @@ function init_eager()
     catch err
         # Scheduler halting is considered normal
         err isa SchedulerHaltedException && return
+        # So is a halt requested by `cancel!(; halt_sch=true)`, which warns about
+        # it on the caller's side. The halt ends the eager task normally; should
+        # a cancellation interrupt it anyway, say so briefly instead of printing
+        # a scheduler error with its backtrace.
+        state = EAGER_STATE[]
+        if state !== nothing && state.halt_cancelled[]
+            @warn "Dagger's eager scheduler task was interrupted while `cancel!` halted the scheduler"
+            return
+        end
 
         iob = IOContext(IOBuffer(), :color=>true)
         println(iob, "Error in eager scheduler:")
@@ -67,7 +82,10 @@ function init_eager()
             EAGER_STATE[] = nothing
             notify(EAGER_STATE_LOCK; all=true)
         end
-    end)
+    end
+    sched_task.sticky = true
+    Dagger.clear_task_scope!(sched_task)
+    errormonitor_tracked("eager compute()", schedule(sched_task))
 
     # Wait for eager_thunk to set EAGER_STATE[].
     # Loop to handle spurious wakeups and wakeups from old-scheduler cleanup.

@@ -3,9 +3,9 @@ module MetalExt
 export MtlArrayDeviceProc
 
 import Dagger, MemPool
-import Dagger: CPURAMMemorySpace, Chunk, unwrap
+import Dagger: CPURAMMemorySpace, Chunk, unwrap, MtlArrayDeviceProc
 import MemPool: DRef, poolget
-import Distributed: myid, remotecall_fetch
+import Dagger: myid, remotecall_fetch
 import LinearAlgebra
 using KernelAbstractions, Adapt
 
@@ -27,14 +27,8 @@ else
 end
 const MtlStream = Metal.MTL.MTLCommandQueue
 
-struct MtlArrayDeviceProc <: Dagger.Processor
-    owner::Int
-    device_id::UInt64
-end
-
-Dagger.get_parent(proc::MtlArrayDeviceProc) = Dagger.OSProc(proc.owner)
-Dagger.root_worker_id(proc::MtlArrayDeviceProc) = proc.owner
-Dagger.short_name(proc::MtlArrayDeviceProc) = "W: $(proc.owner), Metal: $(proc.device_id)"
+# MtlArrayDeviceProc is defined in Dagger so MetalSparseArraysExt can dispatch
+# on it without reaching into this extension (load order is unspecified).
 Dagger.@gpuproc(MtlArrayDeviceProc, MtlArray)
 
 "Represents the memory space of a single Metal GPU's VRAM."
@@ -49,9 +43,7 @@ function Dagger.memory_space(x::MtlArray)
     return MetalVRAMMemorySpace(myid(), device_id)
 end
 _device_id(dev::MtlDevice) = findfirst(other_dev->other_dev === dev, Metal.devices())
-function Dagger.aliasing(x::MtlArray{T}) where T
-    space = Dagger.memory_space(x)
-    S = typeof(space)
+function _mtl_addr(x::MtlArray)
     mtl_ptr = pointer(x)
     # Metal ≥1.10 defines `UInt(::MtlPtr)` as the GPU virtual address, which
     # `span_copy` uses via `UInt64(pointer(x))`. Metal <1.10 has no such method;
@@ -61,9 +53,17 @@ function Dagger.aliasing(x::MtlArray{T}) where T
     else
         Metal.contents(mtl_ptr.buffer) + mtl_ptr.offset
     end
-    rptr = Dagger.RemotePtr{Cvoid}(UInt64(addr), space)
+    return UInt64(addr)
+end
+function Dagger.aliasing(x::MtlArray{T}) where T
+    space = Dagger.memory_space(x)
+    S = typeof(space)
+    rptr = Dagger.RemotePtr{Cvoid}(_mtl_addr(x), space)
     return Dagger.ContiguousAliasing(Dagger.MemorySpan{S}(rptr, sizeof(T)*length(x)))
 end
+# Views locate themselves from their parent's address, which must match the
+# address the parent's own aliasing reports
+Dagger.data_address(x::MtlArray) = _mtl_addr(x)
 
 # MPI (SPMD) integration: stamp owning rank on VRAM spaces
 Dagger.mpi_remap_space(space::MetalVRAMMemorySpace, owner::Int) =
@@ -80,8 +80,38 @@ function Dagger.unsafe_free!(x::MtlArray)
     return
 end
 
-Dagger.memory_spaces(proc::MtlArrayDeviceProc) = Set([MetalVRAMMemorySpace(proc.owner, proc.device_id)])
-Dagger.processors(space::MetalVRAMMemorySpace) = Set([MtlArrayDeviceProc(space.owner, space.device_id)])
+# N.B. The returned `Set`s are cached and shared (mirroring the CPU caches in
+# `src/memory-spaces.jl`); callers must not mutate them. No invalidation
+# needed: a worker's device topology is fixed for the process lifetime.
+const MEMORY_SPACES_CACHE = Dagger.LockedObject(Dict{MtlArrayDeviceProc,Set{MetalVRAMMemorySpace}}())
+function Dagger.memory_spaces(proc::MtlArrayDeviceProc)
+    Dagger.@safe_lock1 MEMORY_SPACES_CACHE cache begin
+        value = get(cache, proc, nothing)
+        if value === nothing
+            value = Set([MetalVRAMMemorySpace(proc.owner, proc.device_id)])
+            cache[proc] = value
+        end
+        return value
+    end
+end
+const SPACE_PROCESSORS_CACHE = Dagger.LockedObject(Dict{MetalVRAMMemorySpace,Set{MtlArrayDeviceProc}}())
+function Dagger.processors(space::MetalVRAMMemorySpace)
+    Dagger.@safe_lock1 SPACE_PROCESSORS_CACHE cache begin
+        value = get(cache, space, nothing)
+        if value === nothing
+            value = Set([MtlArrayDeviceProc(space.owner, space.device_id)])
+            cache[space] = value
+        end
+        return value
+    end
+end
+
+# A Chunk already resident on this exact GPU unwraps via a local `poolget`
+# with no GPU API calls, so its scheduler move may run inline (like a local
+# CPU move). Everything else — host values, CPU or other-device Chunks —
+# stays async so uploads/transfers can overlap.
+Dagger.argument_move_may_inline(to_proc::MtlArrayDeviceProc, @nospecialize(value)) =
+    value isa Dagger.Chunk && Dagger.processor(value) == to_proc
 
 function to_device(proc::MtlArrayDeviceProc)
     @assert Dagger.root_worker_id(proc) == myid()
@@ -107,6 +137,7 @@ function with_context!(space::MetalVRAMMemorySpace)
 end
 Dagger.with_context!(proc::MtlArrayDeviceProc) = with_context!(proc)
 Dagger.with_context!(space::MetalVRAMMemorySpace) = with_context!(space)
+Dagger.with_context(f, x::Union{MtlArrayDeviceProc,MetalVRAMMemorySpace}) = with_context(f, x)
 function with_context(f, x)
     old_dev = Metal.device()
     with_context!(x)
@@ -161,13 +192,28 @@ function Dagger.move!(to_space::Dagger.CPURAMMemorySpace, from_space::MetalVRAMM
         sync_with_context(from_space)
         with_context!(from_space)
     end
-    copyto!(to, from)
+    if from isa DenseArray
+        copyto!(to, from)
+    else
+        # A strided device view: gather it with a kernel first, since
+        # `copyto!` would index it element by element from the host
+        dense = similar(from, size(from))
+        dense .= from
+        copyto!(to, Array(dense))
+    end
     # N.B. DtoH will synchronize
     return
 end
 function Dagger.move!(to_space::MetalVRAMMemorySpace, from_space::Dagger.CPURAMMemorySpace, to::AbstractArray{T,N}, from::AbstractArray{T,N}) where {T,N}
     with_context!(to_space)
-    copyto!(to, from)
+    if to isa DenseArray
+        copyto!(to, from)
+    else
+        # A strided device view: upload densely, then scatter with a kernel
+        dense = MtlArray{T,N}(undef, size(from))
+        copyto!(dense, from isa DenseArray ? from : collect(from))
+        to .= dense
+    end
     return
 end
 function Dagger.move!(to_space::MetalVRAMMemorySpace, from_space::MetalVRAMMemorySpace, to::AbstractArray{T,N}, from::AbstractArray{T,N}) where {T,N}
@@ -197,6 +243,10 @@ function Dagger.move(from_proc::CPUProc, to_proc::MtlArrayDeviceProc, x::Chunk)
     to_w = Dagger.root_worker_id(to_proc)
     @assert myid() == to_w
     cpu_data = remotecall_fetch(unwrap, from_w, x)
+    # A chunk labelled with a host processor can already hold device memory:
+    # Datadeps rebuilding a view of a host array on a GPU passes the parent
+    # it already moved there. Treating that as host memory throws.
+    cpu_data isa MtlArray && return Dagger.move(from_proc, to_proc, cpu_data)
     with_context(to_proc) do
         if cpu_data isa DenseArray && isbitstype(eltype(cpu_data))
             Dagger.pin_buffer!(:Metal, cpu_data)
@@ -436,9 +486,8 @@ function Dagger.inner_stencil_proc!(::MtlArrayDeviceProc, f, output, read_vars)
     return
 end
 
-function Base.show(io::IO, proc::MtlArrayDeviceProc)
-    print(io, "MtlArrayDeviceProc(worker $(proc.owner), device $(something(_get_metal_device(proc)).name))")
-end
+# `Base.show(::MtlArrayDeviceProc)` lives in `src/gpu.jl` with the type. Do not
+# overwrite it here: method overwriting is forbidden during precompilation.
 
 Dagger.gpu_processor(::Val{:Metal}) = MtlArrayDeviceProc
 Dagger.gpu_can_compute(::Val{:Metal}) = Metal.functional()

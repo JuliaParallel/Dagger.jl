@@ -1,10 +1,34 @@
 # Shared `@stencil` correctness suite. Defines `test_stencil` so it can be
 # reused both for the single-process CPU/GPU testsets below and for the
-# MPI(+GPU) suites in test/mpi.jl / test/mpi_gpu_suite.jl.
+# MPI(+GPU) suites in test/mpi/cpu.jl / test/mpi/gpu_suite.jl.
 
-@everywhere import Dagger: @stencil, Wrap, Pad, Reflect, Clamp, LinearExtrapolate
+@everywhere import Dagger: @stencil, Wrap, Pad, Reflect, AntiReflect, Clamp, LinearExtrapolate
 
-function test_stencil(; skip_highdim::Bool=false)
+function test_stencil(; skip_highdim::Bool=false, skip_4d::Bool=false)
+    @testset "CPU Wrap halo views" begin
+        center = zeros(Int, 2, 2)
+        codes = Dagger.all_region_codes(Val(2))
+        metadata = ntuple(length(codes)) do i
+            (codes[i], false, (false, false), iseven(i))
+        end
+        neighbors = ntuple(length(codes)) do i
+            dims = iseven(i) ? Dagger.halo_region_size((2, 2), (1, 1), codes[i]) : (2, 2)
+            fill(i, dims)
+        end
+        halo = Dagger.build_fused_halo(1, Wrap(), metadata, center, neighbors...)
+        # Received regions and local views must share a representation, so
+        # placement does not create a new heterogeneous kernel signature.
+        @test allequal(fieldtypes(typeof(halo.halos)))
+        for (i, code) in enumerate(codes)
+            idx = CartesianIndex(ntuple(d -> code[d] == 0 ? 1 : code[d] < 0 ? 0 : 3, 2))
+            @test halo[idx] == i
+        end
+        neighbors[2] .= 99
+        code = codes[2]
+        idx = CartesianIndex(ntuple(d -> code[d] == 0 ? 1 : code[d] < 0 ? 0 : 3, 2))
+        @test halo[idx] == 99
+    end
+
     @testset "Simple assignment" begin
         A = zeros(Blocks(2, 2), Int, 4, 4)
         @stencil A[idx] = 1
@@ -294,6 +318,138 @@ function test_stencil(; skip_highdim::Bool=false)
         @test collect(B) == expected_B_mirror
     end
 
+    @testset "AntiReflect constructor" begin
+        # AntiReflect() is the symmetric variant, matching Reflect(true)'s indexing
+        @test AntiReflect() === AntiReflect(true)
+        @test AntiReflect(false) !== AntiReflect(true)
+    end
+
+    @testset "AntiReflect ghost values" begin
+        # The defining property: an out-of-domain neighbor is the *negated*
+        # reflected value, so the field interpolates to zero at the boundary.
+        A = DArray([1, 2, 3, 4], Blocks(2))
+        lo = zeros(Blocks(2), Int, 4)
+        hi = zeros(Blocks(2), Int, 4)
+        @stencil begin
+            lo[idx] = @neighbors(A[idx], 1, AntiReflect(true))[1]
+            hi[idx] = @neighbors(A[idx], 1, AntiReflect(true))[3]
+        end
+        # lo[1] and hi[4] are the ghosts: -A[1] and -A[4]
+        @test collect(lo) == [-1, 1, 2, 3]
+        @test collect(hi) == [2, 3, 4, -4]
+    end
+
+    @testset "AntiReflect boundary (symmetric)" begin
+        # For A = [1, 2, 3, 4] with AntiReflect(true):
+        # idx=0 → -A[1] = -1, idx=5 → -A[4] = -4 (Reflect(true) indexing, negated)
+        A = DArray([1, 2, 3, 4], Blocks(2))
+        B = zeros(Blocks(2), Int, 4)
+        @stencil B[idx] = sum(@neighbors(A[idx], 1, AntiReflect(true)))
+        # B[1]: indices 0, 1, 2 -> [-1, 1, 2] = 2
+        # B[2]: indices 1, 2, 3 -> [1, 2, 3] = 6
+        # B[3]: indices 2, 3, 4 -> [2, 3, 4] = 9
+        # B[4]: indices 3, 4, 5 -> [3, 4, -4] = 3
+        @test collect(B) == [2, 6, 9, 3]
+    end
+
+    @testset "AntiReflect boundary (mirror)" begin
+        # For A = [1, 2, 3, 4] with AntiReflect(false):
+        # idx=0 → -A[2] = -2, idx=5 → -A[3] = -3 (Reflect(false) indexing, negated)
+        A = DArray([1, 2, 3, 4], Blocks(2))
+        B = zeros(Blocks(2), Int, 4)
+        @stencil B[idx] = sum(@neighbors(A[idx], 1, AntiReflect(false)))
+        # B[1]: indices 0, 1, 2 -> [-2, 1, 2] = 1
+        # B[2]: indices 1, 2, 3 -> [1, 2, 3] = 6
+        # B[3]: indices 2, 3, 4 -> [2, 3, 4] = 9
+        # B[4]: indices 3, 4, 5 -> [3, 4, -3] = 4
+        @test collect(B) == [1, 6, 9, 4]
+    end
+
+    @testset "AntiReflect boundary 2D (symmetric)" begin
+        # Applied to every dimension, the sign flips once per reflected
+        # dimension, so corner regions (reflected twice) keep their sign.
+        A = DArray(reshape(1:16, 4, 4), Blocks(2, 2))
+        B = zeros(Blocks(2, 2), Int, 4, 4)
+        @stencil B[idx] = sum(@neighbors(A[idx], 1, AntiReflect(true)))
+        A_collected = collect(A)
+        expected_B = zeros(Int, 4, 4)
+        for i in 1:4, j in 1:4
+            sum_val = 0
+            for di in -1:1, dj in -1:1
+                ni, nj = i + di, j + dj
+                sgn = 1
+                if ni < 1
+                    ni = 1 - ni; sgn = -sgn
+                elseif ni > 4
+                    ni = 2*4 + 1 - ni; sgn = -sgn
+                end
+                if nj < 1
+                    nj = 1 - nj; sgn = -sgn
+                elseif nj > 4
+                    nj = 2*4 + 1 - nj; sgn = -sgn
+                end
+                sum_val += sgn * A_collected[ni, nj]
+            end
+            expected_B[i, j] = sum_val
+        end
+        @test collect(B) == expected_B
+    end
+
+    @testset "Mixed boundary conditions (Wrap, AntiReflect)" begin
+        # The solid-wall case: periodic along dimension 1, walled along
+        # dimension 2, for a quantity normal to that wall.
+        A = DArray(reshape(1:16, 4, 4), Blocks(2, 2))
+        B = zeros(Blocks(2, 2), Int, 4, 4)
+        @stencil B[idx] = sum(@neighbors(A[idx], 1, (Wrap(), AntiReflect(true))))
+        A_collected = collect(A)
+        expected_B = zeros(Int, 4, 4)
+        for i in 1:4, j in 1:4
+            sum_val = 0
+            for di in -1:1, dj in -1:1
+                # Dim 1: Wrap
+                ni = mod1(i + di, 4)
+                # Dim 2: AntiReflect(true) - symmetric indices, negated values
+                nj = j + dj
+                sgn = 1
+                if nj < 1
+                    nj = 1 - nj; sgn = -1
+                elseif nj > 4
+                    nj = 2*4 + 1 - nj; sgn = -1
+                end
+                sum_val += sgn * A_collected[ni, nj]
+            end
+            expected_B[i, j] = sum_val
+        end
+        @test collect(B) == expected_B
+    end
+
+    @testset "AntiReflect zeroes the flux through a wall" begin
+        # Why this boundary condition exists: for a field normal to a solid
+        # wall, the centered difference across the wall must see a ghost that
+        # cancels the edge value. With a uniform field the wall-adjacent
+        # centered difference is therefore non-zero (the flow is stopped),
+        # while Reflect leaves it at zero (the flow passes straight through).
+        A = ones(Blocks(2), Float32, 4)
+        anti = zeros(Blocks(2), Float32, 4)
+        refl = zeros(Blocks(2), Float32, 4)
+        @stencil begin
+            anti[idx] = begin
+                n = @neighbors(A[idx], 1, AntiReflect())
+                n[3] - n[1]
+            end
+            refl[idx] = begin
+                n = @neighbors(A[idx], 1, Reflect(true))
+                n[3] - n[1]
+            end
+        end
+        # Interior cells see 1 - 1 == 0 under both conditions
+        @test collect(anti)[2:3] == [0.0f0, 0.0f0]
+        @test collect(refl) == zeros(4)
+        # At the edges the antireflected ghost is -1, so the difference is ±2
+        @test collect(anti)[1] == 2.0f0
+        @test collect(anti)[4] == -2.0f0
+    end
+
     @testset "Multiple expressions" begin
         A = zeros(Blocks(2, 2), Int, 4, 4)
         B = zeros(Blocks(2, 2), Int, 4, 4)
@@ -394,7 +550,9 @@ function test_stencil(; skip_highdim::Bool=false)
     # stencils and corrupts subsequent tests, so they can be skipped there.
     if !skip_highdim
         for N in 3:4
+            skip_4d && N == 4 && continue
             @testset "$(N)D array" begin
+                @info "Testing higher-dimensional stencil" dimensions=N
                 A = ones(Blocks(ntuple(_->1, N)...), Int, ntuple(_->3, N)...)
                 Dagger.allowscalar() do
                     A[:] = 1:length(A)
@@ -403,6 +561,7 @@ function test_stencil(; skip_highdim::Bool=false)
 
                 @stencil B[idx] = sum(@neighbors(A[idx], 1, Wrap())) ÷ length(A)
                 @test all(==(Float64(sum(1:length(A)) / length(A))), collect(B))
+                @info "Finished higher-dimensional stencil" dimensions=N
             end
         end
     end

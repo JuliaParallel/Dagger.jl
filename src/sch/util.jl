@@ -3,48 +3,46 @@ function errormonitor_tracked(name::String, t::Task)
     errormonitor(t)
     @safe_lock_spin1 ERRORMONITOR_TRACKED tracked begin
         push!(tracked, name => t)
+        if length(tracked) >= ERRORMONITOR_SWEEP_AT[]
+            sweep_finished_tasks!(tracked)
+            ERRORMONITOR_SWEEP_AT[] = max(ERRORMONITOR_SWEEP_MIN, 2 * length(tracked))
+        end
     end
-    ensure_errormonitor_reaper!()
     return t
 end
 
-# Finished entries are swept out of `ERRORMONITOR_TRACKED` by a single shared
-# reaper task, rather than spawning one dedicated monitor task per tracked task
-# purely to delete its entry on completion. That per-call spawn fired for every
-# Dagger task's lifecycle and was a top per-task allocation source; this lazy
-# reaper removes it. `ERRORMONITOR_TRACKED` is only consulted by
-# precompile for cleanliness, and that check tolerates finished entries
-# lingering between sweeps, so eventual (not immediate) removal is sufficient.
-const ERRORMONITOR_REAPER_INTERVAL = Ref{Float64}(1.0)
-const ERRORMONITOR_REAPER_RUNNING = Threads.Atomic{Bool}(false)
-
-function ensure_errormonitor_reaper!()
-    ERRORMONITOR_REAPER_RUNNING[] && return
-    # Win the start race exactly once; concurrent losers no-op. The reaper sets
-    # this back to `false` (under the list lock) only after observing an empty
-    # list, and a subsequent push restarts it — so a live reaper always covers
-    # any not-yet-finished entry.
-    if !Threads.atomic_or!(ERRORMONITOR_REAPER_RUNNING, true)
-        errormonitor(Threads.@spawn errormonitor_reaper_loop())
+# Removes finished entries in place. Not `filter!`: on a `Vector` it also
+# shrinks the capacity (`sizehint!`), so every sweep would be followed by the
+# list reallocating its way back up to the sweep threshold.
+function sweep_finished_tasks!(tracked::Vector{Pair{String,Task}})
+    j = 0
+    for i in eachindex(tracked)
+        entry = tracked[i]
+        istaskdone(last(entry)) && continue
+        j += 1
+        tracked[j] = entry
     end
-    return
+    resize!(tracked, j)
+    return tracked
 end
 
-function errormonitor_reaper_loop()
-    while true
-        sleep(ERRORMONITOR_REAPER_INTERVAL[])
-        stood_down = lock(ERRORMONITOR_TRACKED) do tracked
-            filter!(o -> !istaskdone(last(o)), tracked)
-            if isempty(tracked)
-                ERRORMONITOR_REAPER_RUNNING[] = false
-                return true
-            end
-            return false
-        end
-        stood_down && break
-    end
-    return
-end
+# Finished entries are swept out of `ERRORMONITOR_TRACKED` by the push that
+# finds the list has doubled since the previous sweep. That is amortized O(1)
+# per push, keeps the list within twice its live size (or the minimum), and
+# needs no task of its own. Failures are still reported by the `errormonitor`
+# attached to each task; the list only records which tasks to interrupt and
+# drop when Dagger's precompile workload ends.
+#
+# Do not replace this with a periodic reaper task. Its `sleep` timer keeps
+# libuv's event loop alive, and Julia writes a package image only once that
+# loop is idle (`jl_task_wait_empty`). A precompile workload that runs any
+# Dagger task (Dagger's own, or a downstream package's) leaves the eager
+# scheduler's tasks tracked, so such a reaper never stops and precompilation
+# waits forever, printing "waiting for IO to finish" (Julia 1.10-1.12) or
+# "Waiting for background task / IO / timer to finish" (1.13 and later).
+const ERRORMONITOR_SWEEP_MIN = 64
+const ERRORMONITOR_SWEEP_AT = Ref{Int}(ERRORMONITOR_SWEEP_MIN)
+
 function errormonitor_tracked_set!(name::String, t::Task)
     lock(ERRORMONITOR_TRACKED) do tracked
         for idx in 1:length(tracked)
@@ -135,7 +133,11 @@ function fill_registered_futures!(state, thunk, failed)
     node = head
     while node !== nothing
         put!(node.future, result; error=failed)
-        node = @atomic node.next
+        # The walk owns the chain exclusively after the seal (double-seal
+        # returns nothing), so the drained node can be recycled
+        next = @atomic node.next
+        Dagger.recycle_future_node!(node)
+        node = next
     end
 end
 
@@ -163,6 +165,11 @@ function schedule_dependents!(state, thunk, failed, ready_out::Vector{Thunk})
     node = head
     while node !== nothing
         dep = node.thunk::Thunk
+        # The walk owns the chain exclusively after the seal; take next and
+        # recycle the drained node before processing the dependent
+        next_node = @atomic node.next
+        Dagger.recycle_dep_node!(node)
+        node = next_node
         if !failed
             # Push our result into `dep`'s input slots now, while it is still
             # alive, so deferred scheduling of `dep` (Fix A) does not race with
@@ -199,7 +206,6 @@ function schedule_dependents!(state, thunk, failed, ready_out::Vector{Thunk})
                 push!(ready_out, dep)
             end
         end
-        node = @atomic node.next
     end
     @dagdebug thunk :finish "Marked $ctr dependents as $(failed ? "failed" : "ready")"
 end
@@ -247,8 +253,11 @@ function reschedule_syncdeps!(state, thunk, ready_out::Vector{Thunk}, seen=nothi
                         pushed = deps_push!(input, cur)
                         if !pushed
                             # input finished between our check and the push;
-                            # undo the +1 (the seal-swap already happened).
+                            # undo the +1 (the seal-swap already happened) and
+                            # resolve the slots ourselves, exactly as for an
+                            # input that was already finished on entry.
                             @atomic cur.pending_deps -= 1
+                            resolve_finished_input!(state, cur, input)
                         end
 
                         # DFS into input only if we haven't visited it yet and
@@ -257,8 +266,28 @@ function reschedule_syncdeps!(state, thunk, ready_out::Vector{Thunk}, seen=nothi
                                 !(@atomic input.running) && !(@atomic input.valid)
                             push!(to_visit, input)
                         end
+                    else
+                        # A finished (non-errored) input contributes no pending
+                        # dep -- and gets no dependents entry either, so
+                        # `input`'s own `schedule_dependents!` has been and gone
+                        # and will never push its result into `cur`'s input
+                        # slots. Resolve them here instead, while `input` is
+                        # still alive and holding its result.
+                        #
+                        # This is not an optimization: from here on `cur`
+                        # references `input` only *weakly*, and a finished dep
+                        # is deliberately never marked `sch_accessible` (see
+                        # `eager_submit_internal!`), so dropping the user's
+                        # `DTask` lets `unref_thunk!` delete and recycle the
+                        # Thunk. The recycled object is handed back out with a
+                        # fresh id, `unwrap_weak` starts returning `nothing`,
+                        # and the next `collect_task_inputs!` for `cur` trips
+                        # the `unwrap_weak_checked` assertion -- inside a
+                        # completion handler, on a pooled task whose error
+                        # handler only logs, so the dependent is never
+                        # scheduled and the scheduler hangs.
+                        resolve_finished_input!(state, cur, input)
                     end
-                    # Finished (non-errored) input contributes no pending dep.
                 end
             end
 
@@ -306,7 +335,6 @@ function set_failed!(state, origin::Thunk, thunk::Thunk=origin; ex=nothing)
 
     fill_registered_futures!(state, thunk, true)
     thunk.sch_accessible = false
-    delete_unused_task!(state, thunk)
 
     # Seal the dependents list and propagate failure transitively.
     # schedule_dependents! with failed=true immediately calls set_failed! for
@@ -318,6 +346,9 @@ function set_failed!(state, origin::Thunk, thunk::Thunk=origin; ex=nothing)
     failed_ready = Thunk[]
     schedule_dependents!(state, thunk, true, failed_ready)
     @assert isempty(failed_ready) "set_failed! produced ready thunks on the failure path"
+
+    # Only now: each dependent above read this thunk's error with load_result
+    delete_unused_task!(state, thunk)
 end
 
 "Internal utility, useful for debugging scheduler state."
@@ -349,7 +380,15 @@ function print_sch_status(io::IO, state, thunk; offset=0, limit=5, max_inputs=3)
         print(io, "($(status_string(thunk))) ")
     end
     println(io, "$(thunk.id): $(thunk.f)")
-    for (idx, input) in enumerate(thunk.options.syncdeps)
+    # Load the syncdeps set exactly once: datadeps detaches and recycles the
+    # pooled set (resetting the field to `nothing`) concurrently with this
+    # debug printer, so a re-read between the check and the loop could see
+    # `nothing`. Entries are `ThunkSyncdep`s — unwrap the `WeakThunk` form and
+    # skip planner-form (`ThunkID`) entries.
+    syncdeps = thunk.options.syncdeps
+    syncdeps === nothing && return
+    for (idx, syncdep) in enumerate(syncdeps)
+        input = syncdep.thunk
         if input isa WeakThunk
             input = Dagger.unwrap_weak(input)
             if input === nothing
@@ -412,17 +451,30 @@ function report_catch_error(err, desc=nothing)
 end
 
 chunktype(x) = typeof(x)
-signature(state, task::Thunk) =
-    signature(task.inputs[1], @view task.inputs[2:end])
+function signature(state, task::Thunk)
+    # Memoized: only valid once inputs are resolved (signature() throws
+    # otherwise, so we never cache a premature result). A benign write race
+    # can only store equal values.
+    sig = task.sig
+    sig === nothing || return sig
+    sig = signature(task.inputs[1], @view task.inputs[2:end])
+    task.sig = sig
+    return sig
+end
 function signature(f, args)
     n_pos = count(Dagger.ispositional, args)
     any_kw = any(!Dagger.ispositional, args)
     kw_extra = any_kw ? 2 : 0
     sig = Vector{Any}(undef, 1+n_pos+kw_extra)
     sig[1+kw_extra] = chunktype(f)
-    #=FIXME:REALLOC_N=#
-    sig_kwarg_names = Symbol[]
-    sig_kwarg_types = []
+    # N.B. The kwarg accumulators are only allocated when there actually are
+    # kwargs (the common case has none), so the loop is split on `any_kw`.
+    local sig_kwarg_names, sig_kwarg_types
+    if any_kw
+        #=FIXME:REALLOC_N=#
+        sig_kwarg_names = Symbol[]
+        sig_kwarg_types = []
+    end
     for idx in 1:length(args)
         arg = args[idx]
         value = Dagger.value(arg)
@@ -588,7 +640,13 @@ function collect_task_inputs!(state, inputs)
     for idx in 1:length(inputs)
         input = unwrap_weak_checked(Dagger.value(inputs[idx]))
         if istask(input)
-            inputs[idx].value = wrap_weak(load_result(state, input))
+            # N.B. The resolved result is stored STRONGLY: the consumer is now
+            # the owner keeping it alive until its own teardown. (It was
+            # previously wrap_weak'd, which relied on `equiv_chunks` pinning
+            # every result — but that pin was immortal, leaking all results;
+            # with weak equiv_chunks values, a weak slot could expire between
+            # the producer's teardown and this task firing.)
+            inputs[idx].value = load_result(state, input)
         end
     end
     return
@@ -618,7 +676,8 @@ function resolve_finished_input!(state, dep::Thunk, up::Thunk)
         # would instead assert and crash the completion worker.
         input = unwrap_weak(Dagger.value(inputs[idx]))
         if input === up
-            inputs[idx].value = wrap_weak(load_result(state, up))
+            # Stored strongly — see collect_task_inputs! for rationale
+            inputs[idx].value = load_result(state, up)
         end
     end
     return
@@ -638,16 +697,119 @@ function estimate_task_costs(state, procs, task; sig=nothing)
 end
 const DEFAULT_TRANSFER_RATE = UInt64(1_000_000)
 const EMPTY_TRANSFER_RATES = Dict{Processor,UInt64}()
+
+# The candidates are a `Vector{Processor}`, so every call on an element (`get_parent`,
+# `root_worker_id`, a lookup keyed by it) is a dynamic dispatch; at 1-2 us apiece on a
+# slow core that was most of the per-candidate cost. Nearly always all candidates have
+# one concrete type (every thread of a process): pass it as a function barrier, so the
+# loops below are compiled for it. Mixed candidates use `Processor` and stay dynamic.
+function candidate_type(procs)
+    P = typeof(@inbounds procs[1])
+    for idx in 2:length(procs)
+        typeof(@inbounds procs[idx]) === P || return Processor
+    end
+    return P
+end
+
+function fill_pressures!(pressures, procs, wtp, ::Type{P}) where {P}
+    last_pid = -1
+    local proc_map
+    for idx in eachindex(procs)
+        proc = (@inbounds procs[idx])::P
+        pid = Dagger.root_worker_id(get_parent(proc))
+        if pid != last_pid
+            proc_map = get(wtp, pid, nothing)
+            last_pid = pid
+        end
+        if proc_map === nothing
+            @inbounds pressures[idx] = UInt64(0)
+            continue
+        end
+        counter_ref = get(proc_map, proc, nothing)
+        @inbounds pressures[idx] = counter_ref === nothing ? UInt64(0) : counter_ref[]
+    end
+    return
+end
+
+# Returns whether every candidate costs the same
+function fill_costs!(cost_vec, procs, wtr, pressures, tx_costs, est_time_util, have_chunks, ::Type{P}) where {P}
+    first_cost = 0.0
+    all_equal = true
+    last_pid = -1
+    rates = EMPTY_TRANSFER_RATES
+    for idx in eachindex(procs)
+        proc = (@inbounds procs[idx])::P
+        gproc = get_parent(proc)
+        pid = Dagger.root_worker_id(gproc)
+        if pid != last_pid
+            rates = get(wtr, pid, EMPTY_TRANSFER_RATES)
+            last_pid = pid
+        end
+
+        # Add fixed cost for cross-worker task transfer (esimated at 1ms)
+        # TODO: Actually estimate/benchmark this
+        task_xfer_cost = pid != myid() ? 1_000_000 : 0 # 1ms
+
+        # N.B. `tx_rate` is in bytes per *second* (see the `transfer_rate`
+        # metadata `do_task` reports, which divides by a nanosecond
+        # duration scaled by 10^9), so `bytes/tx_rate` comes out in
+        # seconds while every other term here is in nanoseconds. Scale it
+        # up, or transfer cost is discounted by a factor of a billion and
+        # data locality never affects the choice of processor.
+        tx_cost = if have_chunks
+            tx_rate = get(rates, proc, DEFAULT_TRANSFER_RATE)
+            (tx_costs[gproc]/tx_rate) * 1e9
+        else
+            0.0
+        end
+        cost = est_time_util + @inbounds(pressures[idx]) + tx_cost + task_xfer_cost
+        @inbounds cost_vec[idx] = cost
+        if idx == 1
+            first_cost = cost
+        elseif cost != first_cost
+            all_equal = false
+        end
+    end
+    return all_equal
+end
+
+"""
+    estimate_task_costs!(sorted_procs, costs, state, procs, task; sig=nothing)
+
+Fill `sorted_procs` with `procs` ordered by estimated cost of running `task` (cheapest
+first; equally costly processors in random order). `costs` is an optional
+`Dict{Processor,Float64}` that receives the estimate of each processor; the scheduler
+passes `nothing`, because a dictionary keyed by an abstractly typed, isbits processor
+allocates a box for every insertion and is looked up again by the sort.
+
+N.B. Everything is kept in vectors aligned with `procs`, and what is the same for every
+candidate is computed once: this runs for every task with several candidate processors
+(any unscoped task on a multi-threaded process), where the dictionaries and per-
+candidate lookups cost about 130 us for 16 threads and grew with the thread count.
+"""
 @reuse_scope function estimate_task_costs!(sorted_procs, costs, state, procs, task; sig=nothing)
+    np = length(procs)
+    np == 0 && return   # nothing to rank: the caller reports "No processors available"
+    if np == 1
+        # Nothing to rank: the costs only exist to order the candidates, and a
+        # scan of the task's chunks to order one of them is pure overhead. This
+        # is the common shape for Datadeps, which pins every task to one space.
+        proc = procs[1]
+        sorted_procs[1] = proc
+        costs === nothing || (costs[proc] = 0.0)
+        return
+    end
 
     # Find all Chunks
     chunks = @reusable_vector :estimate_task_costs_chunks Union{Chunk,Nothing} nothing 32
-    chunks_cleanup = @reuse_defer_cleanup empty!(chunks)
     for input in task.inputs
-        if Dagger.valuetype(input) <: Chunk
-            push!(chunks, Dagger.value(input)::Chunk)
-        end
+        # `isa` on the value, not `<:` on its runtime type: `Chunk` is parametric, and the
+        # subtype query went through the type-matching machinery for every input of
+        # every scheduled task
+        v = Dagger.value(input)
+        v isa Chunk && push!(chunks, v)
     end
+    have_chunks = !isempty(chunks)
 
     # Estimate the cost of executing the task itself
     if sig === nothing
@@ -658,60 +820,71 @@ const EMPTY_TRANSFER_RATES = Dict{Processor,UInt64}()
     # Estimate network transfer cost per *parent* processor. Chunks are located
     # per worker, so this depends only on `get_parent(proc)`, and `procs` is
     # commonly every thread of a single worker -- computing it per processor
-    # would redo identical work (a scan of every chunk) once per thread.
+    # would redo identical work (a scan of every chunk) once per thread. With no
+    # Chunk argument there is nothing to transfer and the table stays empty.
     # N.B. We treat same-worker transfers as having zero transfer cost
     # TODO: For non-Chunk, model cost from scheduler to worker
     # TODO: Measure and model processor move overhead
     tx_costs = @reusable_dict :estimate_task_costs_tx_costs Processor Float64 OSProc() 0.0 8
-    tx_costs_cleanup = @reuse_defer_cleanup empty!(tx_costs)
-    for proc in procs
-        gproc = get_parent(proc)
-        haskey(tx_costs, gproc) && continue
-        chunks_filt = Iterators.filter(c->get_parent(processor(c)) != gproc, chunks)
-        tx_costs[gproc] = impute_sum(datasize(chunk) for chunk in chunks_filt)
+    if have_chunks
+        for proc in procs
+            gproc = get_parent(proc)
+            haskey(tx_costs, gproc) && continue
+            chunks_filt = Iterators.filter(c->get_parent(processor(c)) != gproc, chunks)
+            tx_costs[gproc] = impute_sum(datasize(chunk) for chunk in chunks_filt)
+        end
     end
-    chunks_cleanup()
+    empty!(chunks)
+
+    # Look up each candidate processor's currently-reserved compute pressure
+    # (tasks already scheduled to it but not yet finished), so that busy
+    # processors are considered costlier than idle ones.
+    # N.B. This is inherently *per-processor*: folding it into a single sum
+    # added to every candidate is a constant offset that cancels out of the
+    # comparison, leaving the scheduler blind to which processors are idle.
+    # Gathered in its own pass so `worker_time_pressure` is locked once, and
+    # not nested inside the `worker_transfer_rate` hold below. The per-worker
+    # table is looked up once per run of candidates of the same worker.
+    pressures = @reusable_vector :estimate_task_costs_pressures UInt64 UInt64(0) 32
+    resize!(pressures, np)
+    P = candidate_type(procs)
+    lock(state.worker_time_pressure) do wtp
+        fill_pressures!(pressures, procs, wtp, P)
+    end
 
     # Estimate total cost for executing this task on each candidate processor.
     # The transfer-rate table is taken once rather than once per processor.
-    all_equal = true
-    lock(state.worker_transfer_rate) do wtr
-        local first_cost = 0.0
-        for (idx, proc) in enumerate(procs)
-            gproc = get_parent(proc)
-            pid = Dagger.root_worker_id(gproc)
-
-            # Add fixed cost for cross-worker task transfer (esimated at 1ms)
-            # TODO: Actually estimate/benchmark this
-            task_xfer_cost = pid != myid() ? 1_000_000 : 0 # 1ms
-
-            tx_rate = get(get(wtr, pid, EMPTY_TRANSFER_RATES), proc, DEFAULT_TRANSFER_RATE)
-            cost = est_time_util + (tx_costs[gproc]/tx_rate) + task_xfer_cost
-            costs[proc] = cost
-            if idx == 1
-                first_cost = cost
-            elseif cost != first_cost
-                all_equal = false
-            end
-        end
+    # N.B. `all_equal` is returned from the locked block rather than assigned
+    # to a captured outer local, which would Core.Box it.
+    cost_vec = @reusable_vector :estimate_task_costs_costs Float64 0.0 32
+    resize!(cost_vec, np)
+    all_equal = lock(state.worker_transfer_rate) do wtr
+        fill_costs!(cost_vec, procs, wtr, pressures, tx_costs, est_time_util, have_chunks, P)
     end
-    tx_costs_cleanup()
+    empty!(tx_costs)
+    empty!(pressures)
 
-    # Shuffle procs around, so equally-costly procs are equally considered
-    np = length(procs)
+    # Shuffle procs around, so equally-costly procs are equally considered, then
+    # sort the shuffled indices by lowest cost first (stable, so ties keep their
+    # random order). The sort is skipped when every processor costs the same (the
+    # usual single-worker case), where the shuffle already gives the arbitrary-
+    # but-fair order that sorting would leave us with anyway.
     @reusable :estimate_task_costs_P Vector{Int} 0 4 np P begin
         resize!(P, np)
         copyto!(P, 1:np)
         randperm!(P)
+        all_equal || sort!(P, by=i->@inbounds(cost_vec[i]))
         for idx in 1:np
-            sorted_procs[idx] = procs[P[idx]]
+            @inbounds sorted_procs[idx] = procs[P[idx]]
         end
     end
-
-    # Sort by lowest cost first. Skipped when every processor costs the same
-    # (the usual single-worker case), where the shuffle above already gives the
-    # arbitrary-but-fair order that sorting would leave us with anyway.
-    all_equal || sort!(sorted_procs, by=p->costs[p])
+    if costs !== nothing
+        for idx in 1:np
+            costs[procs[idx]] = cost_vec[idx]
+        end
+    end
+    empty!(cost_vec)
+    return
 end
 
 """

@@ -2,7 +2,6 @@ module Dagger
 
 import Serialization
 import Serialization: AbstractSerializer, serialize, deserialize
-import SparseArrays: sprand, SparseMatrixCSC
 
 import MemPool
 import MemPool: DRef, FileRef, poolget, poolset
@@ -28,7 +27,7 @@ if !isdefined(Base, :get_extension)
 end
 
 import TimespanLogging
-import TimespanLogging: timespan_start, timespan_finish
+import TimespanLogging: timespan_start, timespan_finish, @logstart, @logfinish
 
 import Adapt
 
@@ -134,7 +133,7 @@ include("array/operators.jl")
 include("array/indexing.jl")
 include("array/setindex.jl")
 include("array/matrix.jl")
-include("array/sparse_partition.jl")
+include("array/sparse.jl")
 include("array/sort.jl")
 include("array/permute.jl")
 include("array/linalg.jl")
@@ -144,6 +143,8 @@ include("array/trsm.jl")
 include("array/lu.jl")
 include("array/qr.jl")
 include("array/svd.jl")
+include("array/iterativesolvers.jl")
+include("array/sparsedirect.jl")
 
 # GPU
 include("gpu.jl")
@@ -241,6 +242,8 @@ function __init__()
     catch err
         @warn "Error parsing JULIA_DAGGER_DEBUG" exception=err
     end
+
+    HIER_TIMING[] = parse(Bool, get(ENV, "JULIA_DAGGER_HIER_TIMING", "0"))
 end
 
 end # module

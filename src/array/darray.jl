@@ -2,6 +2,7 @@ import Base: ==, fetch, length, isempty, size
 
 export DArray, DVector, DMatrix, DVecOrMat, Blocks, AutoBlocks
 export distribute
+export relax_chunks
 
 
 ###### Array Domains ######
@@ -82,7 +83,7 @@ isempty(a::ArrayDomain) = length(a) == 0
 
 The domain of an array is an ArrayDomain.
 """
-domain(x::AbstractArray) = ArrayDomain([1:l for l in size(x)])
+domain(x::AbstractArray) = ArrayDomain(map(l -> 1:l, size(x)))   # a tuple, not a Vector splat: no dynamic call, no allocation
 
 abstract type ArrayOp{T, N} <: AbstractArray{T, N} end
 Base.IndexStyle(::Type{<:ArrayOp}) = IndexCartesian()
@@ -130,15 +131,23 @@ An N-dimensional distributed array of element type T, with a concatenation funct
 - `chunks::AbstractArray{Union{Chunk,Thunk}, N}`: an array of chunks of dimension N
 - `concat::F`: a function of type `F`. `concat(x, y; dims=d)` takes two chunks `x` and `y`
   and concatenates them along dimension `d`. `cat` is used by default.
+
+`chunks` and `subdomains` are stored using their concrete container types, `C`
+and `D` respectively, which are inferred from whatever is passed to the
+constructor. This allows e.g. `A.chunks[i,j]` to infer concretely when
+`chunks` was constructed with a concrete eltype (such as `Array{DTask,N}`),
+instead of always falling back to `Array{Any,N}`.
 """
-mutable struct DArray{T,N,B<:AbstractBlocks{N},F} <: ArrayOp{T, N}
+mutable struct DArray{T,N,B<:AbstractBlocks{N},F,
+                       C<:AbstractArray{<:Any,N},
+                       D<:AbstractArray{DArrayDomain{N},N}} <: ArrayOp{T, N}
     domain::DArrayDomain{N}
-    subdomains::AbstractArray{DArrayDomain{N}, N}
-    chunks::AbstractArray{Any, N}
+    subdomains::D
+    chunks::C
     partitioning::B
     concat::F
-    function DArray{T,N,B,F}(domain, subdomains, chunks, partitioning::B, concat::Function) where {T,N,B,F}
-        new{T,N,B,F}(domain, subdomains, chunks, partitioning, concat)
+    function DArray{T,N,B,F,C,D}(domain, subdomains::D, chunks::C, partitioning::B, concat::Function) where {T,N,B,F,C,D}
+        new{T,N,B,F,C,D}(domain, subdomains, chunks, partitioning, concat)
     end
 end
 
@@ -153,10 +162,37 @@ const DVecOrMat{T} = Union{DVector{T}, DMatrix{T}}
 DArray{T, N}(domain, subdomains, chunks, partitioning, concat=cat) where {T,N} =
     DArray(T, domain, subdomains, chunks, partitioning, concat)
 
+"""
+    narrow_chunks(chunks::AbstractArray) -> AbstractArray
+
+If `chunks` has an abstract element type — usually `Any`, the result of code
+that allocated a chunk-holding array without declaring a tighter element type
+— rebuild it with the tightest type (a concrete type, or a small `Union`) that
+actually covers its contents. If the element type is already concrete, return
+`chunks` unchanged. This keeps "honest" producers (which already declare e.g.
+`DTask` or `Chunk{...}`) free of any scanning cost, while still recovering a
+narrow element type for genuinely mixed producers (e.g. `setindex.jl`,
+`Concat`).
+"""
+function narrow_chunks(chunks::AbstractArray{<:Any,N}) where N
+    isconcretetype(eltype(chunks)) && return chunks
+    isempty(chunks) && return chunks
+    types = Set{Any}()
+    for c in chunks
+        push!(types, typeof(c))
+    end
+    U = length(types) == 1 ? first(types) : Union{types...}
+    U === Any && return chunks
+    narrowed = Array{U,N}(undef, size(chunks))
+    copyto!(narrowed, chunks)
+    return narrowed
+end
+
 function DArray(T, domain::DArrayDomain{N},
                 subdomains::AbstractArray{DArrayDomain{N}, N},
                 chunks::AbstractArray{<:Any, N}, partitioning::B, concat=cat) where {N,B<:AbstractBlocks{N}}
-    DArray{T,N,B,typeof(concat)}(domain, subdomains, chunks, partitioning, concat)
+    chunks = narrow_chunks(chunks)
+    DArray{T,N,B,typeof(concat),typeof(chunks),typeof(subdomains)}(domain, subdomains, chunks, partitioning, concat)
 end
 
 function DArray(T, domain::DArrayDomain{N},
@@ -164,9 +200,9 @@ function DArray(T, domain::DArrayDomain{N},
                 chunks::Any, partitioning::B, concat=cat) where {N,B<:AbstractSingleBlocks{N}}
     _subdomains = Array{DArrayDomain{N}, N}(undef, ntuple(i->1, N)...)
     _subdomains[1] = subdomains
-    _chunks = Array{Any, N}(undef, ntuple(i->1, N)...)
+    _chunks = Array{typeof(chunks), N}(undef, ntuple(i->1, N)...)
     _chunks[1] = chunks
-    DArray{T,N,B,typeof(concat)}(domain, _subdomains, _chunks, partitioning, concat)
+    DArray(T, domain, _subdomains, _chunks, partitioning, concat)
 end
 
 domain(d::DArray) = d.domain
@@ -176,9 +212,57 @@ size(x::DArray) = size(domain(x))
 Base.ndims(d::DArray{T,N}) where {T,N} = N
 stage(ctx, c::DArray) = c
 
+"""
+    relax_chunks(A::DArray) -> DArray
+
+Return a copy of `A` whose `chunks` field is stored as a plain `Array{Any,N}`,
+undoing the automatic element-type narrowing normally performed by the
+`DArray` constructor. Useful when you need to store a chunk whose type isn't
+a member of `A`'s current (possibly narrow) chunks element type — e.g.
+replacing a single element in-place with something of a different concrete
+type than every other chunk.
+"""
+function relax_chunks(A::DArray{T,N}) where {T,N}
+    chunks = Array{Any,N}(undef, size(A.chunks))
+    copyto!(chunks, A.chunks)
+    return DArray{T,N,typeof(A.partitioning),typeof(A.concat),typeof(chunks),typeof(A.subdomains)}(
+        A.domain, A.subdomains, chunks, A.partitioning, A.concat)
+end
+
 # Named so the spawned function is rank-uniform under MPI (anonymous
 # closures get non-uniform ArgumentWrapper hashes).
-_collect_cat(concat, dims::Int, xs...) = concat(xs...; dims)
+#
+# Sparse tiles are densified before the `cat` (`_collect_cat_tile` is overloaded
+# for `DSparseArray` in array/sparse.jl). Generic `cat` fills its output element
+# by element, which is scalar indexing -- illegal on a device sparse tile, and
+# these gather tasks do run on the device when the caller is under a GPU compute
+# scope. `collect` densifies its result anyway (`_collect_dense`), so this only
+# moves that step earlier.
+#
+# For the same reason every operand is brought to the host, not just the sparse
+# ones. Densifying on the host makes the tree *mixed*: the level's host result
+# is a task result, so the next level's task -- on a device processor -- has
+# Datadeps move it back to the device, while its sibling operand arrives as a
+# fresh host densification. `cat` then takes its output type from the first
+# operand and fills it element by element from the other, so a host/device pair
+# is exactly the scalar-indexing error the densification was meant to avoid,
+# just one level up. It only appears with enough tiles to need a second cat
+# level. The host round trip this costs is bounded by `collect`'s own transfer
+# (which moves every tile to the host regardless).
+_collect_cat_tile(x) = x
+_collect_cat_tile(x::AbstractArray) =
+    value_memory_space(x) isa CPURAMMemorySpace ? x : Adapt.adapt(Array, x)
+_collect_cat(concat, dims::Int, xs...) = concat(map(_collect_cat_tile, xs)...; dims)
+
+# Finalize a gathered DArray to a dense `Array{T,N}`. Sparse tile cats may yield
+# a `DSparseArray` / `SparseMatrixCSC`, and `Base.collect` does not densify those.
+# A fully-reduced single chunk is a bare scalar (e.g. `sum` over one partition);
+# wrap it as a 1×1×… `Array{T,N}` rather than `Array{T,N}(scalar)`, which has
+# no such constructor.
+_collect_dense(::Type{T}, ::Val{N}, x::Array{T,N}) where {T,N} = x
+_collect_dense(::Type{T}, ::Val{N}, x::AbstractArray) where {T,N} = Array{T,N}(x)
+_collect_dense(::Type{T}, ::Val{N}, x) where {T,N} =
+    fill(convert(T, x), ntuple(_ -> 1, Val(N)))
 
 function Base.collect(d::DArray{T,N}; tree=true, copyto=false) where {T,N}
     a = fetch(d)
@@ -208,19 +292,66 @@ function Base.collect(d::DArray{T,N}; tree=true, copyto=false) where {T,N}
         result = Dagger.spawn_datadeps() do
             treereduce_nd(spawn_catfuncs, a.chunks)
         end
-        return collect(fetch(result))
+        return _collect_dense(T, Val(N), fetch(result))
     end
     # Distributed: fetch chunks directly and concat in-process. This avoids
     # routing chunk data through datadeps aliasing, which requires an
     # aliasing-resolvable (e.g. isbits) element type.
+    #
+    # Sparse tiles (`DSparseArray`) are unwrapped to host storage before `cat`:
+    # GPU sparse types (CuSparse/ROCSparse/DeviceSparseMatrixCSC) disallow the
+    # scalar indexing that generic `cat` would use. Dense GPU tiles are brought
+    # to host too: tiles may live on different devices (with no peer access),
+    # which a device-side `cat` cannot combine, and the result is a host
+    # `Array` regardless.
     dimcatfuncs = [(x...) -> concat(x..., dims=i) for i in 1:N]
-    return collect(treereduce_nd(dimcatfuncs, asyncmap(fetch, a.chunks)))
+    tiles = asyncmap(_collect_host_tile, a.chunks)
+    return _collect_dense(T, Val(N), treereduce_nd(dimcatfuncs, tiles))
 end
+
+# Host copy of a finished tile for `collect`'s in-process `cat`. GPU `execute!`
+# does not synchronize, so a tile's kernels may still be running on Dagger's
+# stream for that device. The caller's stream is a different one, and only
+# some array libraries synchronize the previous owner when another stream
+# touches a buffer (oneAPI does not). Wait on the tile's own processor and copy
+# under its context instead, on the owner: the synchronization has to happen
+# where the stream lives, and a host copy is also cheaper to send.
+_collect_host_tile(t::DTask) = _collect_host_tile(fetch(t; raw=true))
+function _collect_host_tile(chunk::Chunk)
+    owner = root_worker_id(chunk)
+    owner == myid() && return _collect_host_tile_local(chunk)
+    return remotecall_fetch(_collect_host_tile_local, owner, chunk)
+end
+# Chunks may also hold plain values (e.g. `sort`'s result tiles)
+_collect_host_tile(x) = _collect_host_tile_value(x)
+function _collect_host_tile_local(chunk::Chunk)
+    proc = chunk.processor
+    x = fetch(chunk)
+    x isa DSparseArray || x isa GPUArraysCore.AbstractGPUArray || return x
+    gpu_synchronize(proc)
+    return with_context(() -> _collect_host_tile_value(x), proc)
+end
+_collect_host_tile_value(x) =
+    x isa DSparseArray ? _sparse_collect(x.mat) :
+    x isa GPUArraysCore.AbstractGPUArray ? Array(x) : x
+
 Array{T,N}(A::DArray{S,N}) where {T,N,S} = convert(Array{T,N}, collect(A))
 
 Base.wait(A::DArray) = foreach(wait, A.chunks)
 
 ### show
+
+# Keep compact output (array summaries, etc.) readable by eliding the chunks
+# and subdomains container params, which are long and rarely what the reader
+# wants. Non-compact output prints every param, so `DArray` types remain fully
+# introspectable at the REPL and in error messages.
+function Base.show(io::IO, TT::Type{<:DArray{T,N,B,F}}) where {T,N,B,F}
+    if get(io, :compact, false)
+        print(io, "DArray{$T,$N,$B,$F,…}")
+    else
+        invoke(show, Tuple{IO,Type}, io, TT)
+    end
+end
 
 #= FIXME
 @static if isdefined(Base, :AnnotatedString)
@@ -342,8 +473,16 @@ aliasing(x::DArray) =
 memory_space(x::DArray) =
     throw(ConcurrencyViolationError("DArray memory spaces may be mixed and unstable"))
 
-Base.similar(D::DArray{T,N} where T, ::Type{S}, dims::Dims{N}) where {S,N} =
-    DArray{S,N}(undef, D.partitioning, dims)
+function Base.similar(D::DArray{T,N} where T, ::Type{S}, dims::Dims{N}) where {S,N}
+    # Allocate independently of `D`'s tiles. Tying result allocation to the
+    # source chunks (`similar(chunk, ...)`) looks like a convenient way to
+    # preserve tile backend, but it is a false data-dependency: every `A * A`
+    # then fetches `A` into the allocation tasks, and those tasks have no
+    # concrete `return_type`. That is a 2× hit on the small dense GEMM bench.
+    # `allocate_tiled` keeps sparse tiles sparse (and `DArray(undef)` still
+    # goes through `AllocateUndef`, which GPU processors override).
+    return allocate_tiled(darray_tiletype(D), S, D.partitioning, dims)
+end
 Base.similar(D::DArray{T,N1} where T, ::Type{S}, dims::Dims{N2}) where {S,N1,N2} =
     DArray{S,N2}(undef, auto_blocks(dims), dims)
 
@@ -413,31 +552,21 @@ end
 """
     Base.fetch(c::DArray)
 
-If a `DArray` tree has a `Thunk` in it, make the whole thing a big thunk.
+If a `DArray` tree has a `DTask` in it, `fetch` each one (as a `Chunk`,
+without moving its data) and return a new `DArray` with all partitions
+resolved to `Chunk`s.
 """
 function Base.fetch(c::DArray{T}) where T
-    if any(istask, chunks(c))
-        if uniform_execution()
-            # SPMD (MPI): every rank holds every task locally, and chunk
-            # records are rank-local views (placeholders for non-owned data).
-            # Resolve them locally instead of assembling on one rank and
-            # broadcasting (which would clobber the local records with the
-            # assembling rank's placeholders).
-            thunks = chunks(c)
-            new_chunks = Any[istask(t) ? fetch(t; raw=true) : t for t in thunks]
-            return DArray(T, domain(c), domainchunks(c),
-                          reshape(new_chunks, size(thunks)),
-                          c.partitioning, c.concat)
-        end
-        thunks = chunks(c)
-        sz = size(thunks)
+    thunks = chunks(c)
+    if any(istask, thunks)
         dmn = domain(c)
         dmnchunks = domainchunks(c)
-        return fetch(Dagger.spawn(Options(meta=true), thunks...) do results...
-            t = eltype(fetch(results[1]))
-            DArray(t, dmn, dmnchunks, reshape(Any[results...], sz),
-                   c.partitioning, c.concat)
-        end)
+        new_chunks = similar(thunks, Any)
+        for idx in eachindex(thunks)
+            part = thunks[idx]
+            new_chunks[idx] = istask(part) ? fetch(part; raw=true) : part
+        end
+        return DArray(T, dmn, dmnchunks, new_chunks, c.partitioning, c.concat)
     else
         return c
     end
@@ -503,16 +632,7 @@ function stage(ctx::Context, d::Distribute)
         cs = emit_chunk_tasks!(d.domainchunks, d.procgrid, T,
             (scope, I, i) -> begin
             c = d.domainchunks[I]
-            # `copy`, not `identity`: under uniform execution (MPI/SPMD) this
-            # spawn runs inside a datadeps region (see `emit_chunk_tasks!`),
-            # which moves `d.data[c]` to `scope`'s space as a tracked argument
-            # and frees that moved copy once the region ends. `identity` would
-            # return that exact object as the chunk's permanent value, so it
-            # gets freed out from under the DArray the moment the region
-            # finishes (surfacing as e.g. AMDGPU's "Attempt to use a freed
-            # reference" the next time the chunk is read). `copy` returns a
-            # distinct object that isn't subject to that cleanup.
-            Dagger.@spawn compute_scope=scope copy(d.data[c])
+            Dagger.@spawn compute_scope=scope maybe_wrap_tile(d.data[c])
         end)
     end
     return DArray(eltype(d.data),
@@ -585,6 +705,19 @@ DArray{T}(::UndefInitializer, dist::Blocks{N}, dims::Vararg{Int,N}; assignment::
 DArray{T}(::UndefInitializer, dims::NTuple{N,Int}; assignment::AssignmentType{N} = :arbitrary) where {T,N}  =
     DArray{T,N}(undef, auto_blocks(dims), dims; assignment)
 DArray{T}(::UndefInitializer, dims::Vararg{Int,N}; assignment::AssignmentType{N} = :arbitrary) where {T,N} =
+    DArray{T,N}(undef, auto_blocks((dims...,)), (dims...,); assignment)
+
+# Generic array code often allocates as `typeof(x)(undef, dims)` (e.g. Krylov's
+# `S = ktypeof(b)` workspaces). A `DArray`'s type parameters record only *that*
+# it is `Blocks`-partitioned, not the block size, so there is nothing to recover
+# from `S` and these fall back to `auto_blocks` -- the same choice the
+# element-type-only constructors above make. The result may therefore be
+# partitioned differently from the array `S` was taken from; that is correct but
+# costs a repartition on each op that mixes them, so prefer `similar` where the
+# prototype is in hand.
+DArray{T,N,B,F,C,D}(::UndefInitializer, dims::NTuple{N,Int}; assignment::AssignmentType{N} = :arbitrary) where {T,N,B<:Blocks{N},F,C,D} =
+    DArray{T,N}(undef, auto_blocks(dims), dims; assignment)
+DArray{T,N,B,F,C,D}(::UndefInitializer, dims::Vararg{Int,N}; assignment::AssignmentType{N} = :arbitrary) where {T,N,B<:Blocks{N},F,C,D} =
     DArray{T,N}(undef, auto_blocks((dims...,)), (dims...,); assignment)
 
 function DArray(A::WrappedDArray{T}; assignment::AssignmentType = :arbitrary) where T

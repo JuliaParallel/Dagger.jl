@@ -179,7 +179,9 @@ end
         # ensure workers are actually modified while the scheduler is working.
 
         setup = quote
-            using Dagger, Distributed
+            using Dagger
+            const Distributed = parentmodule(Dagger.myid)
+            using .Distributed
             function _list_workers(ctx, state, task, tid, _)
                 return procs(ctx)
             end
@@ -209,7 +211,7 @@ end
             @testset "Add new workers" begin
                 ps = []
                 try
-                    ps1 = addprocs(2, exeflags="--project")
+                    ps1 = addprocs(2, exeflags=`--project=$(Base.active_project())`)
                     append!(ps, ps1)
 
                     @everywhere vcat(ps1, myid()) $setup
@@ -224,10 +226,10 @@ end
                     end
 
                     # Will not be added, so they should never appear in output
-                    ps2 = addprocs(2, exeflags="--project")
+                    ps2 = addprocs(2, exeflags=`--project=$(Base.active_project())`)
                     append!(ps, ps2)
 
-                    ps3 = addprocs(2, exeflags="--project")
+                    ps3 = addprocs(2, exeflags=`--project=$(Base.active_project())`)
                     append!(ps, ps3)
                     @everywhere ps3 $setup
                     addprocs!(ctx, ps3)
@@ -251,7 +253,7 @@ end
             #=@testset "Remove workers" begin
                 ps = []
                 try
-                    ps1 = addprocs(4, exeflags="--project")
+                    ps1 = addprocs(4, exeflags=`--project=$(Base.active_project())`)
                     append!(ps, ps1)
 
                     @everywhere vcat(ps1, myid()) $setup
@@ -310,7 +312,7 @@ end
             @testset "Remove all workers throws" begin
                 ps = []
                 try
-                    ps1 = addprocs(2, exeflags="--project")
+                    ps1 = addprocs(2, exeflags=`--project=$(Base.active_project())`)
                     append!(ps, ps1)
 
                     @everywhere vcat(ps1, myid()) $setup
@@ -396,8 +398,12 @@ end
         # Ensure that this worker has been used at least once
         fetch(Dagger.@spawn scope=Dagger.ExactScope(tproc2_1) 1+1)
 
-        #pres1_1 = state.worker_time_pressure[1][tproc1_1]
-        #pres2_1 = state.worker_time_pressure[first(workers())][tproc2_1]
+        get_pressure(pid, proc) = lock(state.worker_time_pressure) do wtp
+            counter_ref = get(get(wtp, pid, Dict{Dagger.Processor,Threads.Atomic{UInt64}}()), proc, nothing)
+            return counter_ref === nothing ? UInt64(0) : counter_ref[]
+        end
+        pres1_1 = get_pressure(1, tproc1_1)
+        pres2_1 = get_pressure(first(workers()), tproc2_1)
         tx_rate = lock(state.worker_transfer_rate) do wtr
             get(get(wtr, first(workers()), Dict{Dagger.Processor,UInt64}()), tproc2_1, Dagger.Sch.DEFAULT_TRANSFER_RATE)
         end
@@ -436,9 +442,39 @@ end
 
             @test haskey(costs, tproc1_1)
             @test haskey(costs, tproc2_1)
-            @test costs[tproc1_1] ≈ #=pres1_1 +=# sig_unknown_cost # All chunks are local, and this signature is unknown
+            @test costs[tproc1_1] ≈ pres1_1 + sig_unknown_cost # All chunks are local, and this signature is unknown
             if nprocs() > 1
-                @test costs[tproc2_1] ≈ (tx_size/tx_rate) + tx_xfer_cost + #=pres2_1 +=# sig_unknown_cost # All chunks are remote, and this signature is unknown
+                @test costs[tproc2_1] ≈ (tx_size/tx_rate)*1e9 + tx_xfer_cost + pres2_1 + sig_unknown_cost # All chunks are remote, and this signature is unknown
+            end
+        end
+
+        @testset "Per-Processor Pressure" begin
+            # Compute pressure is per-processor: an idle processor must be
+            # preferred over a busy one, even when reaching it costs a
+            # cross-worker transfer. Folding pressure into a single sum added
+            # to every candidate would make these costs indistinguishable.
+            base1 = get_pressure(1, tproc1_1)
+            base2 = get_pressure(first(workers()), tproc2_1)
+            counter_ref = lock(state.worker_time_pressure) do wtp
+                proc_map = get!(()->Dict{Dagger.Processor,Threads.Atomic{UInt64}}(), wtp, 1)
+                return get!(()->Threads.Atomic{UInt64}(UInt64(0)), proc_map, tproc1_1)
+            end
+            # Reserve/release symmetrically, so real bookkeeping is untouched
+            added = UInt64(10_000_000_000)
+            Threads.atomic_add!(counter_ref, added)
+            try
+                t = delayed(mynothing)(1, 2)
+                Dagger.Sch.collect_task_inputs!(state, t)
+                sorted_procs, costs = Dagger.Sch.estimate_task_costs(state, procs, t)
+
+                @test costs[tproc1_1] ≈ base1 + added + sig_unknown_cost
+                if nprocs() > 1
+                    @test costs[tproc2_1] ≈ tx_xfer_cost + base2 + sig_unknown_cost
+                    @test costs[tproc2_1] < costs[tproc1_1]
+                    @test sorted_procs[1] == tproc2_1
+                end
+            finally
+                Threads.atomic_sub!(counter_ref, added)
             end
         end
 
@@ -457,7 +493,7 @@ end
             _, costs = Dagger.Sch.estimate_task_costs(state, procs, t)
 
             if nprocs() > 1
-                @test costs[tproc2_1] ≈ sig_unknown_cost + (tx_size / 500_000) + tx_xfer_cost
+                @test costs[tproc2_1] ≈ sig_unknown_cost + (tx_size / 500_000)*1e9 + tx_xfer_cost
             end
             @test costs[tproc1_1] ≈ sig_unknown_cost
 
@@ -769,4 +805,108 @@ end
     if istaskdone(t)
         @test (time_ns() - start_time) * 1e-9 < 100
     end
+end
+
+@everywhere wait_for_go(ch) = (take!(ch); 40)
+
+@testset "Finished-upstream inputs are resolved at submission" begin
+    # Regression: a task submitted with an already-finished upstream got no
+    # dependents edge for it (there is nothing left to wait on), so nothing
+    # ever pushed that upstream's result into the consumer's input slot --
+    # the slot kept a *weak* `Thunk` reference. A finished dep is deliberately
+    # never marked `sch_accessible`, so as soon as its `DTask` was dropped,
+    # `unref_thunk!` deleted and recycled the `Thunk`; the recycled object was
+    # handed back out with a fresh id, the `WeakThunk` went dead, and the
+    # consumer's later `collect_task_inputs!` tripped an assertion *inside a
+    # completion handler* -- which only logged it, leaving the consumer
+    # forever unscheduled and the scheduler hung.
+    #
+    # The invariant is checked directly rather than by forcing a GC: after
+    # submission, no input slot may still weakly reference a finished upstream.
+    ch = RemoteChannel(()->Channel{Int}(1))
+    a = Dagger.@spawn 1 + 1
+    fetch(a)                            # `a` is finished
+    c = Dagger.@spawn wait_for_go(ch)   # blocks until we say so
+    b = Dagger.@spawn +(a, c)           # one finished, one unfinished upstream
+
+    state = Dagger.Sch.EAGER_STATE[]
+    b_thunk = lock(state.thunk_dict) do d
+        Dagger.unwrap_weak(d[Int(b.uid)])
+    end
+    @test b_thunk !== nothing
+    if b_thunk !== nothing
+        a_id = Int(a.uid)
+        unresolved = count(b_thunk.inputs) do inp
+            v = Dagger.value(inp)
+            v isa Dagger.WeakThunk || return false
+            t = Dagger.unwrap_weak(v)
+            return t !== nothing && t.id == a_id
+        end
+        @test unresolved == 0
+    end
+
+    put!(ch, 1)
+    # `timedwait` rather than a bare `fetch`: a regression here hangs forever,
+    # and a hung CI run is far worse than a failing one.
+    @test timedwait(()->istaskdone(b), 60) == :ok
+    istaskdone(b) && @test fetch(b) == 42
+end
+
+@testset "Load balancing across workers" begin
+    # Issue #663: without per-processor pressure in the task cost, every
+    # default-scope task lands on the scheduler's own worker ([1 => 40]);
+    # with it, tasks spread across workers.
+    if nprocs() > 1
+        slowid = i -> (sleep(0.1); myid())
+        ids = fetch.([Dagger.@spawn slowid(i) for i in 1:40])
+        @test length(unique(ids)) > 1
+    end
+end
+
+@testset "No candidate processors gives a SchedulingException" begin
+    # A scope that matches no processor leaves `estimate_task_costs!` with an empty candidate list; the
+    # task must fail with the usual "No processors available" message, not with an UndefRefError.
+    nowhere = Dagger.ExactScope(Dagger.ThreadProc(1, typemax(Int) - 1))
+    @test_throws_unwrap (Dagger.DTaskFailedException, Dagger.Sch.SchedulingException) reason<"No processors available, try widening scope" fetch(Dagger.@spawn scope=nowhere identity(1))
+end
+
+@everywhere begin
+    const NO_PROC_SHOW_CALLS = Threads.Atomic{Int}(0)
+    struct NoProcShowThrows end
+    (::NoProcShowThrows)(x) = x
+    struct NoProcDiagnosticScope <: Dagger.AbstractScope end
+    Dagger.constrain(scope::NoProcDiagnosticScope, worker::Dagger.ProcessScope) =
+        Dagger.InvalidScope(scope, worker)
+    function Base.show(::IO, ::Union{NoProcShowThrows,NoProcDiagnosticScope})
+        Threads.atomic_add!(NO_PROC_SHOW_CALLS, 1)
+        error("show failed")
+    end
+end
+@testset "No processors available: the task description stays short and safe" begin
+    thread = typemax(Int) - 1
+    nowhere = Dagger.ExactScope(Dagger.ThreadProc(1, thread))
+    reason_of(f, scope=nowhere) = try
+        fetch(Dagger.@spawn scope=scope f(1)); ""
+    catch err
+        cause = Dagger.Sch.unwrap_nested_exception(err)
+        cause isa Dagger.Sch.SchedulingException || rethrow()
+        cause.reason
+    end
+    # Large captured data has no effect on the diagnostic.
+    big = reason_of(Base.Fix1(+, zeros(10^5)))
+    @test startswith(big, "No processors available, try widening scope")
+    @test length(big) < 1000
+    @test occursin("ExactScope(worker=1, thread=$thread)", big)
+
+    calls = NO_PROC_SHOW_CALLS[]
+    bad = reason_of(NoProcShowThrows())
+    @test startswith(bad, "No processors available, try widening scope")
+    @test occursin("NoProcShowThrows", bad)
+    bad_scope = reason_of(identity, NoProcDiagnosticScope())
+    @test startswith(bad_scope, "No processors available, try widening scope")
+    @test occursin("NoProcDiagnosticScope", bad_scope)
+    @test NO_PROC_SHOW_CALLS[] == calls
+
+    prefix = repeat("a", 95)
+    @test Dagger.Sch.scheduling_name(Symbol(prefix * "é")) == prefix * "…"
 end

@@ -3,9 +3,9 @@ module OpenCLExt
 export CLArrayDeviceProc
 
 import Dagger, MemPool
-import Dagger: CPURAMMemorySpace, Chunk, unwrap
+import Dagger: CPURAMMemorySpace, Chunk, unwrap, CLArrayDeviceProc
 import MemPool: DRef, poolget
-import Distributed: myid, remotecall_fetch
+import Dagger: myid, remotecall_fetch
 import LinearAlgebra
 using KernelAbstractions, Adapt
 
@@ -19,18 +19,8 @@ end
 import OpenCL: CLArray, OpenCLBackend, cl
 import .cl: Device, Context, CmdQueue
 
-using UUIDs
-
-"Represents a single OpenCL device."
-struct CLArrayDeviceProc <: Dagger.Processor
-    owner::Int
-    device::Int
-end
-Dagger.get_parent(proc::CLArrayDeviceProc) = Dagger.OSProc(proc.owner)
-Dagger.root_worker_id(proc::CLArrayDeviceProc) = proc.owner
-Base.show(io::IO, proc::CLArrayDeviceProc) =
-    print(io, "CLArrayDeviceProc(worker $(proc.owner), device $(proc.device))")
-Dagger.short_name(proc::CLArrayDeviceProc) = "W: $(proc.owner), CL: $(proc.device)"
+# CLArrayDeviceProc is defined in Dagger so OpenCLSparseArraysExt can dispatch
+# on it without reaching into this extension (load order is unspecified).
 Dagger.@gpuproc(CLArrayDeviceProc, CLArray)
 
 "Represents the memory space of a single OpenCL device's RAM."
@@ -39,9 +29,18 @@ struct CLMemorySpace <: Dagger.MemorySpace
     device::Int
 end
 Dagger.root_worker_id(space::CLMemorySpace) = space.owner
+# N.B. Keyed on the *device*, not on the command queue that `Managed` currently
+# records. That field is OpenCL.jl's ownership tracking, not provenance: any
+# access from a task whose `cl.queue()` differs synchronizes and then re-stamps
+# the buffer with that task's queue. `cl.queue()` is task-local and created
+# lazily, so a task that never ran `with_context!` re-stamps the buffer with a
+# queue Dagger never registered -- after which a queue-keyed lookup finds no
+# space at all and `CLMemorySpace(myid(), nothing)` fails to even construct.
+# The device is what actually owns the memory, and it does not change.
 function Dagger.memory_space(x::CLArray)
-    queue = x.data[].queue
-    idx = findfirst(==(queue), QUEUES)
+    dev = x.data[].queue.device
+    idx = findfirst(==(dev), DEVICES)
+    idx === nothing && throw(ArgumentError("CLArray on an OpenCL device unknown to Dagger: $dev"))
     return CLMemorySpace(myid(), idx)
 end
 function Dagger.aliasing(x::CLArray{T}) where T
@@ -67,8 +66,38 @@ function Dagger.unsafe_free!(x::CLArray)
     return
 end
 
-Dagger.memory_spaces(proc::CLArrayDeviceProc) = Set([CLMemorySpace(proc.owner, proc.device)])
-Dagger.processors(space::CLMemorySpace) = Set([CLArrayDeviceProc(space.owner, space.device)])
+# N.B. The returned `Set`s are cached and shared (mirroring the CPU caches in
+# `src/memory-spaces.jl`); callers must not mutate them. No invalidation
+# needed: a worker's device topology is fixed for the process lifetime.
+const MEMORY_SPACES_CACHE = Dagger.LockedObject(Dict{CLArrayDeviceProc,Set{CLMemorySpace}}())
+function Dagger.memory_spaces(proc::CLArrayDeviceProc)
+    Dagger.@safe_lock1 MEMORY_SPACES_CACHE cache begin
+        value = get(cache, proc, nothing)
+        if value === nothing
+            value = Set([CLMemorySpace(proc.owner, proc.device)])
+            cache[proc] = value
+        end
+        return value
+    end
+end
+const SPACE_PROCESSORS_CACHE = Dagger.LockedObject(Dict{CLMemorySpace,Set{CLArrayDeviceProc}}())
+function Dagger.processors(space::CLMemorySpace)
+    Dagger.@safe_lock1 SPACE_PROCESSORS_CACHE cache begin
+        value = get(cache, space, nothing)
+        if value === nothing
+            value = Set([CLArrayDeviceProc(space.owner, space.device)])
+            cache[space] = value
+        end
+        return value
+    end
+end
+
+# A Chunk already resident on this exact GPU unwraps via a local `poolget`
+# with no GPU API calls, so its scheduler move may run inline (like a local
+# CPU move). Everything else — host values, CPU or other-device Chunks —
+# stays async so uploads/transfers can overlap.
+Dagger.argument_move_may_inline(to_proc::CLArrayDeviceProc, @nospecialize(value)) =
+    value isa Dagger.Chunk && Dagger.processor(value) == to_proc
 
 function to_device(proc::CLArrayDeviceProc)
     @assert Dagger.root_worker_id(proc) == myid()
@@ -95,6 +124,7 @@ function with_context!(space::CLMemorySpace)
 end
 Dagger.with_context!(proc::CLArrayDeviceProc) = with_context!(proc)
 Dagger.with_context!(space::CLMemorySpace) = with_context!(space)
+Dagger.with_context(f, x::Union{CLArrayDeviceProc,CLMemorySpace}) = with_context(f, x)
 function with_context(f, x)
     old_ctx = cl.context()
     old_queue = cl.queue()
@@ -150,13 +180,28 @@ function Dagger.move!(to_space::Dagger.CPURAMMemorySpace, from_space::CLMemorySp
         _sync_with_context(from_space)
         with_context!(from_space)
     end
-    copyto!(to, from)
+    if from isa DenseArray
+        copyto!(to, from)
+    else
+        # A strided device view: gather it with a kernel first, since
+        # `copyto!` would index it element by element from the host
+        dense = similar(from, size(from))
+        dense .= from
+        copyto!(to, Array(dense))
+    end
     # N.B. DtoH will synchronize
     return
 end
 function Dagger.move!(to_space::CLMemorySpace, from_space::Dagger.CPURAMMemorySpace, to::AbstractArray{T,N}, from::AbstractArray{T,N}) where {T,N}
     with_context!(to_space)
-    copyto!(to, from)
+    if to isa DenseArray
+        copyto!(to, from)
+    else
+        # A strided device view: upload densely, then scatter with a kernel
+        dense = CLArray{T,N}(undef, size(from))
+        copyto!(dense, from isa DenseArray ? from : collect(from))
+        to .= dense
+    end
     return
 end
 function Dagger.move!(to_space::CLMemorySpace, from_space::CLMemorySpace, to::AbstractArray{T,N}, from::AbstractArray{T,N}) where {T,N}
@@ -186,6 +231,10 @@ function Dagger.move(from_proc::CPUProc, to_proc::CLArrayDeviceProc, x::Chunk)
     to_w = Dagger.root_worker_id(to_proc)
     @assert myid() == to_w
     cpu_data = remotecall_fetch(unwrap, from_w, x)
+    # A chunk labelled with a host processor can already hold device memory:
+    # Datadeps rebuilding a view of a host array on a GPU passes the parent
+    # it already moved there. Treating that as host memory throws.
+    cpu_data isa CLArray && return Dagger.move(from_proc, to_proc, cpu_data)
     with_context(to_proc) do
         if cpu_data isa DenseArray && isbitstype(eltype(cpu_data))
             Dagger.pin_buffer!(:OpenCL, cpu_data)
