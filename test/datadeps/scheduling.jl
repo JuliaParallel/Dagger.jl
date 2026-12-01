@@ -2735,22 +2735,26 @@ end
     @test length(sched.cache)==1
 end
 
+module BenchmarkSweepRegression
+include(joinpath(@__DIR__, "..", "..", "bench", "datadeps_schedulers", "driver.jl"))
+end
+
 using Logging: with_logger, NullLogger
 @testset "Benchmark sweep rejects empty results" begin
     failing = "intentional failure" => (() -> error("intentional cell failure"))
     working = "RoundRobinScheduler" => (() -> Dagger.RoundRobinScheduler())
     with_logger(NullLogger()) do
-        @test_throws ErrorException run_sweep(; workloads=(:matmul,), tile_counts=[1],
+        @test_throws ErrorException BenchmarkSweepRegression.run_sweep(; workloads=(:matmul,), tile_counts=[1],
             block_size=2, scheduler_factories=[failing], warmup=1, trials=1,
             collect_logs=false, verbose=false)
-        @test_throws ErrorException run_sweep(; workloads=(:matmul,), tile_counts=[1],
+        @test_throws ErrorException BenchmarkSweepRegression.run_sweep(; workloads=(:matmul,), tile_counts=[1],
             block_size=2, scheduler_factories=[failing], warmup=0, trials=1,
             collect_logs=false, verbose=false)
-        result = run_sweep(; workloads=(:matmul,), tile_counts=[1], block_size=2,
+        result = BenchmarkSweepRegression.run_sweep(; workloads=(:matmul,), tile_counts=[1], block_size=2,
             scheduler_factories=[working], warmup=0, trials=1,
             collect_logs=false, verbose=false)
         @test length(result.results) == 1
-        partial = run_sweep(; workloads=(:matmul,), tile_counts=[1], block_size=2,
+        partial = BenchmarkSweepRegression.run_sweep(; workloads=(:matmul,), tile_counts=[1], block_size=2,
             scheduler_factories=[failing,working], warmup=1, trials=1,
             collect_logs=false, verbose=false)
         @test length(partial.results) == 1
