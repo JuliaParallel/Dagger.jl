@@ -65,9 +65,9 @@ Dagger.datadeps_schedule_cache(sched::TimedScheduler) =
 # triggers an equivalence lookup on the hierarchical path.
 Dagger.datadeps_dag_equivalent(sched::TimedScheduler, dspec1::Dagger.DAGSpec, dspec2::Dagger.DAGSpec) =
     Dagger.datadeps_dag_equivalent(sched.inner, dspec1, dspec2)
-Dagger.datadeps_argspec_equivalent(sched::TimedScheduler, a1, a2) =
+Dagger.datadeps_argspec_equivalent(sched::TimedScheduler, a1::Dagger.DatadepsArgSpec, a2::Dagger.DatadepsArgSpec) =
     Dagger.datadeps_argspec_equivalent(sched.inner, a1, a2)
-Dagger.datadeps_ainfo_equivalent(sched::TimedScheduler, a1, a2) =
+Dagger.datadeps_ainfo_equivalent(sched::TimedScheduler, a1::Dagger.AbstractAliasing, a2::Dagger.AbstractAliasing) =
     Dagger.datadeps_ainfo_equivalent(sched.inner, a1, a2)
 
 scheduler_name(s::TimedScheduler) = scheduler_name(s.inner)

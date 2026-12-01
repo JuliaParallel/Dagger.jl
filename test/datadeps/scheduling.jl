@@ -2545,3 +2545,13 @@ end
     @test state.task_finish_ns==finish
     for proc in procs;@test state.proc_slots[proc]===slots[proc];end
 end
+
+module HistoricalSweepMatchingRegression
+include(joinpath(@__DIR__,"..","..","bench","datadeps_schedulers","driver.jl"))
+end
+@testset "Historical benchmark wrapper matching is unambiguous" begin
+    scheduler=HistoricalSweepMatchingRegression.TimedScheduler(Dagger.GreedyScheduler())
+    arg=Dagger.DatadepsArgSpec(1,Vector{Float64},identity,Dagger.aliasing(zeros(4)))
+    @test Dagger.datadeps_argspec_equivalent(scheduler,arg,arg)
+    @test Dagger.datadeps_ainfo_equivalent(scheduler,arg.ainfo,arg.ainfo)
+end
