@@ -1054,10 +1054,12 @@ function test_datadeps(;args_chunks::Bool,
     for proc in exec_procs
         @test proc in scope_procs
     end
-    for proc in scope_procs
-        proc == Dagger.ThreadProc(1, 1) && continue
-        @test proc in exec_procs
-    end
+    # The unpinned tasks may all finish on one eligible processor. Exercise
+    # each processor in the outer scope with an explicitly placed task.
+    scoped_procs = fetch.(Dagger.spawn_datadeps() do
+        [Dagger.@spawn scope=ExactScope(proc) Dagger.task_processor() for proc in scope_procs]
+    end)
+    @test scoped_procs == scope_procs
 
     # Inner Scope
     @test_throws Dagger.Sch.SchedulingException Dagger.spawn_datadeps() do
@@ -1165,7 +1167,7 @@ end
         for nt in (1, 2)
             if nprocs() >= nw && Threads.nthreads() >= nt
                 @testset "$nw Workers, $nt Threads" begin
-                    Dagger.with_options(;scope=Dagger.scope(workers=1:nw, threads=1:nt)) do
+                    Dagger.with_options(;scope=Dagger.scope(workers=1:nw, threads=Dagger.default_pool_tids()[1:nt])) do
                         test_datadeps(;args_chunks, args_thunks, args_loc)
                     end
                 end

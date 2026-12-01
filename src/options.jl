@@ -77,6 +77,9 @@ Base.@kwdef mutable struct Options
     writes::Union{Vector{Int},Nothing} = nothing
 
     return_type::Union{Type,Nothing} = nothing
+
+    # Private acceleration state captured at submission, never propagated to children.
+    _owner_elision = nothing
 end
 Options(::Nothing) = Options()
 function Options(old_options::NamedTuple)

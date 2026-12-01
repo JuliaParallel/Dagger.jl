@@ -1217,3 +1217,132 @@ this section verbatim). Each entry is one bullet starting with `- `.
     the protocol alone is not enough for them. Test with a remote reader
     *and* a remote writer, in both orders: in one process every slot is the
     argument itself, so none of this is visible.
+
+109. **Thread 1 is not always a Dagger thread.** Julia numbers interactive
+    threads first and, since 1.12, starts one by default (`-t N` means N
+    default threads plus one interactive; `-t N,1` does the same on 1.10 and
+    1.11). Thread 1 is then interactive, the main task and REPL run on it, and
+    the default pool is threads `2:N+1`. `Threads.nthreads()` counts only the
+    default pool, so `1:nthreads()` is the wrong set: registering ThreadProcs
+    for it ran Dagger tasks on the interactive thread and never on the last
+    default thread. ThreadProcs come from `default_pool_tids()`; where code
+    means "the first thread", use `first_default_tid()` (or, for another
+    worker, its lowest-tid ThreadProc), never a literal `1`. A scope naming a
+    thread with no processor (`ExactScope(ThreadProc(1, 1))`) fails to
+    schedule rather than falling back, so a stray literal breaks only on
+    configurations with an interactive thread. In CI those are the 1.12+
+    multithreaded jobs (`-t auto`) and MPI ranks (`--threads=2`), not 1.10/1.11
+    or the distributed job (`JULIA_NUM_THREADS=1`); the processors suite runs a
+    `-t 2,1` subprocess so every version covers it.
+
+110. **Start Distributed test workers before the first eager Dagger task.**
+     `eager_context()` takes its worker list from `procs()` when it is first
+     created. A local warmup or a processor probe that spawns a task can
+     initialize it before the test calls `addprocs`. The workers will
+     then appear in Distributed's list while exact Dagger scopes naming them
+     fail to schedule. Launch and load Dagger on the workers first, or use
+     `Dagger.addprocs!(ctx, workers)` to extend an existing context.
+
+111. **Mutable metadata changes immutable scope identity.** Adding a `Set` field
+    to `UnionScope` makes separately constructed scopes unequal under `===`,
+    even when their retained tuples and `==` results match. The scheduler
+    keys compatible-processor entries with `objectid(scope)` and checks `===`,
+    so that change loses reuse across equivalent regions. Keep retained
+    membership sets in an external bounded cache and put only deterministic
+    immutable metadata in the scope. Check fresh constructor identity and
+    compatible-set identity, not just equality. A hot cache key must also avoid
+    indexing an abstract `Tuple`: that boxes its immutable elements. Retain a
+    content hash at construction instead, and measure the lookup allocations.
+    Derived hashes must be rebuilt after serialization because member
+    identities can change. Do not serialize cached identity hashes as data.
+    Specializing a function on a large scope tuple also incurs its full tuple
+    ABI cost: a three-member fingerprint prototype took 18 s to compile at 1024
+    members and its lookup scaled with tuple size despite zero allocations.
+
+112. **An elided result's failure protocol belongs to its handles.** A live
+     optimization flag cannot decide whether an existing MPI result checks for
+     poison: disabling elision after submission otherwise strands nonowners and
+     desynchronizes later generic fetch tags. Capture the protocol at root
+     submission, retain its failure state through the DTask and every result
+     MPIRef, and keep relay registration weak. Failure delivery may precede a
+     lagging rank's submission; retain only those early messages until ordered
+     root registration reaches their task id. Generate that id after metadata
+     hooks finish, so reentrant submission cannot skip a registration gap.
+     A per-task checkpoint hook makes every rank a participant, even when its
+     result is only metadata there. Reject checkpointed tasks after option
+     defaults are applied; elision must preserve each rank's callback.
+     Captured failure-only mode also precedes inference-based broadcast planning:
+     an explicitly declared result can infer as `Union{}` when it always throws,
+     but elided ranks still cannot consume an ordinary metadata/error FIFO slot.
+
+113. **An MPI source may reach a later argument before its receiver.** Moves
+     are ordered within each rank, not across ranks: a spectator of argument 1
+     can already post argument 2's rendezvous send while the owner still waits
+     for argument 1. If argument 1 fails, the owner never receives argument 2;
+     MPI.Cancel does not guarantee that unmatched send will complete. Failure-only
+     owner elision therefore waits for receiver readiness before posting each
+     cross-rank argument. Route readiness through the independent metadata relay,
+     and make readiness waits poisonable, so no data request depends on a peer
+     that already abandoned the task. Preserve live request buffers until MPI
+     completes or cancels their transfer when an active wait throws.
+
+114. **Async payloads can permanently pin a reusable task.** A cache setup
+    callback runs only when its slot is created. A later payload that schedules
+    `@async` makes that Task sticky, so a pool advertised as migratable can
+    silently accumulate pinned slots. Retire a formerly migratable slot that
+    becomes sticky; do not unset sticky while its children may still rely on
+    the affinity. Close its channel before publishing readiness, and replace
+    closed slots on dispatch, so a new payload cannot be lost during retirement.
+
+115. **Free-thread execution still needs processor compatibility.** A broad
+    MPI scope does not imply that an extension's `iscompatible_func` or
+    `iscompatible_arg` accepts every CPU thread. Before making a task
+    migratable, check those predicates across its rank's CPU candidates with
+    the scheduler's function/argument types. Otherwise a logically compatible
+    selected processor can execute on an incompatible physical thread. Test
+    restrictive hooks while their sole eligible thread is busy.
+
+116. **Stolen Python work still needs Python's GIL.** The CPU work stealer's
+    broad compatibility predicate can select a Python callable even though
+    direct placement prefers `PythonProcessor`. Registering only default-pool
+    CPU threads exposes this when the GIL belongs to interactive thread 1.
+    Delegate typed `ThreadProc`/`Py` execution to the GIL-safe Python executor,
+    retaining CPU profiling and exception handling. Use a private result per
+    offloaded call: PythonCall's shared reply channel can mix concurrent or
+    cancelled callers, and its error printer runs on the receiving thread
+    without the GIL. Remember the interpreter's actual initialization thread
+    rather than assuming thread 1. A one-shot task there can return the original
+    captured exception as a value, without formatting it there. A successful
+    direct-placement test does not exercise the stealing dispatch. Do not give
+    the offloaded task pooled Dagger TLS: cancellation can recycle that metadata
+    while Python is still finishing. Copy only the logging flag and scalar ID.
+
+117. **Failure notifications must tolerate absent execution options.** A
+    `Thunk`'s options are optional, and dependency failure propagation visits
+    thunks without scheduling them first. A newly added acceleration hook must
+    check for missing options before selecting an acceleration; throwing there
+    aborts the scheduler before downstream futures receive the original error.
+    Exercise the complete failure/future path, as well as a positive accelerated
+    notification and duplicate-completion suppression. Build test channels with
+    Dagger's selected Distributed provider so their concrete transport types
+    match the scheduler under both Distributed and DistributedNext.
+
+118. **Assert free-thread progress inside the kernel, before result delivery.**
+    Timing `fetch` in an MPI scheduling test includes result metadata and
+    broadcast progress after the kernel has run. Keep an explicitly pinned
+    thread occupied behind a rank-local atomic gate and record whether a
+    broad-scope kernel runs before release. Waiters must sleep, release the
+    gate in `finally`, and give the non-yielding busy kernel a bounded escape
+    deadline. Record wait statuses while occupied, then report assertions only
+    after release. In the forced-bound control, reporting an assertion before
+    `finally` deferred release past the busy kernel's watchdog. Fetch every
+    busy task before resetting shared test state. An
+    exact-scope negative control must run only after release. This distinguishes
+    execution progress from delivery latency without relaxing a speed bound.
+
+119. **Locking writers does not protect an unlocked dictionary reader.** Lazy
+     logging-category registration can resize its ID dictionary while another
+     thread is looking up an existing category, causing a missing key or an
+     undefined reference. Publish a complete new dictionary with release/acquire
+     ordering and never mutate an already published snapshot. The 64-category
+     limit bounds cold copying; warmed lookups need neither a lock nor a copy.

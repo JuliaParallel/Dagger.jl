@@ -1037,6 +1037,7 @@ concurrently across threads.
     options = task.options
     Dagger.options_merge!(options, state.sch_options)
     Dagger.populate_defaults!(options, sig)
+    accel = something(options.acceleration, current_acceleration())
 
     # Calculate scope.  Errors are stored in `scope_ex` and applied in Phase 3.
     local scope
@@ -1069,6 +1070,14 @@ concurrently across threads.
         end
     end
 
+    if scope_ex === nothing
+        preplaced = Dagger.preplaced_scope(accel, options)
+        if preplaced !== nothing
+            scope = constrain(scope, preplaced)
+            scope isa InvalidScope && (scope_ex = SchedulingException("Preplaced processor is outside the task scope"))
+        end
+    end
+
     if scope_ex !== nothing
         # scope is invalid — fail the task under state.lock (set_failed! requires it)
         lock(state.lock) do
@@ -1086,8 +1095,6 @@ concurrently across threads.
     # processors, imposes a deterministic processor order, and (under uniform
     # execution) makes selection ignore rank-local capacity/occupancy so every
     # rank picks the same processor for this task.
-    accel = something(options.acceleration, current_acceleration())
-
     sorted_procs = @reusable_vector :schedule_one!_sorted_procs Processor OSProc() 32
     if uniform_execution(accel)
         # Measured costs are rank-local, so under uniform execution the
@@ -1783,6 +1790,15 @@ proc_state(proc::Processor) = proc_state(Dagger.get_tls().sch_uid, proc)
 
 task_tid_for_processor(::Processor) = nothing
 task_tid_for_processor(proc::Dagger.ThreadProc) = proc.tid
+"""
+    task_tid_for_processor(proc, task)
+
+Return `nothing` for a migratable task, or the fixed thread assigned to `proc`.
+An acceleration wrapping a `ThreadProc` can opt individual tasks into that
+processor's pinned launch path. Every non-`nothing` result for a given processor
+must name the same thread: pooled tasks are pinned once and reused.
+"""
+task_tid_for_processor(proc::Processor, task) = task_tid_for_processor(proc)
 
 stealing_permitted(::Processor) = true
 stealing_permitted(proc::Dagger.ThreadProc) = proc.owner != 1 || proc.tid != 1
@@ -1965,16 +1981,23 @@ function start_processor_runner!(istate::ProcessorInternalState, uid::UInt64, re
             # completes before the record exists, and DoTaskSpec's cleanup
             # loop then burned a sleep(0.1) per lost race — the dominant
             # multithreaded wall-time cost for small tasks.
-            @reusable_tasks :start_processor_runner!_task_cache 32 t->begin
-                tid = task_tid_for_processor(to_proc)
-                if tid !== nothing
-                    Dagger.set_task_tid!(t, tid)
-                else
-                    Dagger.set_task_migratable!(t)
+            # N.B. A pooled task is pinned (or made migratable) once, when its slot is created, and the
+            # slot is then reused for later tasks. The thread decision can differ per task (an
+            # acceleration that pins only the tasks that asked for a thread), so tasks that start
+            # pinned and tasks that start migratable must not share slots: a migratable task that
+            # reused a pinned slot would stay bound to that thread.
+            task_tid = task_tid_for_processor(to_proc, task)
+            if task_tid === nothing
+                @reusable_tasks :start_processor_runner!_task_cache_migratable 32 t->Dagger.set_task_migratable!(t) "thunk" DoTaskSpec(to_proc, return_queue, task, cancel_token) t->begin
+                    lock(istate.queue) do _
+                        tasks[thunk_id] = t
+                    end
                 end
-            end "thunk" DoTaskSpec(to_proc, return_queue, task, cancel_token) t->begin
-                lock(istate.queue) do _
-                    tasks[thunk_id] = t
+            else
+                @reusable_tasks :start_processor_runner!_task_cache 32 t->Dagger.set_task_tid!(t, task_tid) "thunk" DoTaskSpec(to_proc, return_queue, task, cancel_token) t->begin
+                    lock(istate.queue) do _
+                        tasks[thunk_id] = t
+                    end
                 end
             end
         end
@@ -2259,6 +2282,7 @@ struct MoveCtx{A<:Dagger.Acceleration,P<:Processor}
     to_proc::P
     thunk_id::Int
     f::Any
+    options::Options
 end
 
 """
@@ -2276,7 +2300,7 @@ function maybe_async_move!(arg, mctx::MoveCtx)
     end
     #=FIXME:REALLOC_TASKS=#
     return schedule_argument_move(mctx.accel, mctx.thunk_id,
-                                  () -> move_one_argument!(arg, mctx))
+                                  () -> move_one_argument!(arg, mctx), mctx.options, Dagger.value(arg))
 end
 
 function move_one_argument!(arg, mctx::MoveCtx)
@@ -2450,7 +2474,7 @@ Executes a single task specified by `task` on `to_proc`.
     # rank-uniform tags derived from the thunk ID; they must run sequentially
     # in argument order (FIFO tag matching), with the thunk's TID in scope
     accel = something(options.acceleration, current_acceleration())
-    mctx = MoveCtx(ctx, accel, to_proc, thunk_id, f)
+    mctx = MoveCtx(ctx, accel, to_proc, thunk_id, f, options)
     fetch_tasks = nothing
     for arg in _data
         t = maybe_async_move!(arg, mctx)

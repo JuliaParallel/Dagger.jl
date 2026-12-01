@@ -40,6 +40,7 @@ include(joinpath(@__DIR__, "..", "util.jl"))
 include(joinpath(@__DIR__, "..", "array", "stencil_defs.jl"))
 include(joinpath(@__DIR__, "..", "array", "sparse_defs.jl"))
 include(joinpath(@__DIR__, "..", "array", "linalg", "matvec_defs.jl"))
+include("elide_gpu.jl")
 
 # Broadcast-only mutation helpers (scalar indexing is illegal on GPU arrays)
 add1!(X) = (X .+= 1; nothing)
@@ -91,6 +92,9 @@ function run_mpi_gpu_suite(cfg)
     cpu_proc_for_rank(r) = first(filter(p->p.rank == r && p.innerProc isa Dagger.ThreadProc, mpi_procs()))
     gpu_scope(r) = Dagger.ExactScope(gpu_proc_for_rank(r))
     cpu_scope(r) = Dagger.ExactScope(cpu_proc_for_rank(r))
+    @testset "$(cfg.name) owner elision keeps actual result metadata" begin
+        test_owner_elision_gpu(gpu_scope(nranks-1))
+    end
     all_gpu_scope() = Dagger.UnionScope([gpu_scope(r) for r in 0:nranks-1]...)
     # GPU processors are not default-enabled; regions mixing CPU and GPU tasks
     # must opt in via an outer scope that includes both kinds
