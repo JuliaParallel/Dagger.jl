@@ -1887,6 +1887,7 @@ function start_bcast_relay!(accel_comm::MPI.Comm)
     # One that stays on the driver's thread shares that thread and must yield to the tasks there.
     spin_iters = migratable ? 0 : BCAST_RELAY_SPIN_ITERS
     t = Task(() -> bcast_relay_loop(state, spin_iters))
+    Dagger.clear_task_scope!(t)
     if migratable
         Dagger.set_task_migratable!(t)
     else
