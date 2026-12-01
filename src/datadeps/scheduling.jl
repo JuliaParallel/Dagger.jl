@@ -256,6 +256,12 @@ function _processor_indices!(indices::Dict{Processor,Int}, all_procs)
     end
     return indices
 end
+function _processor_indices!(indices::Dict{Processor,Base.RefValue{Int}}, all_procs)
+    for (i, proc) in enumerate(all_procs)
+        haskey(indices, proc) || (indices[proc] = Ref(i))
+    end
+    return indices
+end
 function _schedule_processors_available(found::DAGSpecSchedule, all_procs)
     if length(all_procs) <= 4
         for proc in values(found.id_to_proc)
@@ -292,12 +298,13 @@ function _encode_aot_schedule!(encoded::Vector{Int32}, schedule::Dict{DTask,Proc
         end
         return encoded
     end
-    indices = @reusable_dict :aot_encoding_indices Processor Int nothing 0 32
+    indices = @reusable_dict :aot_encoding_ref_indices Processor Base.RefValue{Int} nothing nothing 32
     try
         _processor_indices!(indices, all_procs)
         for (i, pair) in enumerate(pairs)
             proc = get(schedule, pair.task, nothing)
-            encoded[i] = proc === nothing ? Int32(0) : Int32(get(indices, proc, 0))
+            entry = proc === nothing ? nothing : get(indices, proc, nothing)
+            encoded[i] = entry === nothing ? Int32(0) : Int32(entry.x)
         end
     finally
         empty!(indices)

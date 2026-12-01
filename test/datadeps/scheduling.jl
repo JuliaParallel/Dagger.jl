@@ -2919,6 +2919,9 @@ end
     @test Dagger._encode_aot_schedule!(encoded,schedule,capture.tasks,procs)==Int32[1,0,5]
     @test Dagger._encode_aot_schedule!(encoded,schedule,capture.tasks,vcat(procs,procs))==Int32[1,0,5]
     @test Dagger._encode_aot_schedule!(encoded,schedule,capture.tasks,procs[1:4])==Int32[1,0,0]
+    large=Dagger.Processor[Dagger.ThreadProc(1,i) for i in 1:1024]
+    schedule[dag.id_to_task[1]]=last(large)
+    @test Dagger._encode_aot_schedule!(encoded,schedule,capture.tasks,large)==Int32[1024,0,5]
 end
 
 @testset "Benchmark fixture ownership uses explicit candidates" begin
