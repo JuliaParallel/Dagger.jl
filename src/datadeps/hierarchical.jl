@@ -2008,7 +2008,7 @@ function _hierarchical_copy_from_and_free!(partition_states::Vector{DataDepsStat
                         end
                     end
                 end
-                Dagger.@spawn scope=free_scope syncdeps=free_syncdeps tag=datadeps_task_tag() Dagger.unsafe_free!(remote_arg)
+                enqueue_cached_free!(state, ainfo, remote_arg, free_scope, free_syncdeps)
             end
         end
     end

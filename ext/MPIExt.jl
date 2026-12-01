@@ -1736,6 +1736,17 @@ function move!(dep_mod, to_space::MPIMemorySpace, from_space::MPIMemorySpace, to
                     move!(identity, to_space.innerSpace, from_space.innerSpace, to_val, val)
                 end
             end
+        elseif dep_mod isa Symbol
+            # A field may contain a GC reference (Any, String, Union, ...).
+            # Serialize its value rather than packing process-local pointers.
+            if local_rank == from_space.rank
+                value = getfield(poolget(from.handle; uniform=false), dep_mod)
+                send_yield(value, to_space.comm, to_space.rank, tag)
+            elseif local_rank == to_space.rank
+                value = recv_yield(from_space.comm, from_space.rank, tag)
+                to_val = poolget(to.handle; uniform=false)
+                Dagger.move_field_value!(to_space.innerSpace, from_space.innerSpace, to_val, dep_mod, value)
+            end
         else
             # Partial copy (e.g. UpperTriangular): the destination must only
             # update the dep_mod-selected region. Both sides compute the
@@ -1813,6 +1824,22 @@ function move!(dep_mod::Dagger.RemainderAliasing{<:MPIMemorySpace}, to_space::MP
     else
         tag = Dagger.in_task() ? to_tag() : to_tag(from.handle)
         @dagdebug nothing :mpi "[$local_rank][$tag] Moving from  $(from_space.rank)  to  $(to_space.rank)\n"
+        if Dagger.remainder_needs_fields(chunktype(from))
+            # This protocol choice depends only on the rank-uniform chunktype.
+            # Field values travel through Julia serialization; dense/device
+            # arrays retain the staging-buffer protocol below.
+            if local_rank == from_space.rank
+                from_raw = poolget(from.handle; uniform=false)
+                copies = Dagger.gather_field_remainder(from_raw, Iterators.map(first, dep_mod.spans))
+                send_yield(copies, to_space.comm, to_space.rank, tag)
+            elseif local_rank == to_space.rank
+                copies = recv_yield(from_space.comm, from_space.rank, tag)
+                to_raw = poolget(to.handle; uniform=false)
+                Dagger.scatter_field_remainder!(to_raw, copies, Iterators.map(last, dep_mod.spans))
+                Base.Threads.atomic_fence()
+            end
+            return
+        end
         if local_rank == from_space.rank
             # Gather the source spans into a host buffer (device arrays pack
             # via multi_span_gather! / one KA launch, then a single DtoH)
@@ -1939,6 +1966,8 @@ mpi_remap_ainfo(a::Dagger.ContiguousAliasing, owner::Int) =
     Dagger.ContiguousAliasing(mpi_remap_span(a.span, owner))
 mpi_remap_ainfo(a::Dagger.ObjectAliasing, owner::Int) =
     Dagger.ObjectAliasing(mpi_remap_ptr(a.ptr, owner), a.sz)
+mpi_remap_ainfo(a::Dagger.FieldAliasing, owner::Int) =
+    Dagger.FieldAliasing(mpi_remap_ainfo(a.storage, owner))
 function mpi_remap_ainfo(a::Dagger.StridedAliasing{T,N,S}, owner::Int) where {T,N,S}
     base_ptr = mpi_remap_ptr(a.base_ptr, owner)
     return Dagger.StridedAliasing{T,N,typeof(base_ptr.space)}(base_ptr,
@@ -2173,15 +2202,21 @@ function move_rewrap(accel::MPIAcceleration, cache::AliasedObjectCache, from_pro
         # N.B. The predicate depends only on the two spaces and the destination
         # type, all rank-uniform, so every rank takes the same branch and the
         # collectives below stay matched.
+        #
+        # An argument whose aliasing describes no memory is passed by value: its
+        # slot must be the transferred copy, never an uninitialized buffer (see
+        # the generic `move_rewrap`). The aliasing is the same (collective) query
+        # `aliased_object!` would make, just made first.
+        ainfo = aliasing(cache.accel, w, identity)
         T_dest = move_type(mpi_inner_proc(as_mpi_proc(from_proc, from_space)),
                            mpi_inner_proc(as_mpi_proc(to_proc, to_space)), T)
-        if Dagger.slot_may_be_uninit(from_space, to_space, T_dest)
-            return aliased_object!(cache, w) do w
+        if Dagger.slot_may_be_uninit(from_space, to_space, T_dest) && Dagger.describes_memory(ainfo)::Bool
+            return aliased_object!(cache, w; ainfo) do w
                 return mpi_endpoint_alloc(accel, to_proc, to_space, T_dest, w)
             end
         end
-        # The transfer makes its payload freeable on the destination rank
-        return aliased_object!(cache, w) do w
+        # The transfer makes its payload freeable on the destination rank.
+        return aliased_object!(cache, w; ainfo) do w
             return mpi_endpoint_transfer(accel, from_proc, to_proc, from_space, to_space, w)
         end
     end

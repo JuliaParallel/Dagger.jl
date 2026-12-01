@@ -1071,7 +1071,7 @@ this section verbatim). Each entry is one bullet starting with `- `.
     reasoning about which arguments Datadeps touches, check `type_may_alias`,
     not `aliasing`. A single-process `spawn_datadeps` with two such values
     reproduces it; it is not MPI-specific.
-    
+
 100. **An argument's write history must stay sorted by write number.**
     `compute_remainder_for_arg!` walks `arg_history` backwards and treats each
     entry as newer than the ones before it. It uses each entry both to choose
@@ -1217,3 +1217,110 @@ this section verbatim). Each entry is one bullet starting with `- `.
     the protocol alone is not enough for them. Test with a remote reader
     *and* a remote writer, in both orders: in one process every slot is the
     argument itself, so none of this is visible.
+
+    Tuple and NamedTuple aggregates need the same treatment when a child's
+    field storage supplies all their memory. Rebuild their headers around
+    shared child slots, and provide whole-copy movement of memory-bearing
+    children; bitstype/by-value children are already complete in the slot.
+
+109. **Datadeps orders nothing on `NoAliasing`, so such arguments must be
+    passed by value.** The dependency helpers (`_get_write_deps!` and friends)
+    return early for a `NoAliasing` ainfo, so no task ever waits on such a slot
+    through dependency tracking. Two consequences. First, the slot must be
+    complete when it is created: `move_rewrap` gives it `move`'s copy (never
+    the uninitialized-slot path), and `compute_remainder_for_arg!` schedules no
+    copy into or out of it. Otherwise the reader is not ordered after the copy
+    that fills its slot: an isbits `Vector` declared `NoAliasing`, created on
+    one worker and summed on another, gave a wrong sum 10 times out of 10 with
+    4-thread workers -- and 0 out of 10 with 1-thread workers, where the copy
+    and the reader happen to run in submission order. Second, anything that
+    must wait for a slot's users has to track them itself: a region-end free
+    keyed on the slot's ainfo races the tasks still reading it (what happened
+    to cached `NoAliasing` copies before PR #792), which is why
+    `copy_users` records every reader for the matching `CopyKey` free. Test
+    ordering with multithreaded workers, frees with slow readers that check the
+    buffer is still allocated, and "nothing is copied in" with a `move!` that
+    raises. Beware that aliasing is per *dependency*, and "no memory" must
+    mean the dependency truly has none: an isbits field of a mutable `X`
+    (`Deps(X, InOut(:field))`) is memory inside `X`, so `field_aliasing` gives
+    it a `FieldAliasing` span at the field's offset. While it came out as the
+    isbits value's `NoAliasing`, a write to it from another memory space was
+    silently lost, and rejecting writes to `NoAliasing` would have broken that
+    documented usage outright.
+
+110. **A field span must not look like an indivisible container.** Bare
+     `ObjectAliasing` is the dispatch signal for containers whose storage must
+     be copied as a whole. An inline field also has an object-relative pointer,
+     but is only part of its parent: returning bare `ObjectAliasing` for it
+     makes a field/parent dependency combination hit the whole-container owner
+     assertion. `FieldAliasing` preserves the span while keeping it divisible.
+     An immutable wrapper costs no extra descriptor allocation; wrapping it in
+     a one-element `CombinedAliasing` vector added three allocations (80 bytes)
+     per field query in the isolated warmed probe.
+
+111. **A mutable field is writable even when its declared type is not isbits,
+     but its reference bytes are never a wire format.** `Any`, abstract,
+     `Union`, `String` and `Symbol` fields have storage inside their parent just
+     like `Int` fields. Describing only the value incorrectly rejects writes
+     when that value is `NoAliasing`. Describe the field storage and retain
+     referent aliasing where present. For partial copies, split bytes around
+     reference-valued fields and serialize scalar field values separately;
+     scattering raw source-process pointers into a destination object bypasses
+     Julia's GC and is invalid. Both Distributed and MPI need this protocol;
+     MPI's previous partial-field path packed bytes even for `FullCopy`.
+
+112. **An eager slot free must preserve storage that escapes in a task result.**
+     A read-only, by-value input can be returned directly, through a view, or
+     inside a result container. Waiting for its readers to finish is therefore
+     necessary but insufficient: freeing their slot before the result is
+     serialized produces EFAULT or a worker crash. Pass resolved reader results
+     to cleanup as ordinary task inputs, inspect their owner-local storage
+     identities, and let GC own any escaping copy. `NoAliasing` itself cannot
+     answer this question because it deliberately hides the buffer's memory.
+
+113. **Rare-copy bookkeeping should reuse existing lazy ownership tables.**
+     The first private-copy table allocated an empty vector in every
+     `AliasedObjectCacheStore`, even for entirely local regions. Making it lazy
+     reduced the warmed 50-region probe from 36,781 allocations /2,030,528 bytes
+     to 35,802 /1,955,776 bytes. Integration with `CopyKey` removes that separate
+     vector altogether: the existing cache tables hold copies and the lazy
+     `UnkeyedSlots` holds their readers. The store stays mutable to avoid
+     re-boxing its large immutable value on dynamically typed planning paths.
+
+114. **A by-value dependency keeps its contract after backend conversion.**
+     A host `Vector` can declare `NoAliasing` while `move` returns a device
+     array whose ordinary aliasing describes its device buffer. Remainder
+     planning must check the original dependency before comparing destination
+     spans: those spans can differ in both count and address space. Otherwise
+     a host-only NoAliasing declaration fails a host-to-device read with a span
+     count assertion, or schedules an unordered copy into an already complete
+     by-value slot. Test the host declaration alone; declaring the converted
+     GPU type NoAliasing as well hides this failure.
+
+115. **Reference-safe remainder selection must look through immutable wrappers.**
+     A tuple has no mutable fields of its own, but its aliasing spans can reach
+     a mutable child's `Any` or `String` field. Selecting raw-byte staging from
+     only the root's mutability then copies that child's GC pointer. Recurse
+     through non-array field types when selecting `FieldRemainder`, and keep
+     direct arrays on their ordinary staging path. Check that nested reference
+     slots are zero in the byte payload as well as checking their copied values.
+
+116. **A depth limit does not bound a shared-graph walk.** Each node of a
+     small DAG can reference the same child twice, making recursive inspection
+     revisit exponentially many paths without approaching its depth limit.
+     Cleanup must also cap total visits and retain storage conservatively when
+     proof runs out. Pass the remaining work through sibling inspections and
+     returned values; resetting it on each edge does not bound the total work.
+     Even `===` can recursively compare non-bits immutable aggregates: avoid
+     that comparison for matching immutable payload/result types and retain
+     conservatively instead.
+
+117. **An owning handle's fields do not reveal all the storage it retains.**
+     A pending `DTask` can keep an argument alive in its running work and return
+     it later, while its `DFuture`/`DRef` fields expose only pool identifiers.
+     Reflecting those fields claimed that the input did not escape, and a
+     Datadeps cleanup could free it while the child still used it. Treat known
+     work/future/pool/channel handles, foreign mutable values and nonlocal
+     chunks conservatively; do not block on pending work or load remote
+     storage merely to decide a free. Native and third-party objects can root
+     Julia storage through private tables without any visible field reference.
