@@ -186,7 +186,14 @@ function priority_record(i::Int)
 end
 
 @testset "Task priority" begin
-    sc = Dagger.ExactScope(Dagger.ThreadProc(1, 1))
+    registered = sort!(filter(p -> p isa Dagger.ThreadProc && p.owner == 1,
+                              collect(Dagger.get_processors(Dagger.OSProc(1)))); by=p -> p.tid)
+    default_first = Threads.threadpoolsize(:interactive) + 1
+    default_tids = default_first:(default_first + Threads.nthreads(:default) - 1)
+    preferred = filter(p -> p.tid in default_tids, registered)
+    # Older registries can contain only the interactive CPU on a one-default-
+    # thread process. Keep the fixture on a processor it actually registered.
+    sc = Dagger.ExactScope(first(isempty(preferred) ? registered : preferred))
     empty!(PRIORITY_LOG)
     PRIORITY_STARTED[] = false
     PRIORITY_GO[] = false
@@ -210,4 +217,14 @@ end
     @test PRIORITY_LOG[end] == 9
     @test Dagger.Sch.QueueKey(UInt32(1), 9) < Dagger.Sch.QueueKey(UInt32(1), 0) < Dagger.Sch.QueueKey(UInt32(1), -5)
     @test Dagger.Sch.QueueKey(UInt32(1), 9) < Dagger.Sch.QueueKey(UInt32(2), 100)     # occupancy still comes first
+end
+
+@testset "Task priority preserves the entire Int range" begin
+    priorities = [typemax(Int), 2^30 + 1, 2^30, 1, 0, -1, -2^30, -2^30 - 1, typemin(Int)]
+    keys = [Dagger.Sch.QueueKey(UInt32(1), p) for p in priorities]
+    @test all(i -> isless(keys[i], keys[i + 1]), 1:length(keys)-1)
+    reversed = reverse(priorities)
+    @test sort(reversed; by=p -> Dagger.Sch.QueueKey(UInt32(1), p)) == priorities
+    @test Dagger.Sch.QueueKey(UInt32(0), typemin(Int)) < Dagger.Sch.QueueKey(UInt32(1), typemax(Int))
+    @test isbitstype(Dagger.Sch.QueueKey)
 end

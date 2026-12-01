@@ -1672,11 +1672,10 @@ heap, i.e. an arbitrary task of equal occupancy ran next.
 """
 struct QueueKey
     occupancy::UInt32
-    neg_priority::Int32   # smaller pops first
+    priority::Int       # compare directly: negating typemin(Int) would overflow
 end
-QueueKey(occupancy::UInt32, priority::Int) = QueueKey(occupancy, Int32(-clamp(priority, -2^30, 2^30)))
 Base.isless(a::QueueKey, b::QueueKey) =
-    a.occupancy < b.occupancy || (a.occupancy == b.occupancy && a.neg_priority < b.neg_priority)
+    a.occupancy < b.occupancy || (a.occupancy == b.occupancy && a.priority > b.priority)
 
 mutable struct ProcessorInternalState
     # Refreshed by `do_tasks` on every batch so the long-lived runner observes

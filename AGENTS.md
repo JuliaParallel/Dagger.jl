@@ -1217,3 +1217,10 @@ this section verbatim). Each entry is one bullet starting with `- `.
     the protocol alone is not enough for them. Test with a remote reader
     *and* a remote writer, in both orders: in one process every slot is the
     argument itself, so none of this is visible.
+
+109. **Compare full-range priorities directly, without negation.** An `Int32`
+    clamp silently collapses different valid `Int` priorities into ties, and
+    negating `typemin(Int)` overflows. Store the original `Int` and compare
+    priorities in descending order after the occupancy key. Check strict
+    ordering and actual sorting around both integer extremes and any former
+    clipping boundary; ordinary small priorities do not reveal the collapse.
