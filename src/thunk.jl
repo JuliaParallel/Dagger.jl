@@ -462,7 +462,7 @@ function generate_spawn(ex::Expr; lazy=true, mode=nothing, opts=())
         end
     end
 end
-generate_spawn(ex::Symbol; kwargs...) = ex
+generate_spawn(ex::Symbol; kwargs...) = esc(ex)
 generate_spawn(ex; kwargs...) = ex
 
 persist!(t::Thunk) = (t.persist=true; t)

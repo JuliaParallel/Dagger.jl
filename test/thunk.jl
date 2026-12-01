@@ -28,6 +28,10 @@ end
 @testset "@par" begin
     @testset "caller hygiene" begin
         @test collect(@par +(1, 2)) == 3
+        let local_value = Ref(7)
+            @test (@par local_value) === local_value
+            @test (@spawn local_value) === local_value
+        end
     end
     @testset "per-call" begin
         x = 2
