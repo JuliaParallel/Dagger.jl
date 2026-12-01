@@ -910,3 +910,91 @@ end
     prefix = repeat("a", 95)
     @test Dagger.Sch.scheduling_name(Symbol(prefix * "é")) == prefix * "…"
 end
+
+@testset "Candidate ordering" begin
+    order! = Dagger.Sch.order_candidates!
+    for np in (2, 5, 64), all_equal in (true, false)
+        cost = Float64.(rand(1:3, np))
+        # With unequal costs a cheapest candidate must come first and the next few must be ranked;
+        # with equal costs (or among tied minima) every candidate must get a chance to be first.
+        firsts = Set{Int}()
+        for _ in 1:4000
+            P = zeros(Int, np)
+            order!(P, cost, all_equal)
+            @test sort(P) == 1:np
+            if !all_equal
+                @test cost[P[1]] == minimum(cost)
+                np > 5 && @test issorted(cost[P[1:Dagger.Sch.PLACEMENT_SELECT]])
+            end
+            push!(firsts, P[1])
+        end
+        @test length(firsts) == (all_equal ? np : count(==(minimum(cost)), cost))
+    end
+    # Rotation alone weights a tied minimum by the gap preceding it. These
+    # minima have unequal gaps, but must still receive equal first-choice weight.
+    cost = [0.0, 1, 0, 1, 1, 1, 1, 1]
+    firsts = zeros(Int, length(cost))
+    P = zeros(Int, length(cost))
+    for _ in 1:2000
+        order!(P, cost, false)
+        firsts[P[1]] += 1
+    end
+    @test 800 <= firsts[1] <= 1200
+    @test 800 <= firsts[3] <= 1200
+    @inferred order!(zeros(Int, 8), rand(8), false)
+end
+
+@testset "Batch enqueue does not read a recycled spec" begin
+    # `do_tasks` used to read each `TaskSpec` again after enqueueing it, to decide whom to wake. A runner can run and
+    # recycle a short task before that (`scope` and `options` become `nothing`), which threw a TypeError in the scope
+    # assertion. The window is tiny on a fast machine, so the test widens it through the hook that `do_tasks` calls right
+    # after the enqueue; a runner on another thread then recycles the spec while `do_tasks` still sleeps.
+    nthr = Threads.nthreads()
+    tiny(i) = i + 1
+    scopes = [Dagger.ExactScope(Dagger.ThreadProc(1, t)) for t in 1:nthr]
+    function run_many(n)
+        ts = DTask[]
+        for i in 1:n
+            t = i % 3 == 0 ? Dagger.@spawn(tiny(i)) : Dagger.@spawn(scope=scopes[mod1(i, nthr)], tiny(i))
+            push!(ts, t)
+        end
+        return all(i -> fetch(ts[i]) == i + 1, eachindex(ts))
+    end
+    failures0 = Dagger.Sch.FIRE_FAILURES[]
+    @test run_many(2000)       # without the hook: smoke test
+    if nthr >= 2
+        Dagger.Sch.AFTER_ENQUEUE_HOOK[] = () -> Libc.systemsleep(0.002)
+        try
+            @test run_many(300)
+        finally
+            Dagger.Sch.AFTER_ENQUEUE_HOOK[] = nothing
+        end
+        # The error is reported under the id of a recycled spec, so it does not always fail a task the test waits for;
+        # count the batches that threw instead.
+        @test Dagger.Sch.FIRE_FAILURES[] == failures0
+    else
+        @test_skip run_many(300)    # one thread: nothing else can run while do_tasks sleeps
+    end
+end
+
+struct CountedScopeValues
+    data::Vector{Int}
+    visited::Base.RefValue{Int}
+end
+Base.values(values::CountedScopeValues) = values
+function Base.iterate(values::CountedScopeValues, idx::Int=1)
+    idx > length(values.data) && return nothing
+    values.visited[] += 1
+    return values.data[idx], idx + 1
+end
+@testset "Scope sharing has a bounded search on unrelated spaces" begin
+    values = CountedScopeValues(collect(1:1024), Ref(0))
+    cache = (; cache=values)
+    @test Dagger.share_equal_scope(cache, -1) == -1
+    # Iteration may obtain the next element before checking the bound.
+    @test values.visited[] <= Dagger.SCOPE_SHARE_SCAN_LIMIT + 1
+    values.data[1] = -1
+    values.visited[] = 0
+    @test Dagger.share_equal_scope(cache, -1) == -1
+    @test values.visited[] == 1
+end
