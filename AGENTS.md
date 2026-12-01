@@ -1217,3 +1217,37 @@ this section verbatim). Each entry is one bullet starting with `- `.
     the protocol alone is not enough for them. Test with a remote reader
     *and* a remote writer, in both orders: in one process every slot is the
     argument itself, so none of this is visible.
+
+109. Reactant `fn_kwargs` are compile-time constants. Array-valued task keywords
+   must be packed into ordinary runtime inputs before compiling a reusable
+   executable, or cache hits retain the first array's contents and cannot
+   safely write later keyword buffers.
+
+110. Reactant executable reuse depends on the input identity pattern as well as
+   shape and type. A program compiled with one array supplied twice can dedupe
+   or donate it differently from two distinct arrays. Label identities by
+   first occurrence across all positional and keyword inputs, including nested
+   containers, so fresh buffers with the same pattern still reuse the program.
+
+111. A full-region program cannot independently convert distinct overlapping
+   inputs and preserve their shared writes. Detect aliases in original source
+   storage before conversion, including Chunk owners: separately pulled remote
+   values can already be disjoint copies. Use Datadeps' alias precision so
+   disjoint strided views remain compilable, and let unsupported regions fall
+   back (or fail before mutation when must_opt is required).
+
+112. Capturing task arguments does not capture synchronization-only dependencies.
+   Full-region tracing follows submission order but does not wait for external
+   syncdeps or inherit their failures. Reject nonempty explicit syncdeps before
+   tracing and use ordinary Datadeps fallback; an empty set is still eligible.
+   Regression controls need fresh sets because ordinary submission normalizes
+   a syncdeps set in place.
+
+113. **A new task option needs its signature-default slot too.** Adding a
+    field to `Options` does not automatically connect `@option` defaults to
+    actual task submission. Add its `maybe_default!` entry and grow
+    `SignatureDefaultMemo.vals` together. Otherwise direct `default_option`
+    calls succeed while the task silently receives `nothing`, including a
+    lost requirement such as Reactant's `must_load`. Check actual spawned
+    tasks, keyword signatures, memo reuse and explicit-option precedence;
+    constructor or direct-default tests alone miss the integration gap.

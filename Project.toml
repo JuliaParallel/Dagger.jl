@@ -50,6 +50,7 @@ Plots = "91a5bcdd-55d7-5caf-9e0b-520d859cae80"
 PureKLU = "0c0d3e7f-3a8b-4f7e-b6f1-9a4d2e7c1f01"
 PureUMFPACK = "b7e1f0a2-3c4d-4e5f-9a0b-1c2d3e4f5a6b"
 PythonCall = "6099a3de-0909-46bc-b1f4-468b9a2dfc0d"
+Reactant = "3c362404-f566-11ee-1572-e11a4b42c853"
 SparseArrays = "2f01184e-e22b-5df5-ae63-d93ebab69eaf"
 oneAPI = "8f75cd03-7ff8-4ecb-9b8f-daf728133b1b"
 
@@ -80,6 +81,7 @@ PureKLUExt = ["PureKLU", "SparseArrays"]
 PureUMFPACKExt = ["PureUMFPACK", "SparseArrays"]
 PythonExt = "PythonCall"
 ROCExt = "AMDGPU"
+ReactantExt = "Reactant"
 ROCSparseArraysExt = ["AMDGPU", "SparseArrays"]
 SparseArraysExt = "SparseArrays"
 
@@ -117,6 +119,7 @@ Preferences = "1.4.3"
 PureKLU = "1"
 PureUMFPACK = "0.1"
 PythonCall = "0.9"
+Reactant = "0.2.279"
 Requires = "1"
 ScopedValues = "1.1"
 Statistics = "1"
