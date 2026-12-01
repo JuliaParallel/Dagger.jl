@@ -210,6 +210,7 @@ function populate_defaults!(opts::Options, sig)
     maybe_default!(opts, memo, 22, Val{:stream_output_buffer_amount}(), sig)
     maybe_default!(opts, memo, 23, Val{:stream_buffer_type}(), sig)
     maybe_default!(opts, memo, 24, Val{:stream_max_evals}(), sig)
+    maybe_default!(opts, memo, 25, Val{:reactant}(), sig)
     return opts
 end
 function cached_default_option(::Val{opt}, sig::Signature) where opt
@@ -228,7 +229,7 @@ function cached_default_option(::Val{opt}, sig::Signature) where opt
 end
 
 # One signature's option defaults, kept in a vector. Filling a task's options used to hash a
-# `(signature, option)` tuple into the LFU cache once per unset option (up to 24 times per task);
+# `(signature, option)` tuple into the LFU cache once per unset option (up to 25 times per task);
 # consecutive tasks mostly share a signature, so the common case is now an array read. A slot is
 # filled on first use from the LFU cache (`cached_default_option`, which stays the source of
 # truth and keeps its eviction behaviour), never from a fresh `default_option` call.
@@ -238,7 +239,7 @@ mutable struct SignatureDefaultMemo
     valid::Bool
     const vals::Vector{Any}
 end
-SignatureDefaultMemo() = SignatureDefaultMemo(UInt(0), false, fill!(Vector{Any}(undef, 24), DEFAULT_OPTION_UNFILLED))
+SignatureDefaultMemo() = SignatureDefaultMemo(UInt(0), false, fill!(Vector{Any}(undef, 25), DEFAULT_OPTION_UNFILLED))
 function memo_select!(memo::SignatureDefaultMemo, sig::Signature)
     if !memo.valid || memo.hash != sig.hash_nokw
         fill!(memo.vals, DEFAULT_OPTION_UNFILLED)
