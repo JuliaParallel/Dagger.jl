@@ -19,7 +19,7 @@
         end
     end
     Dagger.move(from::Union{OSProc,Dagger.ThreadProc}, to::Dagger.ThreadProc, sf::SpecialFunc) =
-        (to.owner == 1 && to.tid == 1) ? SpecialFunc(1) : sf
+        (to.owner == 1 && to.tid == Dagger.first_default_tid()) ? SpecialFunc(1) : sf
 end
 
 option_default_target(x; ignored=nothing) = x
@@ -59,6 +59,32 @@ Dagger.default_option(::Val{:name}, ::Type{typeof(option_default_target)},
     @test opts.name == "Float64"
     @test Dagger.default_option(Val(:meta), typeof(option_default_target), String) === nothing
     @test_throws ArgumentError Dagger.default_option(Val(:meta))
+end
+
+@testset "Signature option defaults are memoized per task" begin
+    fetch(Threads.@spawn begin
+        int_sig = Dagger.Signature(Any[typeof(option_default_target), Int])
+        flt_sig = Dagger.Signature(Any[typeof(option_default_target), Float64])
+        # alternate signatures: the memo must follow the signature, not stick to the first one
+        for _ in 1:3
+            o1 = Dagger.populate_defaults!(Dagger.Options(), int_sig)
+            o2 = Dagger.populate_defaults!(Dagger.Options(), flt_sig)
+            @test o1.meta === true && o1.get_result === nothing && o1.name === nothing
+            @test o2.meta === nothing && o2.get_result === true && o2.name == "Float64"
+        end
+        # options the caller set are left alone, including ones whose default would differ
+        @test Dagger.populate_defaults!(Dagger.Options(; meta=false), int_sig).meta === false
+        # a memo hit gives exactly what the cache path gives
+        memo = Dagger.memo_for(Dagger.SIGNATURE_DEFAULT_MEMO[], int_sig)
+        @test memo.valid && memo.hash == int_sig.hash_nokw
+        # signatures in different slots keep their memos while the others are in use
+        if int_sig.hash_nokw % UInt(Dagger.SIGNATURE_MEMO_SLOTS) != flt_sig.hash_nokw % UInt(Dagger.SIGNATURE_MEMO_SLOTS)
+            Dagger.populate_defaults!(Dagger.Options(), flt_sig)
+            memo = Dagger.memo_for(Dagger.SIGNATURE_DEFAULT_MEMO[], int_sig)
+            @test any(v -> v !== Dagger.DEFAULT_OPTION_UNFILLED, memo.vals)
+        end
+        @test Dagger.cached_default_option(Val(:meta), int_sig) === true
+    end)
 end
 
 @testset "Scope propagation" begin
@@ -114,12 +140,12 @@ end
     sf = SpecialFunc(0)
     obj = Dagger.tochunk(42)
     if nprocs() > 1
-        Dagger.with_options(;scope=Dagger.ExactScope(Dagger.ThreadProc(first_wid,1))) do
+        Dagger.with_options(;scope=Dagger.ExactScope(Dagger.first_thread_proc(first_wid))) do
             @test fetch(Dagger.@spawn sf(obj)) == 0
             @test fetch(Dagger.@spawn sf(obj)) == 0
         end
     end
-    Dagger.with_options(;scope=Dagger.ExactScope(Dagger.ThreadProc(1,1)), meta=true) do
+    Dagger.with_options(;scope=Dagger.ExactScope(Dagger.first_thread_proc(1)), meta=true) do
         @test fetch(Dagger.@spawn sf(obj)) == 43
         @test fetch(Dagger.@spawn sf(obj)) == 43
     end
@@ -130,7 +156,7 @@ end
     # filter, or reorder them, however many tasks are spawned.
     scoped_props = Symbol[:scope]
     Dagger.with_options(; propagates=scoped_props,
-                          scope=Dagger.ExactScope(Dagger.ThreadProc(1,1))) do
+                          scope=Dagger.ExactScope(Dagger.first_thread_proc(1))) do
         @test fetch(Dagger.@spawn 1+1) == 2
         @test fetch(Dagger.@spawn 1+1) == 2
     end

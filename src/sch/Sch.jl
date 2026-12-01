@@ -916,6 +916,47 @@ function schedule_one_guarded!(state, task::Thunk, procs)
     return
 end
 
+# Build the failure diagnostic from metadata. Rendering a callable or a scope can
+# execute user code before set_failed! has signaled the waiting task.
+function scheduling_name(name::Symbol)
+    limit = 96
+    # A symbol's null-terminated spelling can be arbitrarily long. Copy only the
+    # prefix and retain complete UTF-8 characters.
+    GC.@preserve name begin
+        ptr = Base.unsafe_convert(Ptr{UInt8}, name)
+        for i in 1:limit
+            iszero(unsafe_load(ptr, i)) && return unsafe_string(ptr, i - 1)
+        end
+        n = limit
+        iszero(unsafe_load(ptr, n + 1)) && return unsafe_string(ptr, n)
+        while n > 0 && (unsafe_load(ptr, n + 1) & 0xc0) == 0x80
+            n -= 1
+        end
+        return unsafe_string(ptr, n) * "…"
+    end
+end
+
+function scheduling_function_name(@nospecialize(f))
+    T = f isa Chunk ? getfield(f, :chunktype) : typeof(f)
+    return T isa DataType ? scheduling_name(nameof(T)) : "callable"
+end
+
+function scheduling_scope_name(@nospecialize(scope))
+    name = scheduling_name(nameof(typeof(scope)))
+    if scope isa Dagger.ExactScope
+        proc = scope.processor
+        if proc isa Dagger.ThreadProc
+            return "$name(worker=$(proc.owner), thread=$(proc.tid))"
+        end
+        return "$name(worker=$(scope.parent.wid), processor=$(scheduling_name(nameof(typeof(proc)))))"
+    elseif scope isa Dagger.ProcessScope
+        return "$name(worker=$(scope.wid))"
+    elseif scope isa Dagger.UnionScope
+        return "$name($(length(scope.scopes)) members)"
+    end
+    return name
+end
+
 """
     schedule_one!(state, task[, procs])
 
@@ -996,6 +1037,7 @@ concurrently across threads.
     options = task.options
     Dagger.options_merge!(options, state.sch_options)
     Dagger.populate_defaults!(options, sig)
+    accel = something(options.acceleration, current_acceleration())
 
     # Calculate scope.  Errors are stored in `scope_ex` and applied in Phase 3.
     local scope
@@ -1028,6 +1070,14 @@ concurrently across threads.
         end
     end
 
+    if scope_ex === nothing
+        preplaced = Dagger.preplaced_scope(accel, options)
+        if preplaced !== nothing
+            scope = constrain(scope, preplaced)
+            scope isa InvalidScope && (scope_ex = SchedulingException("Preplaced processor is outside the task scope"))
+        end
+    end
+
     if scope_ex !== nothing
         # scope is invalid — fail the task under state.lock (set_failed! requires it)
         lock(state.lock) do
@@ -1045,8 +1095,6 @@ concurrently across threads.
     # processors, imposes a deterministic processor order, and (under uniform
     # execution) makes selection ignore rank-local capacity/occupancy so every
     # rank picks the same processor for this task.
-    accel = something(options.acceleration, current_acceleration())
-
     sorted_procs = @reusable_vector :schedule_one!_sorted_procs Processor OSProc() 32
     if uniform_execution(accel)
         # Measured costs are rank-local, so under uniform execution the
@@ -1071,6 +1119,7 @@ concurrently across threads.
     # Select the best available processor and reserve time pressure optimistically.
     # These operations use their own fine-grained locks — no state.lock needed.
     scheduled = false
+    no_proc_diag = ""   # filled only when no processor could be chosen, to say why in the exception
     local best_loc, best_spec
     for proc in sorted_procs
         gproc = get_parent(proc)
@@ -1105,6 +1154,11 @@ concurrently across threads.
             end
         end
     end
+    if !scheduled
+        no_proc_diag = string(" for task ", task.id, " (", scheduling_function_name(task.f), "): ", length(sorted_procs),
+                              " candidate processor(s) after scope ", scheduling_scope_name(scope),
+                              ", ", length(procs_filt), " processor(s) known to this scheduler")
+    end
     empty!(sorted_procs)
 
     # Phase 3 — brief state.lock hold: fire or fail the task.
@@ -1120,7 +1174,7 @@ concurrently across threads.
         if scheduled
             fire_tasks!(ctx, best_loc, [best_spec], state, restore_ready)
         else
-            ex = SchedulingException("No processors available, try widening scope")
+            ex = SchedulingException("No processors available, try widening scope" * no_proc_diag)
             set_failed!(state, task; ex)
             @dagdebug task :schedule "No processors available, skipping"
             # `task` was already credited to `running_count` when it entered
@@ -1736,9 +1790,14 @@ proc_state(proc::Processor) = proc_state(Dagger.get_tls().sch_uid, proc)
 
 task_tid_for_processor(::Processor) = nothing
 task_tid_for_processor(proc::Dagger.ThreadProc) = proc.tid
-# The thread the task for `task` should run on at `proc`. An acceleration whose processor wraps
-# a `ThreadProc` overrides this so the task starts pinned where `execute!(::ThreadProc)` would
-# otherwise have to create a second pinned task, hand the call over and wait for it.
+"""
+    task_tid_for_processor(proc, task)
+
+Return `nothing` for a migratable task, or the fixed thread assigned to `proc`.
+An acceleration wrapping a `ThreadProc` can opt individual tasks into that
+processor's pinned launch path. Every non-`nothing` result for a given processor
+must name the same thread: pooled tasks are pinned once and reused.
+"""
 task_tid_for_processor(proc::Processor, task) = task_tid_for_processor(proc)
 
 stealing_permitted(::Processor) = true
@@ -2023,6 +2082,10 @@ function (dts::DoTaskSpec)()
                     if haskey(istate.tasks, tid)
                         delete!(istate.tasks, tid)
                         delete!(istate.task_specs, tid)
+                        # Registered with `task_specs`, so dropped with it: a
+                        # token left behind looks like a not-yet-started task
+                        # to `cancel!`, which would "cancel" it again
+                        delete!(istate.cancel_tokens, tid)
                         if !(tid in istate.cancelled)
                             istate.proc_occupancy[] -= task.est_occupancy
                             istate.time_pressure[] -= task.est_time_util
@@ -2030,7 +2093,6 @@ function (dts::DoTaskSpec)()
                             # Task was cancelled, so occupancy and pressure are
                             # already reduced
                             pop!(istate.cancelled, tid)
-                            delete!(istate.cancel_tokens, tid)
                             was_cancelled = true
                         end
                         return true
@@ -2220,6 +2282,7 @@ struct MoveCtx{A<:Dagger.Acceleration,P<:Processor}
     to_proc::P
     thunk_id::Int
     f::Any
+    options::Options
 end
 
 """
@@ -2237,7 +2300,7 @@ function maybe_async_move!(arg, mctx::MoveCtx)
     end
     #=FIXME:REALLOC_TASKS=#
     return schedule_argument_move(mctx.accel, mctx.thunk_id,
-                                  () -> move_one_argument!(arg, mctx))
+                                  () -> move_one_argument!(arg, mctx), mctx.options, Dagger.value(arg))
 end
 
 function move_one_argument!(arg, mctx::MoveCtx)
@@ -2411,7 +2474,7 @@ Executes a single task specified by `task` on `to_proc`.
     # rank-uniform tags derived from the thunk ID; they must run sequentially
     # in argument order (FIFO tag matching), with the thunk's TID in scope
     accel = something(options.acceleration, current_acceleration())
-    mctx = MoveCtx(ctx, accel, to_proc, thunk_id, f)
+    mctx = MoveCtx(ctx, accel, to_proc, thunk_id, f, options)
     fetch_tasks = nothing
     for arg in _data
         t = maybe_async_move!(arg, mctx)

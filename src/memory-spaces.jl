@@ -145,8 +145,8 @@ Keep freed memory in the process heap instead of returning it to the system (gli
 buffer of up to 16 MB comes from the heap, not from its own `mmap`, and the heap's free top is
 not trimmed. Datadeps slots and received tiles are libc buffers of tens to hundreds of KB that
 are allocated and freed in every region; with glibc's defaults each one is a fresh `mmap` or a
-trimmed heap top, so every use pays page faults (received tiles at ~0.7 GB/s). Called when the
-MPI acceleration starts (where tiles cross ranks). Returns whether the settings were applied;
+trimmed heap top, so every use pays page faults (received tiles at ~0.7 GB/s). Apply explicitly with `Dagger.tune_malloc!()` if this process should retain freed tile buffers.
+MPI activation leaves the allocator policy unchanged. Returns whether the settings were applied;
 a no-op elsewhere.
 """
 function tune_malloc!()
@@ -205,7 +205,11 @@ function move!(dep_mod, to_space::MemorySpace, from_space::MemorySpace, to::Chun
         from_w = root_worker_id(from_space)
         # TODO: Use dep_mod to fetch with less memory usage
         from_raw = to_w == from_w ? unwrap(from) : fetch_copy_source(from, to)
-        move!(dep_mod, to_space, from_space, to_raw, from_raw)
+        if dep_mod === aliasing_root
+            move!(identity, to_space, from_space, aliasing_root(to_raw), aliasing_root(from_raw))
+        else
+            move!(dep_mod, to_space, from_space, to_raw, from_raw)
+        end
     end
     return
 end
