@@ -2,8 +2,11 @@
     proc = first(filter(p -> p isa Dagger.ThreadProc, Dagger.get_processors(Dagger.OSProc())))
     Dagger.with_options(;scope=Dagger.ExactScope(proc)) do
         for T in (Float64, ComplexF64)
-            for (diagonal, expected) in (([0,0],1), ([1,0],2), ([0,1],1), ([1,2,0,4],3))
-                A = Matrix(Diagonal(T.(diagonal)))
+            cases = [(Matrix(Diagonal(T.(d))), info) for (d,info) in
+                     (([0,0],1), ([1,0],2), ([0,1],1), ([1,2,0,4],3))]
+            append!(cases, [(T[1 2; 2 4],2), (T[0 1; 0 2],1),
+                            (T[1 0 2 0; 0 1 0 2; 2 0 4 0; 0 2 0 4],3)])
+            for (A, expected) in cases
                 DA = distribute(copy(A), Blocks(2,2))
                 factor = lu(DA, RowMaximum(); check=false)
                 @test factor.info == expected
