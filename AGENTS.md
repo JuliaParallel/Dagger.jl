@@ -1245,3 +1245,15 @@ this section verbatim). Each entry is one bullet starting with `- `.
     a CPU fallback cannot exercise a GPU-only method containing that lookup;
     an actual device-dispatch check caught the mistake after the CPU suite
     passed.
+
+112. **A failed datadeps region can still have live sibling users.**
+    `wait_all(check_errors=true)` fetches tasks in submission order and returns
+    the first exception without joining the remaining siblings. Returning from
+    that region is therefore insufficient proof that a temporary buffer can
+    be copied back or freed. Capture forwarded tasks in an outer queue and
+    wait for completion without fetching their failures before releasing owned
+    memory. Cover initial copy-in and erroring copyback too. If an asynchronous
+    or deferred submitter still owns unlaunched users, retain their ordinary
+    managed buffers rather than freeing memory they may subsequently access.
+    Test this with a real failing task and a sibling held behind a gate; an
+    allocation-count or numerical-success test cannot expose the lifetime gap.
