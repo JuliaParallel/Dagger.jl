@@ -95,11 +95,19 @@ end
 
 function apply_values!(cache::MetricsCache, ms::MetricsSpec, mod::Module, context::Symbol,
                        key::K, values::Tuple) where K
-    journal = get_journal(cache)
     bulk_update!(cache) do c
-        ctx = pending_context!(c, mod, context, K)
-        _apply_metric_values!(ctx, journal, mod, context, key, ms.metrics, values)
+        _apply_values_locked!(c, ms, mod, context, key, values)
     end
+    return
+end
+
+# The named barrier preserves concrete descriptor/value tuple types when the
+# journal is fetched under the cache lock, rather than captured before it.
+function _apply_values_locked!(cache::MetricsCache, ms::MetricsSpec, mod::Module,
+                               context::Symbol, key::K, values::Tuple) where K
+    journal = get_journal(cache)
+    ctx = pending_context!(cache, mod, context, K)
+    _apply_metric_values!(ctx, journal, mod, context, key, ms.metrics, values)
     return
 end
 
