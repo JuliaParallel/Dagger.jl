@@ -1242,3 +1242,12 @@ this section verbatim). Each entry is one bullet starting with `- `.
    tracing and use ordinary Datadeps fallback; an empty set is still eligible.
    Regression controls need fresh sets because ordinary submission normalizes
    a syncdeps set in place.
+
+113. **A new task option needs its signature-default slot too.** Adding a
+    field to `Options` does not automatically connect `@option` defaults to
+    actual task submission. Add its `maybe_default!` entry and grow
+    `SignatureDefaultMemo.vals` together. Otherwise direct `default_option`
+    calls succeed while the task silently receives `nothing`, including a
+    lost requirement such as Reactant's `must_load`. Check actual spawned
+    tasks, keyword signatures, memo reuse and explicit-option precedence;
+    constructor or direct-default tests alone miss the integration gap.
