@@ -1,4 +1,13 @@
 function test_linalg_core(AT)
+    @testset "Exact symmetry checks on device-backed tile views" begin
+        for A in ([2.0 1; 1 3], ComplexF64[2 im; -im 3],
+                  ComplexF64[2 im; im 3], [2.0 1; 0 3],
+                  [NaN 1.0; 1.0 3.0], ComplexF64[im 0; 0 1])
+            tiled = view(AT(A), Blocks(2, 2))
+            @test issymmetric(tiled) == issymmetric(A)
+            @test ishermitian(tiled) == ishermitian(A)
+        end
+    end
     @testset "Tiled views preserve partial edge blocks" begin
         reference = reshape(Float32.(1:15), 3, 5)
         tiled = view(AT(reference), Blocks(2, 3))

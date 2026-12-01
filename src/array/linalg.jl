@@ -237,6 +237,16 @@ function is_cross_symmetric(A1, A2)
     rtol = sqrt(eps(Tf))
     return _frobenius_norm(A1 - B) <= rtol * max(_frobenius_norm(A1), _frobenius_norm(B))
 end
+_issymmetric_chunk(A) = issymmetric(A)
+_ishermitian_chunk(A) = ishermitian(A)
+# Match GPUArrays' reduction for bare arrays, also handling device-backed
+# SubArrays whose stdlib predicates scalar-index. Fuse the comparison into the
+# reduction rather than allocating a tile-sized boolean array.
+_issymmetric_chunk(A::GPUArraysCore.AnyGPUMatrix) =
+    size(A, 1) == size(A, 2) && mapreduce(==, &, A, LinearAlgebra.transpose(A); init=true)
+_ishermitian_chunk(A::GPUArraysCore.AnyGPUMatrix) =
+    size(A, 1) == size(A, 2) && mapreduce(==, &, A, adjoint(A); init=true)
+
 function LinearAlgebra.issymmetric(A::DArray{T,2}) where T
     if size(A, 1) != size(A, 2)
         return false
@@ -261,7 +271,7 @@ function LinearAlgebra.issymmetric(A::DArray{T,2}) where T
     to_check = DTask[]
     Dagger.spawn_datadeps() do
         for i in 1:mt
-            push!(to_check, Dagger.@spawn issymmetric(In(Ac[i, i])))
+            push!(to_check, Dagger.@spawn _issymmetric_chunk(In(Ac[i, i])))
         end
         for i in 2:mt
             for j in 1:i-1
@@ -296,7 +306,7 @@ function LinearAlgebra.ishermitian(A::DArray{T,2}) where T
     to_check = DTask[]
     Dagger.spawn_datadeps() do
         for i in 1:mt
-            push!(to_check, Dagger.@spawn ishermitian(In(Ac[i, i])))
+            push!(to_check, Dagger.@spawn _ishermitian_chunk(In(Ac[i, i])))
         end
         for i in 2:mt
             for j in 1:i-1
@@ -312,7 +322,7 @@ end
 # reduction via mapreduce); for CPU arrays uses LAPACK.chkfinite. Throws
 # ArgumentError("matrix has Inf or NaN") if any element is non-finite.
 function _chkfinite_chunk(A)
-    if A isa GPUArraysCore.AbstractGPUArray
+    if A isa GPUArraysCore.AnyGPUArray
         all(isfinite, A) || throw(ArgumentError("matrix has Inf or NaN"))
     else
         LinearAlgebra.LAPACK.chkfinite(A)
