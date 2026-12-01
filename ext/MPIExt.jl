@@ -3072,7 +3072,7 @@ function Dagger.allgather_tasks(accel::MPIAcceleration, tasks::AbstractVector)
     end
     failure === nothing || throw(failure[2])
     all(filled) || error("Dagger.allgather_tasks: no process owned the result of task $(findfirst(!, filled))")
-    return Any[v for v in values]
+    return values
 end
 
 # One blob per rank from a vector with one element per rank; a wrong length or an element that cannot be sent becomes an
