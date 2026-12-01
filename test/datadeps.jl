@@ -1054,10 +1054,12 @@ function test_datadeps(;args_chunks::Bool,
     for proc in exec_procs
         @test proc in scope_procs
     end
-    for proc in scope_procs
-        proc == Dagger.ThreadProc(1, 1) && continue
-        @test proc in exec_procs
-    end
+    # The unpinned tasks may all finish on one eligible processor. Exercise
+    # each processor in the outer scope with an explicitly placed task.
+    scoped_procs = fetch.(Dagger.spawn_datadeps() do
+        [Dagger.@spawn scope=ExactScope(proc) Dagger.task_processor() for proc in scope_procs]
+    end)
+    @test scoped_procs == scope_procs
 
     # Inner Scope
     @test_throws Dagger.Sch.SchedulingException Dagger.spawn_datadeps() do
@@ -1280,6 +1282,138 @@ end
             end
             fetch(result) ≈ sum(A)
         end
+    end
+end
+
+@everywhere read_only_sum(X) = (sum(X); nothing)
+@testset "A copied replica is not copied again, hierarchical=$hierarchical" for hierarchical in (false, true)
+    # A copy leaves the history holding only the copy into its destination, so
+    # a reader in the *other* space used to see "the owner is over there" and
+    # copy the unchanged data back, and again forward for the next reader.
+    if nprocs() >= 2
+        w_home = myid()
+        w_other = first(workers())
+        @test w_home != w_other
+        A = rand(4, 4)
+        logs = with_logs() do
+            Dagger.spawn_datadeps(; hierarchical) do
+                for i in 1:6
+                    w = isodd(i) ? w_other : w_home
+                    Dagger.@spawn scope=Dagger.scope(worker=w) read_only_sum(In(A))
+                end
+            end
+        end
+        ncopies = 0
+        for wl in keys(logs)
+            _logs = logs[wl]
+            for idx in 1:length(_logs[:core])
+                core_log = _logs[:core][idx]
+                if core_log.category == :datadeps_copy && core_log.kind == :finish
+                    ncopies += 1
+                end
+            end
+        end
+        @test ncopies == 1
+
+        # A write invalidates the other replica: the next reader there copies again.
+        B = zeros(4, 4)
+        logs = with_logs() do
+            Dagger.spawn_datadeps(; hierarchical) do
+                Dagger.@spawn scope=Dagger.scope(worker=w_other) read_only_sum(In(B))
+                Dagger.@spawn scope=Dagger.scope(worker=w_home) mut_V!(InOut(B))
+                Dagger.@spawn scope=Dagger.scope(worker=w_other) read_only_sum(In(B))
+                Dagger.@spawn scope=Dagger.scope(worker=w_home) read_only_sum(In(B))
+            end
+        end
+        ncopies = 0
+        for wl in keys(logs)
+            _logs = logs[wl]
+            for idx in 1:length(_logs[:core])
+                core_log = _logs[:core][idx]
+                if core_log.category == :datadeps_copy && core_log.kind == :finish
+                    ncopies += 1
+                end
+            end
+        end
+        # copy out, (write at home), copy out again after the write
+        @test ncopies == 2
+        @test all(==(1), B)
+    end
+end
+
+@testset "Current replicas still prune obsolete history" begin
+    state = Dagger.DataDepsState()
+    A, B = zeros(8), zeros(8)
+    arg, replica = Dagger.tochunk(A), Dagger.tochunk(B)
+    origin = Dagger.memory_space(arg)
+    # Seed a second space's metadata directly: this fixture tests the history
+    # walk without doing any remote copies or accessing these pointer spans.
+    remote = Dagger.CPURAMMemorySpace(myid() + 1)
+    arg_w = Dagger.ArgumentWrapper(arg, identity)
+    state.arg_origin[arg] = origin
+    state.remote_arg_to_original[arg] = arg
+    local_ainfo = Dagger.populate_argument_info!(state, arg_w, origin)
+    replica_w = Dagger.ArgumentWrapper(replica, identity)
+    remote_ainfo = Dagger.AliasingWrapper(Dagger.ObjectAliasing(
+        Dagger.RemotePtr{Cvoid}(UInt(pointer(B)), remote), sizeof(B)))
+    state.remote_arg_w[arg_w][remote] = replica_w
+    state.ainfo_cache[replica_w] = remote_ainfo
+    state.ainfo_arg[remote_ainfo] = Set((replica_w,))
+    state.remote_arg_to_original[replica] = arg
+    task = Dagger.@spawn identity(1)
+    fetch(task)
+    older = Dagger.HistoryEntry(remote_ainfo, remote, 1, task)
+    # The latest event is a copy into the replica; the origin remains current.
+    latest = Dagger.HistoryEntry(remote_ainfo, remote, 2, task)
+    state.arg_history[arg_w] = fill(older, 100000)
+    push!(state.arg_history[arg_w], latest)
+    state.arg_current[arg_w] = Set{Dagger.MemorySpace}((origin,))
+    remainder, cutoff = Dagger.compute_remainder_for_arg!(state, origin, arg_w, 3)
+    @test remainder isa Dagger.NoAliasing && cutoff == 0
+    Dagger.truncate_history!(state, arg_w)
+    @test state.arg_history[arg_w] == [latest]
+    @test state.arg_current[arg_w] == Set((origin,))
+end
+
+@everywhere set_to!(Y, v) = (Y .= v; nothing)
+@everywhere collect_view(V) = collect(V)
+@testset "First seen after an overlapping write elsewhere: not current at the origin" begin
+    # An argument has no `arg_current` entry until something writes or copies
+    # it, but an overlapping write made before it was first seen is already in
+    # its history. Its origin must not be taken as current then: copies are
+    # skipped on the strength of `arg_current`, so the reader would see stale data.
+    if nprocs() >= 2
+        w_home = myid()
+        w_b = first(workers())
+        # Task-write path: W (inside V) is written at V's origin, which used to
+        # mark V current there although M's write on `w_b` overlaps V.
+        X = zeros(10)
+        M = view(X, 1:5); V = view(X, 2:4); W = view(X, 3:3)
+        r = Ref{Any}()
+        Dagger.spawn_datadeps() do
+            Dagger.@spawn scope=Dagger.scope(worker=w_b) set_to!(InOut(M), 1.0)
+            Dagger.@spawn scope=Dagger.scope(worker=w_b) collect_view(In(V))  # V first seen; no copy needed on w_b
+            Dagger.@spawn scope=Dagger.scope(worker=w_home) set_to!(InOut(W), 2.0)
+            r[] = Dagger.@spawn scope=Dagger.scope(worker=w_home) collect_view(In(V))
+        end
+        @test fetch(r[]) == [1.0, 2.0, 1.0]
+        @test X[1:6] == [1.0, 1.0, 2.0, 1.0, 1.0, 0.0]
+    end
+    if nprocs() >= 3
+        w_home = myid()
+        w_b, w_c = workers()[1], workers()[2]
+        # Copy path: V is first seen when it is copied to `w_c`, which used to
+        # list V's origin as current alongside `w_c`.
+        X = zeros(10)
+        M = view(X, 1:5); V = view(X, 2:4)
+        r = Ref{Any}()
+        Dagger.spawn_datadeps() do
+            Dagger.@spawn scope=Dagger.scope(worker=w_b) set_to!(InOut(M), 1.0)
+            Dagger.@spawn scope=Dagger.scope(worker=w_c) collect_view(In(V))  # V first seen; copied to w_c
+            r[] = Dagger.@spawn scope=Dagger.scope(worker=w_home) collect_view(In(V))
+        end
+        @test fetch(r[]) == [1.0, 1.0, 1.0]
+        @test X[1:6] == [1.0, 1.0, 1.0, 1.0, 1.0, 0.0]
     end
 end
 

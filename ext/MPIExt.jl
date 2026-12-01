@@ -705,6 +705,28 @@ partition_affinity_id(proc::MPIProcessor) = proc.rank
 partition_affinity_id(proc::MPIOSProc) = proc.rank
 
 function processors(memSpace::MPIMemorySpace)
+    # Building the sorted list of a space sorts by `short_name` strings: 1.2 us
+    # and 63 allocations per call at 4 threads, 23 us and 1086 at 16 (laptop), on
+    # paths that run several times per task (`first(processors(space))` in
+    # planning, copies and frees). So it is built once per space and processor
+    # generation (the list changes only when processor callbacks do, see
+    # `Dagger.processor_generation`); each call gets a copy, because callers may
+    # modify what they receive.
+    # N.B. The generation is read before the list is built: a list built while
+    # the callbacks change is stored under the old generation and never served.
+    gen = Dagger.processor_generation()
+    # Every table access holds the lock: a new space can then be inserted
+    # without cloning all previously cached spaces. Copy only the result, so
+    # callers cannot mutate the stored processor list.
+    cached = lock(MPI_SPACE_PROCS_LOCK) do
+        snap = @atomic MPI_SPACE_PROCS.snap
+        if snap.generation == gen
+            value = get(snap.table, memSpace, nothing)
+            value === nothing || return copy(value::Vector{Processor})
+        end
+        return nothing
+    end
+    cached === nothing || return cached
     rawProc = Processor[]
     for innerProc in processors(memSpace.innerSpace)
         push!(rawProc, MPIProcessor(innerProc, memSpace.comm, memSpace.rank))
@@ -718,8 +740,31 @@ function processors(memSpace::MPIMemorySpace)
     # rank-uniform identity (`short_name` of the inner processor) used by
     # `check_uniform`.
     sort!(rawProc; by=p->short_name(p.innerProc))
-    return rawProc
+    lock(MPI_SPACE_PROCS_LOCK) do
+        snap = @atomic MPI_SPACE_PROCS.snap
+        # A newer generation is already stored: this list is out of date
+        snap.generation > gen && return
+        if snap.generation == gen
+            snap.table[memSpace] = rawProc
+        else
+            table = Dict{MPIMemorySpace,Vector{Processor}}(memSpace => rawProc)
+            @atomic MPI_SPACE_PROCS.snap = MPISpaceProcsSnapshot(gen, table)
+        end
+    end
+    return copy(rawProc)
 end
+# The generation snapshot is replaced when callbacks change. Its table is
+# read and extended only under MPI_SPACE_PROCS_LOCK, so a cold pass through S
+# spaces stores O(S) entries instead of copying O(S²) entries for publication.
+mutable struct MPISpaceProcsSnapshot
+    const generation::UInt
+    const table::Dict{MPIMemorySpace,Vector{Processor}}
+end
+mutable struct MPISpaceProcsCache
+    @atomic snap::MPISpaceProcsSnapshot
+end
+const MPI_SPACE_PROCS = MPISpaceProcsCache(MPISpaceProcsSnapshot(UInt(0), Dict{MPIMemorySpace,Vector{Processor}}()))
+const MPI_SPACE_PROCS_LOCK = ReentrantLock()
 
 struct MPIRefID
     tid::UInt32

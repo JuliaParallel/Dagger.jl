@@ -1217,3 +1217,37 @@ this section verbatim). Each entry is one bullet starting with `- `.
     the protocol alone is not enough for them. Test with a remote reader
     *and* a remote writer, in both orders: in one process every slot is the
     argument itself, so none of this is visible.
+
+109. **Once a copy is skipped on `arg_current`, every entry in it must be exact.**
+    A copy looks like a write into its destination, so the history can make a
+    replica made by a copy get copied back and forth.
+    `compute_remainder_for_arg!` therefore skips the copy
+    when `arg_current` lists the target space. That turns `arg_current` from a
+    region-end hint (where a wrong entry was hidden by an overlapping argument's
+    own write-back) into something a mid-region reader trusts. A wrong entry is
+    then a silent stale read, and the final data still comes out correct. The
+    trap is "no entry means current at the origin": an overlapping write made
+    before an argument was first seen is in its merged history but never created
+    an entry. Every place that creates an entry must check the history
+    (`origin_holds_latest`). Test with views: write one on another worker, first
+    touch an overlapping one afterwards, then read it at its origin mid-region,
+    and check the task's result, not just the array after the region.
+    This history check alone does not establish currency across equivalent
+    dependency modifiers: they can describe the same memory while retaining
+    distinct `ArgumentWrapper` records. A write through one must invalidate
+    every equivalent replica before any per-descriptor current set is trusted.
+    Shared ownership and invalidation for that case remain unresolved.
+
+110. **Copy-on-write cache publication can make a cold sweep quadratic.**
+    Cloning the complete MPI space table for every new entry copied O(S²)
+    metadata across S spaces. Lock every table access and mutate it in place
+    instead, replacing it only when processor generation changes. Continue
+    copying the returned vector so callers cannot mutate cached lists, and
+    test concurrent cache publication separately from callback invalidation.
+
+111. **Skipping a data copy must not skip a history-pruning walk.**
+    The current-replica shortcut returns a zero history cutoff. A pruning call
+    still needs the backwards walk to find obsolete entries, even when no
+    bytes need copying; otherwise one remote entry can retain more than
+    100,000 superseded writes indefinitely. Keep the normal copy shortcut and
+    let the pruning query request the full history analysis.

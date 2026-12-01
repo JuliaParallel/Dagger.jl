@@ -118,3 +118,8 @@ end
     # Singular Values
     @test_throws LinearAlgebra.SingularException lu(ones(Blocks(64,64), T, 128, 128)) # FIXME: NoPivot needs to handle info
 end
+
+include(joinpath(@__DIR__, "chkfinite_defs.jl"))
+@testset "chkfinite" begin
+    test_checked_lu_nonfinite()
+end

@@ -222,6 +222,44 @@ end
     @test Dagger.check_uniform(7)
 end
 
+@testset "Processor list of an MPI space follows processor callbacks" begin
+    # `processors(::MPIMemorySpace)` is cached; removing a thread's callback and
+    # putting it back must show in the list both times (every rank does the same)
+    if Threads.nthreads() >= 2
+        space = space_for_rank(rank)
+        before = @inferred Dagger.processors(space)
+        # Returned vectors are private even when their contents came from cache.
+        scratch = Dagger.processors(space)
+        empty!(scratch)
+        @test Dagger.processors(space) == before
+        # Concurrent cold publication and reads must preserve every space.
+        spaces = [space_for_rank(r) for r in 0:nranks-1]
+        expected = Dict(target => Dagger.processors(target) for target in spaces)
+        @sync for i in 1:16
+            Threads.@spawn begin
+                # Exercise the derived cache's generation handshake while
+                # callbacks remain fixed. Their actual removal is checked below.
+                if isodd(i)
+                    Threads.atomic_add!(Dagger.PROCESSOR_GENERATION, UInt(1))
+                end
+                target = spaces[mod1(i, length(spaces))]
+                @test Dagger.processors(target) == expected[target]
+            end
+        end
+        cb_name = Symbol("__cpu_thread_$(Threads.nthreads())__")
+        cb = Dagger.PROCESSOR_CALLBACKS[cb_name]
+        try
+            Dagger.delete_processor_callback!(cb_name)
+            @test length(Dagger.processors(space)) == length(before) - 1
+        finally
+            Dagger.add_processor_callback!(cb, cb_name)
+        end
+        @test Dagger.processors(space) == before
+    end
+end
+
+include("replicas.jl")
+
 @testset "Dependency checks ignore local chunk wrapper identity" begin
     if nranks > 1
         chunk = Dagger.tochunk(zeros(4), proc_for_rank(0), space_for_rank(0))
