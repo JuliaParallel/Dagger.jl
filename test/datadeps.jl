@@ -1605,3 +1605,37 @@ end
     @test length(ordered)==length(unique_args)
     @test ordered!=collect(values(unique_args))
 end
+
+if !Dagger.uniform_execution() && length(Dagger.procs()) > 1
+    @testset "AOT arena reservations share the physical alias key" begin
+        owner = last(Dagger.workers())
+        chunks = Dagger.remotecall_fetch(owner) do
+            A = ones(4, 4)
+            [Dagger.tochunk(A) for _ in 1:3]
+        end
+        proc = first(filter(p -> p isa Dagger.ThreadProc,
+                            collect(Dagger.get_processors(Dagger.OSProc()))))
+        space = only(Dagger.memory_spaces(proc))
+        state = Dagger.DataDepsState()
+        region = Dagger.RegionSlotArenas()
+        task = Dagger.DTask(rand(UInt), Dagger.ThunkFuture(), Dagger.DTaskMetadata(Nothing))
+        spec = Dagger.DTaskSpec((Dagger.TypedArgument(1, identity),
+            Dagger.TypedArgument(2, Dagger.In(chunks[1])),
+            Dagger.TypedArgument(3, Dagger.In(chunks[2])),
+            Dagger.TypedArgument(4, Dagger.Deps(chunks[3], Dagger.In(UpperTriangular)))), Dagger.Options())
+        try
+            Dagger.with(Dagger.DATADEPS_REGION_ARENAS => region) do
+                Dagger.prefill_slot_pool!(state, [Dagger.DTaskPair(spec, task)],
+                                        Dict{Dagger.DTask,Dagger.Processor}(task => proc))
+                slots = [Dagger.generate_slot!(state, space, chunk) for chunk in chunks]
+                arenas = state.slot_pool.arenas[space]
+                @test length(unique(map(Dagger._identity_hash, chunks))) == 3
+                @test length(unique(map(slot -> slot.handle, slots))) == 1
+                @test sum(arena.capacity for arena in arenas) == 128
+                @test sum(arena.used for arena in arenas) == 128
+            end
+        finally
+            Dagger.free_region_arenas!(region)
+        end
+    end
+end

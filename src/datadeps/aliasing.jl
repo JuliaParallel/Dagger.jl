@@ -1784,7 +1784,7 @@ function prefill_slot_pool!(state::DataDepsState, pairs::Vector{DTaskPair}, sche
     # JIT planning enables lazy arenas without any AOT reservations.
     isempty(schedule) && return
     bytes = Dict{CPURAMMemorySpace,Int}()
-    seen = Set{Tuple{UInt,MemorySpace}}()
+    seen = Set{Tuple{AbstractAliasing,MemorySpace}}()
     for pair in pairs
         proc = get(schedule, pair.task, nothing)
         proc === nothing && continue
@@ -1809,7 +1809,8 @@ function _count_arg_slot!(bytes, seen, accel, v, to_space)
     direct === nothing && return
     T, header = direct
     _arena_slot_type(T, to_space) || return
-    id = (_identity_hash(arg), to_space)
+    # Match aliased_object!: distinct Chunk handles can describe one buffer.
+    id = (aliasing(accel, arg, identity), to_space)
     id in seen && return
     push!(seen, id)
     bytes[to_space] = get(bytes, to_space, 0) + _arena_aligned(_arena_slot_bytes(T, header))
