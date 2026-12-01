@@ -199,6 +199,19 @@ with rank information:
 - `MPIMemorySpace` — a rank-stamped [memory space](data-management.md)
   (CPU RAM, or device VRAM) used to track where data resides.
 
+An MPI CPU task whose scope permits every default-pool thread of its rank can
+run on any free default-pool thread when its function and arguments are also
+compatible with every CPU thread. A scope or extension compatibility predicate
+that excludes any of those threads keeps the task on the scheduler's selected
+thread. `Dagger.task_processor()`
+reports the MPI processor for the thread executing that query; a migratable task
+can observe a different thread after yielding. Interactive threads remain outside
+the CPU processor pool.
+
+MPI activation leaves process allocator settings unchanged. Applications that
+want glibc to retain freed tile buffers can explicitly call `Dagger.tune_malloc!()`;
+the setting applies to the whole process and persists after MPI deactivation.
+
 You can enumerate the processors of the cluster (useful for building scopes):
 
 ```julia

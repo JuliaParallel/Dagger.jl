@@ -471,8 +471,12 @@ test_assignment_strategy(:cyclicrow, get_cyclicrow_procgrid)
 test_assignment_strategy(:cycliccol, get_cycliccol_procgrid)
 
 @testset "OSProc ID Array Assignment (AbstractArray{<:Int, N})" begin
+    # Each worker's first CPU thread, which is not thread 1 when the worker
+    # has an interactive thread
+    first_tid(proc) = proc == myid() ? first(Threads.threadpooltids(:default)) :
+        remotecall_fetch(() -> first(Threads.threadpooltids(:default)), proc)
     function get_random_threadprocs(proc_ids)
-        [ThreadProc(proc, 1) for proc in proc_ids]
+        [ThreadProc(proc, first_tid(proc)) for proc in proc_ids]
     end
 
     rand_osproc_ids_A = rand(procs(), 3, 2, 2)
