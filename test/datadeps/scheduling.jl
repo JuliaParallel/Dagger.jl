@@ -2459,3 +2459,20 @@ using Logging: with_logger, NullLogger
         @test length(partial.results) == 1
     end
 end
+
+@testset "Partial AOT partitions respect suffix compute scope" begin
+    p1=Dagger.ThreadProc(1,1);p2=Dagger.ThreadProc(2,1)
+    pairs=Dagger.DTaskPair[]
+    metas=Dagger.HierarchicalTaskMeta[]
+    for (id,proc) in enumerate((p1,p2))
+        spec=Dagger.DTaskSpec(Dagger.Argument[],Dagger.Options(;compute_scope=Dagger.ExactScope(proc)))
+        task=Dagger.DTask(UInt(id),Dagger.ThunkFuture(),Dagger.DTaskMetadata(Any))
+        pair=Dagger.DTaskPair(spec,task);push!(pairs,pair)
+        push!(metas,Dagger.HierarchicalTaskMeta(pair,nothing,false,false,Dagger.HierarchicalTaskInfo[],Int[]))
+    end
+    mapping,np,pp,mw=Dagger.partition_by_assigned_worker(pairs,
+        Dict{Dagger.DTask,Dagger.Processor}(pairs[1].task=>p1),metas,Dagger.Processor[p1,p2])
+    @test pp[mapping[2]]==Dagger.Processor[p2]
+    @test_throws Dagger.Sch.SchedulingException Dagger.partition_by_assigned_worker(pairs,
+        Dict{Dagger.DTask,Dagger.Processor}(pairs[1].task=>p1),metas,Dagger.Processor[p1])
+end

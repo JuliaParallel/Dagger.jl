@@ -655,37 +655,52 @@ function partition_by_assigned_worker(seen_tasks::Vector{DTaskPair},
     known_workers = Set{Int}(keys(procs_by_worker))
 
     task_worker = Vector{Int}(undef, n)
+    sorted_workers = sort!(collect(known_workers))
+    eligible_workers = Set{Int}()
+    affinity = Dict{Int,Int}()
+    default_scope = DefaultScope()
     for v in 1:n
         task = seen_tasks[v].task
+        task_scope = @something(task_metas[v].pair.spec.options.compute_scope,
+                                task_metas[v].pair.spec.options.scope, default_scope)
+        empty!(eligible_workers)
+        for wid in sorted_workers
+            for candidate in procs_by_worker[wid]
+                if proc_in_scope(candidate, task_scope)
+                    push!(eligible_workers, wid)
+                    break
+                end
+            end
+        end
+        isempty(eligible_workers) && throw(Sch.SchedulingException(
+            "No compatible processor for hierarchical task $v"))
         proc = get(schedule, task, nothing)
         if proc !== nothing
             wid = root_worker_id(only(memory_spaces(proc)))
-            if wid in known_workers
+            if wid in eligible_workers && proc_in_scope(proc, task_scope)
                 task_worker[v] = wid
                 continue
             end
         end
-        # Fallback: affinity by arg data ownership.
-        affinity = Dict{Int,Int}()
+        # A partial AOT mapping must still honor every suffix task's scope.
+        # Reuse the scratch maps across tasks; affinity never widens eligibility.
+        empty!(affinity)
         for dep in task_metas[v].deps
             arg_wid = root_worker_id(memory_space(dep.arg_w.arg))
-            arg_wid in known_workers || continue
+            arg_wid in eligible_workers || continue
             affinity[arg_wid] = get(affinity, arg_wid, 0) + 1
         end
-        if isempty(affinity)
-            task_worker[v] = first(sort!(collect(known_workers)))
-        else
-            best_wid = 0
-            best_aff = -1
-            for wid in sort!(collect(keys(affinity)))
-                aff = affinity[wid]
-                if aff > best_aff
-                    best_aff = aff
-                    best_wid = wid
-                end
+        best_wid = 0
+        best_aff = -1
+        for wid in sorted_workers
+            wid in eligible_workers || continue
+            aff = get(affinity, wid, 0)
+            if aff > best_aff
+                best_aff = aff
+                best_wid = wid
             end
-            task_worker[v] = best_wid
         end
+        task_worker[v] = best_wid
     end
 
     used_workers = Int[]
