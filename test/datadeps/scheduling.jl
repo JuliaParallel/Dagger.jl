@@ -2886,3 +2886,13 @@ end
         @test isfinite(objective)
     end
 end
+
+@static if Base.find_package("JuMP") !== nothing && Base.find_package("HiGHS") !== nothing
+    @testset "MILP horizon includes nonempty-graph transfers" begin
+        extension=Base.get_extension(Dagger,:JuMPExt)
+        task_times=ones(2,2);transfers=Dict((1,2)=>[0.0 10.0;10.0 0.0])
+        @test extension._milp_time_horizon(task_times,transfers)>=12.0
+        @test extension._milp_time_horizon(task_times,Dict())==2.0
+        @test extension._milp_time_horizon(zeros(0,2),Dict())==1.0
+    end
+end

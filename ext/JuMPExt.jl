@@ -46,6 +46,18 @@ function _record_milp_solve_info!(status, objective::Float64)
     return
 end
 
+"""Bound one serial schedule including each edge's worst transfer penalty."""
+function _milp_time_horizon(task_times, edge_times)
+    horizon = 0.0
+    for k in axes(task_times, 1)
+        horizon += maximum(view(task_times, k, :))
+    end
+    for times in values(edge_times)
+        horizon += maximum(times)
+    end
+    return max(horizon, 1.0)
+end
+
 function _milp_compatible_procs(spec, all_procs::Vector{Dagger.Processor})
     task_scope = @something(spec.options.compute_scope, spec.options.scope, DefaultScope())
     return filter(p -> proc_in_scope(p, task_scope), all_procs)
@@ -134,11 +146,11 @@ function Dagger.datadeps_schedule_dag_aot!(sched::JuMPScheduler, schedule, dag_s
     seed_state = ScheduleState()
     greedy_schedule!(seed_state, snap, dag_spec, all_procs)
 
-    # Big-M = sum_k max_w c_{kw} is a provable upper bound on any feasible
-    # makespan (all-serial on slowest procs). Tighter than DagScheduler.jl's
-    # 1.5× multiplier, improves the LP relaxation.
-    big_m = sum(maximum(view(task_times, k, :)) for k in 1:n_tasks; init=0.0)
-    big_m = max(big_m, 1.0)
+    # A serial schedule can pay both computation and every edge's transfer.
+    # Include worst-case transfers so nonempty DAGs are not made infeasible by
+    # a compute-only start/makespan cap. Ordinary edgeless captures keep the
+    # same compute-only bound; the broader MILP/EFT model remains unchanged.
+    big_m = _milp_time_horizon(task_times, γ)
 
     model = Model(sched.optimizer)
     JuMP.set_silent(model)
