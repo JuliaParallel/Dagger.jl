@@ -4,7 +4,7 @@ const SPMD_INIT = TaskLocalValue{Bool}(()->false)
 const SPMD_RANK = TaskLocalValue{Int}(()->0)
 const SPMD_SIZE = TaskLocalValue{Int}(()->1)
 const SPMD_SCOPE = TaskLocalValue{AbstractScope}(()->AnyScope())
-const SPMD_ALL_CHANNELS = TaskLocalValue{Matrix{Union{RemoteChannel,Nothing}}}(()->Matrix{RemoteChannel}(undef, 1, 1))
+const SPMD_ALL_CHANNELS = TaskLocalValue{Matrix{Union{RemoteChannel,Nothing}}}(()->fill!(Matrix{Union{RemoteChannel,Nothing}}(undef, 1, 1), nothing))
 
 function check_spmd_init()
     if !SPMD_INIT[]
@@ -27,13 +27,14 @@ end
 function spmd(f, nranks::Integer, data...;
               scope::AbstractScope=get_options(:scope, DefaultScope()),
               parallelize::Union{Symbol,Nothing}=nothing)
+    nranks > 0 || throw(ArgumentError("The number of ranks must be positive"))
     # Get all valid processors
     if parallelize === nothing
         all_procs = collect(compatible_processors(scope))
     elseif parallelize == :workers
-        all_procs = filter(proc->proc isa ThreadProc && proc.tid == 1, all_processors())
+        all_procs = collect(filter(proc->proc isa ThreadProc && proc.tid == 1, compatible_processors(scope)))
     elseif parallelize == :threads
-        all_procs = filter(proc->proc isa ThreadProc && proc.owner == 1, all_processors())
+        all_procs = collect(filter(proc->proc isa ThreadProc && proc.owner == 1, compatible_processors(scope)))
     else
         throw(ArgumentError("Invalid parallelization strategy: $parallelize\nValid options are :workers and :threads, or nothing"))
     end
@@ -62,24 +63,30 @@ function spmd(f, nranks::Integer, data...;
     return tasks
 end
 function _spmd_exec(f, rank, nranks, all_chans, scope, data...)
+    previous = (SPMD_INIT[], SPMD_RANK[], SPMD_SIZE[], SPMD_ALL_CHANNELS[], SPMD_SCOPE[])
     SPMD_INIT[] = true
     SPMD_RANK[] = rank
     SPMD_SIZE[] = nranks
     SPMD_ALL_CHANNELS[] = all_chans
     SPMD_SCOPE[] = scope
 
-    result = nothing
     try
         return f(data...)
     finally
-        for chan in SPMD_ALL_CHANNELS[][rank, :]
-            chan === nothing && continue
-            close(chan)
+        try
+            for chan in all_chans[rank, :]
+                chan === nothing && continue
+                close(chan)
+            end
+        finally
+            # Processor tasks can be reused, and a nested call must restore its
+            # enclosing region even when the body or channel cleanup fails.
+            SPMD_INIT[], SPMD_RANK[], SPMD_SIZE[], SPMD_ALL_CHANNELS[], SPMD_SCOPE[] = previous
         end
     end
 end
 
-@warn "Add tags for P2P and collectives" maxlog=1
+# TODO: Add tags for P2P and collectives.
 
 # Peer-to-Peer
 
@@ -102,12 +109,16 @@ function spmd_exchange(value::T) where T
     spmd_exchange!(value, V)
     return V
 end
+# A DArray is a host descriptor containing tile references, not a single
+# allocation with one data memory space. Exchange that descriptor by reference.
+spmd_exchange_space(value) = memory_space(value)
+spmd_exchange_space(::DArray) = CPURAMMemorySpace(myid())
 function spmd_exchange!(value::T, V::Vector{Chunk{T}}) where T
     rank = spmd_rank()
-    space = memory_space(value)
+    space = spmd_exchange_space(value)
     # TODO: Pass space directly
     proc = first(processors(space))
-    value_chunk = Dagger.tochunk(value, proc)
+    value_chunk = Dagger.tochunk(value, proc, space)
     V[rank] = value_chunk
 
     # Send our value to them
