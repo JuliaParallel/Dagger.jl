@@ -200,8 +200,10 @@ with rank information:
   (CPU RAM, or device VRAM) used to track where data resides.
 
 An MPI CPU task whose scope permits every default-pool thread of its rank can
-run on any free default-pool thread. A scope that excludes any of those threads
-keeps the task on the scheduler's selected thread. `Dagger.task_processor()`
+run on any free default-pool thread when its function and arguments are also
+compatible with every CPU thread. A scope or extension compatibility predicate
+that excludes any of those threads keeps the task on the scheduler's selected
+thread. `Dagger.task_processor()`
 reports the MPI processor for the thread executing that query; a migratable task
 can observe a different thread after yielding. Interactive threads remain outside
 the CPU processor pool.

@@ -1279,3 +1279,19 @@ this section verbatim). Each entry is one bullet starting with `- `.
      and make readiness waits poisonable, so no data request depends on a peer
      that already abandoned the task. Preserve live request buffers until MPI
      completes or cancels their transfer when an active wait throws.
+
+114. **Async payloads can permanently pin a reusable task.** A cache setup
+    callback runs only when its slot is created. A later payload that schedules
+    `@async` makes that Task sticky, so a pool advertised as migratable can
+    silently accumulate pinned slots. Retire a formerly migratable slot that
+    becomes sticky; do not unset sticky while its children may still rely on
+    the affinity. Close its channel before publishing readiness, and replace
+    closed slots on dispatch, so a new payload cannot be lost during retirement.
+
+115. **Free-thread execution still needs processor compatibility.** A broad
+    MPI scope does not imply that an extension's `iscompatible_func` or
+    `iscompatible_arg` accepts every CPU thread. Before making a task
+    migratable, check those predicates across its rank's CPU candidates with
+    the scheduler's function/argument types. Otherwise a logically compatible
+    selected processor can execute on an incompatible physical thread. Test
+    restrictive hooks while their sole eligible thread is busy.
