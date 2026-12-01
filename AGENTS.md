@@ -1257,3 +1257,10 @@ this section verbatim). Each entry is one bullet starting with `- `.
     managed buffers rather than freeing memory they may subsequently access.
     Test this with a real failing task and a sibling held behind a gate; an
     allocation-count or numerical-success test cannot expose the lifetime gap.
+
+113. **A dense device destination still needs a packed host source.**
+    Vendor upload methods accept a host Array, while a host SubArray can fall
+    into generic scalar device writes even when it is contiguous. Preserve
+    already-dense host inputs, and collect other host wrappers before the
+    upload. Exercise actual host vector and matrix right-hand sides: an
+    already-device-backed RHS does not cover this transfer path.
