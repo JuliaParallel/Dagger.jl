@@ -2977,8 +2977,25 @@ function mpi_execute_body(proc::MPIProcessor, f, args...; kwargs...)
         return tochunk(result, proc, space; type=typeof(result))
     end
 
+    opts = Dagger.get_tls().task_spec.options
+    owner_state = opts._owner_elision
+
+    # Captured elision is a protocol choice made at submission, independent of
+    # inference here. A declared concrete return type can still infer as Any or
+    # Union{}; ordinary metadata would have no consumer on an elided rank.
+    if mpi_failure_only(opts)
+        if islocal
+            # task_failed! covers failures in f and in argument movement.
+            result = mpi_execute_inner(proc, f, raw_args...; kwargs...)
+            space = mpi_result_space(result, proc)
+            return tochunk(result, proc, space; type=opts.return_type, _owner_elision=owner_state)
+        else
+            space = memory_space(nothing, proc)::MPIMemorySpace
+            return tochunk(nothing, proc, space; type=opts.return_type, _owner_elision=owner_state)
+        end
+    end
+
     plan = mpi_execute_bcast_plan(f, args, proc)
-    owner_state = Dagger.in_task() ? Dagger.get_tls().task_spec.options._owner_elision : nothing
 
     # Concrete + nothrow: type/space known locally and the call cannot throw,
     # so non-owners need no status or metadata traffic. Stamp the inferred
@@ -2997,20 +3014,6 @@ function mpi_execute_body(proc::MPIProcessor, f, args...; kwargs...)
     # Concrete but may throw: broadcast only status (no T/space on the wire).
     # Type inference still skips metadata; poison keeps SPMD aligned on error.
     if !plan.need_type_bcast
-        if mpi_failure_only(Dagger.in_task() ? Dagger.get_tls().task_spec.options : nothing)
-            # Status only on failure (see "Failure-only task status"): nobody waits
-            # for success, so a rank that is not the owner stamps its placeholder at once
-            if islocal
-                # N.B. A failure reaches the other ranks from `task_failed!`, which
-                # covers every way this task can fail, not only an error in `f`
-                result = mpi_execute_inner(proc, f, raw_args...; kwargs...)
-                space = mpi_result_space(result, proc)
-                return tochunk(result, proc, space; type=plan.inferred, _owner_elision=owner_state)
-            else
-                space = memory_space(nothing, proc)::MPIMemorySpace
-                return tochunk(nothing, proc, space; type=plan.inferred, _owner_elision=owner_state)
-            end
-        end
         if islocal
             result = try
                 mpi_execute_inner(proc, f, raw_args...; kwargs...)
