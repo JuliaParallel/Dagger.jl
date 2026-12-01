@@ -184,7 +184,32 @@ deleg_total(v) = MPI.Allreduce(v, +, comm)
     @test Dagger.delegation_stats() === nothing
     MPI.Barrier(comm)
 
-    Dagger.enable_delegation!(slots=2)
+    @testset "setup lets ordinary work reach the collective" begin
+        if nranks > 1
+            # Keep test traffic separate from ordinary Dagger transfer tags.
+            control = MPIExt.lend_duplicate_comm(comm)
+            buffer = zeros(UInt8, 1)
+            request = rank == 0 ? MPI.Irecv!(buffer, control; source=1, tag=773) : nothing
+            producer = rank == 1 ? @async(begin
+                sleep(0.15)
+                MPI.Send(UInt8[1], control; dest=0, tag=773)
+            end) : nothing
+            MPI.Barrier(comm)
+            if rank == 0
+                while !MPI.Test(request)
+                    sleep(0.001)
+                end
+            end
+            # Rank 1 enters first, but its bound producer still has to run
+            # before rank 0 can enter. A blocking duplicate deadlocks it.
+            Dagger.enable_delegation!(slots=2)
+            producer === nothing || wait(producer)
+            @test rank != 0 || buffer == [1]
+            MPI.free(control)
+        else
+            Dagger.enable_delegation!(slots=2)
+        end
+    end
     @test Dagger.delegation_stats() == (lent=0, failed=0, returned=0, stolen=0, local_=0)
     owner_rank = 0
     # every task prefers the owner of its chunk argument, so rank 0 is flooded while the others idle

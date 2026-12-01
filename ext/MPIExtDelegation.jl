@@ -489,12 +489,37 @@ function lend_service_loop(st::LendState)
     return
 end
 
+# A blocking duplicate can park the only thread while a peer waits for
+# ordinary Julia work on it. Preserve the collective's handles until done,
+# then propagate any interruption observed during the cooperative wait.
+function lend_duplicate_comm(comm::MPI.Comm)
+    duplicate = MPI.Comm()
+    request = MPI.Request()
+    MPI.API.MPI_Comm_idup(comm, duplicate, request)
+    interruption = nothing
+    GC.@preserve comm duplicate request begin
+        while !MPI.Test(request)
+            try
+                sleep(0.001)
+            catch err
+                interruption === nothing && (interruption = err)
+            end
+        end
+    end
+    finalizer(MPI.free, duplicate)
+    if interruption !== nothing
+        MPI.free(duplicate)
+        throw(interruption)
+    end
+    return duplicate
+end
+
 function Dagger.enable_delegation!(accel::MPIAcceleration; slots::Integer=max(Threads.nthreads(:default) - 1, 1),
                                    max_bytes::Integer=typemax(Int))
     slots >= 1 || throw(ArgumentError("slots must be positive"))
     lend_state_for(accel.comm) === nothing || return nothing
     # Collective, like every other communicator the backend creates
-    comm = MPI.Comm_dup(accel.comm)
+    comm = lend_duplicate_comm(accel.comm)
     sz = MPI.Comm_size(comm)
     st = LendState(comm, accel.comm, LendPool(slots), Threads.Atomic{Bool}(true), nothing,
                    ReentrantLock(), Tuple{MPI.Request,Vector{UInt8}}[], ReentrantLock(), Tuple{Int,Int}[],
