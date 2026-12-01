@@ -1217,3 +1217,14 @@ this section verbatim). Each entry is one bullet starting with `- `.
     the protocol alone is not enough for them. Test with a remote reader
     *and* a remote writer, in both orders: in one process every slot is the
     argument itself, so none of this is visible.
+
+109. **Choose GPU test scalar types from the selected device's capability.**
+     A backend can expose both Float64-capable and incapable devices. A
+     Float32 array with a `0.0` scan initializer widens to Float64, so a test
+     can fail before reaching its intended value assertion. Query the actual
+     device inside the task's GPU scope. Level Zero's module capability bits
+     belong to `module_properties(device).flags`; `fp64flags` instead holds
+     arithmetic properties, so applying a module mask there can pass by
+     coincidence. Test those fields with different values. Keep the Float64 case on capable hardware and run the same
+     behavioral assertion with a supported initializer elsewhere; a vendor-wide
+     skip loses coverage on devices that support it.
