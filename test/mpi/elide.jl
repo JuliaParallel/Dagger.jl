@@ -312,7 +312,7 @@ end
             # every rank but the owner received the value; summed over the ranks at least one message per receiver
             totals = MPI.Allgather([st.rx_msgs + st.tx_msgs, st.rx_bytes + st.tx_bytes], comm)
             @test sum(totals[1:2:end]) >= nranks - 1
-            @test sum(totals[2:2:end]) > 0
+            @test nranks == 1 ? sum(totals[2:2:end]) == 0 : sum(totals[2:2:end]) > 0
             rank != 0 && @test st.rx_msgs >= 1
             Dagger.reset_traffic_stats!()
         end
