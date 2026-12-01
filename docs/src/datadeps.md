@@ -399,3 +399,15 @@ julia> Dagger.spawn_datadeps() do
 julia> println("Row sums: ", row_sums)
 Row sums: [499.8765, 500.1234, ..., 499.9876]
 ```
+
+
+### CPU slot arenas
+
+Under Distributed acceleration, AOT scheduling enables arenas for eligible dense
+CPU slots by default. An AOT plan reserves space for the slots it can determine
+in advance; slots discovered later reserve arenas on demand, starting at64KiB
+and growing up to64MiB per arena. The region retains those buffers until every
+task it launched has finished, including after a failed task, so large regions
+can retain more memory than individually freed slots. MPI acceleration and
+GPU/non-dense slot types use the existing allocation path instead. This is an
+implementation policy of the current arena prototype, not a device memory pool.

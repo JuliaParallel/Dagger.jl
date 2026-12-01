@@ -1431,3 +1431,28 @@ end
         end
     end
 end
+
+@testset "Local AOT slots do not reserve duplicate arenas" begin
+    proc = first(filter(p -> p isa Dagger.ThreadProc,
+                        collect(Dagger.get_processors(Dagger.OSProc()))))
+    space = only(Dagger.memory_spaces(proc))
+    c = Dagger.tochunk(ones(8, 8), proc, space)
+    task = Dagger.DTask(rand(UInt), Dagger.ThunkFuture(), Dagger.DTaskMetadata(Nothing))
+    spec = Dagger.DTaskSpec((Dagger.TypedArgument(1, identity),
+                            Dagger.TypedArgument(2, Dagger.InOut(c))), Dagger.Options())
+    pairs = [Dagger.DTaskPair(spec, task)]
+    schedule = Dict{Dagger.DTask,Dagger.Processor}(task => proc)
+    state = Dagger.DataDepsState()
+    region = Dagger.RegionSlotArenas()
+    before = Dagger.SLOT_ARENA_NEXT_ID[]
+    try
+        Dagger.with(Dagger.DATADEPS_REGION_ARENAS => region) do
+            Dagger.prefill_slot_pool!(state, pairs, schedule)
+        end
+        @test Dagger.slot_is_already_in_place(c, space, space)
+        @test Dagger.SLOT_ARENA_NEXT_ID[] == before
+        @test isempty(region.arenas)
+    finally
+        Dagger.free_region_arenas!(region)
+    end
+end
