@@ -979,3 +979,5 @@ lesson.
 
 
 109. **MPI batch indices must follow the task walk, not a Dict's iteration.** `batch_ainfos` broadcasts answers by vector index. Chunk and argument hashes may include process-local type hashes, so collecting `values(unique_arg_ws)` can put different owners at the same index on different ranks. A two-rank copy followed by `collect` reproduced reciprocal missing-alias answers on master. Reconstruct first-seen argument order from the already ordered task metadata, using reusable membership scratch only for deduplication. Mixed element types and several dependency modifiers for the same chunk must share that ordering too.
+
+110. **Task option dictionaries can be shared with callers and sibling tasks.** AOT planning must preserve an explicit `time_util` entry for a processor type. Adding an estimated entry for another type requires copying the supplied dictionary first, even when it is empty; mutating it in place can change another task's options while another partition is reading them. Keep the default `nothing` path direct and profile it separately from supplied-map augmentation.

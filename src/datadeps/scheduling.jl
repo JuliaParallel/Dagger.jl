@@ -736,6 +736,10 @@ for a runtime the AOT pass has already computed.
 is stored keyed by `typeof(proc)` with the runtime in seconds. Non-finite or
 non-positive estimates are ignored, leaving `options.time_util` unset so
 `has_capacity` takes its usual fallback.
+
+An existing entry for `typeof(proc)` is an explicit hint and takes priority.
+Supplied option dictionaries remain caller-owned: adding a missing processor
+type copies the map instead of modifying the caller or sibling tasks.
 """
 function _propagate_aot_time_util!(spec::DTaskSpec, proc::Processor, task_time_ns::Real)
     task_time_ns > 0 || return
@@ -744,8 +748,12 @@ function _propagate_aot_time_util!(spec::DTaskSpec, proc::Processor, task_time_n
     T = typeof(proc)
     if spec.options.time_util === nothing
         spec.options.time_util = Dict{Type,Any}(T => time_util_secs)
-    else
-        spec.options.time_util[T] = time_util_secs
+    elseif !haskey(spec.options.time_util, T)
+        # Explicit user hints take priority. Options may share the caller's
+        # dictionary, so adding a missing processor type must not mutate it.
+        time_util = copy(spec.options.time_util)
+        time_util[T] = time_util_secs
+        spec.options.time_util = time_util
     end
     return
 end
@@ -1067,6 +1075,16 @@ function Base.empty!(s::ScheduleState)
     empty!(s.proc_ready_ns)
     empty!(s.proc_slots)
     return s
+end
+
+# Reset replay occupancy while retaining each processor's allocated vector.
+# A custom processor may change capacity between replays, so resize first.
+function _reset_replay_slots!(state::ScheduleState)
+    for (proc, slots) in state.proc_slots
+        resize!(slots, max(1, Dagger.proc_concurrency(proc)))
+        fill!(slots, 0.0)
+    end
+    return nothing
 end
 
 """
@@ -1758,7 +1776,7 @@ function _replay_schedule!(state::ScheduleState, snap::MT.MetricsSnapshot,
     # through here.
     empty!(state.task_finish_ns)
     empty!(state.proc_ready_ns)
-    empty!(state.proc_slots)
+    _reset_replay_slots!(state)
 
     # Same data-location model as `greedy_schedule!`, so a replayed seed costs
     # exactly what the seed did and IG/SA compare like with like.
