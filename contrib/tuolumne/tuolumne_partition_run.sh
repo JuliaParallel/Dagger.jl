@@ -25,9 +25,9 @@
 #   bash contrib/tuolumne/tuolumne_partition_run.sh
 #
 # Environment overrides:
-#   NODES        nodes per job (default 4 so m1+m2+m4 topology fits in every job)
+#   NODES        requested Flux allocation per job (default4; does not attach workers)
 #   TIME_LIMIT   Flux walltime per job (default 24h)
-#   JULIA_BIN    julia executable (default: julia)
+#   JULIA_BIN    Julia executable or explicit site-bootstrap wrapper (default:julia)
 #   FLUX_QUEUE   Flux queue (default: unset; Flux picks default)
 #
 # After the jobs finish, six sets of CSVs will be in $PWD:
@@ -62,10 +62,10 @@ fi
 #     splitting lets each finish independently.
 #   - Workload partition: cholesky and matmul have very different tile-count
 #     compute profiles; splitting halves each job's runtime.
-#   - 6 jobs total, each with NODES=4 allocation so the topology detection
-#     inside tuolumne_oneshot.jl sees enough nodes for its regime (m1/m2/m4
-#     just scope to a subset of the allocation; the same physical allocation
-#     serves all three per job).
+#   - 6 jobs total, each requesting NODES nodes. The JULIA_BIN site wrapper
+#     must explicitly connect DistributedNext workers across those nodes.
+#     A plain Julia executable starts one process; allocation alone does not
+#     create the topology. Each job checks connected hosts before output.
 PARTITIONS=(
     "m1 cholesky"
     "m1 matmul"
@@ -76,7 +76,9 @@ PARTITIONS=(
 )
 
 echo "=== tuolumne_partition_run: submitting ${#PARTITIONS[@]} jobs ==="
-echo "  julia=$JULIA_BIN nodes=$NODES time=$TIME_LIMIT"
+echo "  julia=$JULIA_BIN allocated_nodes=$NODES time=$TIME_LIMIT"
+echo "  multi-node workers must be explicitly connected by the site bootstrap"
+printf -v JULIA_COMMAND '%q %q' "$JULIA_BIN" "$ONESHOT"
 [[ -n "${FLUX_QUEUE:-}" ]] && echo "  flux queue=$FLUX_QUEUE"
 
 for part in "${PARTITIONS[@]}"; do
@@ -96,7 +98,7 @@ for part in "${PARTITIONS[@]}"; do
         --env=TUOLUMNE_WORKLOAD_FILTER="$workload" \
         --env=TUOLUMNE_OUTPUT_TAG="$tag" \
         "${FLUX_QUEUE_ARG[@]}" \
-        --wrap "$JULIA_BIN $ONESHOT"
+        --wrap "$JULIA_COMMAND"
 done
 
 echo "=== tuolumne_partition_run: all jobs submitted. Monitor with:  flux jobs -a ==="

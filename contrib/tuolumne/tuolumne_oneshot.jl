@@ -95,7 +95,7 @@ const FLUSH_INTERVAL_S = 300.0   # periodic partial-CSV flush (feature 3)
 #                             e.g. "m1_cholesky" → tuolumne_regime_m1_1node_m1_cholesky.csv
 #                             (empty/unset)      → original filenames unchanged
 #
-# The medians, cache-demo, and optimality-gap AOT passes at end of main() are
+# The medians, cache-demo, and cost-diagnostic AOT passes at end of main() are
 # scoped to whatever the filter admitted, so each partition produces a
 # self-contained set of CSVs that can be concatenated post-hoc.
 const REGIME_FILTER   = split(get(ENV, "TUOLUMNE_REGIME_FILTER",   ""), ",", keepempty=false)
@@ -115,7 +115,7 @@ _workload_admits(wl) = isempty(WORKLOAD_FILTER) || (wl in WORKLOAD_FILTER)
 
 # The four scheduler-science commits that MUST be in HEAD (matched by subject so
 # a rebase/re-hash doesn't break the check). Plus the MILP-objective
-# instrumentation the optimality-gap number depends on.
+# instrumentation the cost-diagnostic number depends on.
 const REQUIRED_SUBJECTS = [
     "stochastic reconstruction for IteratedGreedy",
     "Ruiz-Stützle acceptance",
@@ -145,10 +145,10 @@ end
 _milp_ext() = Base.get_extension(Dagger, :JuMPExt)
 function milp_instrumentation_ok()
     ext = _milp_ext()
-    return ext !== nothing && isdefined(ext, :LAST_MILP_SOLVE)
+    return ext !== nothing && isdefined(ext, :_reset_milp_solve_info!) && isdefined(ext, :_read_milp_solve_info)
 end
-reset_milp_info!() = (ext = _milp_ext(); ext === nothing || (ext.LAST_MILP_SOLVE[] = ("NONE", NaN)); nothing)
-read_milp_info()   = (ext = _milp_ext(); ext === nothing ? ("NA", NaN) : ext.LAST_MILP_SOLVE[])
+reset_milp_info!() = (ext = _milp_ext(); ext === nothing || ext._reset_milp_solve_info!(); nothing)
+read_milp_info()   = (ext = _milp_ext(); ext === nothing ? ("NA", NaN) : ext._read_milp_solve_info())
 
 # ---- 4. Node topology from the workers Dagger sees --------------------------
 struct Topology
@@ -166,8 +166,9 @@ function detect_topology()
     end
     wid_host = Dict{Int,String}()
     for wid in keys(byworker)
+        # Failed hostname RPCs must not become invented distinct nodes.
         wid_host[wid] = wid == Dagger.myid() ? gethostname() :
-                        try Dagger.remotecall_fetch(gethostname, wid) catch; "worker$wid"; end
+                        Dagger.remotecall_fetch(gethostname, wid)
     end
     node_procs = Dict{String,Vector{Any}}()
     for (wid, host) in wid_host
@@ -177,6 +178,19 @@ function detect_topology()
     ngpu = count(!_is_cpu_proc, procs)
     return Topology(hosts, node_procs, length(hosts), length(procs), ngpu)
 end
+# An allocation does not register DistributedNext workers. Require actual
+# visible hosts before opening output files for a requested multi-node regime.
+function _require_visible_regime(topo::Topology)
+    requested = false
+    for (tag, nodes, _) in REGIMES
+        _regime_admits(tag) || continue
+        requested = true
+        topo.n_nodes >= nodes && return nothing
+    end
+    requested || throw(ArgumentError("No recognized regime selected by TUOLUMNE_REGIME_FILTER"))
+    throw(ArgumentError("No requested regime has enough connected worker hosts: $(topo.n_nodes) visible. Explicitly bootstrap Dagger's DistributedNext workers before running multi-node regimes; a Flux allocation alone does not attach workers."))
+end
+
 # Procs / scope for the first `n` nodes of a topology (M1/M2/M4).
 function regime_procs(topo::Topology, n::Int)
     sel = topo.hostnames[1:min(n, topo.n_nodes)]
@@ -198,17 +212,17 @@ function warm_config!(wl, nt, bs, rprocs)
     gpu = filter(!_is_cpu_proc, rprocs)
     if !isempty(gpu)
         try
-            scoped_run!(wl, build_inputs(wl, nt, bs), Dagger.RoundRobinScheduler(), regime_scope(gpu))
+            scoped_run!(wl, build_inputs(wl, nt, bs; placement_procs=rprocs), Dagger.RoundRobinScheduler(), regime_scope(gpu))
         catch e
             @warn "GPU warmup failed (continuing on CPU cost data)" wl nt exception=e
         end
     end
-    scoped_run!(wl, build_inputs(wl, nt, bs), Dagger.RoundRobinScheduler(), regime_scope(rprocs))
+    scoped_run!(wl, build_inputs(wl, nt, bs; placement_procs=rprocs), Dagger.RoundRobinScheduler(), regime_scope(rprocs))
     return
 end
 
 # Capture the largest AOT DAGSpec (+ procs + snapshot) the scheduler sees for a
-# config, for n_tasks and the AOT-only optimality-gap pass.
+# config, for n_tasks and the AOT-only cost-diagnostic pass.
 mutable struct DagCap <: Dagger.DataDepsScheduler
     inner::Dagger.GreedyScheduler
     grab::Base.RefValue{Any}
@@ -220,12 +234,14 @@ function Dagger.datadeps_schedule_dag_aot!(s::DagCap, sc, dag, pr, sco)
     end
     Dagger.datadeps_schedule_dag_aot!(s.inner, sc, dag, pr, sco)
 end
-Dagger.datadeps_schedule_task_jit!(s::DagCap, a...) = Dagger.datadeps_schedule_task_jit!(s.inner, a...)
+Dagger.datadeps_schedule_task(s::DagCap, a...) = Dagger.datadeps_schedule_task(s.inner, a...)
+Dagger.datadeps_uses_aot(s::DagCap) = Dagger.datadeps_uses_aot(s.inner)
+Dagger.datadeps_plan_informed(s::DagCap, dag_spec) = Dagger.datadeps_plan_informed(s.inner, dag_spec)
 Dagger.datadeps_schedule_cache(s::DagCap) = Dagger.datadeps_schedule_cache(s.inner)
 Base.similar(s::DagCap) = DagCap(similar(s.inner), s.grab)
-function capture_dag(wl, nt, bs, scope)
+function capture_dag(wl, nt, bs, scope; placement_procs)
     cap = DagCap(Dagger.GreedyScheduler(), Ref{Any}(nothing))
-    scoped_run!(wl, build_inputs(wl, nt, bs), cap, scope)
+    scoped_run!(wl, build_inputs(wl, nt, bs; placement_procs), cap, scope)
     empty!(Dagger.datadeps_schedule_cache(cap))
     grabbed = cap.grab[]
     grabbed === nothing && return (nothing, nothing, 0)
@@ -234,8 +250,8 @@ function capture_dag(wl, nt, bs, scope)
 end
 
 # ---- 6. One measured cell ---------------------------------------------------
-function run_cell(regime, n_nodes, wl, nt, bs, name, seed, ntk, scope)
-    inputs = build_inputs(wl, nt, bs)
+function run_cell(regime, n_nodes, wl, nt, bs, name, seed, ntk, scope; placement_procs)
+    inputs = build_inputs(wl, nt, bs; placement_procs)
     sched  = make_scheduler(name, seed)
     # Fresh schedule per (scheduler, seed): otherwise a structurally-equivalent
     # prior cell's cached schedule would be reused, collapsing the 7-seed spread.
@@ -266,17 +282,15 @@ const MAIN_HDR = "regime,n_nodes,workload,nt,bs,scheduler,seed,wall_ms,aot_ms,re
 main_row(r) = join((r.regime, r.n_nodes, r.workload, r.nt, r.bs, r.scheduler, r.seed,
                     round(r.wall_ms, digits=3), round(r.aot_ms, digits=3),
                     r.residual, r.n_tasks, r.milp_status, r.milp_obj), ",")
-const OPTGAP_HDR = "regime,n_nodes,workload,nt,bs,scheduler,seed,cost_of_schedule,milp_obj,ratio_to_milp"
+const OPTGAP_HDR = "regime,n_nodes,workload,nt,bs,scheduler,seed,heuristic_eft_makespan_ns,milp_weighted_objective"
 
-# ---- 8. AOT-only optimality-gap (headline Greedy/MILP, IG/MILP, SA/MILP) -----
-# For each config with at least one MILP=OPTIMAL cell, capture the DAG once and
-# invoke Greedy/IG/SA in AOT-only mode (no execution) to get cost_of_schedule of
-# the produced ScheduleState. Chains match the real schedulers: standalone
-# Greedy uses producer_finish=true; IG/SA seed with plain greedy (as their
-# actual construction does) then refine.
+# ---- 8. AOT-only cost diagnostics ----------------------------------------
+# Fresh EFT heuristic makespans and stored weighted MILP objectives are distinct
+# metrics. Keep their raw values separately; deriving an optimality gap requires
+# aligned cost snapshots, dependency models and objectives.
 function aot_greedy(snap, dag, procs, cache)
     st = ScheduleState()
-    greedy_schedule!(st, snap, dag, procs; cache=cache, producer_finish=true)
+    greedy_schedule!(st, snap, dag, procs; cache=cache)
     return cost_of_schedule(st)
 end
 function aot_ig(snap, dag, procs, cache, seed)
@@ -296,19 +310,20 @@ function aot_sa(snap, dag, procs, cache, seed)
     return cost_of_schedule(st)
 end
 # `optimal_configs`: (regime,n_nodes,wl,nt,bs) => median milp_obj over OPTIMAL cells.
+function _cost_diagnostic_row(regime, n_nodes, wl, nt, bs, sched, seed, cost, milp_obj)
+    return join((regime, n_nodes, wl, nt, bs, sched, seed,
+                 round(cost, digits=1), round(milp_obj, digits=1)), ",")
+end
 function optgap_pass!(io, optimal_configs, topo, log)
     for ((regime, n_nodes, wl, nt, bs), milp_obj) in optimal_configs
         rprocs = regime_procs(topo, n_nodes)
         scope  = regime_scope(rprocs)
-        dag, procs, k = capture_dag(wl, nt, bs, scope)
+        dag, procs, k = capture_dag(wl, nt, bs, scope; placement_procs=rprocs)
         (dag === nothing || k == 0) && continue
         snap  = MT.snapshot(MT.global_metrics_cache())
         cache = _build_eft_cost_cache(snap, dag, procs)
         emit(sched, seed, cost) = begin
-            ratio = (isfinite(milp_obj) && milp_obj > 0) ? cost / milp_obj : NaN
-            println(io, join((regime, n_nodes, wl, nt, bs, sched, seed,
-                              round(cost, digits=1), round(milp_obj, digits=1),
-                              round(ratio, digits=4)), ","))
+            println(io, _cost_diagnostic_row(regime, n_nodes, wl, nt, bs, sched, seed, cost, milp_obj))
         end
         try; emit("GreedyScheduler", 0, aot_greedy(snap, dag, procs, cache)); catch e; log("optgap Greedy $wl nt=$nt failed: $e"); end
         for s in SEEDS
@@ -338,10 +353,10 @@ function cache_demo!(io, topo, log)
             # per-type cache, so call 2 sees call 1's entry.
             empty!(Dagger.datadeps_schedule_cache(Dagger.GreedyScheduler()))
             t1 = TimedScheduler(Dagger.GreedyScheduler())
-            scoped_run!(wl, build_inputs(wl, nt, bs), t1, scope)
+            scoped_run!(wl, build_inputs(wl, nt, bs; placement_procs=rprocs), t1, scope)
             aot1 = t1.last_aot_ns[] / 1e6
             t2 = TimedScheduler(Dagger.GreedyScheduler())
-            scoped_run!(wl, build_inputs(wl, nt, bs), t2, scope)
+            scoped_run!(wl, build_inputs(wl, nt, bs; placement_procs=rprocs), t2, scope)
             aot2 = t2.last_aot_ns[] / 1e6
             println(io, join((rtag, wl, nt, bs, "GreedyScheduler", seed,
                               round(aot1, digits=3), round(aot2, digits=3)), ","))
@@ -368,8 +383,8 @@ function verify_tree(log)
         return (false, sha)
     end
     if !milp_instrumentation_ok()
-        log("FATAL: JuMPExt.LAST_MILP_SOLVE not found -- the MILP-objective")
-        log("instrumentation commit is missing; optimality-gap numbers unavailable.")
+        log("FATAL: JuMPExt solve-diagnostic helpers are unavailable -- the MILP-objective")
+        log("instrumentation commit is missing; cost-diagnostic numbers unavailable.")
         return (false, sha)
     end
     log("tree OK -- HEAD=$sha, all required commits + MILP instrumentation present")
@@ -392,14 +407,14 @@ function run_smoke()
     wl, nt, bs = :cholesky, 2, 4096
     try
         warm_config!(wl, nt, bs, rprocs)
-        _, _, k = capture_dag(wl, nt, bs, scope)
+        _, _, k = capture_dag(wl, nt, bs, scope; placement_procs=rprocs)
         for name in ("RoundRobinScheduler", "GreedyScheduler")
-            r = run_cell("smoke", 1, wl, nt, bs, name, 1, k, scope)
+            r = run_cell("smoke", 1, wl, nt, bs, name, 1, k, scope; placement_procs=rprocs)
             gate = RESID_GATE[wl]
-            status = r.failed ? "FAILED" : (r.residual > gate ? "RESID>gate" : "ok")
+            status = r.failed ? "FAILED" : (!isfinite(r.residual) || r.residual > gate ? "RESIDUAL GATE" : "ok")
             @printf("  %-22s wall=%.1fms aot=%.1fms resid=%.2e -> %s\n",
                     name, r.wall_ms, r.aot_ms, r.residual, status)
-            (r.failed || r.residual > gate) && (println("SMOKE: FAIL"); return false)
+            (r.failed || !isfinite(r.residual) || r.residual > gate) && (println("SMOKE: FAIL"); return false)
         end
     catch e
         println("SMOKE: FAIL (exception)"); showerror(stdout, e, catch_backtrace()); println()
@@ -421,6 +436,8 @@ function main()
     log(@sprintf("topology: %d node(s), %d procs, %d APU GPU(s): %s",
                  topo.n_nodes, topo.total_procs, topo.total_gpus, join(topo.hostnames, ", ")))
 
+    _require_visible_regime(topo)
+
     optgap_io = open(_tag("tuolumne_optgap.csv"), "w"); println(optgap_io, OPTGAP_HDR); flush(optgap_io)
     optimal_configs = Dict{Any,Float64}()
     all_rows = Vector{Any}()
@@ -429,7 +446,7 @@ function main()
 
     for (rtag, nnodes, outcsv) in REGIMES
         if topo.n_nodes < nnodes
-            log("SKIP regime $rtag ($nnodes nodes) -- only $(topo.n_nodes) node(s) allocated")
+            log("SKIP regime $rtag ($nnodes nodes) -- only $(topo.n_nodes) connected worker host(s) visible")
             continue
         end
         if !_regime_admits(rtag)
@@ -459,15 +476,15 @@ function main()
             if bs == 0
                 log("  $wl nt=$nt: no bs fit -- config skipped"); continue
             end
-            _, _, ntk = capture_dag(wl, nt, bs, scope)
+            _, _, ntk = capture_dag(wl, nt, bs, scope; placement_procs=rprocs)
             log(@sprintf("  [config] %s nt=%d bs=%d n_tasks=%d", wl, nt, bs, ntk))
             optimal_objs = Float64[]
             for seed in SEEDS, name in SCHED_NAMES     # seed-major, scheduler-inner
-                r = run_cell(rtag, nnodes, wl, nt, bs, name, seed, ntk, scope)
+                r = run_cell(rtag, nnodes, wl, nt, bs, name, seed, ntk, scope; placement_procs=rprocs)
                 println(io, main_row(r)); push!(all_rows, r)
                 r.failed && (fail_count += 1)
                 gate = RESID_GATE[wl]
-                if !r.failed && isfinite(r.residual) && r.residual > gate
+                if !r.failed && (!isfinite(r.residual) || r.residual > gate)
                     log(@sprintf("    *** RESIDUAL GATE %s %s nt=%d seed=%d resid=%.2e", rtag, name, nt, seed, r.residual))
                     fail_count += 1
                 end
@@ -484,6 +501,13 @@ function main()
         log(@sprintf("REGIME %s done in %.1f min", uppercase(rtag), (time()-rstart)/60))
     end
 
+    if isempty(all_rows)
+        close(optgap_io)
+        log("FATAL: no measured cells were produced by the selected configurations")
+        write_summary(summary, sha, started, 1)
+        error("Tuolumne benchmark produced no measured cells")
+    end
+
     # Cache demo runs only if this partition includes cholesky (the demo config)
     # AND at least one admitted regime. Otherwise skip: another partition covers it.
     if _workload_admits(:cholesky) && any(r -> _regime_admits(r[1]) && topo.n_nodes >= r[2], REGIMES)
@@ -496,13 +520,15 @@ function main()
         log("SKIP schedule-cache demonstration -- partition excludes cholesky or all regimes")
     end
 
-    log("optimality-gap AOT pass over $(length(optimal_configs)) OPTIMAL config(s)")
+    log("cost-diagnostic AOT pass over $(length(optimal_configs)) OPTIMAL config(s)")
     optgap_pass!(optgap_io, optimal_configs, topo, log); close(optgap_io)
 
     write_medians(all_rows)
     write_summary(summary, sha, started, fail_count)
     log(@sprintf("ALL DONE. %d cells, %d flagged/failed. Elapsed %.1f min.",
                  length(all_rows), fail_count, (now()-started).value/60000))
+    fail_count == 0 || error("Tuolumne benchmark finished with $fail_count failed or invalid cells")
+    return nothing
 end
 
 # ---- 12. Aggregates ---------------------------------------------------------

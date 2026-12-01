@@ -2678,11 +2678,7 @@ function Dagger.uniform_aot_schedule!(accel::MPIAcceleration,
     check_uniform(length(all_procs))
     if MPI.Comm_rank(accel.comm) == 0
         enc = Vector{Int32}(undef, length(pairs))
-        for (i, pair) in enumerate(pairs)
-            proc = get(schedule, pair.task, nothing)
-            idx = proc === nothing ? nothing : findfirst(==(proc), all_procs)
-            enc[i] = idx === nothing ? Int32(0) : Int32(idx)
-        end
+        Dagger._encode_aot_schedule!(enc, schedule, pairs, all_procs)
         @opcounter :aot_schedule_bcast_send_yield
         bcast_yield(accel.comm, 0, tag, enc)
     else
