@@ -1392,8 +1392,8 @@ if !Dagger.uniform_execution() && length(Dagger.procs()) > 1
             Dagger.DTaskSpec((Dagger.TypedArgument(1,identity),
                 map(((i,arg),)->Dagger.TypedArgument(i+1,arg),enumerate(args))...),Dagger.Options()),
             Dagger.DTask(rand(UInt),Dagger.ThunkFuture(),Dagger.DTaskMetadata(Nothing)))
-        expected = Dagger.remotecall_fetch(owner,chunk) do c
-            [Dagger.aliasing_unwrapped(Dagger.unwrap(c),f) for f in (identity,UpperTriangular)]
+        expected = Dagger.remotecall_fetch(owner,chunk,UpperTriangular) do c,triangular_type
+            [Dagger.aliasing_unwrapped(Dagger.unwrap(c),f) for f in (identity,triangular_type)]
         end
         memo = Dagger.ChunkAinfoMemo()
         Dagger.with(Dagger.CHUNK_AINFO_MEMO=>memo) do
