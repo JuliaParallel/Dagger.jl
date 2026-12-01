@@ -1421,3 +1421,8 @@ this section verbatim). Each entry is one bullet starting with `- `.
    test fixture blocks worker 1's first thread with gated tasks, create any
    unpinned task it needs first: the scheduler may queue it behind the gate,
    and the test then hangs in `fetch` with no error.
+
+128. Reactant `fn_kwargs` are compile-time constants. Array-valued task keywords
+    must be packed into ordinary runtime inputs before compiling a reusable
+    executable, or cache hits retain the first array's contents and cannot
+    safely write later keyword buffers.

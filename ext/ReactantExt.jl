@@ -180,9 +180,19 @@ is_cacheable(::Uncacheable) = false
 is_cacheable(x::Tuple) = all(is_cacheable, x)
 is_cacheable(@nospecialize(x)) = true
 
+# fn_kwargs are compile-time values in Reactant. Pack keyword arguments into
+# ordinary inputs so array contents and mutations remain current on cache hits.
+struct KeywordCall{F}
+    f::F
+end
+(call::KeywordCall)(args::Tuple, kwargs::NamedTuple) = call.f(args...; kwargs...)
+
 function compile_program(f, args::Tuple, kwargs::NamedTuple)
     Dagger.@dagdebug nothing :reactant "Compiling $(typeof(f)) for Reactant"
-    return Reactant.compile(f, args; fn_kwargs=kwargs, sync=true)
+    if isempty(kwargs)
+        return Reactant.compile(f, args; sync=true)
+    end
+    return Reactant.compile(KeywordCall(f), (args, kwargs); sync=true)
 end
 
 """
@@ -281,7 +291,7 @@ function (rc::ReactantCall)(args...; kwargs...)
         mark_untraceable!(typeof(rc.f), err, bt)
         return rc.f(args...; kwargs...)
     end
-    result = program(rargs...)
+    result = isempty(rkwargs) ? program(rargs...) : program(rargs, rkwargs)
     # Reflect any writes the compiled program made to its arguments
     write_back!(writebacks)
     converted = from_reactant(result)
