@@ -817,7 +817,7 @@ function _spawn(args_kwargs, task_options)
     end
 
     # Get task queue, and don't let it propagate
-    task_queue = get(scoped_options, :task_queue, DefaultTaskQueue())::AbstractTaskQueue
+    task_queue = get(scoped_options, :task_queue, MONITOR_QUEUE[])::AbstractTaskQueue
     if propagates !== nothing
         filter!(prop -> prop != :task_queue, propagates)
         if task_options.propagates !== nothing

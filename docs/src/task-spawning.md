@@ -134,6 +134,24 @@ There are also some extra options that can be passed, although they're considere
 - `persist::Bool` -- the result of this Thunk should not be released after it becomes unused in the DAG
 - `cache::Bool` -- cache the result of this Thunk such that if the thunk is evaluated again, one can just reuse the cached value. If it’s been removed from cache, recompute the value.
 
+## Monitoring progress
+
+Keep the returned task handles and call [`Dagger.monitor`](@ref) to wait for
+the current Julia task's submissions with a progress display:
+
+```julia
+tasks = [Dagger.@spawn sqrt(i) for i in 1:100]
+Dagger.monitor()
+values = fetch.(tasks)
+```
+
+The default monitor includes direct submissions and the standard bulk,
+sequential and wait-all helpers. Each Julia task has its own monitor, so this
+does not include work submitted by other Julia tasks or by nested Dagger tasks.
+A custom task queue is included only if it forwards submissions to the default
+monitor. `monitor()` returns `nothing` and does not report task failures;
+`fetch` checks results and propagates their errors.
+
 ## Errors
 
 If a task errors while running under the eager scheduler, it will be marked as

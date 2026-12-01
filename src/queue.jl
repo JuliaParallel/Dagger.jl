@@ -84,9 +84,9 @@ enqueue!(::DefaultTaskQueue, pairs::Vector{DTaskPair}) =
     eager_launch!(pairs)
 
 enqueue!(pair::DTaskPair) =
-    enqueue!(get_options(:task_queue, DefaultTaskQueue()), pair)
+    enqueue!(get_options(:task_queue, MONITOR_QUEUE[]), pair)
 enqueue!(pairs::Vector{DTaskPair}) =
-    enqueue!(get_options(:task_queue, DefaultTaskQueue()), pairs)
+    enqueue!(get_options(:task_queue, MONITOR_QUEUE[]), pairs)
 
 struct LazyTaskQueue <: AbstractTaskQueue
     tasks::Vector{DTaskPair}
@@ -141,7 +141,7 @@ function enqueue!(queue::InOrderTaskQueue, pairs::Vector{DTaskPair})
     enqueue!(queue.upper_queue, pairs)
 end
 function spawn_sequential(f::Base.Callable)
-    queue = InOrderTaskQueue(get_options(:task_queue, DefaultTaskQueue()))
+    queue = InOrderTaskQueue(get_options(:task_queue, MONITOR_QUEUE[]))
     return with_options(f; task_queue=queue)
 end
 
@@ -160,7 +160,7 @@ function enqueue!(queue::WaitAllQueue, pairs::Vector{DTaskPair})
     enqueue!(queue.upper_queue, pairs)
 end
 function wait_all(f; check_errors::Bool=false)
-    queue = WaitAllQueue(get_options(:task_queue, DefaultTaskQueue()), DTask[])
+    queue = WaitAllQueue(get_options(:task_queue, MONITOR_QUEUE[]), DTask[])
     result = with_options(f; task_queue=queue)
     for task in queue.tasks
         if check_errors

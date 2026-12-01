@@ -153,3 +153,114 @@ end
         @test !fetch(Dagger.@spawn task_queue_propagated())
     end
 end
+
+@testset "MonitorTaskQueue bounds completed history" begin
+    queue = Dagger.MonitorTaskQueue()
+    completed = Dagger.@spawn identity(1)
+    wait(completed)
+    pending = Dagger.DTask(0, Dagger.ThunkFuture(), Dagger.DTaskMetadata(Any))
+    Dagger.track_monitor_task!(queue, pending)
+    for _ in 1:5000
+        Dagger.track_monitor_task!(queue, completed)
+    end
+    @test length(queue.running_tasks) < 1200
+    @test any(ref -> ref.value === pending, queue.running_tasks)
+end
+
+@testset "MonitorTaskQueue compacts a completed prefix" begin
+    queue = Dagger.MonitorTaskQueue()
+    completed = Dagger.@spawn identity(1)
+    wait(completed)
+    pending = [Dagger.DTask(0, Dagger.ThunkFuture(), Dagger.DTaskMetadata(Any)) for _ in 1:4]
+    append!(queue.running_tasks, [WeakRef(completed) for _ in 1:8])
+    append!(queue.running_tasks, WeakRef.(pending))
+    push!(queue.running_tasks, WeakRef(nothing))
+    @test Dagger.prune_monitor_tasks!(queue) == 9
+    @test [ref.value for ref in queue.running_tasks] == pending
+    @test Dagger.prune_monitor_tasks!(queue) == 0
+end
+
+@testset "Explicit MonitorTaskQueue submits through its parent" begin
+    queue = Dagger.MonitorTaskQueue()
+    task = Dagger.with_options(;task_queue=queue) do
+        Dagger.@spawn identity(19)
+    end
+    @test fetch(task) == 19
+    @test length(queue.running_tasks) == 1
+end
+
+@testset "MonitorTaskQueue composes with nested queues" begin
+    parent = Dagger.LazyTaskQueue()
+    queue = Dagger.with_options(; task_queue=parent) do
+        Dagger.MonitorTaskQueue()
+    end
+    tasks = Dagger.with_options(; task_queue=queue) do
+        Dagger.spawn_sequential() do
+            first = Dagger.@spawn identity(21)
+            rest = Dagger.spawn_bulk() do
+                [Dagger.@spawn identity(i) for i in 22:23]
+            end
+            [first; rest]
+        end
+    end
+    @test length(parent.tasks) == 3
+    @test length(queue.running_tasks) == 3
+    @test all(pair.task in tasks for pair in parent.tasks)
+    Dagger.enqueue!(Dagger.DefaultTaskQueue(), parent.tasks)
+    @test fetch.(tasks) == [21, 22, 23]
+
+    waiting = Dagger.MonitorTaskQueue()
+    result = Dagger.with_options(; task_queue=waiting) do
+        Dagger.wait_all() do
+            Dagger.@spawn identity(24)
+        end
+    end
+    @test fetch(result) == 24
+    @test length(waiting.running_tasks) == 1
+end
+
+@testset "Default monitor does not retain a scoped parent" begin
+    fetch(@async begin
+        scoped = Dagger.InOrderTaskQueue(Dagger.DefaultTaskQueue())
+        queue = Dagger.with_options(; task_queue=scoped) do
+            Dagger.MONITOR_QUEUE[]
+        end
+        @test queue.upper_queue isa Dagger.DefaultTaskQueue
+        task = Dagger.spawn_sequential() do
+            Dagger.@spawn identity(25)
+        end
+        @test fetch(task) == 25
+        @test any(ref -> ref.value === task, queue.running_tasks)
+        @test isempty(scoped.prev_tasks)
+    end)
+end
+
+@testset "Default monitors belong to their Julia task" begin
+    parent = Dagger.MONITOR_QUEUE[]
+    separate, value, result, empty_after = fetch(Threads.@spawn begin
+        queue = Dagger.MONITOR_QUEUE[]
+        task = Dagger.@spawn identity(27)
+        result = Dagger.monitor()
+        (queue !== parent, fetch(task), result, isempty(queue.running_tasks))
+    end)
+    @test separate
+    @test value == 27
+    @test result === nothing
+    @test empty_after
+end
+
+@noinline function register_unretained_monitor_task(queue)
+    task = Dagger.DTask(0, Dagger.ThunkFuture(), Dagger.DTaskMetadata(Any))
+    ref = WeakRef(task)
+    Dagger.track_monitor_task!(queue, task)
+    return ref
+end
+
+@testset "Monitor entries do not root unlaunched handles" begin
+    queue = Dagger.MonitorTaskQueue()
+    ref = register_unretained_monitor_task(queue)
+    GC.gc()
+    @test ref.value === nothing
+    @test Dagger.prune_monitor_tasks!(queue) == 1
+    @test isempty(queue.running_tasks)
+end

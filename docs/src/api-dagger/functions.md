@@ -11,6 +11,7 @@ Pages = ["functions.md"]
 ```@docs
 @spawn
 spawn
+monitor
 ```
 
 ## Task Options Functions/Macros
