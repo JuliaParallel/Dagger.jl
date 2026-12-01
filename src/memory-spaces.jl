@@ -400,6 +400,24 @@ function raw_header_disjoint(x, parts, seen)
     end
     return true
 end
+# Flat immutable wrappers need only direct parent checks. Their serialized
+# fields contain only atomic values or host buffers of bits.
+function raw_flat_header_disjoint(x, parts)
+    (x isa AbstractArray && !ismutabletype(typeof(x))) || return nothing
+    for part in parts
+        (part === x || Base.mightalias(part, x)) && return false
+    end
+    for i in 1:fieldcount(typeof(x))
+        isdefined(x, i) || continue
+        value = getfield(x, i)
+        raw_header_atomic(value) && continue
+        (raw_header_array(value) && isbitstype(eltype(value))) || return nothing
+        for part in parts
+            (part === value || Base.mightalias(part, value)) && return false
+        end
+    end
+    return true
+end
 @noinline function raw_headers_disjoint_slow(vals, parts)
     seen = Base.IdSet{Any}()
     for value in vals
@@ -410,7 +428,11 @@ end
 function raw_headers_disjoint(vals, parts)
     # Ordinary scalar/string headers need no graph walk or visited set.
     for value in vals
-        raw_header_atomic(value) || return raw_headers_disjoint_slow(vals, parts)
+        raw_header_atomic(value) && continue
+        flat = raw_flat_header_disjoint(value, parts)
+        flat === true && continue
+        flat === false && return false
+        return raw_headers_disjoint_slow(vals, parts)
     end
     return true
 end

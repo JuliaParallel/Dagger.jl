@@ -1231,3 +1231,7 @@ this section verbatim). Each entry is one bullet starting with `- `.
     Empty arrays share object identity even though `mightalias` reports no
     memory overlap. Check `===` too, and inspect immutable array-wrapper
     fields: an isbits element type does not make the wrapper's parent scalar.
+    Flat immutable wrapper headers need no visited-set allocation when their
+    direct fields are atomic metadata or host buffers of bits. Keep the full
+    identity memo for complex graphs; repeated immutable subgraphs can share
+    mutable descendants too.
