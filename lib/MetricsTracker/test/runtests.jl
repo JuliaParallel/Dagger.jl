@@ -34,3 +34,15 @@ end
         delete!(global_cache.results, (Main, :completion_probe))
     end
 end
+
+struct SubtypeProbeMetric <: MT.AbstractMetric end
+abstract type AbstractProbeProcessor end
+struct ProbeProcessor <: AbstractProbeProcessor end
+@testset "Subtype queries accept recorded instances and types" begin
+    query=MT.LookupSubtype(SubtypeProbeMetric(),AbstractProbeProcessor)
+    @test MT.lookup_match_value(query,ProbeProcessor())
+    @test !MT.lookup_match_value(query,1)
+    @test MT.lookup_match_value(query,ProbeProcessor)
+    @test !MT.lookup_match_value(query,String)
+    @test MT.lookup_match_value(MT.LookupSubtype(SubtypeProbeMetric(),Number),Int)
+end
