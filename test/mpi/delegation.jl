@@ -14,6 +14,8 @@ end
 const LendPool = MPIExt.LendPool
 const LendRecord = MPIExt.LendRecord
 
+include("delegation_budget.jl")
+
 lend_rec(pool, i) = MPIExt.LendRecord(MPIExt.lend_pool_new_uid!(pool), identity, (i,), (;))
 
 @testset "Delegation: lend pool" begin

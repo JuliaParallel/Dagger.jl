@@ -1233,3 +1233,11 @@ this section verbatim). Each entry is one bullet starting with `- `.
     Event for cancellation. Repeated full-vector scans and shifts turn a
     backlog drain quadratic. Profile large drains and retained storage: the
     heap adds a linear index but needs no per-grant allocation.
+
+111. **Argument budgets must count keywords and bits storage without copying
+    the value just to size it.** A large immutable tuple inside an abstract
+    Tuple field can be re-boxed at a generic sum/dispatch boundary, allocating
+    its full size on every size check. Read each bits field's declared type
+    and use its size before extracting that field. Keep the counting result
+    inferred as Int, include keyword values, and state whether the budget is
+    an argument-storage estimate or a strict serialized-wire bound.

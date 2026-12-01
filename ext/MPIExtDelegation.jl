@@ -39,13 +39,31 @@ end
 LendRecord(uid, f, args, kwargs) =
     LendRecord(uid, f, args, kwargs, LEND_QUEUED, false, -1, false, false, nothing, Base.Event())
 
-# Bytes a task's arguments weigh when shipped (only used for the `max_bytes` cap)
-function lend_bytes(a)
+# Storage estimate of supplied argument values for `max_bytes`; function
+# serialization and wire framing are outside this argument budget.
+function lend_bytes(a)::Int
     a isa AbstractArray && isbitstype(eltype(a)) && return sizeof(a)
-    isbitstype(typeof(a)) && return 0
+    isbitstype(typeof(a)) && return sizeof(a)
     return Base.summarysize(a)
 end
-lend_args_bytes(rec) = sum(lend_bytes, rec.args; init=0)
+# Read bits sizes from field types before extracting values: an abstract
+# Tuple field otherwise re-boxes a large immutable argument on every check.
+@inline function lend_tuple_bytes(args::Union{Tuple,NamedTuple})::Int
+    bytes = 0
+    T = typeof(args)
+    for i in 1:fieldcount(T)
+        F = fieldtype(T, i)
+        bytes += isbitstype(F) ? sizeof(F) : lend_bytes(getfield(args, i))
+    end
+    return bytes
+end
+@inline function lend_kwarg_bytes(kwargs)::Int
+    kwargs isa NamedTuple && return lend_tuple_bytes(kwargs)
+    vals = values(kwargs)
+    vals isa Union{Tuple,NamedTuple} && return lend_tuple_bytes(vals)
+    return sum(lend_bytes, vals; init=0)
+end
+lend_args_bytes(rec)::Int = lend_tuple_bytes(rec.args) + lend_kwarg_bytes(rec.kwargs)
 
 mutable struct LendPool
     const lock::ReentrantLock
