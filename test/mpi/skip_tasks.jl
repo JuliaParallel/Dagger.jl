@@ -63,6 +63,18 @@ record_skip(k) = (lock(() -> push!(SKIP_SEEN, k), SKIP_LOCK); k)
             @test fetch(rejected)
             @test Dagger.ID_COUNTER[] == before
         end
+        @testset "skipped failures have no retained consumer" begin
+            ext = Base.get_extension(Dagger, :MPIExt)
+            tid = UInt32(Dagger.ID_COUNTER[])
+            # Delivery may arrive before the rank skips, or after it. Neither
+            # notification has a handle which could later consume its error.
+            ext.owner_elision_deliver!(0, tid, ErrorException("early skipped failure"))
+            @test (@lock ext.OWNER_ELISION_LOCK haskey(ext.OWNER_ELISION_EARLY, tid))
+            Dagger.skip_tasks!(1)
+            @test (@lock ext.OWNER_ELISION_LOCK !haskey(ext.OWNER_ELISION_EARLY, tid))
+            ext.owner_elision_deliver!(0, tid, ErrorException("late skipped failure"))
+            @test (@lock ext.OWNER_ELISION_LOCK !haskey(ext.OWNER_ELISION_EARLY, tid))
+        end
         # several at once, none, and a negative count
         Dagger.skip_tasks!(0)
         @test_throws ArgumentError Dagger.skip_tasks!(-1)

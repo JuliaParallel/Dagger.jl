@@ -1274,6 +1274,9 @@ this section verbatim). Each entry is one bullet starting with `- `.
      Captured failure-only mode also precedes inference-based broadcast planning:
      an explicitly declared result can infer as `Union{}` when it always throws,
      but elided ranks still cannot consume an ordinary metadata/error FIFO slot.
+     Skipping task ids advances that same registration watermark: discard early
+     failure notifications for skipped ids, and reject late ones, because no
+     result handle will ever consume them. Keep weak states for live handles.
 
 113. **An MPI source may reach a later argument before its receiver.** Moves
      are ordered within each rank, not across ranks: a spectator of argument 1

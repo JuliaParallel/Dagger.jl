@@ -3613,7 +3613,16 @@ function Dagger.skip_tasks!(accel::MPIAcceleration, n::Integer)
     counter > 0 && n <= remaining || throw(ArgumentError("skipped task ids exceed the MPI tag range"))
     count = Int(n)
     initialize && Dagger.Sch.init_eager()
-    Threads.atomic_add!(Dagger.ID_COUNTER, count)
+    first_id = Threads.atomic_add!(Dagger.ID_COUNTER, count)
+    # Skipped ids are registrations too: no later handle can consume failure
+    # notifications for them. Advance the early-delivery watermark and drop
+    # only messages at or below it; retain states for existing live handles.
+    @lock OWNER_ELISION_LOCK begin
+        OWNER_ELISION_REGISTERED[] = max(OWNER_ELISION_REGISTERED[], UInt(first_id + count - 1))
+        for tid in keys(OWNER_ELISION_EARLY)
+            UInt(tid) <= OWNER_ELISION_REGISTERED[] && delete!(OWNER_ELISION_EARLY, tid)
+        end
+    end
     return nothing
 end
 
