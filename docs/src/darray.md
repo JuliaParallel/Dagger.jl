@@ -426,6 +426,7 @@ This list is not exhaustive, but documents operations which are known to work we
 
 From `Base`:
 - `getindex`/`setindex!`
+- `view(A, ArrayDomain(...))`/`view(A, CartesianIndices(...))` (tiled domain views)
 - Broadcasting
 - `similar`/`copy`/`copyto!`
 - `map`/`reduce`/`mapreduce`
@@ -442,6 +443,10 @@ From `LinearAlgebra`:
 - `*` (Out-of-place Matrix-(Matrix/Vector) multiply)
 - `mul!` (In-place Matrix-Matrix multiply)
 - `cholesky`/`cholesky!` (In-place/Out-of-place Cholesky factorization)
+
+A domain view retains a `DArray` result with indices aligned to start at one.
+For example, `view(A, CartesianIndices((2:4, 2:3)))` selects a 3-by-2 region
+from a matrix while its tiles view the corresponding source regions.
 
 ### Trapezoidal matrices
 
