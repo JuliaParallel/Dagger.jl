@@ -138,6 +138,10 @@ function _spec_has_region_dtask_arg(spec::DTaskSpec, region_uids::Set{UInt})
     return false
 end
 
+const PREFETCH_ALIASING_CANDIDATES = TaskLocalValue{Vector{Tuple{Int,DRef,Any,UInt}}}(
+    () -> Tuple{Int,DRef,Any,UInt}[])
+const PREFETCH_ALIASING_SEEN = TaskLocalValue{Set{UInt}}(() -> Set{UInt}())
+
 """
     prefetch_chunk_aliasing!(pairs::Vector{DTaskPair})
 
@@ -161,39 +165,47 @@ producers, which fetching would block on), and uniform execution (MPI), whose
 `aliasing` is a collective that must stay in submission order on every rank.
 """
 function prefetch_chunk_aliasing!(pairs::Vector{DTaskPair})
-    memo = CHUNK_AINFO_MEMO[]
-    memo === nothing && return
     uniform_execution(current_acceleration()) && return
-    candidates = Tuple{Int,DRef,Any,UInt}[]  # (owner, handle, dep_mod, memo key)
-    seen = Set{UInt}()
-    for pair in pairs
-        _collect_spec_remote_chunks!(candidates, seen, pair.spec)
-    end
-    isempty(candidates) && return
-    batches = Dict{Int,ChunkAliasingBatch}()
-    @lock memo.lock for (wid, handle, dep_mod, key) in candidates
-        haskey(memo.entries, key) && continue
-        _batch_push!(get!(ChunkAliasingBatch, batches, wid), handle, dep_mod, key)
-    end
-    isempty(batches) && return
-    wids = collect(keys(batches))
-    results = Vector{Any}(undef, length(wids))
-    @sync for (j, wid) in enumerate(wids)
-        b = batches[wid]
-        Threads.@spawn results[j] = remotecall_fetch(_compute_chunk_aliasing_batch, wid,
-                                                     b.handles, b.which, b.dep_mods)
-    end
-    # Seed on the region's own task: the spawned tasks above do not see its
-    # task-local acceleration, which is part of every memo key.
-    for (j, wid) in enumerate(wids)
-        ks = batches[wid].keys
-        rs = results[j]
-        @assert length(rs) == length(ks) "prefetch_chunk_aliasing!: $(length(rs)) results for $(length(ks)) args (wid=$wid)"
-        for i in eachindex(ks)
-            memoize_ainfo!(ks[i], rs[i])
+    # (owner, handle, dep_mod, memo key); empty scans must stay allocation-free.
+    candidates = PREFETCH_ALIASING_CANDIDATES[]
+    seen = PREFETCH_ALIASING_SEEN[]
+    empty!(candidates)
+    empty!(seen)
+    try
+        for pair in pairs
+            _collect_spec_remote_chunks!(candidates, seen, pair.spec)
         end
+        isempty(candidates) && return
+        memo = CHUNK_AINFO_MEMO[]
+        memo === nothing && return
+        batches = Dict{Int,ChunkAliasingBatch}()
+        @lock memo.lock for (wid, handle, dep_mod, key) in candidates
+            haskey(memo.entries, key) && continue
+            _batch_push!(get!(ChunkAliasingBatch, batches, wid), handle, dep_mod, key)
+        end
+        isempty(batches) && return
+        wids = collect(keys(batches))
+        results = Vector{Any}(undef, length(wids))
+        @sync for (j, wid) in enumerate(wids)
+            b = batches[wid]
+            Threads.@spawn results[j] = remotecall_fetch(_compute_chunk_aliasing_batch, wid,
+                                                         b.handles, b.which, b.dep_mods)
+        end
+        # Seed on the region's own task: the spawned tasks above do not see its
+        # task-local acceleration, which is part of every memo key.
+        for (j, wid) in enumerate(wids)
+            ks = batches[wid].keys
+            rs = results[j]
+            @assert length(rs) == length(ks) "prefetch_chunk_aliasing!: $(length(rs)) results for $(length(ks)) args (wid=$wid)"
+            for i in eachindex(ks)
+                memoize_ainfo!(ks[i], rs[i])
+            end
+        end
+        return
+    finally
+        empty!(candidates)
+        empty!(seen)
     end
-    return
 end
 
 # One owner's share of a prefetch. Each `DRef` is listed once, even when the
