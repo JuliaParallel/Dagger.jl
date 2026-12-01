@@ -319,8 +319,8 @@ end
 """
 trim!(cache; keep_per_metric)
 
-Keep at most the requested nonnegative number of first-inserted keys per metric,
-evicting older insertions. Updating an existing value does not refresh its age.
+Keep at most the requested nonnegative number of most recently inserted keys per
+metric, evicting older insertions. Updating an existing value does not refresh its age.
 Trimming is process-local and invalidates the cache's active snapshot.
 """
 function trim!(cache::MetricsCache; keep_per_metric::Integer)

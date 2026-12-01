@@ -762,3 +762,28 @@ end
     @test MetricsTracker.lookup_value(MetricsTracker.snapshot(loaded),Main,:concurrent_save,MetricsTracker.TimeMetric(),2) isa UInt64
     @test MetricsTracker.lookup_value(MetricsTracker.snapshot(loaded),Main,:gate,JournalGateMetric(),1).value==1
 end
+
+function write_sample(cache,k)
+    with_metrics(MetricsSpec(TimeMetric()),Main,:backup,k,SyncInto(cache)) do
+        k
+    end
+end
+@testset "Backup saves preserve the primary journal" begin
+    mktempdir() do dir
+        primary=joinpath(dir,"primary.dat");backup=joinpath(dir,"backup.dat")
+        cache=MetricsCache();j=attach_journal!(cache,primary)
+        write_sample(cache,1);save_metrics!(cache,primary)
+        write_sample(cache,2);n=filesize(primary);count=@atomic j.write_count
+        save_metrics!(cache,backup)
+        @test filesize(primary)==n
+        @test (@atomic j.write_count)==count
+        write_sample(cache,3);detach_journal!(cache)
+        restored=MetricsCache();load_metrics!(restored,primary)
+        snap=snapshot(restored)
+        @test all(k->lookup_value(snap,Main,:backup,TimeMetric(),k) isa UInt64,1:3)
+        restored_backup=MetricsCache();load_metrics!(restored_backup,backup)
+        snap_backup=snapshot(restored_backup)
+        @test all(k->lookup_value(snap_backup,Main,:backup,TimeMetric(),k) isa UInt64,1:2)
+        @test lookup_value(snap_backup,Main,:backup,TimeMetric(),3)===nothing
+    end
+end
