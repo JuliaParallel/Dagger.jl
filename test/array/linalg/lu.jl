@@ -1,4 +1,13 @@
 function test_lu(AT)
+    @testset "Unchecked NoPivot keeps the unscaled zero-pivot column" begin
+        for T in (Float32, Float64, ComplexF32, ComplexF64)
+            A = T[0 2 1; 3 4 1; 1 2 5]
+            expected = LinearAlgebra.generic_lufact!(copy(A), NoPivot(); check=false)
+            actual = lu!(view(AT(A), Blocks(3, 3)), NoPivot(); check=false)
+            @test Array(actual.factors) ≈ expected.factors
+            @test all(isfinite, Array(actual.factors))
+        end
+    end
     # Tolerance for the P*A ≈ L*U reconstruction check. NoPivot LU is numerically
     # unstable (its error scales with the element growth factor, which can spike for
     # random matrices), so it needs a much looser tolerance than pivoted LU. The
