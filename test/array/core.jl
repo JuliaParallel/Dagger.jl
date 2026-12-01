@@ -129,6 +129,17 @@ using MemPool
     @test aff[2] == sizeof(Int)*10
 end
 
+struct SingleChunkMapCallable end
+(::SingleChunkMapCallable)(x)=2 .* x
+@testset "Exported mapchunk accepts a materialized Chunk" begin
+    chunk=Dagger.tochunk([1,2,3,4])
+    mapped=Dagger.mapchunk(identity,chunk)
+    @test mapped isa Dagger.Chunk
+    @test fetch(mapped)==[1,2,3,4]
+    @test fetch(Dagger.mapchunk(sum,chunk))==10
+    @test fetch(Dagger.mapchunk(SingleChunkMapCallable(),chunk))==[2,4,6,8]
+end
+
 @testset "mapchunks" begin
     A = DArray(reshape(1:16, 4, 4), Blocks(2, 2))
     B = mapchunks(x -> Float32.(x), A)

@@ -608,6 +608,9 @@ function logs_annotate!(ctx::Context, A::DArray, name::Union{String,Symbol})
     end
 end
 
+# Preserve the exported single-Chunk API alongside asynchronous mapchunks.
+mapchunk(f, chunk::Chunk) = tochunk(f(poolget(chunk.handle)))
+
 _unwrap_type(::Type{Union{}}) = Any
 _unwrap_type(T::Union) = mapreduce(_unwrap_type, Base.promote_type, Base.uniontypes(T))
 _unwrap_type(T::Type{<:AbstractArray}) = eltype(T)
