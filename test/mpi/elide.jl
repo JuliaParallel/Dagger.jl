@@ -8,6 +8,8 @@ elide_len(x::Vector{Int}) = length(x)    # concrete, cannot throw
 elide_blocksum(x::Matrix{Float64}) = sum(x)
 elide_slow_throws(x::Int) = (sleep(0.5); x > 0 ? error("elide_slow_throws") : x)
 elide_rank() = MPI.Comm_rank(MPI.COMM_WORLD)
+const ELIDE_CHECKPOINT_HITS = Threads.Atomic{Int}(0)
+elide_checkpoint_hit(node, result) = (Threads.atomic_add!(ELIDE_CHECKPOINT_HITS, 1); nothing)
 elide_where() = (MPI.Comm_rank(MPI.COMM_WORLD), Threads.threadid())   # concrete, cannot be proven not to throw
 elide_filtered_where() = (MPI.Comm_rank(MPI.COMM_WORLD), Threads.threadid())
 Dagger.iscompatible_func(p::MPIExt.MPIProcessor{Dagger.ThreadProc}, ::Dagger.Options, ::Type{typeof(elide_filtered_where)}) =
@@ -271,6 +273,20 @@ end
             v = Dagger.@spawn scope=pinned(0) tag=UInt32(12345) elide_inc(1)
             @test v.stub === nothing
             @test fetch(v) == 2
+        end
+
+        @testset "checkpoint callbacks still run on every rank" begin
+            for enabled in (false, true)
+                Dagger.elide_foreign_tasks!(enabled)
+                before = ELIDE_CHECKPOINT_HITS[]
+                t = Dagger.@spawn scope=pinned(nranks-1) checkpoint=elide_checkpoint_hit elide_inc(1)
+                @test fetch(t) == 2
+                @test t.stub === nothing
+                @test t.owner < 0
+                hits = ELIDE_CHECKPOINT_HITS[] - before
+                @test hits == 1
+                @test all(==(1), MPI.Allgather(hits, comm))
+            end
         end
 
         @testset "tasks that may throw" begin

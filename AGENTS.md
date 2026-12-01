@@ -1268,6 +1268,9 @@ this section verbatim). Each entry is one bullet starting with `- `.
      lagging rank's submission; retain only those early messages until ordered
      root registration reaches their task id. Generate that id after metadata
      hooks finish, so reentrant submission cannot skip a registration gap.
+     A per-task checkpoint hook makes every rank a participant, even when its
+     result is only metadata there. Reject checkpointed tasks after option
+     defaults are applied; elision must preserve each rank's callback.
 
 113. **An MPI source may reach a later argument before its receiver.** Moves
      are ordered within each rank, not across ranks: a spectator of argument 1

@@ -3439,6 +3439,7 @@ function mpi_preplace!(accel::MPIAcceleration, spec, task)
     opts.exec_scope === nothing && opts.result_scope === nothing && opts.proclist === nothing &&
         (opts.single === nothing || opts.single == 0) && opts.restore === nothing &&
         opts.tag === nothing || return false
+    opts.checkpoint === nothing || return false
     opts.get_result === true && return false
     opts.meta === true && return false
     (opts.syncdeps === nothing || isempty(opts.syncdeps)) || return false
