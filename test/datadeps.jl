@@ -1445,6 +1445,7 @@ end
     state = Dagger.DataDepsState()
     region = Dagger.RegionSlotArenas()
     before = Dagger.SLOT_ARENA_NEXT_ID[]
+    @test state.slot_pool === nothing
     try
         Dagger.with(Dagger.DATADEPS_REGION_ARENAS => region) do
             Dagger.prefill_slot_pool!(state, pairs, schedule)
@@ -1454,5 +1455,24 @@ end
         @test isempty(region.arenas)
     finally
         Dagger.free_region_arenas!(region)
+    end
+end
+
+
+struct FailingArenaSubmitQueue <: Dagger.AbstractTaskQueue end
+Dagger.enqueue!(::FailingArenaSubmitQueue, ::Vector{Dagger.DTaskPair}) = error("intentional submission failure")
+@testset "Failed asynchronous flush still closes and drains" begin
+    queue = Dagger.AsyncEnqueueQueue(FailingArenaSubmitQueue(),ReentrantLock();limit=1)
+    task = Dagger.DTask(rand(UInt),Dagger.ThunkFuture(),Dagger.DTaskMetadata(Nothing))
+    pair = Dagger.DTaskPair(Dagger.DTaskSpec((Dagger.TypedArgument(1,identity),),Dagger.Options()),task)
+    try
+        Dagger.enqueue!(queue,pair)
+        @test timedwait(()->queue.failure!==nothing,10) == :ok
+        @test_throws ErrorException Dagger.finish_submitter!(queue)
+        @test !isopen(queue.chan)
+        @test istaskdone(queue.submitter)
+    finally
+        isopen(queue.chan) && close(queue.chan)
+        wait(queue.submitter)
     end
 end
