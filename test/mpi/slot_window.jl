@@ -2,7 +2,8 @@
 # exchanged in one batch (schedule_slot_window!). Tasks are spread round-robin over all ranks,
 # so most of their arguments need a slot on another rank. The result must be what sequential
 # execution gives, across several windows and with arguments owned by different ranks.
-window_add!(x, y, k) = (x .+= k .* y; nothing)
+# Keep the long dependency chain finite; Inf == Inf would hide wrong ordering.
+window_add!(x, y, k) = (x .+= (mod(k, 7) / 1024) .* y; nothing)
 
 @testset "Windowed slot aliasing exchange" begin
     ntasks = 3 * Dagger.DATADEPS_SLOT_WINDOW + 17
@@ -20,9 +21,10 @@ window_add!(x, y, k) = (x .+= k .* y; nothing)
         end
         vals = [fill(float(j), 4) for j in 1:narr]
         for i in 1:ntasks
-            vals[mod1(i, narr)] .+= i .* vals[mod1(i + 1, narr)]
+            vals[mod1(i, narr)] .+= (mod(i, 7) / 1024) .* vals[mod1(i + 1, narr)]
         end
         for j in 1:narr
+            @test all(isfinite, vals[j])
             @test fetch(arrs[j]) == vals[j]
         end
     end
