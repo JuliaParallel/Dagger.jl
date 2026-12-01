@@ -298,7 +298,7 @@ function raw_plain_serialize(::Type{T}) where {T}
 end
 function raw_plain_deserialize(::Type{T}) where {T}
     try
-        m = which(Serialization.deserialize, Tuple{Serialization.Serializer{IOBuffer}, Type{T}})
+        m = which(Serialization.deserialize, Tuple{Serialization.Serializer{IOBuffer}, Core.Typeof(T)})
         return Base.unwrap_unionall(m.sig).parameters[3] === DataType
     catch
         return false
@@ -364,14 +364,14 @@ end
 # Field traversal describes Serialization's generic/standard codecs only. A
 # custom codec may reach an array through a registry rather than through any
 # field, even when its header is isbits. Keep the entire value in one stream.
-function raw_header_type_known(::Type{T}) where {T}
+function raw_header_type_known(::Type{T}, ::Type{D}=T) where {T,D}
     lock(RAW_ENABLED_LOCK) do
         raw_refresh_world!()
         known = get(RAW_HEADER_KNOWN, T, nothing)
         known === nothing || return known
         trusted = try
             serializer = which(Serialization.serialize, Tuple{Serialization.Serializer{IOBuffer}, T})
-            deserializer = which(Serialization.deserialize, Tuple{Serialization.Serializer{IOBuffer}, Type{T}})
+            deserializer = which(Serialization.deserialize, Tuple{Serialization.Serializer{IOBuffer}, Core.Typeof(D)})
             # Module ownership alone is insufficient: packages can define
             # their codecs with @eval Serialization. Standard codec methods
             # must also come from the generic codec's stdlib source file.
@@ -395,7 +395,9 @@ function raw_header_type_known(::Type{T}) where {T}
 end
 raw_header_known(x) = raw_header_type_known(typeof(x))
 # Query actual type-value dispatch, including serialize(::Type{SomeType}).
-raw_header_known(x::Type{T}) where {T} = raw_header_type_known(Type{T})
+# Its serializer sees this particular type value; its deserializer receives
+# the runtime type (e.g. DataType), rather than a dispatch key for that value.
+raw_header_known(x::Type{T}) where {T} = raw_header_type_known(Core.Typeof(x), typeof(x))
 @generated raw_candidate(::T) where {T} = raw_has_array(T)    # decided at compile time: no lock for the common values
 inplace_mpi_parts(x::T) where {T} = raw_candidate(x) && raw_enabled(T) ? raw_parts(x) : nothing
 

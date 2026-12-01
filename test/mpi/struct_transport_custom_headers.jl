@@ -30,6 +30,12 @@ registry_raw_check(x) = x.a === RAW_HEADER_REGISTRY[x.header.key]
 struct LateRawHeader
     key::Int
 end
+struct RawTypeHeader
+end
+struct RawTypeHeaderRoot
+    a::Vector{Float64}
+    header::Type
+end
 
 struct RegistryModuleRawHeader
     key::Int
@@ -83,6 +89,17 @@ end
     @eval Serialization.serialize(s::Serialization.AbstractSerializer, h::LateRawHeader) =
         (Serialization.serialize_type(s, LateRawHeader); Serialization.serialize(s, h.key))
     @test Dagger.inplace_mpi_parts(late) === nothing
+
+    # Type{T} describes equality, while the runtime's exact type-value
+    # dispatch key can be narrower (Core.TypeEgal on Julia 1.14+).
+    typed = RawTypeHeaderRoot(ones(3), RawTypeHeader)
+    @test Dagger.inplace_mpi_parts(RawTypeHeaderRoot(ones(3), Int)) !== nothing
+    @test Dagger.inplace_mpi_parts(typed) !== nothing
+    @test local_roundtrip(typed).header === RawTypeHeader
+    @eval Serialization.serialize(s::Serialization.AbstractSerializer, ::Type{RawTypeHeader}) =
+        error("custom type-value codec must not be bypassed")
+    @test Dagger.inplace_mpi_parts(typed) === nothing
+    @test_throws ErrorException local_roundtrip(typed)
 
     cpus = filter(p -> p.innerProc isa Dagger.ThreadProc, mpi_procs())
     pin(r) = Dagger.ExactScope(last(filter(p -> p.rank == r, cpus)))

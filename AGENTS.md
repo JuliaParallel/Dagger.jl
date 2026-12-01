@@ -1242,3 +1242,12 @@ this section verbatim). Each entry is one bullet starting with `- `.
     A graph walk only describes supported standard codecs; custom dispatch
     must keep the whole object in one stream. Invalidate both header and outer
     eligibility answers after later Serialization method definitions.
+
+110. **Reflect type-value dispatch with `Core.Typeof`, not `Type{T}`.**
+    Julia 1.14's closed type values have exact egality dispatch keys. A
+    `which(deserialize, Tuple{Serializer{IOBuffer}, Type{T}})` query can fail
+    even though deserializing the actual concrete type calls the generic
+    `DataType` codec; catching that error silently disabled every automatic
+    raw transport. Query `Core.Typeof(T)` instead. For a type-valued header,
+    distinguish its exact serializer key from its runtime type passed to
+    deserialization, and retain custom-codec guards and world invalidation.
