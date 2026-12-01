@@ -275,6 +275,18 @@ end
             @test_throws Exception fetch(Dagger.@spawn scope=pinned(0) Dagger.elide_foreign_tasks!(false))
         end
 
+        @testset "bulk submission keeps owner elision" begin
+            target = nranks - 1
+            tasks = Dagger.spawn_bulk() do
+                a = Dagger.@spawn scope=pinned(target) elide_inc(1)
+                b = Dagger.@spawn scope=pinned(target) elide_inc(a)
+                (a, b)
+            end
+            @test fetch.(tasks) == (2, 3)
+            @test all(t -> (t.stub !== nothing) == (rank != target), tasks)
+            @test all(t -> t.owner == target, tasks)
+        end
+
         @testset "scoped placement respects processor eligibility" begin
             target = nranks - 1
             tasks = [Dagger.@spawn(scope=Dagger.scope(mpi_rank=target), elide_filtered_where()) for _ in 1:8]

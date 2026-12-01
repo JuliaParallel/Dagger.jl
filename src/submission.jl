@@ -676,6 +676,22 @@ function _submission_fargs!(spec::DTaskSpec)
     end
 end
 function eager_launch!(pairs::Vector{DTaskPair})
+    for pair in pairs
+        if pair.task.owner_elision !== nothing
+            # Examine in submission order: a later task can use the placeholder
+            # just produced for an earlier task in this same batch.
+            remaining = DTaskPair[]
+            sizehint!(remaining, length(pairs))
+            for candidate in pairs
+                _try_owner_elision!(candidate.spec, candidate.task) || push!(remaining, candidate)
+            end
+            isempty(remaining) || _eager_launch_batch!(remaining)
+            return
+        end
+    end
+    _eager_launch_batch!(pairs)
+end
+function _eager_launch_batch!(pairs::Vector{DTaskPair})
     ntasks = length(pairs)
 
     # Assign a name, if specified
