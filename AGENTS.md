@@ -1339,3 +1339,10 @@ this section verbatim). Each entry is one bullet starting with `- `.
     busy task before resetting shared test state. An
     exact-scope negative control must run only after release. This distinguishes
     execution progress from delivery latency without relaxing a speed bound.
+
+119. **Locking writers does not protect an unlocked dictionary reader.** Lazy
+     logging-category registration can resize its ID dictionary while another
+     thread is looking up an existing category, causing a missing key or an
+     undefined reference. Publish a complete new dictionary with release/acquire
+     ordering and never mutate an already published snapshot. The 64-category
+     limit bounds cold copying; warmed lookups need neither a lock nor a copy.
