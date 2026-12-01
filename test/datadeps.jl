@@ -1963,3 +1963,22 @@ end
     @test length(ordered)==length(unique_args)
     @test ordered!=collect(values(unique_args))
 end
+
+struct FailingFinalFlushQueue <: Dagger.AbstractTaskQueue end
+Dagger.enqueue!(::FailingFinalFlushQueue, ::Vector{Dagger.DTaskPair}) = error("intentional submission failure")
+Dagger.enqueue!(::FailingFinalFlushQueue, ::Dagger.DTaskPair) = error("intentional submission failure")
+@testset "Failed asynchronous flush still closes and drains" begin
+    queue = Dagger.AsyncEnqueueQueue(FailingFinalFlushQueue(),ReentrantLock();limit=1)
+    task = Dagger.DTask(rand(UInt),Dagger.ThunkFuture(),Dagger.DTaskMetadata(Nothing))
+    pair = Dagger.DTaskPair(Dagger.DTaskSpec((Dagger.TypedArgument(1,identity),),Dagger.Options()),task)
+    try
+        Dagger.enqueue!(queue,pair)
+        @test timedwait(()->queue.failure!==nothing,10) == :ok
+        @test_throws ErrorException Dagger.finish_submitter!(queue)
+        @test !isopen(queue.chan)
+        @test istaskdone(queue.submitter)
+    finally
+        isopen(queue.chan) && close(queue.chan)
+        wait(queue.submitter)
+    end
+end

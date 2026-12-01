@@ -275,6 +275,15 @@ maybe_flush_batch!(beq::BatchedEnqueueQueue) = flush_batch!(beq)
 maybe_flush_batch!(aeq::AsyncEnqueueQueue) = flush_batch!(aeq)
 maybe_flush_batch!(::AbstractTaskQueue) = nothing
 
+# Always drain accepted submissions, including when the final flush fails.
+function finish_submitter!(queue::AbstractTaskQueue)
+    try
+        maybe_flush_batch!(queue)
+    finally
+        close_submitter!(queue)
+    end
+end
+
 """Maximum tasks buffered by a synchronous submitter.
 
 Keep this small enough to start short regions before planning reaches their
@@ -1648,8 +1657,7 @@ function schedule_partitions_sequential!(queue::DataDepsTaskQueue,
                     proc_to_scope_lfus[pid], write_num, ownership)
             end
         finally
-            maybe_flush_batch!(submit_queue)
-            close_submitter!(submit_queue)
+            finish_submitter!(submit_queue)
         end
     end
 
