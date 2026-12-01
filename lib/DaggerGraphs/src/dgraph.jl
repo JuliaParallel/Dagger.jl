@@ -1129,7 +1129,7 @@ end
 Get the partition ID of the vertex `v` of the graph `g`.
 """
 partition_for(g::DGraph, v::Integer) =
-    with_state_cached_cached(g, partition_for, v)
+    with_state_cached(g, partition_for, v)
 function partition_for(g::DGraphState, v::Integer)
     idx = findfirst(span->v in span, g.parts_nv)
     if idx === nothing
@@ -1144,7 +1144,7 @@ end
 Get the partition IDs of the edge `(src, dst)` of the graph `g`.
 """
 partition_for(g::DGraph, src::Integer, dst::Integer) =
-    with_state_cached_cached(g, partition_for, src, dst)
+    with_state_cached(g, partition_for, src, dst)
 function partition_for(g::DGraphState, src::Integer, dst::Integer)
     src_part_idx = findfirst(span->src in span, g.parts_nv)
     dst_part_idx = findfirst(span->dst in span, g.parts_nv)
