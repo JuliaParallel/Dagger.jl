@@ -444,8 +444,9 @@ function generate_spawn(ex::Expr; lazy=true, mode=nothing, opts=())
     end
     opts = map(esc, opts)
     if lazy
+        # Both parse modes already escape the caller-owned parts of f.
         return quote
-            $delayed($(esc(f)), $Options(;$(opts...)))($(args...); $(kwargs...))
+            $delayed($f, $Options(;$(opts...)))($(args...); $(kwargs...))
         end
     else
         sync_var = esc(Base.sync_varname)

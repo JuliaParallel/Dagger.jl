@@ -26,6 +26,9 @@ import Dagger: Chunk
 end
 
 @testset "@par" begin
+    @testset "caller hygiene" begin
+        @test collect(@par +(1, 2)) == 3
+    end
     @testset "per-call" begin
         x = 2
         a = @par x + x
