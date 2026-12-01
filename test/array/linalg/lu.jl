@@ -46,7 +46,14 @@ end
     end
 end
 
-
+@testset "Pivoted LU allowsingular across Julia versions" begin
+    for T in (Float32, Float64, ComplexF32, ComplexF64)
+        matrix = Matrix(Diagonal(T[1, 0, 2, 0]))
+        @test_throws LinearAlgebra.SingularException lu(distribute(matrix, Blocks(2, 2)), RowMaximum())
+        @test lu(distribute(matrix, Blocks(2, 2)), RowMaximum(); check=false).info == 2
+        @test lu(distribute(matrix, Blocks(2, 2)), RowMaximum(); allowsingular=true).info == 2
+    end
+end
 
 function test_lu_pivot_blocks(::Type{T}, part, pivot) where T
     A = Matrix{T}(I, 13, 13) + rand(T, 13, 13) / 20
