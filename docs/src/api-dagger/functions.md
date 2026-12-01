@@ -90,3 +90,8 @@ Sch.get_dag_ids
 ```@docs
 Dagger.datadeps_schedule_cache_budget!
 ```
+
+```@docs
+Dagger.set_reuse_metrics!
+Dagger.set_metrics_path!
+```

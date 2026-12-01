@@ -128,6 +128,14 @@ function Base.lock(f, registry::JournalRegistry)
 end
 const JOURNALS = JournalRegistry(WeakKeyDict{MetricsCache, MetricsJournal}(), ReentrantLock())
 
+"""
+attach_journal!(cache, path; compact_threshold=UInt64(1024))
+
+Open an append-only journal for samples committed by `with_metrics` to `cache`,
+replacing any previously attached journal. The threshold is used when the caller
+invokes `compact_journal!`. One process must own a path; this is not a multiwriter
+file protocol. Low-level storage/bulk mutations are not automatically journaled.
+"""
 function attach_journal!(cache::MetricsCache, path::String;
                          compact_threshold::UInt64=UInt64(1024))
     journal = MetricsJournal(path; compact_threshold)
@@ -143,6 +151,13 @@ function attach_journal!(cache::MetricsCache, path::String;
     return journal
 end
 
+"""
+detach_journal!(cache)
+
+Detach and close a cache's journal if present; return that journal or `nothing`.
+This does not write a base snapshot; use `save_metrics!` before detaching when
+all low-level cache mutations must be preserved.
+"""
 function detach_journal!(cache::MetricsCache)
     journal = lock(JOURNALS) do dict
         prev = get(dict, cache, nothing)
@@ -163,6 +178,15 @@ function get_journal(cache::MetricsCache)
     end
 end
 
+"""
+load_metrics!(cache, path)
+    load_metrics!(path)
+
+Merge a saved `path * ".base"` snapshot and subsequent journal entries into a
+cache (the global cache when omitted). Existing matching keys are replaced.
+Missing files are ignored; corrupt trailing journal data is reported and stops
+replay. Context key types must agree with existing destination contexts.
+"""
 function load_metrics!(cache::MetricsCache, path::String)
     base_path = path * ".base"
     base = load_base_snapshot(base_path)
@@ -194,6 +218,14 @@ function load_metrics!(path::String)
     return load_metrics!(GLOBAL_METRICS_CACHE, path)
 end
 
+"""
+save_metrics!(cache, path)
+    save_metrics!(path)
+
+Write a base snapshot at `path * ".base"` (global cache when omitted). If a
+journal is attached, reset its log after writing the base. The caller must own
+the output path; no coordination with other processes is provided.
+"""
 function save_metrics!(cache::MetricsCache, path::String)
     snap = snapshot(cache)
     base_path = path * ".base"
@@ -226,6 +258,13 @@ function save_metrics!(path::String)
     return save_metrics!(GLOBAL_METRICS_CACHE, path)
 end
 
+"""
+compact_journal!(cache)
+
+Save a base snapshot and reset the attached journal once its write count reaches
+the configured threshold. Does nothing when no journal is attached or the
+threshold is not reached; callers choose when to invoke compaction.
+"""
 function compact_journal!(cache::MetricsCache)
     journal = get_journal(cache)
     journal === nothing && return

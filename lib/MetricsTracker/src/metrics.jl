@@ -1,5 +1,15 @@
 export @with_metrics, with_metrics
 
+"""
+with_metrics(f, spec, mod, context, key, sync_location) -> result
+
+Collect applicable metrics around `f()`, return its result, and commit samples
+to the selected cache. The context is `(mod::Module, context::Symbol)`; keys
+within it must have one consistent concrete type. `spec` may be a `MetricsSpec`
+or a tuple of descriptors. Result metrics inspect successful non-`nothing`
+results; other metrics stop in `finally`, including on body failure. Hook or
+commit failures propagate. Nested collection raises `AssertionError`.
+"""
 function with_metrics(f, ms::MetricsSpec, mod::Module, context::Symbol, key, sync_loc::SyncLocation)
     @assert !COLLECTING_METRICS[] "Nested metrics collection not yet supported"
 
@@ -46,6 +56,12 @@ function with_metrics(f, ms::Tuple, mod::Module, context::Symbol, key, sync_loc:
     return with_metrics(f, MetricsSpec(ms...), mod, context, key, sync_loc)
 end
 
+"""
+@with_metrics spec [mod] context key sync_location body
+
+Macro form of `with_metrics`; when omitted, `mod` is the caller's module.
+Returns the measured body's result and follows the same lifecycle and error rules.
+"""
 macro with_metrics(ms, context, key, sync_loc, body)
     return esc(quote
         $with_metrics(() -> $body, $ms, $__module__, $context, $key, $sync_loc)

@@ -3,6 +3,9 @@ abstract type AbstractLookup end
 function lookup_match_metric end
 function lookup_match_value end
 
+"""
+Match a metric descriptor and a stored value equal (`==`) to `target`.
+"""
 struct LookupExact{M<:AbstractMetric, T} <: AbstractLookup
     metric::M
     target::T
@@ -17,6 +20,9 @@ lookup_match_metric(l::LookupExact{M}, metric::AbstractMetric) where {M} = isa(m
     return false
 end
 
+"""
+Match a metric descriptor whose stored value is an instance of `supertype`.
+"""
 struct LookupSubtype{M<:AbstractMetric, T} <: AbstractLookup
     metric::M
     supertype::Type{T}
@@ -28,6 +34,9 @@ lookup_match_metric(l::LookupSubtype{M}, metric::AbstractMetric) where {M} = isa
     return value isa T
 end
 
+"""
+Match a metric descriptor whose stored value satisfies the supplied Boolean predicate `func(value)`.
+"""
 struct LookupCustom{M<:AbstractMetric, F} <: AbstractLookup
     metric::M
     func::F
@@ -36,6 +45,14 @@ end
 lookup_match_metric(l::LookupCustom{M}, metric::AbstractMetric) where {M} = isa(metric, M) && metric == l.metric
 lookup_match_value(l::LookupCustom{M, F}, value) where {M, F} = l.func(value)
 
+"""
+cache_lookup(cache_or_snapshot, mod, context, key, metric)
+    cache_lookup(cache_or_snapshot, mod, context, target_metric, lookup_or_lookups)
+
+Find a keyed value, or the first target value whose key satisfies every lookup.
+Returns `nothing` on a miss. A cache input first takes a snapshot; multi-match
+iteration order is unspecified. Lookup scans do not mutate metric samples.
+"""
 @inline function cache_lookup(cache::MetricsCache, mod::Module, context::Symbol, key, m::M) where {M<:AbstractMetric}
     return cache_lookup(snapshot(cache), mod, context, key, m)
 end
@@ -106,6 +123,12 @@ function _storage_matches(storage, key, lookup::AbstractLookup)
     return lookup_match_value(lookup, storage.data[key])
 end
 
+"""
+find_keys(snapshot, mod, context, lookup_or_lookups) -> Vector{Any}
+
+Return matching keys. A tuple/vector of lookups means intersection over their
+matches. Key order is unspecified. The snapshot itself remains unchanged.
+"""
 function find_keys(snap::MetricsSnapshot, mod::Module, context::Symbol, lookup::AbstractLookup)
     result = Any[]
     ctx = get(snap.contexts, (mod, context), nothing)
@@ -193,6 +216,13 @@ function index_keys_by_value(snap::MetricsSnapshot, mod::Module, context::Symbol
     end
 end
 
+"""
+values_for_metric(snapshot, mod, context, metric[, KeyType]) -> Dict
+
+Return this metric's keyed values. Without `KeyType` this creates a copy with
+`Any` keys; the typed form returns the snapshot's existing typed dictionary.
+Treat that borrowed dictionary as read-only when the snapshot is shared.
+"""
 function values_for_metric(snap::MetricsSnapshot, mod::Module, context::Symbol,
                            m::M) where {M<:AbstractMetric}
     T = metric_type(M)
