@@ -1323,4 +1323,6 @@ this section verbatim). Each entry is one bullet starting with `- `.
     check for missing options before selecting an acceleration; throwing there
     aborts the scheduler before downstream futures receive the original error.
     Exercise the complete failure/future path, as well as a positive accelerated
-    notification and duplicate-completion suppression.
+    notification and duplicate-completion suppression. Build test channels with
+    Dagger's selected Distributed provider so their concrete transport types
+    match the scheduler under both Distributed and DistributedNext.
