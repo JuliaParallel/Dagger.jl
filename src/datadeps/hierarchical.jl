@@ -181,15 +181,34 @@ mutable struct AsyncEnqueueQueue <: AbstractTaskQueue
     submitter::Union{Task,Nothing}
     # Set by the submitter, re-thrown on the planning task so a submission
     # failure surfaces as the region's error rather than a silent hang.
-    failure::Any
+    @atomic failure::Any
 end
 function AsyncEnqueueQueue(inner::AbstractTaskQueue, lock::ReentrantLock;
                            limit::Int=DATADEPS_ASYNC_BATCH_LIMIT[])
-    chan = Channel{Union{Vector{DTaskPair},Base.Event}}(Inf)
+    # At most one batch waits behind the active batch. put! deschedules the
+    # planner under backpressure, so bounded storage does not starve submission.
+    chan = Channel{Union{Vector{DTaskPair},Base.Event}}(1)
     queue = AsyncEnqueueQueue(inner, lock, DTaskPair[], limit, chan, nothing, nothing)
     queue.submitter = Threads.@spawn _async_submit_loop(queue)
     return queue
 end
+# Only the default queue promises that a vector has the same semantics as
+# consecutive individual submissions. InOrderTaskQueue deliberately treats a
+# vector as a parallel batch; custom queues may only implement the single form.
+function _enqueue_async_batch!(inner::AbstractTaskQueue, pairs::Vector{DTaskPair})
+    for pair in pairs
+        enqueue!(inner, pair)
+    end
+    return
+end
+_enqueue_async_batch!(inner::DefaultTaskQueue, pairs::Vector{DTaskPair}) = enqueue!(inner, pairs)
+function _enqueue_async_batch!(inner::WaitAllQueue, pairs::Vector{DTaskPair})
+    for pair in pairs
+        push!(inner.tasks, pair.task)
+    end
+    return _enqueue_async_batch!(inner.upper_queue, pairs)
+end
+
 function _async_submit_loop(queue::AsyncEnqueueQueue)
     for item in queue.chan
         # Nothing in here may escape: this task is the only thing that notifies
@@ -200,17 +219,21 @@ function _async_submit_loop(queue::AsyncEnqueueQueue)
             if item isa Base.Event
                 notify(item)
             else
-                @lock queue.lock enqueue!(queue.inner, item)
+                @lock queue.lock _enqueue_async_batch!(queue.inner, item)
             end
         catch err
-            queue.failure === nothing && (queue.failure = err)
+            (@atomic :monotonic queue.failure) === nothing &&
+                (@atomic :release queue.failure = err)
             item isa Base.Event && notify(item)
         end
     end
     return
 end
-_async_check_failure(queue::AsyncEnqueueQueue) =
-    queue.failure === nothing || throw(queue.failure)
+function _async_check_failure(queue::AsyncEnqueueQueue)
+    failure = @atomic :acquire queue.failure
+    failure === nothing || throw(failure)
+    return
+end
 function enqueue!(aeq::AsyncEnqueueQueue, pair::DTaskPair)
     push!(aeq.pending, pair)
     length(aeq.pending) >= aeq.limit && _async_hand_off!(aeq)
@@ -254,6 +277,15 @@ close_submitter!(::AbstractTaskQueue) = nothing
 maybe_flush_batch!(beq::BatchedEnqueueQueue) = flush_batch!(beq)
 maybe_flush_batch!(aeq::AsyncEnqueueQueue) = flush_batch!(aeq)
 maybe_flush_batch!(::AbstractTaskQueue) = nothing
+
+# Always drain accepted submissions, including when the final flush fails.
+function finish_submitter!(queue::AbstractTaskQueue)
+    try
+        maybe_flush_batch!(queue)
+    finally
+        close_submitter!(queue)
+    end
+end
 
 """Maximum tasks buffered by a synchronous submitter.
 
@@ -846,16 +878,36 @@ function _collect_arg_value!(all_deps::Vector{HierarchicalTaskInfo},
     return arg_chunk
 end
 
+# Dict iteration is rank-local: argument hashes can contain process-local type
+# hashes. Reconstruct first occurrence order from the uniform task/argument walk
+# before using vector indices as collective object identities.
+function ordered_aliasing_args(unique_arg_ws, task_metas)
+    ordered = Vector{ArgumentWrapper}(undef, length(unique_arg_ws))
+    seen = @reusable_dict(HierarchicalAliasOrderSeen, UInt, Nothing, zero(UInt), nothing, 128)
+    count = 0
+    for meta in task_metas, dep in meta.deps
+        arg_w = dep.arg_w
+        haskey(seen, arg_w.hash) && continue
+        seen[arg_w.hash] = nothing
+        count += 1
+        ordered[count] = unique_arg_ws[arg_w]
+    end
+    @assert count == length(ordered)
+    return ordered
+end
+
 """
-    build_aliasing_parallel(unique_arg_ws) -> (lookup, ainfos_overlaps, arg_to_ainfo)
+    build_aliasing_parallel(unique_arg_ws, task_metas=nothing) -> (lookup, ainfos_overlaps, arg_to_ainfo)
 
 Phase 1: Computes `AliasingWrapper` for every unique `ArgumentWrapper` in
 parallel. On each worker, threads are used to compute aliasing info for local
 data. Results are gathered and reduced into a single `AliasingLookup` with
-overlap information.
+overlap information. Under uniform execution, `task_metas` supplies the original
+argument encounter order used to index the collective batch.
 """
-function build_aliasing_parallel(unique_arg_ws::Dict{ArgumentWrapper, ArgumentWrapper})
-    arg_ws_vec = collect(values(unique_arg_ws))
+function build_aliasing_parallel(unique_arg_ws::Dict{ArgumentWrapper, ArgumentWrapper}, task_metas=nothing)
+    arg_ws_vec = uniform_execution() && task_metas !== nothing ?
+        ordered_aliasing_args(unique_arg_ws, task_metas) : collect(values(unique_arg_ws))
 
     by_worker = Dict{Int, Vector{ArgumentWrapper}}()
     for arg_w in arg_ws_vec
@@ -1626,8 +1678,7 @@ function schedule_partitions_sequential!(queue::DataDepsTaskQueue,
                     proc_to_scope_lfus[pid], write_num, ownership)
             end
         finally
-            maybe_flush_batch!(submit_queue)
-            close_submitter!(submit_queue)
+            finish_submitter!(submit_queue)
         end
     end
 
@@ -1728,7 +1779,7 @@ function _distribute_tasks_hierarchical!(queue::DataDepsTaskQueue,
     # Phase 1: Collect arguments and compute aliasing in parallel
     task_metas, unique_arg_ws = @hier_phase prescan collect_aliased_args(seen_tasks)
     _lookup, ainfos_overlaps, arg_to_ainfo =
-        @hier_phase aliasing build_aliasing_parallel(unique_arg_ws)
+        @hier_phase aliasing build_aliasing_parallel(unique_arg_ws, task_metas)
 
     # Phase 2: Build dependency DAG
     dag = @hier_phase dag build_dependency_dag(task_metas, arg_to_ainfo, ainfos_overlaps)
@@ -1890,7 +1941,7 @@ function _hierarchical_copy_from!(state::DataDepsState, arg_w::ArgumentWrapper, 
         enqueue_remainder_copy_from!(state, origin_space, arg_w, remainder, origin_scope, write_num)
     elseif remainder isa FullCopy
         origin_scope = UnionScope(map(ExactScope, collect(processors(origin_space)))...)
-        enqueue_copy_from!(state, origin_space, arg_w, origin_scope, write_num)
+        enqueue_copy_from!(state, origin_space, arg_w, remainder, origin_scope, write_num)
     else
         @assert remainder isa NoAliasing "Expected NoAliasing, got $(typeof(remainder))"
         # Emit the same elision event as flat `distribute_tasks!`. Consumers of
@@ -2017,6 +2068,9 @@ function _hierarchical_copy_from_and_free!(partition_states::Vector{DataDepsStat
                 buf_ainfo = stored_value_ainfo(obj_cache, remote_space, ainfo)
                 gather_free_syncdeps!(state, remote_space, buf_ainfo, remote_arg,
                                       write_num, chunk_to_ainfos, free_syncdeps)
+                # Dependency tracking orders nothing on an identity-less copy,
+                # so wait for every task that used its slot instead.
+                ainfo isa CopyKey && push_copy_users_syncdeps!(state, ainfo, free_syncdeps)
                 if registry !== nothing
                     orig = get(state.remote_arg_to_original, remote_arg, nothing)
                     if orig !== nothing
