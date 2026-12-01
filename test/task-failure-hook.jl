@@ -1,5 +1,7 @@
 module TaskFailureHookTests
-using Test, Distributed, Dagger
+using Test, Dagger
+const Distributed = parentmodule(Dagger.myid)
+using .Distributed
 
 struct RecordingAcceleration <: Dagger.Acceleration
     failures::Vector{Any}
