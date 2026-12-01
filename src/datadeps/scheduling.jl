@@ -727,8 +727,12 @@ function _propagate_aot_time_util!(spec::DTaskSpec, proc::Processor, task_time_n
     T = typeof(proc)
     if spec.options.time_util === nothing
         spec.options.time_util = Dict{Type,Any}(T => time_util_secs)
-    else
-        spec.options.time_util[T] = time_util_secs
+    elseif !haskey(spec.options.time_util, T)
+        # Explicit user hints take priority. Options may share the caller's
+        # dictionary, so adding a missing processor type must not mutate it.
+        time_util = copy(spec.options.time_util)
+        time_util[T] = time_util_secs
+        spec.options.time_util = time_util
     end
     return
 end
