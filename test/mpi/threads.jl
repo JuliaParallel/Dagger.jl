@@ -19,11 +19,16 @@ include("deadline.jl")
     # A task that names the driver thread of every rank (or the one of rank 0) gets it: the skip is for
     # tasks that name nothing
     drivers = filter(Dagger.is_driver_thread_proc, cpus)
-    driver_scope = Dagger.UnionScope(map(Dagger.ExactScope, drivers))
+    driver_cases = if isempty(drivers)
+        ()
+    else
+        driver_scope = Dagger.UnionScope(map(Dagger.ExactScope, drivers))
+        (("driver threads named", (; compute_scope=driver_scope), drivers),
+         ("one driver thread named", (; scope=Dagger.ExactScope(first(drivers))), [first(drivers)]))
+    end
     cases = (
         ("default", (;), off_driver),
-        ("driver threads named", (; compute_scope=driver_scope), drivers),
-        ("one driver thread named", (; scope=Dagger.ExactScope(first(drivers))), [first(drivers)]),
+        driver_cases...,
         ("rank scope", (; scope=Dagger.scope(mpi_rank=nranks-1)), rank_cpus),
         ("compute scope", (; compute_scope=thread_scope), last_cpus),
         ("exact scope", (; scope=Dagger.ExactScope(last(cpus))), [last(cpus)]),
@@ -54,3 +59,5 @@ include("deadline.jl")
         end
     end
 end
+
+include("driver_reservation.jl")
