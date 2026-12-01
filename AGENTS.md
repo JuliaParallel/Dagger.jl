@@ -1226,3 +1226,22 @@ this section verbatim). Each entry is one bullet starting with `- `.
     signature and forward to the same tiled-view implementation. Test a real
     device array with partial edge blocks; host arrays cannot expose this
     dispatch intersection.
+
+110. **A device tile can be a view rather than a bare GPU array.** In-place
+    tiled factorizations retain `SubArray` tiles of the original device
+    allocation. Dispatching finiteness or symmetry checks only on
+    `AbstractGPUArray` sends those views into scalar stdlib loops, even when
+    out-of-place factorization passes after copying its tiles. Use
+    `GPUArraysCore.AnyGPUArray` / `AnyGPUMatrix` for shared device helpers and
+    exercise both in-place views and out-of-place copies with scalar indexing
+    disabled. NoPivot needs a bulk tile implementation too: the stdlib generic
+    factorization scalar-indexes its input. A zero diagonal does not imply a
+    zero column; skip its scaling but retain the trailing rank-one update.
+
+111. **Qualify array transpose inside core Dagger.** `Dagger.transpose` is a
+    private generic for `DomainBlocks`, so an unqualified `transpose(A)` in a
+    new array helper does not call the standard array operation. Use
+    `LinearAlgebra.transpose(A)`, as `is_cross_symmetric` does. Native tests of
+    a CPU fallback cannot exercise a GPU-only method containing that lookup;
+    an actual device-dispatch check caught the mistake after the CPU suite
+    passed.
