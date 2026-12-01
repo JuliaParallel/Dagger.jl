@@ -1,6 +1,8 @@
 import Dagger: Chunk, Options
 import Dagger.Sch: SchedulerOptions, SchedulerHaltedException, ComputeState, ThunkID, sch_handle
 
+include("task-failure-hook.jl")
+
 @everywhere begin
 using Dagger
 import Dagger: sch_handle, exec!, halt!, get_dag_ids, add_thunk!

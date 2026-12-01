@@ -1316,3 +1316,11 @@ this section verbatim). Each entry is one bullet starting with `- `.
     direct-placement test does not exercise the stealing dispatch. Do not give
     the offloaded task pooled Dagger TLS: cancellation can recycle that metadata
     while Python is still finishing. Copy only the logging flag and scalar ID.
+
+117. **Failure notifications must tolerate absent execution options.** A
+    `Thunk`'s options are optional, and dependency failure propagation visits
+    thunks without scheduling them first. A newly added acceleration hook must
+    check for missing options before selecting an acceleration; throwing there
+    aborts the scheduler before downstream futures receive the original error.
+    Exercise the complete failure/future path, as well as a positive accelerated
+    notification and duplicate-completion suppression.
