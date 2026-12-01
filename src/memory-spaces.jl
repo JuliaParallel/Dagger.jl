@@ -330,25 +330,66 @@ function raw_all_plain(::Type{T}) where {T}
     (raw_plain_serialize(T) && raw_plain_deserialize(T)) || return false
     for i in 1:fieldcount(T)
         F = fieldtype(T, i)
-        raw_field_kind(F) === :struct && !raw_all_plain(F) && return false
+        kind = raw_field_kind(F)
+        kind === :struct && !raw_all_plain(F) && return false
+        kind === :array && !raw_header_type_known(F) && return false
     end
     return true
 end
 const RAW_ENABLED = Dict{DataType,Bool}()
+const RAW_HEADER_KNOWN = Dict{Type,Bool}()
 const RAW_ENABLED_LOCK = ReentrantLock()
 const RAW_ENABLED_WORLD = Ref{UInt}(0)
-function raw_enabled(::Type{T}) where {T}
-    lock(RAW_ENABLED_LOCK) do
-        # A package loaded after the first transfer can add a custom
-        # serializer. Cached eligibility must follow that method-table change.
-        world = Base.get_world_counter()
-        if RAW_ENABLED_WORLD[] != world
-            empty!(RAW_ENABLED)
-            RAW_ENABLED_WORLD[] = world
-        end
-        get!(() -> raw_all_plain(T), RAW_ENABLED, T)
+# Both eligibility caches depend on the current Serialization method table.
+function raw_refresh_world!()
+    world = Base.get_world_counter()
+    if RAW_ENABLED_WORLD[] != world
+        empty!(RAW_ENABLED)
+        empty!(RAW_HEADER_KNOWN)
+        RAW_ENABLED_WORLD[] = world
     end
 end
+function raw_enabled(::Type{T}) where {T}
+    lock(RAW_ENABLED_LOCK) do
+        raw_refresh_world!()
+        known = get(RAW_ENABLED, T, nothing)
+        known === nothing || return known
+        # Computing this answer can populate the header cache. Publish only
+        # after reflection has finished, outside a Dict get! callback.
+        enabled = raw_all_plain(T)
+        RAW_ENABLED[T] = enabled
+        return enabled
+    end
+end
+# Field traversal describes Serialization's generic/standard codecs only. A
+# custom codec may reach an array through a registry rather than through any
+# field, even when its header is isbits. Keep the entire value in one stream.
+function raw_header_type_known(::Type{T}) where {T}
+    lock(RAW_ENABLED_LOCK) do
+        raw_refresh_world!()
+        known = get(RAW_HEADER_KNOWN, T, nothing)
+        known === nothing || return known
+        trusted = try
+            serializer = which(Serialization.serialize, Tuple{Serialization.Serializer{IOBuffer}, T})
+            deserializer = which(Serialization.deserialize, Tuple{Serialization.Serializer{IOBuffer}, Type{T}})
+            serializer.module === Serialization && deserializer.module === Serialization
+        catch
+            false
+        end
+        if trusted && isbitstype(T) && !isprimitivetype(T)
+            # Atomic bits headers can themselves contain a custom-coded bits
+            # field; those fields are skipped by the runtime graph walk.
+            for i in 1:fieldcount(T)
+                raw_header_type_known(fieldtype(T, i)) || (trusted = false; break)
+            end
+        end
+        RAW_HEADER_KNOWN[T] = trusted
+        return trusted
+    end
+end
+raw_header_known(x) = raw_header_type_known(typeof(x))
+# Query actual type-value dispatch, including serialize(::Type{SomeType}).
+raw_header_known(x::Type{T}) where {T} = raw_header_type_known(Type{T})
 @generated raw_candidate(::T) where {T} = raw_has_array(T)    # decided at compile time: no lock for the common values
 inplace_mpi_parts(x::T) where {T} = raw_candidate(x) && raw_enabled(T) ? raw_parts(x) : nothing
 
@@ -356,12 +397,15 @@ raw_header_scalar_type(::Type{T}) where {T} = isbitstype(T) || T <: Union{String
 raw_header_atomic(x) = raw_header_scalar_type(typeof(x))
 # Dict serializes its entries, not its backing arrays. Scalar key/value types
 # cannot carry raw parts; avoid a visited set for ordinary Symbol/Int metadata.
-raw_header_atomic(x::Dict{K,V}) where {K,V} = raw_header_scalar_type(K) && raw_header_scalar_type(V)
+raw_header_atomic(x::Dict{K,V}) where {K,V} =
+    raw_header_scalar_type(K) && raw_header_scalar_type(V) &&
+    raw_header_type_known(K) && raw_header_type_known(V)
 raw_header_array(x) = x isa Array
 @static if isdefined(Core, :Memory)
     raw_header_array(x::Core.Memory) = true
 end
 function raw_header_disjoint(x, parts, seen)
+    raw_header_known(x) || return false
     raw_header_atomic(x) && return true
     if x isa AbstractArray || raw_header_array(x)
         for part in parts
@@ -410,6 +454,7 @@ function raw_flat_header_disjoint(x, parts)
     for i in 1:fieldcount(typeof(x))
         isdefined(x, i) || continue
         value = getfield(x, i)
+        raw_header_known(value) || return false
         raw_header_atomic(value) && continue
         (raw_header_array(value) && isbitstype(eltype(value))) || return nothing
         for part in parts
@@ -428,6 +473,7 @@ end
 function raw_headers_disjoint(vals, parts)
     # Ordinary scalar/string headers need no graph walk or visited set.
     for value in vals
+        raw_header_known(value) || return false
         raw_header_atomic(value) && continue
         flat = raw_flat_header_disjoint(value, parts)
         flat === true && continue

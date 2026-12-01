@@ -1235,3 +1235,10 @@ this section verbatim). Each entry is one bullet starting with `- `.
     direct fields are atomic metadata or host buffers of bits. Keep the full
     identity memo for complex graphs; repeated immutable subgraphs can share
     mutable descendants too.
+
+    A header's custom Serialization codec can reach raw arrays through a
+    registry even when no field contains them. Check codecs before scalar or
+    isbits shortcuts, including nested bits fields and scalar Dict entries.
+    A graph walk only describes supported standard codecs; custom dispatch
+    must keep the whole object in one stream. Invalidate both header and outer
+    eligibility answers after later Serialization method definitions.

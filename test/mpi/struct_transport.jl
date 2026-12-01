@@ -241,3 +241,5 @@ guard_check(b::GuardedBundle) = b.total == 2.0 * length(b.v)
 end
 
 include("struct_transport_empty.jl")
+
+include("struct_transport_custom_headers.jl")
