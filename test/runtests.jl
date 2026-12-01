@@ -171,11 +171,25 @@ else
     @info "Running all tests"
 end
 
+# Resolve optional GPU dependencies before importing Dagger or starting workers.
+# Pkg.add may downgrade LLVM/Atomix; an already loaded process cannot switch to
+# the newly resolved versions used by its GPU compiler.
+if USE_GPU
+    using Pkg
+    gpu_packages = String[]
+    USE_CUDA && push!(gpu_packages, "CUDA")
+    USE_ROCM && push!(gpu_packages, "AMDGPU")
+    USE_ONEAPI && push!(gpu_packages, "oneAPI")
+    USE_METAL && push!(gpu_packages, "Metal")
+    USE_OPENCL && append!(gpu_packages, ["OpenCL", "pocl_jll"])
+    Pkg.add(gpu_packages)
+end
+
 using Distributed
 if additional_workers > 0
     # We put this inside a branch because addprocs() takes a minimum of 1s to
     # complete even if doing nothing, which is annoying.
-    addprocs(additional_workers; exeflags=`--project=$(joinpath(@__DIR__, "..")) -t $worker_threads`)
+    addprocs(additional_workers; exeflags=`--project=$(Base.active_project()) -t $worker_threads`)
 end
 
 include("imports.jl")
