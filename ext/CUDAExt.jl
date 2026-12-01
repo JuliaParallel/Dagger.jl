@@ -146,6 +146,9 @@ struct AllocateUndef{S} end
 (::AllocateUndef{S})(T, dims::Dims{N}) where {S,N} = CuArray{S,N}(undef, dims)
 Dagger.allocate_array_func(::CuArrayDeviceProc, ::Dagger.AllocateUndef{S}) where S = AllocateUndef{S}()
 
+# Indexing
+Base.getindex(arr::CuArray, d::Dagger.ArrayDomain) = arr[Dagger.indexes(d)...]
+
 # Uninitialized Datadeps slots: without these, a slot in another GPU's memory
 # was created by copying the whole array there (staged through the host when
 # the devices have no peer access), only for Datadeps' copy-to phase to
@@ -180,7 +183,8 @@ end
 function Dagger.move!(to_space::CUDAVRAMMemorySpace, from_space::Dagger.CPURAMMemorySpace, to::AbstractArray{T,N}, from::AbstractArray{T,N}) where {T,N}
     with_context!(to_space)
     if to isa DenseArray
-        copyto!(to, from)
+        # Host views need dense storage for the device upload API too.
+        copyto!(to, from isa DenseArray ? from : collect(from))
     else
         # A strided device view: upload densely, then scatter with a kernel
         dense = CuArray{T,N}(undef, size(from))

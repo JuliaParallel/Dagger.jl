@@ -229,14 +229,24 @@ function is_cross_hermitian(A1, A2)
     B = A2'
     Tf = float(real(promote_type(eltype(A1), eltype(B))))
     rtol = sqrt(eps(Tf))
-    return _frobenius_norm(A1 - B) <= rtol * max(_frobenius_norm(A1), _frobenius_norm(B))
+    return _frobenius_norm(A1 - B) <= rtol * max(_frobenius_norm(A1), _frobenius_norm(A2))
 end
 function is_cross_symmetric(A1, A2)
     B = LinearAlgebra.transpose(A2)
     Tf = float(real(promote_type(eltype(A1), eltype(B))))
     rtol = sqrt(eps(Tf))
-    return _frobenius_norm(A1 - B) <= rtol * max(_frobenius_norm(A1), _frobenius_norm(B))
+    return _frobenius_norm(A1 - B) <= rtol * max(_frobenius_norm(A1), _frobenius_norm(A2))
 end
+_issymmetric_chunk(A) = issymmetric(A)
+_ishermitian_chunk(A) = ishermitian(A)
+# Match GPUArrays' reduction for bare arrays, also handling device-backed
+# SubArrays whose stdlib predicates scalar-index. Fuse the comparison into the
+# reduction rather than allocating a tile-sized boolean array.
+_issymmetric_chunk(A::GPUArraysCore.AnyGPUMatrix) =
+    size(A, 1) == size(A, 2) && mapreduce(==, &, A, LinearAlgebra.transpose(A); init=true)
+_ishermitian_chunk(A::GPUArraysCore.AnyGPUMatrix) =
+    size(A, 1) == size(A, 2) && mapreduce(==, &, A, adjoint(A); init=true)
+
 function LinearAlgebra.issymmetric(A::DArray{T,2}) where T
     if size(A, 1) != size(A, 2)
         return false
@@ -261,7 +271,7 @@ function LinearAlgebra.issymmetric(A::DArray{T,2}) where T
     to_check = DTask[]
     Dagger.spawn_datadeps() do
         for i in 1:mt
-            push!(to_check, Dagger.@spawn issymmetric(In(Ac[i, i])))
+            push!(to_check, Dagger.@spawn _issymmetric_chunk(In(Ac[i, i])))
         end
         for i in 2:mt
             for j in 1:i-1
@@ -296,7 +306,7 @@ function LinearAlgebra.ishermitian(A::DArray{T,2}) where T
     to_check = DTask[]
     Dagger.spawn_datadeps() do
         for i in 1:mt
-            push!(to_check, Dagger.@spawn ishermitian(In(Ac[i, i])))
+            push!(to_check, Dagger.@spawn _ishermitian_chunk(In(Ac[i, i])))
         end
         for i in 2:mt
             for j in 1:i-1
@@ -312,7 +322,7 @@ end
 # reduction via mapreduce); for CPU arrays uses LAPACK.chkfinite. Throws
 # ArgumentError("matrix has Inf or NaN") if any element is non-finite.
 function _chkfinite_chunk(A)
-    if A isa GPUArraysCore.AbstractGPUArray
+    if A isa GPUArraysCore.AnyGPUArray
         all(isfinite, A) || throw(ArgumentError("matrix has Inf or NaN"))
     else
         LinearAlgebra.LAPACK.chkfinite(A)
@@ -508,12 +518,12 @@ function LinearAlgebra.ldiv!(A::Union{LowerTriangular{<:Any,<:DMatrix},UnitLower
     parent_A = parent(A)
     if isa(B, AbstractVector)
         min_bsa = min(min(parent_A.partitioning.blocksize...), dB.partitioning.blocksize[1])
-        Dagger.maybe_copy_buffered(parent_A => Blocks(min_bsa, min_bsa), dB=>Blocks(min_bsa)) do parent_A, dB
+        Dagger.maybe_copy_factorization_buffered(parent_A => Blocks(min_bsa, min_bsa), dB=>Blocks(min_bsa)) do parent_A, dB
             Dagger.trsv!(uplo, trans, diag, alpha, parent_A, dB)
         end
     elseif isa(B, AbstractMatrix)
         min_bsa = min(parent_A.partitioning.blocksize...)
-        Dagger.maybe_copy_buffered(parent_A => Blocks(min_bsa, min_bsa), dB=>Blocks(min_bsa, min_bsa)) do parent_A, dB
+        Dagger.maybe_copy_factorization_buffered(parent_A => Blocks(min_bsa, min_bsa), dB=>Blocks(min_bsa, min_bsa)) do parent_A, dB
             Dagger.trsm!('L', uplo, trans, diag, alpha, parent_A, dB)
         end
     end
@@ -551,36 +561,36 @@ function LinearAlgebra.ldiv!(C::Cholesky{T,<:DMatrix}, B::DVecOrMat) where T
     if B isa DVector
         if C.uplo == 'U'
             # A = U'U → solve U'y = B, then Ux = y
-            maybe_copy_buffered(parent_A => Blocks(min_bsa, min_bsa), dB => partB) do pA, pB
+            maybe_copy_factorization_buffered(parent_A => Blocks(min_bsa, min_bsa), dB => partB) do pA, pB
                 Dagger.trsv!('U', trans, 'N', alpha, pA, pB)
             end
-            maybe_copy_buffered(parent_A => Blocks(min_bsa, min_bsa), dB => partB) do pA, pB
+            maybe_copy_factorization_buffered(parent_A => Blocks(min_bsa, min_bsa), dB => partB) do pA, pB
                 Dagger.trsv!('U', 'N', 'N', alpha, pA, pB)
             end
         else
             # A = LL' → solve Ly = B, then L'x = y
-            maybe_copy_buffered(parent_A => Blocks(min_bsa, min_bsa), dB => partB) do pA, pB
+            maybe_copy_factorization_buffered(parent_A => Blocks(min_bsa, min_bsa), dB => partB) do pA, pB
                 Dagger.trsv!('L', 'N', 'N', alpha, pA, pB)
             end
-            maybe_copy_buffered(parent_A => Blocks(min_bsa, min_bsa), dB => partB) do pA, pB
+            maybe_copy_factorization_buffered(parent_A => Blocks(min_bsa, min_bsa), dB => partB) do pA, pB
                 Dagger.trsv!('L', trans, 'N', alpha, pA, pB)
             end
         end
     else
         if C.uplo == 'U'
             # A = U'U → solve U'y = B, then Ux = y
-            maybe_copy_buffered(parent_A => Blocks(min_bsa, min_bsa), dB => partB) do pA, pB
+            maybe_copy_factorization_buffered(parent_A => Blocks(min_bsa, min_bsa), dB => partB) do pA, pB
                 Dagger.trsm!('L', 'U', trans, 'N', alpha, pA, pB)
             end
-            maybe_copy_buffered(parent_A => Blocks(min_bsa, min_bsa), dB => partB) do pA, pB
+            maybe_copy_factorization_buffered(parent_A => Blocks(min_bsa, min_bsa), dB => partB) do pA, pB
                 Dagger.trsm!('L', 'U', 'N', 'N', alpha, pA, pB)
             end
         else
             # A = LL' → solve Ly = B, then L'x = y
-            maybe_copy_buffered(parent_A => Blocks(min_bsa, min_bsa), dB => partB) do pA, pB
+            maybe_copy_factorization_buffered(parent_A => Blocks(min_bsa, min_bsa), dB => partB) do pA, pB
                 Dagger.trsm!('L', 'L', 'N', 'N', alpha, pA, pB)
             end
-            maybe_copy_buffered(parent_A => Blocks(min_bsa, min_bsa), dB => partB) do pA, pB
+            maybe_copy_factorization_buffered(parent_A => Blocks(min_bsa, min_bsa), dB => partB) do pA, pB
                 Dagger.trsm!('L', 'L', trans, 'N', alpha, pA, pB)
             end
         end

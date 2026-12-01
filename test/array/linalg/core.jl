@@ -1,13 +1,40 @@
-@testset "isapprox" begin
-    A = rand(16, 16)
+function test_linalg_core(AT)
+    @testset "Exact symmetry checks on device-backed tile views" begin
+        for A in ([2.0 1; 1 3], ComplexF64[2 im; -im 3],
+                  ComplexF64[2 im; im 3], [2.0 1; 0 3],
+                  [NaN 1.0; 1.0 3.0], ComplexF64[im 0; 0 1])
+            tiled = view(AT(A), Blocks(2, 2))
+            @test issymmetric(tiled) == issymmetric(A)
+            @test ishermitian(tiled) == ishermitian(A)
+        end
+    end
+    @testset "Tiled views preserve partial edge blocks" begin
+        reference = reshape(Float32.(1:15), 3, 5)
+        tiled = view(AT(reference), Blocks(2, 3))
+        @test size(tiled) == size(reference)
+        @test size(tiled.chunks) == (2, 2)
+        @test collect(tiled) == reference
+    end
+    @testset "isapprox" begin
+        A = AT(rand(16, 16))
 
-    U1 = UpperTriangular(DArray(A, Blocks(16, 16)))
-    U2 = UpperTriangular(DArray(A, Blocks(16, 16)))
-    @test isapprox(U1, U2)
+        U1 = UpperTriangular(DArray(A, Blocks(16, 16)))
+        U2 = UpperTriangular(DArray(A, Blocks(16, 16)))
+        @test isapprox(U1, U2)
 
-    L1 = LowerTriangular(DArray(A, Blocks(16, 16)))
-    L2 = LowerTriangular(DArray(A, Blocks(16, 16)))
-    @test isapprox(L1, L2)
+        L1 = LowerTriangular(DArray(A, Blocks(16, 16)))
+        L2 = LowerTriangular(DArray(A, Blocks(16, 16)))
+        @test isapprox(L1, L2)
+    end
+end
+
+for (kind, AT, scope) in ALL_SCOPES
+    kind in (:oneAPI, :Metal, :OpenCL) && continue
+    @testset "$kind" begin
+        Dagger.with_options(;scope) do
+            test_linalg_core(AT)
+        end
+    end
 end
 
 @testset "norm" begin

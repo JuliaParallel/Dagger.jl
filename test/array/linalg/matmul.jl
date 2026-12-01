@@ -22,62 +22,70 @@ end
     @test collect(x^3) == collect(x*x*x)
 end
 
-function test_gemm!(T, szA, szB, partA, partB)
+function test_gemm!(AT, T, szA, szB, partA, partB)
     @assert szA[1] == szB[2]
     szC = (szA[1], szA[1])
     @assert partA.blocksize[1] == partB.blocksize[2]
     partC = Blocks(partA.blocksize[1], partB.blocksize[2])
 
-    A = rand(T, szA...)
-    B = rand(T, szB...)
+    A = AT(rand(T, szA...))
+    B = AT(rand(T, szB...))
 
     DA = distribute(A, partA)
     DB = distribute(B, partB)
 
-    SA = sprand(T, szA..., 0.1)
-    SB = sprand(T, szB..., 0.1)
-
-    DSA = distribute(SA, partA)
-    DSB = distribute(SB, partB)
+    if AT === Array
+        SA = sprand(T, szA..., 0.1)
+        SB = sprand(T, szB..., 0.1)
+    
+        DSA = distribute(SA, partA)
+        DSB = distribute(SB, partB)
+    end
 
     ## Out-of-place gemm
     # No transA, No transB
     # Dense
     DC = DA * DB
     C = A * B
-    @test collect(DC) ≈ C
+    @test AT(collect(DC)) ≈ C
     # Sparse
-    DSC = DSA * DSB
-    SC = SA * SB
-    @test collect(DSC) ≈ SC
+    if AT === Array
+        DSC = DSA * DSB
+        SC = SA * SB
+        @test collect(DSC) ≈ SC
+    end
 
     if szA == szB
         # No transA, transB
         # Dense
         DC = DA * DB'
         C = A * B'
-        @test collect(DC) ≈ C
+        @test AT(collect(DC)) ≈ C
         # Sparse
-        DSC = DSA * DSB'
-        SC = SA * SB'
-        @test collect(DSC) ≈ SC
+        if AT === Array
+            DSC = DSA * DSB'
+            SC = SA * SB'
+            @test collect(DSC) ≈ SC
+        end
 
         # transA, No transB
         # Dense
         DC = DA' * DB
         C = A' * B
-        @test collect(DC) ≈ C
+        @test AT(collect(DC)) ≈ C
         # Sparse
-        DSC = DSA' * DSB
-        SC = SA' * SB
-        @test collect(DSC) ≈ SC
+        if AT === Array
+            DSC = DSA' * DSB
+            SC = SA' * SB
+            @test collect(DSC) ≈ SC
+        end
     end
 
     # transA, transB
     # Dense
     DC = DA' * DB'
     C = A' * B'
-    @test collect(DC) ≈ C
+    @test AT(collect(DC)) ≈ C
     #= Sparse
     DSC = DSA' * DSB'
     SC = SA' * SB'
@@ -87,13 +95,13 @@ function test_gemm!(T, szA, szB, partA, partB)
     ## In-place gemm
     # No transA, No transB
     # Dense
-    C = zeros(T, szC...)
+    C = AT(zeros(T, szC...))
     DC = distribute(C, partC)
     mul!(C, A, B)
     mul!(DC, DA, DB)
-    @test collect(DC) ≈ C
+    @test AT(collect(DC)) ≈ C
     #= Sparse
-    SC = zeros(T, szC...)
+    SC = AT(zeros(T, szC...))
     DSC = distribute(SC, partC)
     mul!(SC, SA, SB)
     mul!(DSC, DSA, DSB)
@@ -102,53 +110,53 @@ function test_gemm!(T, szA, szB, partA, partB)
 
     if szA == szB
         # No transA, transB
-        C = zeros(T, szC...)
+        C = AT(zeros(T, szC...))
         DC = distribute(C, partC)
         mul!(C, A, B')
         mul!(DC, DA, DB')
-        @test collect(DC) ≈ C
+        @test AT(collect(DC)) ≈ C
 
         # transA, No transB
-        C = zeros(T, szC...)
+        C = AT(zeros(T, szC...))
         DC = distribute(C, partC)
         mul!(C, A', B)
         mul!(DC, DA', DB)
-        @test collect(DC) ≈ C
+        @test AT(collect(DC)) ≈ C
     end
 
     # transA, transB
-    C = zeros(T, szA[2], szA[2])
+    C = AT(zeros(T, szA[2], szA[2]))
     DC = distribute(C, partC)
     mul!(C, A', B')
     mul!(DC, DA', DB')
-    collect(DC) ≈ C
+    @test AT(collect(DC)) ≈ C
 
     if szA == szB
         ## Out-of-place syrk
         # No trans, trans
         DC = DA * DA'
         C = A * A'
-        @test collect(DC) ≈ C
+        @test AT(collect(DC)) ≈ C
 
         # trans, No trans
         DC = DA' * DA
         C = A' * A
-        @test collect(DC) ≈ C
+        @test AT(collect(DC)) ≈ C
 
         ## In-place syrk
         # No trans, trans
-        C = zeros(T, szC...)
+        C = AT(zeros(T, szC...))
         DC = distribute(C, partC)
         mul!(C, A, A')
         mul!(DC, DA, DA')
-        @test collect(DC) ≈ C
+        @test AT(collect(DC)) ≈ C
 
         # trans, No trans
-        C = zeros(T, szC...)
+        C = AT(zeros(T, szC...))
         DC = distribute(C, partC)
         mul!(C, A', A)
         mul!(DC, DA', DA)
-        @test collect(DC) ≈ C
+        @test AT(collect(DC)) ≈ C
     end
 end
 
@@ -174,11 +182,17 @@ part_sets_to_test = map(_sizes_to_test) do sz
     ]
 end
 parts_to_test = vcat(part_sets_to_test...)
-@testset "GEMM" begin
-    @testset "Size=$szA*$szB" for (szA, szB) in sizes_to_test
-        @testset "Partitioning=$partA*$partB" for (partA,partB) in parts_to_test
-            @testset "T=$T" for T in (Float64, ComplexF64)
-                test_gemm!(T, szA, szB, partA, partB)
+for (kind, AT, scope) in ALL_SCOPES
+    kind in (:oneAPI, :Metal, :OpenCL) && continue
+    @testset "$kind GEMM" begin
+        Dagger.with_options(;scope) do
+            @testset "Size=$szA*$szB" for (szA, szB) in sizes_to_test
+                @testset "Partitioning=$partA*$partB" for (partA,partB) in parts_to_test
+                    @testset "T=$T" for T in (Float32, Float64, ComplexF32, ComplexF64)
+                        kind == :ROCm && T <: Complex && continue # missing herk!
+                        test_gemm!(AT, T, szA, szB, partA, partB)
+                    end
+                end
             end
         end
     end

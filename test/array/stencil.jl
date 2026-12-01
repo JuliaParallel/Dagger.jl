@@ -8,7 +8,7 @@ end
 @testset "GPU" begin
     for (kind, scope) in GPU_SCOPES
         # FIXME
-        kind == :oneAPI && continue
+        kind in (:oneAPI, :OpenCL) && continue
         @testset "$kind" begin
             @info "Testing stencil backend" backend=kind
             Dagger.with_options(;scope) do

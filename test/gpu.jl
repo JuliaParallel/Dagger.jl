@@ -21,6 +21,17 @@ include(joinpath(@__DIR__, "gpu_distributed.jl"))
     end
 end
 
+@testset "Host view uploads ($name)" for (name, scope) in GPU_SCOPES
+    Dagger.with_options(;scope) do
+        source = Float32.(1:20)
+        for input in (view(source,2:9), view(source,1:2:15))
+            output = DArray(zeros(Float32,length(input)),Blocks(4))
+            copyto!(output,input)
+            @test collect(output) == collect(input)
+        end
+    end
+end
+
 @everywhere begin
     wrapper_gpu_add!(x) = (x .+= 1f0; nothing)
     wrapper_gpu_copy!(dst, src) = (dst .= src; nothing)

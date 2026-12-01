@@ -439,9 +439,7 @@ function copytile!(A, B)
     m, n = size(A)
     C = B'
 
-    for i = 1:m, j = 1:n
-        A[i, j] = C[i, j]
-    end
+    A[1:m, 1:n] .= view(C, 1:m, 1:n)
     return nothing
 end
 
@@ -456,9 +454,7 @@ function copydiagtile!(A, uplo)
         C[diagind(C)] .= A[diagind(A)]
     end
 
-    for i = 1:m, j = 1:n
-        A[i, j] = C[i, j]
-    end
+    A[1:m, 1:n] .= view(C, 1:m, 1:n)
     return nothing
 end
 

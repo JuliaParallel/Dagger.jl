@@ -68,10 +68,10 @@ tests = [
 ]
 if USE_GPU
     # Only run GPU tests
-    tests = [
-        ("GPU", "gpu.jl"),
-        ("Array - Stencils", "array/stencil.jl"),
-    ]
+    gpu_test_files = Set(["gpu.jl", "array/stencil.jl", "array/linalg/core.jl",
+                          "array/linalg/matmul.jl", "array/linalg/cholesky.jl",
+                          "array/linalg/lu.jl"])
+    filter!(test -> last(test) in gpu_test_files, tests)
 end
 if USE_FINCH
     # Only run the Finch-backed tests in the dedicated Finch CI job.
@@ -264,6 +264,19 @@ GPU_SCOPES = Pair{Symbol, Dagger.AbstractScope}[]
 if USE_GPU
     include("setup_gpu.jl")
 end
+
+CPU_SCOPES = Tuple{Symbol,Type,Dagger.AbstractScope}[]
+if !USE_GPU
+    push!(CPU_SCOPES, (:OneWorker_SingleThreaded, Array, Dagger.scope(;worker=1, thread=1)))
+    push!(CPU_SCOPES, (:OneWorker_MultiThreaded, Array, Dagger.scope(;worker=1, threads=:)))
+    push!(CPU_SCOPES, (:MultiWorker_SingleThreaded, Array, Dagger.scope(;workers=:, thread=1)))
+    push!(CPU_SCOPES, (:MultiWorker_MultiThreaded, Array, Dagger.scope(;workers=:, threads=:)))
+end
+# Keep GPU_SCOPES as pairs: existing stencil and extension suites consume them.
+gpu_array_types = Dict(:CUDA => :CuArray, :ROCm => :ROCArray,
+                       :oneAPI => :oneArray, :Metal => :MtlArray, :OpenCL => :CLArray)
+ALL_SCOPES = vcat(CPU_SCOPES, [(kind, getfield(@__MODULE__, gpu_array_types[kind]), scope)
+                              for (kind, scope) in GPU_SCOPES])
 
 try
     for test in to_test

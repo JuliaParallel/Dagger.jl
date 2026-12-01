@@ -1217,3 +1217,59 @@ this section verbatim). Each entry is one bullet starting with `- `.
     the protocol alone is not enough for them. Test with a remote reader
     *and* a remote writer, in both orders: in one process every slot is the
     argument itself, so none of this is visible.
+
+109. **A custom index needs the GPU-array intersection method as well.**
+    `view(::AbstractArray{T,N}, ::Blocks{N})` is ambiguous with GPUArrays'
+    `view(::AbstractGPUArray, indices...)`: one method specializes the index,
+    the other specializes the array. A CUDA-only tie-break leaves every other
+    vendor exposed. Use the shared `AbstractGPUArray{T,N}` plus `Blocks{N}`
+    signature and forward to the same tiled-view implementation. Test a real
+    device array with partial edge blocks; host arrays cannot expose this
+    dispatch intersection.
+
+110. **A device tile can be a view rather than a bare GPU array.** In-place
+    tiled factorizations retain `SubArray` tiles of the original device
+    allocation. Dispatching finiteness or symmetry checks only on
+    `AbstractGPUArray` sends those views into scalar stdlib loops, even when
+    out-of-place factorization passes after copying its tiles. Use
+    `GPUArraysCore.AnyGPUArray` / `AnyGPUMatrix` for shared device helpers and
+    exercise both in-place views and out-of-place copies with scalar indexing
+    disabled. NoPivot needs a bulk tile implementation too: the stdlib generic
+    factorization scalar-indexes its input. A zero diagonal does not imply a
+    zero column; skip its scaling but retain the trailing rank-one update.
+
+111. **Qualify array transpose inside core Dagger.** `Dagger.transpose` is a
+    private generic for `DomainBlocks`, so an unqualified `transpose(A)` in a
+    new array helper does not call the standard array operation. Use
+    `LinearAlgebra.transpose(A)`, as `is_cross_symmetric` does. Native tests of
+    a CPU fallback cannot exercise a GPU-only method containing that lookup;
+    an actual device-dispatch check caught the mistake after the CPU suite
+    passed.
+
+112. **A failed datadeps region can still have live sibling users.**
+    `wait_all(check_errors=true)` fetches tasks in submission order and returns
+    the first exception without joining the remaining siblings. Returning from
+    that region is therefore insufficient proof that a temporary buffer can
+    be copied back or freed. Capture forwarded tasks in an outer queue and
+    wait for completion without fetching their failures before releasing owned
+    memory. Cover initial copy-in and erroring copyback too. If an asynchronous
+    or deferred submitter still owns unlaunched users, retain their ordinary
+    managed buffers rather than freeing memory they may subsequently access.
+    Test this with a real failing task and a sibling held behind a gate; an
+    allocation-count or numerical-success test cannot expose the lifetime gap.
+
+113. **A dense device destination still needs a packed host source.**
+    Vendor upload methods accept a host Array, while a host SubArray can fall
+    into generic scalar device writes even when it is contiguous. Preserve
+    already-dense host inputs, and collect other host wrappers before the
+    upload. Exercise actual host vector and matrix right-hand sides: an
+    already-device-backed RHS does not cover this transfer path.
+
+114. **HERK uses real coefficients even for complex matrices.** Some AMDGPU
+    wrappers require complex alpha/beta despite their own rocBLAS bindings
+    accepting real pointers. Converting to Complex is not a valid ABI repair: a
+    Ref of Complex cannot be passed as a pointer to the real coefficient type.
+    Keep the standard real-coefficient contract, prefer a compatible native
+    wrapper, and otherwise use the checked binding with real Refs. Validate
+    both triangles and transpose modes, untouched entries, diagonal reality,
+    and an actual complex tiled factorization update on the device.

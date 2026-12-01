@@ -2,6 +2,33 @@ LinearAlgebra.lu(A::DMatrix{T}, pivot::Union{LinearAlgebra.RowMaximum,LinearAlge
 
 LinearAlgebra.lu!(A::DMatrix{T}, pivot::Union{LinearAlgebra.RowMaximum,LinearAlgebra.NoPivot} = LinearAlgebra.RowMaximum(); check::Bool=true, allowsingular::Bool=false) where {T<:LinearAlgebra.BlasFloat} = LinearAlgebra.lu(A, pivot; check=check, allowsingular=allowsingular)
 
+# The stdlib's generic factorization scalar-indexes its input. Device tiles,
+# including the views used by lu!, need bulk operations instead.
+_lu_nopivot_tile!(A; check::Bool=true) =
+    LinearAlgebra.generic_lufact!(A, LinearAlgebra.NoPivot(); check)
+
+function _lu_nopivot_tile!(A::GPUArraysCore.AnyGPUMatrix; check::Bool=true)
+    check && _chkfinite_chunk(A)
+    info = check ? similar(A, Int32, 1, 1) : nothing
+    check && fill!(info, 0)
+    m, n = size(A)
+    for k in 1:min(m, n)
+        pivot = view(A, k:k, k:k)
+        # Keep the first zero pivot on-device; downloading every pivot would
+        # introduce a host/device synchronization for every column.
+        check && (info .= ifelse.((info .== 0) .& iszero.(pivot), Int32(k), info))
+        column = view(A, k+1:m, k:k)
+        column .= ifelse.(iszero.(pivot), column, column .* inv.(pivot))
+        trailing = view(A, k+1:m, k+1:n)
+        trailing .-= column .* view(A, k:k, k+1:n)
+    end
+    if check
+        failed_pivot = only(Array(info))
+        iszero(failed_pivot) || throw(LinearAlgebra.ZeroPivotException(failed_pivot))
+    end
+    return A
+end
+
 function LinearAlgebra.lu(A::DMatrix{T}, ::LinearAlgebra.NoPivot; check::Bool = true, allowsingular::Bool = false) where {T<:LinearAlgebra.BlasFloat}
     A_copy = LinearAlgebra._lucopy(A, LinearAlgebra.lutype(T))
     return LinearAlgebra.lu!(A_copy, LinearAlgebra.NoPivot(); check)
@@ -15,13 +42,13 @@ function LinearAlgebra.lu!(A::DMatrix{T}, ::LinearAlgebra.NoPivot; check::Bool =
     mb, nb = A.partitioning.blocksize
 
     min_mb_nb = min(mb, nb)
-    maybe_copy_buffered(A => Blocks(min_mb_nb, min_mb_nb)) do A
+    maybe_copy_factorization_buffered(A => Blocks(min_mb_nb, min_mb_nb)) do A
         Ac = A.chunks
         mt, nt = size(Ac)
 
         Dagger.spawn_datadeps() do
             for k in range(1, min(mt, nt))
-                Dagger.@spawn LinearAlgebra.generic_lufact!(InOut(Ac[k, k]), LinearAlgebra.NoPivot(); check)
+                Dagger.@spawn _lu_nopivot_tile!(InOut(Ac[k, k]); check)
                 for m in range(k+1, mt)
                     Dagger.@spawn BLAS.trsm!('R', 'U', 'N', 'N', zone, In(Ac[k, k]), InOut(Ac[m, k]))
                 end
@@ -88,8 +115,7 @@ function search_and_update_ipiv!(ipiv_chunk::AbstractVector{Int}, info::Ref{Int}
         end
     end
 
-    Tf = real(float(T))
-    if info[] == 0 && best_mag <= eps(Tf)
+    if info[] == 0 && iszero(best_mag)
         info[] = (k-1)*mb + p
     end
 
@@ -124,16 +150,21 @@ function geru!(α::T, x::AbstractVector{T}, y::AbstractVector{T}, A::AbstractMat
 end
 
 function _lu_inv_diag_el(A::AbstractMatrix{T}, p::Int) where T
-    if A isa GPUArraysCore.AbstractGPUArray
-        return one(T) / Array(@view A[p:p, p:p])[1]
+    pivot = if A isa GPUArraysCore.AnyGPUArray
+        Array(@view A[p:p, p:p])[1]
+    else
+        A[p, p]
     end
-    return one(T) / A[p, p]
+    # Unchecked singular columns contain only zeros after pivot search. Leave
+    # their multipliers finite rather than multiplying them by an infinity.
+    return iszero(pivot) ? nothing : one(T) / pivot
 end
 
 # Update panel on the diagonal block (rows p+1:end). Receives the full block.
 function update_panel_diag!(A::AbstractMatrix{T}, p::Int, row_end::Int) where T
     M = view(A, p+1:row_end, :)
     Acinv = _lu_inv_diag_el(A, p)
+    Acinv === nothing && return A
     view(M, :, p) .= Acinv .* view(M, :, p)
     geru!(-one(T), view(M, :, p), view(A, p, p+1:size(A,2)), view(M, :, p+1:size(M,2)))
     return A
@@ -142,6 +173,7 @@ end
 # Update panel on an off-diagonal block. Receives full Chunks.
 function update_panel_offdiag!(M::AbstractMatrix{T}, A::AbstractMatrix{T}, p::Int) where T
     Acinv = _lu_inv_diag_el(A, p)
+    Acinv === nothing && return M
     view(M, :, p) .= Acinv .* view(M, :, p)
     geru!(-one(T), view(M, :, p), view(A, p, p+1:size(A,2)), view(M, :, p+1:size(M,2)))
     return M
@@ -281,7 +313,7 @@ function LinearAlgebra.lu!(A::DMatrix{T}, ::LinearAlgebra.RowMaximum; check::Boo
     mb, nb = A.partitioning.blocksize
     min_mb_nb = min(mb, nb)
     local ipiv
-    info_value = maybe_copy_buffered(A => Blocks(min_mb_nb, min_mb_nb)) do A
+    info_value = maybe_copy_factorization_buffered(A => Blocks(min_mb_nb, min_mb_nb)) do A
         Ac = A.chunks
         mb, nb = A.partitioning.blocksize
         mt, nt = size(Ac)

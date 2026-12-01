@@ -262,6 +262,9 @@ struct AllocateUndef{S} end
 (::AllocateUndef{S})(T, dims::Dims{N}) where {S,N} = ROCArray{S,N}(undef, dims)
 Dagger.allocate_array_func(::ROCArrayDeviceProc, ::Dagger.AllocateUndef{S}) where S = AllocateUndef{S}()
 
+# Indexing
+Base.getindex(arr::ROCArray, d::Dagger.ArrayDomain) = arr[Dagger.indexes(d)...]
+
 # In-place
 # N.B. These methods assume that later operations will implicitly or
 # explicitly synchronize with their associated stream
@@ -285,7 +288,8 @@ end
 function Dagger.move!(to_space::ROCVRAMMemorySpace, from_space::Dagger.CPURAMMemorySpace, to::AbstractArray{T,N}, from::AbstractArray{T,N}) where {T,N}
     with_context!(to_space)
     if to isa DenseArray
-        copyto!(to, from)
+        # Host views need dense storage for the device upload API too.
+        copyto!(to, from isa DenseArray ? from : collect(from))
     else
         # A strided device view: upload densely, then scatter with a kernel
         dense = ROCArray{T,N}(undef, size(from))
@@ -821,10 +825,33 @@ end
 
 # Adapt BLAS/LAPACK functions
 import LinearAlgebra: BLAS, LAPACK
+
+# Some supported AMDGPU releases type the HERK scalars as complex even though
+# the rocBLAS ABI takes real pointers. Keep BLAS' real-coefficient contract;
+# newer native wrappers handle it directly, older ones need the checked ABI.
+_roc_herk!(args...) = rocBLAS.herk!(args...)
+function _roc_herk!(uplo::Char, trans::Char, alpha::Real,
+                    A::AMDGPU.ROCVecOrMat{T}, beta::Real,
+                    C::AMDGPU.ROCMatrix{T}) where {T<:Union{ComplexF32,ComplexF64}}
+    R = real(T)
+    a, b = convert(R, alpha), convert(R, beta)
+    if applicable(rocBLAS.herk!, uplo, trans, a, A, b, C)
+        return rocBLAS.herk!(uplo, trans, a, A, b, C)
+    end
+    n = LinearAlgebra.checksquare(C)
+    size(A, trans == 'N' ? 1 : 2) == n || throw(DimensionMismatch("HERK input and output dimensions must match"))
+    k = size(A, trans == 'N' ? 2 : 1)
+    lda, ldc = max(1, stride(A, 2)), max(1, stride(C, 2))
+    handle = rocBLAS.lib_state().handle
+    fn = T === ComplexF32 ? rocBLAS.rocblas_cherk : rocBLAS.rocblas_zherk
+    fn(handle, uplo, trans, n, k, Ref(a), A, lda, Ref(b), C, ldc)
+    return C
+end
 _keep_blas_functions = Set(["iamax"])
 for lib in [BLAS, LAPACK]
     for name in names(lib; all=true)
         name == nameof(lib) && continue
+        name === :herk! && continue # handled by the real-coefficient adapter
         startswith(string(name), '#') && continue
         if !endswith(string(name), '!') && !any(endswith(string(name), func) for func in _keep_blas_functions)
             continue
@@ -839,6 +866,8 @@ for lib in [BLAS, LAPACK]
         end
     end
 end
+
+Dagger.move(from_proc::CPUProc, to_proc::ROCArrayDeviceProc, ::typeof(BLAS.herk!)) = _roc_herk!
 
 # Adapt RefValue
 Dagger.move(from_proc::CPUProc, to_proc::ROCArrayDeviceProc, x::Base.RefValue) =
