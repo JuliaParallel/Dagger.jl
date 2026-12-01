@@ -10,7 +10,7 @@ function maybe_copy_buffered(f, args...)
 end
 
 # Vendor BLAS/LAPACK wrappers do not uniformly accept strided device views.
-# Factorization callbacks return only status (their factors remain in A), so
+# Factorization/solve callbacks return only status (their data stays in A), so
 # stage wrapped device tiles once for the whole operation and copy back even
 # when a checked factorization reports a numerical failure.
 function _drain_factorization_tasks!(queue::WaitAllQueue)
@@ -73,6 +73,18 @@ function maybe_copy_factorization_buffered(f, arg::Pair{<:DArray,<:Blocks})
                     end
                 end
             end
+        end
+    end
+end
+
+function maybe_copy_factorization_buffered(f, a::Pair{<:DArray,<:Blocks}, b::Pair{<:DArray,<:Blocks})
+    if !(darray_tiletype(first(a)) <: GPUArraysCore.WrappedGPUArray) &&
+       !(darray_tiletype(first(b)) <: GPUArraysCore.WrappedGPUArray)
+        return maybe_copy_buffered(f, a, b)
+    end
+    return maybe_copy_factorization_buffered(a) do A
+        maybe_copy_factorization_buffered(b) do B
+            f(A, B)
         end
     end
 end
