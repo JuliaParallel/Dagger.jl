@@ -1687,7 +1687,6 @@ end
 end
 
 @testset "Recursive move!" begin
-    # Define some structs for testing
     mutable struct SimpleMutable
         a::Int
         b::String
@@ -1707,49 +1706,26 @@ end
 
     struct NestedImmutable
         x::Int
-        sm::SimpleMutable # Mutable field within immutable struct
-        arr::Vector{Float64} # Mutable field
-        imm::SimpleImmutable # Immutable field
-        ptr_free_imm::SimpleImmutable # For pointer-free check
-    end
-
-    # Helper to check equality of fields, useful for structs
-    function check_fields_equal(s1, s2)
-        typeof(s1) != typeof(s2) && return false
-        for fname in fieldnames(typeof(s1))
-            v1 = getfield(s1, fname)
-            v2 = getfield(s2, fname)
-            if v1 isa AbstractArray && v2 isa AbstractArray
-                if !(v1 == v2) return false end
-            elseif isstructtype(typeof(v1))
-                if !check_fields_equal(v1, v2) return false end
-            else
-                if !(v1 == v2) return false end
-            end
-        end
-        return true
+        sm::SimpleMutable
+        arr::Vector{Float64}
+        imm::SimpleImmutable
+        other_imm::SimpleImmutable
     end
 
     @testset "Simple Types and Structs" begin
-        # Mutable struct with simple fields
         sm1_from = SimpleMutable(1, "hello")
         sm1_to = SimpleMutable(0, "")
         Dagger.move!(sm1_to, sm1_from)
         @test sm1_to.a == 1
         @test sm1_to.b == "hello"
 
-        # Test with identical objects (should be a no-op)
         sm_identical = SimpleMutable(10, "identical")
-        Dagger.move!(sm_identical, sm_identical) # Should not recurse infinitely
+        Dagger.move!(sm_identical, sm_identical)
         @test sm_identical.a == 10
         @test sm_identical.b == "identical"
     end
 
     @testset "AbstractArray Types" begin
-        arr_from = [1.0, 2.0, 3.0]
-        arr_to = [0.0, 0.0, 0.0]
-        # move! is for structs; for raw arrays, copyto! is the direct equivalent
-        # However, if an array is a field of a struct, it should be handled.
 
         mutable struct StructWithArray
             id::Int
@@ -1761,17 +1737,13 @@ end
         Dagger.move!(swa_to, swa_from)
         @test swa_to.id == 1
         @test swa_to.data == [10.0, 20.0]
-        @test swa_to.data !== swa_from.data # copyto! should copy contents, not ref
+        @test swa_to.data !== swa_from.data
 
-        # Test array size mismatch (should warn and skip)
         swa_from_diff_size = StructWithArray(2, [1.0, 2.0, 3.0])
         swa_to_small_arr = StructWithArray(0, [0.0])
-        # Expect a warning, swa_to_small_arr.data should remain unchanged
-        #@test_logs (:warn, r"Field 'data': Array types/sizes mismatch") Dagger.move!(swa_to_small_arr, swa_from_diff_size)
-        # For now, manually check state as @test_logs can be tricky with Dagger's output
-        Dagger.move!(swa_to_small_arr, swa_from_diff_size) # This will log a warning
-        @test swa_to_small_arr.id == 2 # ID should be copied
-        @test swa_to_small_arr.data == [0.0] # Array data should not be copied due to size mismatch
+        Dagger.move!(swa_to_small_arr, swa_from_diff_size)
+        @test swa_to_small_arr.id == 2
+        @test swa_to_small_arr.data == [0.0]
     end
 
     @testset "Nested Structs" begin
@@ -1792,172 +1764,127 @@ end
         @test nm_to.sm.a == 100
         @test nm_to.sm.b == "nested_from"
         @test nm_to.arr == [1.1, 2.2]
-        # For immutable fields of mutable structs, setfield! replaces the instance
         @test nm_to.imm.a == 1000
         @test nm_to.imm.b == "immutable_from"
-        # After `setfield!(nm_to, :imm, nm_from.imm)`, they should be the same instance.
         @test nm_to.imm === nm_from.imm
 
-        # Check that original mutable objects within `from` are not the same instances in `to` if they were copied/recreated
-        @test nm_to.sm !== nm_from.sm # SimpleMutable is mutable, so `move!` recurses, fields are set
-        @test nm_to.arr !== nm_from.arr # Vector is copied by copyto!
+        @test nm_to.sm !== nm_from.sm
+        @test nm_to.arr !== nm_from.arr
     end
 
     @testset "Immutable Structs and Skip Condition" begin
-        # Case: Surrounding struct is immutable, field is immutable, pointer-free -> skip
         ni_from = NestedImmutable(
             1,
-            SimpleMutable(10, "mutable_field_from"), # this field is mutable
-            [1.0, 2.0], # this field is mutable (Vector)
-            SimpleImmutable(100, "immutable_field_from"), # this field is immutable
-            SimpleImmutable(200, "ptr_free_val_from") # this field is immutable and pointer-free
+            SimpleMutable(10, "mutable_field_from"),
+            [1.0, 2.0],
+            SimpleImmutable(100, "immutable_field_from"),
+            SimpleImmutable(200, "ptr_free_val_from")
         )
         ni_to = NestedImmutable(
             0,
             SimpleMutable(0, "original_to_mutable"),
             [0.0, 0.0],
             SimpleImmutable(0, "original_to_immutable"),
-            SimpleImmutable(0, "original_to_ptr_free")
+            SimpleImmutable(0, "second_original")
         )
-
-        # Base.isstructtype(typeof(ni_to.ptr_free_imm)) -> true
-        # !ismutable(ni_to.ptr_free_imm) -> true (SimpleImmutable is immutable)
-        # Base.datatype_pointerfree(typeof(ni_to.ptr_free_imm)) -> true (SimpleImmutable is pointer-free)
-        # !ismutable(typeof(ni_to)) -> true (NestedImmutable is immutable)
 
         @test_logs Dagger.move!(ni_to, ni_from)
 
-        # For an immutable `ni_to`, `move!` cannot change its direct fields using `setfield!`.
-        # It can only affect `ni_to` if its fields are mutable objects whose contents are changed.
-
-        # ni_to.x is Int, part of immutable struct, cannot change.
         @test ni_to.x == 0
 
-        # ni_to.sm is SimpleMutable. `move!` will be called on ni_to.sm and ni_from.sm.
-        # Since SimpleMutable is mutable, its fields will be updated.
         @test ni_to.sm.a == 10
         @test ni_to.sm.b == "mutable_field_from"
-        @test ni_to.sm !== ni_from.sm # They are distinct objects, but ni_to.sm was mutated.
+        @test ni_to.sm !== ni_from.sm
 
-        # ni_to.arr is Vector{Float64}. `copyto!` will be used.
         @test ni_to.arr == [1.0, 2.0]
-        @test ni_to.arr !== ni_from.arr # ni_to.arr was mutated by copyto!.
+        @test ni_to.arr !== ni_from.arr
 
-        # ni_to.imm is SimpleImmutable. It's an immutable field of an immutable struct.
-        # The skip condition: !ismutable(NestedImmutable) && !ismutable(SimpleImmutable) && Base.datatype_pointerfree(SimpleImmutable)
-        # This is true. So this field should be skipped.
-        # Therefore, ni_to.imm should remain "original_to_immutable".
-        # However, the current implementation of `move!` has an initial check `!ismutable(to) return to`.
-        # This means for `move!(ni_to, ni_from)`, it returns `ni_to` immediately if `NestedImmutable` is immutable.
-        # This needs to be reconciled with the per-field skip logic.
-        # The prompt implies `move!` should still recurse into mutable fields of immutable structs.
-        # Let's adjust the initial check of `move!` or assume the version I wrote handles this.
-        # The last version of `move!` I wrote:
-        # `!isstructtype(T) && return to # Or throw error`
-        # This allows `move!` to proceed for immutable structs.
-        # Then, for a field like `x::Int` in an immutable struct, `setfield!` is skipped because parent `T` is immutable.
-        # For a field `imm::SimpleImmutable`, if it's pointer-free, it's skipped.
-
-        # With the refined `move!`:
-        # - ni_to.x: Int. Parent NestedImmutable is immutable. `setfield!` won't be called. Remains 0.
         @test ni_to.x == 0
 
-        # - ni_to.sm: SimpleMutable. `move!(ni_to.sm, ni_from.sm)` is called. ni_to.sm is mutated.
         @test ni_to.sm.a == 10
         @test ni_to.sm.b == "mutable_field_from"
 
-        # - ni_to.arr: Vector. `copyto!(ni_to.arr, ni_from.arr)` is called. ni_to.arr is mutated.
         @test ni_to.arr == [1.0, 2.0]
 
-        # - ni_to.imm: SimpleImmutable.
-        #   Parent NestedImmutable is immutable. Field SimpleImmutable is immutable.
-        #   `Base.datatype_pointerfree(SimpleImmutable)` is true.
-        #   So, this field `imm` should be skipped by the condition.
-        @test ni_to.imm.a == 0 # Should be unchanged from original_to_immutable
+        @test ni_to.imm.a == 0
         @test ni_to.imm.b == "original_to_immutable"
 
-        # - ni_to.ptr_free_imm: SimpleImmutable. Same logic as ni_to.imm. Should be skipped.
-        @test ni_to.ptr_free_imm.a == 0 # Should be unchanged from original_to_ptr_free
-        @test ni_to.ptr_free_imm.b == "original_to_ptr_free"
+        @test ni_to.other_imm.a == 0
+        @test ni_to.other_imm.b == "second_original"
     end
 
     @testset "LU Factorization Objects" begin
-        using LinearAlgebra # Ensure it's explicitly used here, though already in outer scope
+        using LinearAlgebra
 
         A_from_data = rand(Float64, 3, 3)
-        # Ensure A_from_data is not singular for robust testing if needed, though LU handles singular.
-        # For simplicity, assume rand() is usually non-singular for small matrices.
-        A_to_data = zeros(Float64, 3, 3) # Ensure different initial data
 
-        # Make them DMatrix like, but just regular matrices for this local test for simplicity,
-        # as Dagger.move! is generic. The LU object structure is what matters.
-        # If LU contained DMatrix, then Dagger.move! on DMatrix fields would be tested by array part.
+        F_from = lu(A_from_data)
 
-        # Create LU objects
-        # Ensure A_from_data is factorizable without pivots for simplicity if NoPivot is used
-        # For pivoted LU, ipiv is also important.
-        # The LU struct from Base is:
-        # struct LU{T,S<:AbstractMatrix{T},P<:AbstractVector{BlasInt}} <: Factorization{T}
-        #     factors::S
-        #     ipiv::P
-        #     info::BlasInt
-        # end
-        # This struct is immutable. Its fields (factors, ipiv) are arrays (mutable).
+        A_to_init_data = Matrix{Float64}(I, size(A_from_data)) * 2.0
+        A_to_init_data[1,2] = 0.5
+        F_to = lu(A_to_init_data)
 
-        F_from = lu(A_from_data) # Uses pivoted LU by default
-
-        # Use a different, but valid, non-singular matrix for F_to's initial state
-        A_to_init_data = Matrix{Float64}(I, size(A_from_data)) * 2.0 # A different non-singular matrix
-        A_to_init_data[1,2] = 0.5 # Make it a bit different from scaled Identity
-        F_to = lu(A_to_init_data) # Target LU object, now from a valid factorization
-
-        # Store original F_to.info because it should not change
         original_F_to_info = F_to.info
-        @test original_F_to_info == 0 # Should be 0 for a successful LU on A_to_init_data
+        @test original_F_to_info == 0
 
-        # Check initial state of F_to just to be sure it's different
         @test F_to.factors != F_from.factors
-        # ipiv might be the same if the structure of pivots happens to align, so not a strong test here.
-        # @test F_to.ipiv != F_from.ipiv
 
-        # Perform the move
-        # Since LU is immutable, move!(F_to, F_from) will not change F_to itself.
-        # It will operate on its mutable fields: F_to.factors and F_to.ipiv.
         Dagger.move!(F_to, F_from)
 
-        # Verify that F_to's internal data now matches F_from's for mutable fields
         @test F_to.factors == F_from.factors
-        @test F_to.factors !== F_from.factors # copyto! ensures different underlying array objects for factors
+        @test F_to.factors !== F_from.factors
 
         @test F_to.ipiv == F_from.ipiv
-        @test F_to.ipiv !== F_from.ipiv # copyto! for ipiv
+        @test F_to.ipiv !== F_from.ipiv
 
-        # The `info` field is a BlasInt (primitive-like) within an immutable LU struct.
-        # According to the rules:
-        # - Parent `LU` is immutable.
-        # - Field `info` (BlasInt) is immutable.
-        # - `Base.datatype_pointerfree(typeof(F_to.info))` is true.
-        # So, this field should be SKIPPED by the `move!` logic.
-        # Thus, F_to.info should retain its original value.
         @test F_to.info == original_F_to_info
-        @test F_to.info == F_from.info # This will pass if both factorizations were successful (info=0)
+        @test F_to.info == F_from.info
 
-        # More detailed check: reconstruct matrix from F_to and see if it matches A_from_data
-        # L*U should give P*A_from_data
         L_to = UnitLowerTriangular(F_to.factors)
         U_to = UpperTriangular(F_to.factors)
         @test L_to * U_to ≈ A_from_data[F_to.p, :]
 
-        # Reconstructed A from F_to should be P_from_inv * L_from * U_from
-        # A = P⁻¹LU. So P*A = LU.
-        # The factors store L and U combined.
-        # If we apply F_to to a vector, or solve a system, it should behave like F_from.
         b = rand(Float64, 3)
         x_from = F_from \ b
         x_to = F_to \ b
         @test x_to ≈ x_from
 
-        # Test with LU{T, DMatrix{T}, DVector{Int}} if Dagger has such types and they are integrated
-        # For now, this tests the general recursive logic with Base.LU
     end
+
+    @testset "Declared limits and immutable header replacement" begin
+        mutable struct RuntimeField
+            value::Any
+        end
+        target = RuntimeField("keep")
+        @test_logs (:warn, r"Type mismatch for field 'value'") Dagger.move!(target, RuntimeField(1))
+        @test target.value == "keep"
+
+        mutable struct NeedsInitialization
+            values::Vector{Int}
+            NeedsInitialization() = new()
+            NeedsInitialization(values) = new(values)
+        end
+        @test_throws UndefRefError Dagger.move!(NeedsInitialization(), NeedsInitialization([1]))
+        @test_throws UndefRefError Dagger.move!(NeedsInitialization([0]), NeedsInitialization())
+
+        struct ImmutableHeader
+            values::Vector{Int}
+        end
+        mutable struct HeaderContainer
+            header::ImmutableHeader
+        end
+        source = HeaderContainer(ImmutableHeader([1, 2]))
+        destination = HeaderContainer(ImmutableHeader([0, 0]))
+        Dagger.move!(destination, source)
+        @test destination.header.values === source.header.values
+        @test destination.header.values == [1, 2]
+
+        mutable struct SelfReference
+            next::Any
+        end
+        self = SelfReference(nothing)
+        self.next = self
+        @test Dagger.move!(self, self) === self
+    end
+
 end

@@ -203,7 +203,7 @@ for writing memory-efficient, generic algorithms in Julia).
 
 ## In-place data movement rules
 
-Datadeps uses a specialized 5-argument function, `Dagger.move!(dep_mod, from_space::Dagger.MemorySpace, to_space::Dagger.MemorySpace, from, to)`, for managing in-place data movement. This function is an in-place variant of the more general `move` function (see [Data movement rules](@ref)) and is exclusively used within the Datadeps system. The `dep_mod` argument is usually just `identity`, but it can also be an access modifier function like `UpperTriangular`, which limits what portion of the data should be read from and written to.
+Datadeps uses a specialized 5-argument function, `Dagger.move!(dep_mod, to_space::Dagger.MemorySpace, from_space::Dagger.MemorySpace, to, from)`, for managing in-place data movement. This function is an in-place variant of the more general `move` function (see [Data movement rules](@ref)) and is exclusively used within the Datadeps system. The `dep_mod` argument is usually just `identity`, but it can also be an access modifier function like `UpperTriangular`, which limits what portion of the data should be read from and written to.
 
 The core responsibility of `move!` is to read data from the `from` argument and write it directly into the `to` argument. This is crucial for operations that modify data in place, as often encountered in numerical computing and linear algebra.
 
@@ -219,11 +219,42 @@ struct MyCustomArrayWrapper{T,N}
 end
 
 # Custom move! function for MyCustomArrayWrapper
-function Dagger.move!(dep_mod::Any, from_space::Dagger.MemorySpace, to_space::Dagger.MemorySpace, from::MyCustomArrayWrapper, to::MyCustomArrayWrapper)
+function Dagger.move!(dep_mod::Any, to_space::Dagger.MemorySpace, from_space::Dagger.MemorySpace, to::MyCustomArrayWrapper, from::MyCustomArrayWrapper)
     copyto!(dep_mod(to.data), dep_mod(from.data))
     return
 end
 ```
+
+### Standalone struct-field updates
+
+`Dagger.move!(to, from)` updates an existing struct container in the current
+process. It is separate from the five-argument Datadeps movement hook above;
+Datadeps does not automatically use this helper for a custom container.
+
+```julia
+mutable struct StoredBlock
+    tag::Int
+    values::Vector{Float64}
+end
+source = StoredBlock(7, [1.0, 2.0])
+destination = StoredBlock(0, zeros(2))
+Dagger.move!(destination, source)
+destination.tag == 7
+destination.values == source.values
+destination.values !== source.values
+```
+
+Array fields copy into existing storage. In a mutable parent, an immutable
+struct field is replaced as a whole, which can share mutable data contained in
+that header. An immutable parent keeps its simple fields and updates only its
+existing mutable contents. Both objects must have initialized fields and finite,
+acyclic structure; this helper does not detect or reproduce arbitrary object
+graphs. Identical source and destination objects are a no-op.
+
+Mismatched field types or array sizes warn and skip that field. Failed field
+assignments or copies also warn and continue; earlier or partial updates are
+not rolled back. Use `copyto!` for top-level arrays and a specialized
+five-argument method for Datadeps memory-space integration.
 
 ## Custom Schedulers
 

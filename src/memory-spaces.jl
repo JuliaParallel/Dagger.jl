@@ -952,16 +952,31 @@ unsafe_free!(x) = nothing # Do nothing by default
 
 
 """
-    move!(to::T, from::T) where T
+    move!(to::T, from::T) where T -> to
 
-Recursively moves data from `from` object to `to` object, assuming they are of the same type `T`.
+Update fields of an existing struct container from another container of the
+same type. Array fields are copied into existing, equally sized storage with
+`copyto!`; other mutable child structs are traversed recursively.
 
-Logic per field:
-- If the field is a "simple" type (primitive, Symbol, String, Type, Function), use `getfield` and `setfield!`.
-  (Requires `to` to be a mutable struct).
-- If the field is an `AbstractArray`, use `copyto!`.
-- If the surrounding struct `T` is immutable, the field is immutable, and `Base.datatype_pointerfree(typeof(field))` is true, then skip this field.
-- Otherwise (typically other struct types), recurse into the field: `move!(getfield(to, fieldname), getfield(from, fieldname))`.
+For a mutable parent, simple fields and immutable struct fields are replaced
+with the source field value. Replacing an immutable header can therefore share
+mutable storage held inside that header. For an immutable parent, simple fields
+remain unchanged and existing mutable children are updated instead; immutable
+pointer-free fields are skipped.
+
+Differing runtime field types or array sizes emit a warning and leave that
+field unchanged. A failed field assignment or array copy also warns and
+continues. Updates are not transactional: earlier fields, and any partial copy
+performed before an error, remain modified.
+
+Both objects must have fully initialized traversed fields and finite, acyclic
+structure. Undefined fields raise `UndefRefError`; nonidentical cycles are not
+detected or supported. An identical source/destination is a no-op. Use
+`copyto!` directly for top-level arrays.
+
+This standalone two-argument helper uses ordinary field access and `copyto!`
+in the current process. It does not route values between memory spaces and is
+not an automatic fallback for Datadeps' five-argument `move!` hook.
 """
 function move!(to::T, from::T) where T
     to === from && return to
@@ -972,7 +987,6 @@ function move!(to::T, from::T) where T
         fname = fieldname(T, i)
         val_from = getfield(from, fname)
 
-        # Skip condition from the problem description
         if !ismutabletype(T) && !ismutable(val_from) && Base.datatype_pointerfree(typeof(val_from))
             continue
         end
