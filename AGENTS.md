@@ -1289,3 +1289,14 @@ this section verbatim). Each entry is one bullet starting with `- `.
     direct-placement test does not exercise the stealing dispatch. Do not give
     the offloaded task pooled Dagger TLS: cancellation can recycle that metadata
     while Python is still finishing. Copy only the logging flag and scalar ID.
+
+115. **Immutable identity does not establish a cached tuple's physical
+    reference.** Fresh `UnionScope` constructors can compare `===` while
+    holding distinct, equal tuple objects. The MPI membership cache refreshes
+    its tuple reference so later lookups hit that exact object cheaply.
+    Skipping publication merely because `hit.scopes === scope.scopes` retains
+    an older tuple and can make every lookup recursively compare all members.
+    A 512-member control changed 10,000 lookups from about 0.025 ms to 104 ms.
+    Repeating the private registration function on one existing scope hides
+    this cost. Measure actual fresh constructors and subsequent lookups before
+    treating their copy-on-write publication as redundant.
