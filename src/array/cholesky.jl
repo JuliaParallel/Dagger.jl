@@ -31,7 +31,7 @@ function LinearAlgebra._chol!(A::DArray{T,2}, ::Type{UpperTriangular}) where T
     min_bs = min(mb, nb)
     info = [convert(LinearAlgebra.BlasInt, 0)]
     try
-        maybe_copy_buffered(A => Blocks(min_bs, min_bs)) do A
+        maybe_copy_factorization_buffered(A => Blocks(min_bs, min_bs)) do A
             Ac = A.chunks
             mt, nt = size(Ac)
             Dagger.spawn_datadeps() do
@@ -79,7 +79,7 @@ function LinearAlgebra._chol!(A::DArray{T,2}, ::Type{LowerTriangular}) where T
     min_bs = min(mb, nb)
     info = [convert(LinearAlgebra.BlasInt, 0)]
     try
-        maybe_copy_buffered(A => Blocks(min_bs, min_bs)) do A
+        maybe_copy_factorization_buffered(A => Blocks(min_bs, min_bs)) do A
             Ac = A.chunks
             mt, nt = size(Ac)
             Dagger.spawn_datadeps() do

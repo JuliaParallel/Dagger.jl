@@ -8,6 +8,51 @@ function maybe_copy_buffered(f, args...)
         return f(map(first, args)...)
     end
 end
+
+# Vendor BLAS/LAPACK wrappers do not uniformly accept strided device views.
+# Factorization callbacks return only status (their factors remain in A), so
+# stage wrapped device tiles once for the whole operation and copy back even
+# when a checked factorization reports a numerical failure.
+function maybe_copy_factorization_buffered(f, arg::Pair{<:DArray,<:Blocks})
+    A, part = arg
+    if !(darray_tiletype(A) <: GPUArraysCore.WrappedGPUArray)
+        return maybe_copy_buffered(f, arg)
+    end
+    buffer = allocate_copy_buffer(part, A)
+    initialized = false
+    completed = false
+    try
+        copyto!(buffer, A)
+        initialized = true
+        result = f(buffer)
+        completed = true
+        return result
+    finally
+        if completed
+            try
+                copyto!(A, buffer)
+            finally
+                unsafe_free!(buffer)
+            end
+        else
+            # A checked factorization's numerical exception remains primary
+            # even if copying back its partial result or releasing it fails.
+            if initialized
+                try
+                    copyto!(A, buffer)
+                catch err
+                    @error "Failed to copy back a failed factorization's buffer" exception=(err, catch_backtrace())
+                end
+            end
+            try
+                unsafe_free!(buffer)
+            catch err
+                @error "Failed to free a failed factorization's buffer" exception=(err, catch_backtrace())
+            end
+        end
+    end
+end
+
 function copy_buffered(f, args...)
     real_args = map(arg_part->arg_part[1], args)
     buffered_args = map(arg_part->allocate_copy_buffer(arg_part[2], arg_part[1]), args)

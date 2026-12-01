@@ -42,7 +42,7 @@ function LinearAlgebra.lu!(A::DMatrix{T}, ::LinearAlgebra.NoPivot; check::Bool =
     mb, nb = A.partitioning.blocksize
 
     min_mb_nb = min(mb, nb)
-    maybe_copy_buffered(A => Blocks(min_mb_nb, min_mb_nb)) do A
+    maybe_copy_factorization_buffered(A => Blocks(min_mb_nb, min_mb_nb)) do A
         Ac = A.chunks
         mt, nt = size(Ac)
 
@@ -313,7 +313,7 @@ function LinearAlgebra.lu!(A::DMatrix{T}, ::LinearAlgebra.RowMaximum; check::Boo
     mb, nb = A.partitioning.blocksize
     min_mb_nb = min(mb, nb)
     local ipiv
-    info_value = maybe_copy_buffered(A => Blocks(min_mb_nb, min_mb_nb)) do A
+    info_value = maybe_copy_factorization_buffered(A => Blocks(min_mb_nb, min_mb_nb)) do A
         Ac = A.chunks
         mb, nb = A.partitioning.blocksize
         mt, nt = size(Ac)
