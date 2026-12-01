@@ -1270,3 +1270,12 @@ this section verbatim). Each entry is one bullet starting with `- `.
     the fixed DTask handle representation instead; never clear a user's
     future cache to make sizing cheap. Test ordinary `Returns(handle)` as
     well as adapters, with pending, successful and failed local/remote owners.
+
+116. **A region recorded inside a deferred region cannot wait for its tasks.**
+    Directly nesting `spawn_datadeps` records the inner region's ordinary tasks
+    into the outer queue, then raises `ConcurrencyViolationError` when its
+    `wait_all` tries to fetch those unlaunched tasks. The owner-computes queue
+    guard must retain that baseline limitation: bypassing the outer queue can
+    execute an inner write before earlier outer writes. Test this conservative
+    fallback separately from a region executed inside an already-launched
+    ordinary Dagger task, which can safely submit its nested work.

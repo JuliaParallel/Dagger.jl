@@ -184,21 +184,46 @@ end
             M = collect(D)
             @test M[1:4, 1:4] == fill(5.0, 4, 4) && sum(M) == 80.0   # and only the view was written
         end
-        @testset "a region inside a region" begin
+        @testset "a deferred outer region prevents immediate inner lowering" begin
             Dagger.owner_computes_regions!(true)
             D = distribute(zeros(32, 32), Blocks(16, 16)); Ac = D.chunks
+            wait(D)
             n0 = Dagger.OWNER_COMPUTES_REGION_RUNS[]
             r = tf_bounded() do
                 Dagger.spawn_datadeps() do
+                    Dagger.@spawn tf_fill!(Dagger.InOut(Ac[2, 2]), 3.0)
                     Dagger.spawn_datadeps() do
                         Dagger.@spawn tf_fill!(Dagger.InOut(Ac[2, 2]), 1.0)
                     end
-                    Dagger.@spawn tf_fill!(Dagger.InOut(Ac[1, 2]), 2.0)
                 end
-                sum(collect(D))
             end
-            @test r == 16 * 16 * 1.0 + 16 * 16 * 2.0
-            tf_single_process() && @test Dagger.OWNER_COMPUTES_REGION_RUNS[] == n0 + 2
+            # Ordinary Datadeps cannot wait for work recorded into its still
+            # deferred outer queue. Lowering must preserve that limitation:
+            # running the inner write immediately would bypass the prior write.
+            @test r isa ConcurrencyViolationError
+            @test Dagger.OWNER_COMPUTES_REGION_RUNS[] == n0
+            @test collect(D) == zeros(32, 32)
+        end
+        @testset "an ordinary outer task may execute a nested region" begin
+            Dagger.owner_computes_regions!(true)
+            D = distribute(zeros(32, 32), Blocks(16, 16)); Ac = D.chunks
+            wait(D)
+            nested = nothing
+            r = tf_bounded() do
+                Dagger.spawn_datadeps() do
+                    Dagger.@spawn tf_fill!(Dagger.InOut(Ac[2, 2]), 1.0)
+                    nested = Dagger.@spawn (x -> begin
+                        before = copy(x)
+                        Dagger.spawn_datadeps() do
+                            Dagger.@spawn copyto!(Dagger.Out(x), Dagger.In(fill(2.0, size(x))))
+                        end
+                        before
+                    end)(Dagger.InOut(Ac[2, 2]))
+                end
+                fetch(nested)
+            end
+            @test r == ones(16, 16)
+            @test collect(D)[17:32, 17:32] == fill(2.0, 16, 16)
         end
         @testset "cancel! of a finished lowered task, then ordinary work" begin
             Dagger.owner_computes_regions!(true)

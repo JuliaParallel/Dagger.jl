@@ -532,6 +532,14 @@ the light task in the calling task and then creates a `DTask` holding its value.
 regions of supported whole dense CPU tiles. It is off by default. Views,
 unsupported options, overlapping tile descriptors and unknown kernels use the
 ordinary Datadeps planner.
+
+An inner `spawn_datadeps` called directly while recording an outer region is
+unsupported: the inner call cannot wait for tasks still deferred in the outer
+queue. Enabling owner-computes does not bypass that queue or its earlier writes.
+A regular Dagger task may execute a nested region once the outer planner has
+launched it; kernels that submit such work must keep
+`owner_computes_kernel_safe` false.
+
 Under MPI, every rank must set the switch and issue regions in the same order.
 Region lowering currently requires `MPI.COMM_WORLD`, matching ordinary MPI
 result storage support. Lowered tasks publish ordinary result Chunks, so raw
