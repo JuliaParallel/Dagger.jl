@@ -1228,3 +1228,10 @@ this section verbatim). Each entry is one bullet starting with `- `.
     and concentrate work on one rank. Check default eligibility alongside the
     reservation hook, and cache that region-snapshot result instead of scanning
     all ranks for every task.
+
+111. **Locking writers does not protect an unlocked dictionary reader.** Lazy
+     logging-category registration can resize its ID dictionary while another
+     thread is looking up an existing category, causing a missing key or an
+     undefined reference. Publish a complete new dictionary with release/acquire
+     ordering and never mutate an already published snapshot. The 64-category
+     limit bounds cold copying; warmed lookups need neither a lock nor a copy.
