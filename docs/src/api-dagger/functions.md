@@ -86,3 +86,12 @@ Sch.exec!
 Sch.halt!
 Sch.get_dag_ids
 ```
+
+## MPI Diagnostics
+
+```@docs
+elision_stats
+reset_elision_stats!
+traffic_stats
+reset_traffic_stats!
+```

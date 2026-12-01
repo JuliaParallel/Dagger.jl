@@ -388,6 +388,37 @@ it sees the owner's error.
 The task and its result handles retain that failure for repeated fetches, including
 after elision is disabled. Failure state is released when its last handle dies.
 
+## Measuring elision and metadata traffic
+
+The counters are cumulative and local to each MPI process. Reset them at the
+same program point on every rank, run a phase, and inspect each rank's result:
+
+```julia
+Dagger.reset_elision_stats!()
+Dagger.reset_traffic_stats!()
+# Submit and await the phase here on every rank.
+placement = Dagger.elision_stats()
+traffic = Dagger.traffic_stats()
+if MPI.Comm_rank(MPI.COMM_WORLD) == 0
+    @show placement traffic  # Rank 0's counters; inspect other ranks as needed.
+end
+```
+
+`elision_stats()` reports `elided`, `own_task`, and the reasons submissions kept
+ordinary planning, such as `no_owner_known`, `return_type_not_concrete`,
+`syncdeps_or_restore`, and `not_applicable`. Decisions are counted during root
+preparation, preplacement, or launch while elision is enabled; the function's
+docstring lists every reason.
+
+`traffic_stats()` reports `rx_msgs`, `rx_bytes`, `tx_msgs`, and `tx_bytes` for
+serialized values, statuses, failures, and metadata, including argument readiness.
+Receive counters include point-to-point and relay messages; send counters cover
+metadata broadcasts originated or forwarded through the tree. Direct
+point-to-point sends are excluded, so send and receive totals are asymmetric.
+Raw array payload transfers are excluded from both. A single-rank communicator
+has no inter-rank traffic. These diagnostics return `nothing` for other
+accelerations.
+
 ## Collecting and fetching results
 
 `collect(DA)` performs a deterministic, rank-uniform gather: it returns the full
