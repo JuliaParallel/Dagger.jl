@@ -95,7 +95,7 @@ const FLUSH_INTERVAL_S = 300.0   # periodic partial-CSV flush (feature 3)
 #                             e.g. "m1_cholesky" → tuolumne_regime_m1_1node_m1_cholesky.csv
 #                             (empty/unset)      → original filenames unchanged
 #
-# The medians, cache-demo, and optimality-gap AOT passes at end of main() are
+# The medians, cache-demo, and cost-diagnostic AOT passes at end of main() are
 # scoped to whatever the filter admitted, so each partition produces a
 # self-contained set of CSVs that can be concatenated post-hoc.
 const REGIME_FILTER   = split(get(ENV, "TUOLUMNE_REGIME_FILTER",   ""), ",", keepempty=false)
@@ -115,7 +115,7 @@ _workload_admits(wl) = isempty(WORKLOAD_FILTER) || (wl in WORKLOAD_FILTER)
 
 # The four scheduler-science commits that MUST be in HEAD (matched by subject so
 # a rebase/re-hash doesn't break the check). Plus the MILP-objective
-# instrumentation the optimality-gap number depends on.
+# instrumentation the cost-diagnostic number depends on.
 const REQUIRED_SUBJECTS = [
     "stochastic reconstruction for IteratedGreedy",
     "Ruiz-Stützle acceptance",
@@ -222,7 +222,7 @@ function warm_config!(wl, nt, bs, rprocs)
 end
 
 # Capture the largest AOT DAGSpec (+ procs + snapshot) the scheduler sees for a
-# config, for n_tasks and the AOT-only optimality-gap pass.
+# config, for n_tasks and the AOT-only cost-diagnostic pass.
 mutable struct DagCap <: Dagger.DataDepsScheduler
     inner::Dagger.GreedyScheduler
     grab::Base.RefValue{Any}
@@ -282,14 +282,12 @@ const MAIN_HDR = "regime,n_nodes,workload,nt,bs,scheduler,seed,wall_ms,aot_ms,re
 main_row(r) = join((r.regime, r.n_nodes, r.workload, r.nt, r.bs, r.scheduler, r.seed,
                     round(r.wall_ms, digits=3), round(r.aot_ms, digits=3),
                     r.residual, r.n_tasks, r.milp_status, r.milp_obj), ",")
-const OPTGAP_HDR = "regime,n_nodes,workload,nt,bs,scheduler,seed,cost_of_schedule,milp_obj,ratio_to_milp"
+const OPTGAP_HDR = "regime,n_nodes,workload,nt,bs,scheduler,seed,heuristic_eft_makespan_ns,milp_weighted_objective"
 
-# ---- 8. AOT-only optimality-gap (headline Greedy/MILP, IG/MILP, SA/MILP) -----
-# For each config with at least one MILP=OPTIMAL cell, capture the DAG once and
-# invoke Greedy/IG/SA in AOT-only mode (no execution) to get cost_of_schedule of
-# the produced ScheduleState. Chains match the real schedulers: standalone
-# Greedy and the IG/SA seed use the current EFT producer-finish model; the
-# refinements use the same placement cost cache.
+# ---- 8. AOT-only cost diagnostics ----------------------------------------
+# Fresh EFT heuristic makespans and stored weighted MILP objectives are distinct
+# metrics. Keep their raw values separately; deriving an optimality gap requires
+# aligned cost snapshots, dependency models and objectives.
 function aot_greedy(snap, dag, procs, cache)
     st = ScheduleState()
     greedy_schedule!(st, snap, dag, procs; cache=cache)
@@ -312,6 +310,10 @@ function aot_sa(snap, dag, procs, cache, seed)
     return cost_of_schedule(st)
 end
 # `optimal_configs`: (regime,n_nodes,wl,nt,bs) => median milp_obj over OPTIMAL cells.
+function _cost_diagnostic_row(regime, n_nodes, wl, nt, bs, sched, seed, cost, milp_obj)
+    return join((regime, n_nodes, wl, nt, bs, sched, seed,
+                 round(cost, digits=1), round(milp_obj, digits=1)), ",")
+end
 function optgap_pass!(io, optimal_configs, topo, log)
     for ((regime, n_nodes, wl, nt, bs), milp_obj) in optimal_configs
         rprocs = regime_procs(topo, n_nodes)
@@ -321,10 +323,7 @@ function optgap_pass!(io, optimal_configs, topo, log)
         snap  = MT.snapshot(MT.global_metrics_cache())
         cache = _build_eft_cost_cache(snap, dag, procs)
         emit(sched, seed, cost) = begin
-            ratio = (isfinite(milp_obj) && milp_obj > 0) ? cost / milp_obj : NaN
-            println(io, join((regime, n_nodes, wl, nt, bs, sched, seed,
-                              round(cost, digits=1), round(milp_obj, digits=1),
-                              round(ratio, digits=4)), ","))
+            println(io, _cost_diagnostic_row(regime, n_nodes, wl, nt, bs, sched, seed, cost, milp_obj))
         end
         try; emit("GreedyScheduler", 0, aot_greedy(snap, dag, procs, cache)); catch e; log("optgap Greedy $wl nt=$nt failed: $e"); end
         for s in SEEDS
@@ -385,7 +384,7 @@ function verify_tree(log)
     end
     if !milp_instrumentation_ok()
         log("FATAL: JuMPExt.LAST_MILP_SOLVE not found -- the MILP-objective")
-        log("instrumentation commit is missing; optimality-gap numbers unavailable.")
+        log("instrumentation commit is missing; cost-diagnostic numbers unavailable.")
         return (false, sha)
     end
     log("tree OK -- HEAD=$sha, all required commits + MILP instrumentation present")
@@ -514,7 +513,7 @@ function main()
         log("SKIP schedule-cache demonstration -- partition excludes cholesky or all regimes")
     end
 
-    log("optimality-gap AOT pass over $(length(optimal_configs)) OPTIMAL config(s)")
+    log("cost-diagnostic AOT pass over $(length(optimal_configs)) OPTIMAL config(s)")
     optgap_pass!(optgap_io, optimal_configs, topo, log); close(optgap_io)
 
     write_medians(all_rows)

@@ -119,7 +119,7 @@ post-hoc.
 | `tuolumne_regime_m2_2node.csv` | M2 per-cell (same columns) |
 | `tuolumne_regime_m4_4node.csv` | M4 per-cell |
 | `tuolumne_medians.csv` | per-cell medians + stddev over 7 seeds (feeds Table 1) |
-| `tuolumne_optgap.csv` | AOT-only Greedy/IG/SA `cost_of_schedule` vs MILP-optimal, with ratio (headline optimality-gap) |
+| `tuolumne_optgap.csv` | Raw heuristic EFT makespan and weighted MILP objective, separately labeled |
 | `tuolumne_cache.csv` | schedule-cache demo: `aot_ms_first_call` vs `aot_ms_cache_hit` per regime |
 | `tuolumne_run_summary.txt` | git SHA, launch/elapsed times, failure count, flagged cells, full log |
 
@@ -127,8 +127,11 @@ Notes:
 - **bs**: 4096 for nt ∈ {2,4}; nt=8 tries 4096 first (MI300a's 128 GB unified
   HBM3 may fit it) and falls back to 2048 on OOM — the actual bs is recorded per
   cell and logged.
-- **optgap**: only cells where MILP proved `OPTIMAL` (small K) contribute; that's
-  by design — a time-limited MILP is not a valid lower bound.
+- **cost diagnostics** (`tuolumne_optgap.csv`): rows pair a fresh heuristic EFT
+  makespan with the recorded weighted MILP objective from an `OPTIMAL` cell.
+  Shared snapshots, dependency models and objectives must be settled before
+  these quantities can support an optimality-gap calculation. The CSV preserves
+  the two raw values separately.
 - **cache**: `aot_ms_cache_hit` should be ≈0 (structural-equivalence lookup). If
   the two columns are similar, the cache isn't hitting on your Julia version —
   flag it to us.
