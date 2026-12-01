@@ -40,7 +40,7 @@
     availscopes = shuffle!(Dagger.ExactScope.(availprocs))
     numscopes   = length(availscopes)
 
-    master_proc  = Dagger.ThreadProc(1, 1)
+    master_proc  = Dagger.first_thread_proc(1)
     master_scope = Dagger.ExactScope(master_proc)
 
     @testset "scope, compute_scope and result_scope" begin

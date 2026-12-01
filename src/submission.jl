@@ -185,11 +185,17 @@ eager_submit_internal!(ctx, state, task, tid, payload::Tuple{<:AnyPayload}) =
         lock(state.thunk_dict)
         local thunk
         try
-            thunk = Dagger.payload(state.thunk_dict)[dep.id.id]
+            # N.B. A task elided on this process has no thunk and is already
+            # finished: it contributes no edge
+            thunk = get(Dagger.payload(state.thunk_dict), dep.id.id, nothing)
         finally
             unlock(state.thunk_dict)
         end
-        @inbounds syncdeps_vec[idx] = ThunkSyncdep(thunk)
+        @inbounds syncdeps_vec[idx] = thunk === nothing ? ThunkSyncdep() : ThunkSyncdep(thunk)
+    end
+    # Drop the placeholders left for elided tasks
+    if any(dep -> dep.id === nothing && dep.thunk === nothing, syncdeps_vec)
+        filter!(dep -> !(dep.id === nothing && dep.thunk === nothing), syncdeps_vec)
     end
     if !isempty(syncdeps_vec) || any(arg->istask(value(arg)), fargs)
         if options.syncdeps === nothing
@@ -397,7 +403,10 @@ function eager_process_elem_submission_to_local!(arg::Argument)
     @assert !(v isa Thunk) "Cannot use `Thunk`s in `@spawn`/`spawn`"
     if v isa DTask
         task = v
-        if istaskstarted(task)
+        if task.stub !== nothing
+            # No thunk exists here: the placeholder result is the argument
+            arg.value = task.stub
+        elseif istaskstarted(task)
             #=FIXME:UNIQUE=#
             arg.value = Sch.ThunkID(Int(task.uid), task.thunk_ref)
         end
@@ -407,7 +416,9 @@ function eager_process_elem_submission_to_local(arg::TypedArgument{T}) where T
     @assert !(T <: Thunk) "Cannot use `Thunk`s in `@spawn`/`spawn`"
     if T <: DTask
         task = value(arg)::DTask
-        if istaskstarted(task)
+        if task.stub !== nothing
+            return TypedArgument(arg.pos, task.stub)
+        elseif istaskstarted(task)
             #=FIXME:UNIQUE=#
             tid = Sch.ThunkID(Int(task.uid), task.thunk_ref)
             # Preserve the argument position by re-wrapping in a TypedArgument;
@@ -531,18 +542,70 @@ arg_chunktypes(fargs::Vector) =
     ntuple(i->chunktype(value(fargs[i+1])), length(fargs)-1)
 
 function eager_spawn(spec::DTaskSpec)
+    # A reused/copied Options must not inherit another task's failure lifetime.
+    spec.options._owner_elision = nothing
     # Generate new unlaunched DTask
-    uid = eager_next_id()
     future = ThunkFuture()
     metadata = DTaskMetadata(spec)
+    # Metadata may invoke user hooks. Finish it before taking the id, so a
+    # reentrant root submission cannot advance an acceleration's registration
+    # watermark past a task whose state has not been published yet.
+    uid = eager_next_id()
     # Propagate inferred return type to options
     if isconcretetype(metadata.return_type)
         spec.options.return_type = metadata.return_type
     end
-    return DTask(uid, future, metadata)
+    task = DTask(uid, future, metadata)
+    accel = spec.options.acceleration
+    accel === nothing || prepare_owner_elision!(accel, spec, task)
+    return task
 end
 
+prepare_owner_elision!(::Acceleration, spec, task) = nothing
+
 chunktype(t::DTask) = t.metadata.return_type
+
+const ELIDE_FOREIGN_TASKS = Ref{Bool}(false)
+
+"""
+    elide_foreign_tasks!(on::Bool=true)
+
+Switch owner elision on or off for this process (off by default); see
+[`elide_task!`](@ref). The flag is read each time a task is submitted, so it can be
+changed at run time. Under SPMD every rank must call it with the same value at the
+same point of the program.
+
+The result protocol is captured when the task is submitted. Changing the flag
+waits until previously submitted tasks finish, and must not be called from
+inside a task. Existing task and result handles continue to report failures
+after the flag is changed.
+"""
+function elide_foreign_tasks!(on::Bool=true)
+    if ELIDE_FOREIGN_TASKS[] != on
+        in_task() && throw(ArgumentError("`elide_foreign_tasks!` cannot change the flag from inside a task"))
+        state = Sch.EAGER_STATE[]
+        if state !== nothing
+            # N.B. The long-lived root thunk of the eager scheduler holds one credit
+            while state.running_count[] > 1
+                sleep(0.001)
+            end
+        end
+        ELIDE_FOREIGN_TASKS[] = on
+    end
+    return on
+end
+
+"""
+    elide_task!(accel::Acceleration, spec::DTaskSpec, task::DTask) -> Bool
+
+Give the acceleration the chance to complete `task` without building, scheduling
+or running a `Thunk` for it, because this process takes no part in executing it
+and nothing it does can depend on the outcome. When it returns `true`, `task`
+must be complete: its future filled and `task.stub` set to a placeholder
+result that downstream submissions can use in place of the task. The default
+elides nothing.
+"""
+elide_task!(::Acceleration, spec, task) = false
 
 # N.B. `DTaskPair.spec` is abstractly typed, so every use of it directly (the
 # `is_typed(spec)` and `spec.fargs` / `spec.options` property calls) is a dynamic
@@ -550,7 +613,22 @@ chunktype(t::DTask) = t.metadata.return_type
 # made the call sites ~90 % of this function's samples. One dispatch here, onto the
 # concrete spec type, leaves everything below statically typed.
 eager_launch!(pair::DTaskPair) = _eager_launch!(pair.spec, pair.task)
+function _try_owner_elision!(spec::DTaskSpec, task::DTask)
+    # Tasks this process only has to account for (never run or source data for)
+    # skip the thunk entirely
+    if task.owner_elision !== nothing && !Dagger.in_task()
+        # The first real submission starts the eager scheduler, which takes a task
+        # id of its own. Elision must not change which process consumes which
+        # ids (they feed the uniform MPI tags), so start it here, at the same
+        # point in the id sequence, whether or not this task is elided.
+        Sch.EAGER_STATE[] === nothing && myid() == 1 && Sch.init_eager()
+        accel = spec.options.acceleration
+        accel !== nothing && elide_task!(accel, spec, task) && return true
+    end
+    return false
+end
 function _eager_launch!(spec::DTaskSpec, task::DTask)
+    _try_owner_elision!(spec, task) && return
 
     # Assign a name, if specified
     eager_assign_name!(spec, task)
@@ -598,6 +676,22 @@ function _submission_fargs!(spec::DTaskSpec)
     end
 end
 function eager_launch!(pairs::Vector{DTaskPair})
+    for pair in pairs
+        if pair.task.owner_elision !== nothing
+            # Examine in submission order: a later task can use the placeholder
+            # just produced for an earlier task in this same batch.
+            remaining = DTaskPair[]
+            sizehint!(remaining, length(pairs))
+            for candidate in pairs
+                _try_owner_elision!(candidate.spec, candidate.task) || push!(remaining, candidate)
+            end
+            isempty(remaining) || _eager_launch_batch!(remaining)
+            return
+        end
+    end
+    _eager_launch_batch!(pairs)
+end
+function _eager_launch_batch!(pairs::Vector{DTaskPair})
     ntasks = length(pairs)
 
     # Assign a name, if specified

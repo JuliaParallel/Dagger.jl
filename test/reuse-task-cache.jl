@@ -58,3 +58,49 @@ using Test
     finalize(empty_cache)
     @test all(i -> !isassigned(empty_cache.chans, i), 1:empty_cache.N)
 end
+
+@testset "Migratable task slots recover after async payloads" begin
+    cache = Dagger.ReusableTaskCache(1)
+    Dagger.reusable_task_cache_init!(Dagger.set_task_migratable!, cache)
+    entered = Channel{Task}(1)
+    release = Base.Event()
+    child_done = Base.Event()
+    poisoned = cache(() -> begin
+        @async begin
+            put!(entered, current_task())
+            wait(release)
+            notify(child_done)
+        end
+    end, "async payload")
+    child = take!(entered)
+    @test timedwait(() -> cache.ready[1][], 10.0; pollint=0.001) === :ok
+    @test poisoned.sticky
+    @test !isopen(cache.chans[1])
+    @test !istaskdone(child)
+    tasks = Channel{Tuple{Task,Bool}}(1)
+    fresh = cache(() -> put!(tasks, (current_task(), current_task().sticky)), "fresh async slot")
+    @test take!(tasks) === (fresh, false)
+    @test fresh !== poisoned
+    @test timedwait(() -> cache.ready[1][], 10.0; pollint=0.001) === :ok
+    # A clean payload still reuses the replacement slot.
+    @test cache(() -> put!(tasks, (current_task(), current_task().sticky)), "reused fresh slot") === fresh
+    @test take!(tasks) === (fresh, false)
+    notify(release)
+    wait(child_done)
+    @test timedwait(() -> cache.ready[1][], 10.0; pollint=0.001) === :ok
+    finalize(cache)
+    wait(fresh)
+    @test !istaskfailed(poisoned)
+
+    # Intentionally pinned slots keep their identity across async payloads.
+    pinned = Dagger.ReusableTaskCache(1)
+    Dagger.reusable_task_cache_init!(t -> nothing, pinned)
+    done = Base.Event()
+    first = pinned(() -> wait(@async nothing), "pinned async slot")
+    @test timedwait(() -> pinned.ready[1][], 10.0; pollint=0.001) === :ok
+    @test pinned(() -> notify(done), "pinned reused slot") === first
+    wait(done)
+    @test timedwait(() -> pinned.ready[1][], 10.0; pollint=0.001) === :ok
+    finalize(pinned)
+    wait(first)
+end

@@ -124,8 +124,9 @@ function alloc_bound(name)
             bytes=ceil(Int, b.bytes * ALLOC_BOUND_MULTIPLIER))
 end
 
-# Pin all work to one processor so results are topology-independent.
-const ALLOC_TEST_SCOPE = Dagger.scope(worker=1, thread=1)
+# Pin all work to one processor so results are topology-independent. (The
+# first default-pool thread: thread 1 is interactive whenever one exists.)
+const ALLOC_TEST_SCOPE = Dagger.scope(worker=1, thread=Dagger.first_default_tid())
 
 fmt_bytes(b) = b < 1024 ? "$(b) B" :
                b < 1024^2 ? string(round(b / 1024; digits=1), " KiB") :

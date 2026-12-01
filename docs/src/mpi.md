@@ -199,6 +199,19 @@ with rank information:
 - `MPIMemorySpace` — a rank-stamped [memory space](data-management.md)
   (CPU RAM, or device VRAM) used to track where data resides.
 
+An MPI CPU task whose scope permits every default-pool thread of its rank can
+run on any free default-pool thread when its function and arguments are also
+compatible with every CPU thread. A scope or extension compatibility predicate
+that excludes any of those threads keeps the task on the scheduler's selected
+thread. `Dagger.task_processor()`
+reports the MPI processor for the thread executing that query; a migratable task
+can observe a different thread after yielding. Interactive threads remain outside
+the CPU processor pool.
+
+MPI activation leaves process allocator settings unchanged. Applications that
+want glibc to retain freed tile buffers can explicitly call `Dagger.tune_malloc!()`;
+the setting applies to the whole process and persists after MPI deactivation.
+
 You can enumerate the processors of the cluster (useful for building scopes):
 
 ```julia
@@ -345,6 +358,35 @@ the `DAGGER_MPI_GPU_DIRECT` environment variable (`"1"`/`"0"`). The relevant
 hooks — `Dagger.mpi_device_direct`, `Dagger.mpi_device_sync`,
 `Dagger.mpi_library_gpu_aware`, and `Dagger.mpi_remap_space` — are overridable
 per backend for advanced setups.
+
+## Skipping tasks a rank takes no part in (owner elision)
+
+Under SPMD every rank plans every task, including tasks it neither runs nor owns
+data for. `Dagger.elide_foreign_tasks!(true)` lets such a rank skip the thunk,
+scheduling and placeholder execution of a task (it only takes the task id, so ids
+and tags stay equal on every rank). It is off by default, and every rank must set
+it to the same value at the same point of the program; changing it waits for the
+tasks already submitted.
+
+A CPU task is eligible when its result type proves host storage, its owner is
+known at submission, it has no explicit tag, and this rank owns none of its
+arguments. A rank scope supplies the owner; an unscoped task can use deterministic
+placement at submission. Placement uses the scheduler's registered processors,
+option defaults, and function/argument compatibility checks. GPU processors and
+custom result types retain the normal metadata exchange. A rank-wide CPU scope
+still permits execution on a free thread of that rank.
+
+Elision applies to root-task submissions through the ordinary queue and
+`spawn_bulk`. Tasks inside Datadeps regions and inside other tasks are never
+elided, and neither are tasks of another communicator or tasks submitted while
+`check_uniformity!(true)` is on.
+
+The consequence to be aware of: the owner of an elided task reports only
+failures. A rank that never fetches the task or consumes its result does not wait
+for it and does not notice that it finished or failed; a rank that does consume
+it sees the owner's error.
+The task and its result handles retain that failure for repeated fetches, including
+after elision is disabled. Failure state is released when its last handle dies.
 
 ## Collecting and fetching results
 
