@@ -166,8 +166,9 @@ function detect_topology()
     end
     wid_host = Dict{Int,String}()
     for wid in keys(byworker)
+        # Failed hostname RPCs must not become invented distinct nodes.
         wid_host[wid] = wid == Dagger.myid() ? gethostname() :
-                        try Dagger.remotecall_fetch(gethostname, wid) catch; "worker$wid"; end
+                        Dagger.remotecall_fetch(gethostname, wid)
     end
     node_procs = Dict{String,Vector{Any}}()
     for (wid, host) in wid_host
@@ -177,6 +178,19 @@ function detect_topology()
     ngpu = count(!_is_cpu_proc, procs)
     return Topology(hosts, node_procs, length(hosts), length(procs), ngpu)
 end
+# An allocation does not register DistributedNext workers. Require actual
+# visible hosts before opening output files for a requested multi-node regime.
+function _require_visible_regime(topo::Topology)
+    requested = false
+    for (tag, nodes, _) in REGIMES
+        _regime_admits(tag) || continue
+        requested = true
+        topo.n_nodes >= nodes && return nothing
+    end
+    requested || throw(ArgumentError("No recognized regime selected by TUOLUMNE_REGIME_FILTER"))
+    throw(ArgumentError("No requested regime has enough connected worker hosts: $(topo.n_nodes) visible. Explicitly bootstrap Dagger's DistributedNext workers before running multi-node regimes; a Flux allocation alone does not attach workers."))
+end
+
 # Procs / scope for the first `n` nodes of a topology (M1/M2/M4).
 function regime_procs(topo::Topology, n::Int)
     sel = topo.hostnames[1:min(n, topo.n_nodes)]
@@ -423,6 +437,8 @@ function main()
     log(@sprintf("topology: %d node(s), %d procs, %d APU GPU(s): %s",
                  topo.n_nodes, topo.total_procs, topo.total_gpus, join(topo.hostnames, ", ")))
 
+    _require_visible_regime(topo)
+
     optgap_io = open(_tag("tuolumne_optgap.csv"), "w"); println(optgap_io, OPTGAP_HDR); flush(optgap_io)
     optimal_configs = Dict{Any,Float64}()
     all_rows = Vector{Any}()
@@ -431,7 +447,7 @@ function main()
 
     for (rtag, nnodes, outcsv) in REGIMES
         if topo.n_nodes < nnodes
-            log("SKIP regime $rtag ($nnodes nodes) -- only $(topo.n_nodes) node(s) allocated")
+            log("SKIP regime $rtag ($nnodes nodes) -- only $(topo.n_nodes) connected worker host(s) visible")
             continue
         end
         if !_regime_admits(rtag)
