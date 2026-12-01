@@ -239,3 +239,5 @@ guard_check(b::GuardedBundle) = b.total == 2.0 * length(b.v)
     end
     MPI.Barrier(comm)
 end
+
+include("struct_transport_empty.jl")

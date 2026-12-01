@@ -1228,3 +1228,6 @@ this section verbatim). Each entry is one bullet starting with `- `.
     Memory storage must be handled when walking ordinary containers. Test
     actual serialization and cross-rank identity, not a fallback that simply
     returns the original object.
+    Empty arrays share object identity even though `mightalias` reports no
+    memory overlap. Check `===` too, and inspect immutable array-wrapper
+    fields: an isbits element type does not make the wrapper's parent scalar.

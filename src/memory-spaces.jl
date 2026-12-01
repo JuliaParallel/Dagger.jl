@@ -365,11 +365,16 @@ function raw_header_disjoint(x, parts, seen)
     raw_header_atomic(x) && return true
     if x isa AbstractArray || raw_header_array(x)
         for part in parts
-            Base.mightalias(part, x) && return false
+            (part === x || Base.mightalias(part, x)) && return false
         end
-        isbitstype(eltype(x)) && return true
-        # Unknown array backends need not support scalar element access.
-        raw_header_array(x) || return false
+        if !raw_header_array(x)
+            # Immutable wrappers can preserve their parents even when empty,
+            # where mightalias is false. Walk their fields without indexing
+            # arbitrary backends; mutable backend handles stay serialized.
+            ismutabletype(typeof(x)) && return false
+        elseif isbitstype(eltype(x))
+            return true
+        end
     end
     x in seen && return true
     push!(seen, x)
@@ -422,7 +427,7 @@ end
         # to `serialize`, which keeps the sharing; the raw path would rebuild two independent arrays
         for i in 1:$n
             for j in (i + 1):$n
-                Base.mightalias(parts[i], parts[j]) && return nothing
+                (parts[i] === parts[j] || Base.mightalias(parts[i], parts[j])) && return nothing
             end
         end
         # Header objects can hide a reference to a raw part inside a Dict,
