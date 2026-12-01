@@ -36,14 +36,22 @@ for t in (:LowerTrapezoidal, :UnitLowerTrapezoidal, :UpperTrapezoidal, :UnitUppe
     end
 end
 
-Base.getindex(A::UnitLowerTrapezoidal{T}, i::Integer, j::Integer) where {T} =
-    i > j ? ifelse(A.data[i,j] == nothing, zero(eltype(A.data)), A.data[i,j]) : ifelse(i == j, oneunit(T), zero(T))
-Base.getindex(A::LowerTrapezoidal, i::Integer, j::Integer) =
-i >= j ? ifelse(A.data[i,j] == nothing, zero(eltype(A.data)), A.data[i,j]) : zero(eltype(A.data))
-Base.getindex(A::UnitUpperTrapezoidal{T}, i::Integer, j::Integer) where {T} =
-    i < j ? ifelse(A.data[i,j] == nothing, zero(eltype(A.data)), A.data[i,j]) : ifelse(i == j, oneunit(T), zero(T))
-Base.getindex(A::UpperTrapezoidal, i::Integer, j::Integer) =
-i <= j ?  ifelse(A.data[i,j] == nothing, zero(eltype(A.data)), A.data[i,j]) : zero(eltype(A.data))
+function Base.getindex(A::UnitLowerTrapezoidal{T}, i::Integer, j::Integer) where {T}
+    @boundscheck Base.checkbounds(A, i, j)
+    return i > j ? ifelse(A.data[i,j] == nothing, zero(eltype(A.data)), A.data[i,j]) : ifelse(i == j, oneunit(T), zero(T))
+end
+function Base.getindex(A::LowerTrapezoidal, i::Integer, j::Integer)
+    @boundscheck Base.checkbounds(A, i, j)
+    return i >= j ? ifelse(A.data[i,j] == nothing, zero(eltype(A.data)), A.data[i,j]) : zero(eltype(A.data))
+end
+function Base.getindex(A::UnitUpperTrapezoidal{T}, i::Integer, j::Integer) where {T}
+    @boundscheck Base.checkbounds(A, i, j)
+    return i < j ? ifelse(A.data[i,j] == nothing, zero(eltype(A.data)), A.data[i,j]) : ifelse(i == j, oneunit(T), zero(T))
+end
+function Base.getindex(A::UpperTrapezoidal, i::Integer, j::Integer)
+    @boundscheck Base.checkbounds(A, i, j)
+    return i <= j ? ifelse(A.data[i,j] == nothing, zero(eltype(A.data)), A.data[i,j]) : zero(eltype(A.data))
+end
 
 function _DiagBuild(blockdom::Tuple, alloc::AbstractMatrix{T}, diag::Vector{Tuple{Int,Int}}, transform::Function) where {T}
     diagind = findfirst(x-> x[1] in blockdom[1] && x[2] in blockdom[2], diag)

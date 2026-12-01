@@ -9,3 +9,7 @@
    view needs the existing tile lookup and domain alignment path. Restrict its
    selector to the supported domain types so it does not conflict with the
    separate `view(AbstractArray, Blocks)` allocation method.
+
+3. **A structural zero still needs a bounds check.** A triangular/trapezoidal
+   mask can return zero or a unit diagonal without indexing its parent, bypassing
+   the parent's bounds checks. Check the wrapper's axes before that branch.

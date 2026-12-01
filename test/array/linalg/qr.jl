@@ -1,3 +1,13 @@
+@testset "Trapezoidal scalar bounds" begin
+    for wrap in (LowerTrapezoidal, UpperTrapezoidal, UnitLowerTrapezoidal, UnitUpperTrapezoidal)
+        data = reshape(collect(1.0:6.0), 2, 3)
+        wrapped = wrap(data)
+        for (i, j) in ((0, 1), (1, 0), (3, 1), (1, 4), (3, 4), (0, 0))
+            @test_throws BoundsError wrapped[i, j]
+        end
+    end
+end
+
 @testset "Triangular and trapezoidal allocation constructors" begin
     p = Blocks(2, 2)
     for wrap in (LowerTriangular, UpperTriangular, LowerTrapezoidal, UpperTrapezoidal)
