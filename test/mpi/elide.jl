@@ -13,6 +13,10 @@ elide_filtered_where() = (MPI.Comm_rank(MPI.COMM_WORLD), Threads.threadid())
 Dagger.iscompatible_func(p::MPIExt.MPIProcessor{Dagger.ThreadProc}, ::Dagger.Options, ::Type{typeof(elide_filtered_where)}) =
     p.innerProc.tid == last(Dagger.default_pool_tids())
 elide_default_target() = 42
+elide_option_scope_where() = (MPI.Comm_rank(MPI.COMM_WORLD), Threads.threadid())
+Dagger.iscompatible_func(p::MPIExt.MPIProcessor{Dagger.ThreadProc}, opts::Dagger.Options,
+                         ::Type{typeof(elide_option_scope_where)}) =
+    opts.compute_scope isa Dagger.UnionScope && p.innerProc.tid == last(Dagger.default_pool_tids())
 elide_allow_last(p) = p.innerProc isa Dagger.ThreadProc && p.innerProc.tid == last(Dagger.default_pool_tids())
 Dagger.default_option(::Val{:proclist}, ::Type{typeof(elide_default_target)}) = elide_allow_last
 
@@ -81,6 +85,11 @@ end
             # member of the scope, so the ranks disagreed on `chunk.processor`)
             stamped = [(p.rank, p.innerProc.tid) for p in (fetch(t; raw=true).processor for t in tasks)]
             @test allequal(MPI.Allgather(hash(stamped), comm))
+            # Predicates may inspect user options. Proven logical placement
+            # must not rewrite those options before the scheduler checks them.
+            option_tasks = [Dagger.@spawn(scope=Dagger.scope(mpi_rank=target), elide_option_scope_where()) for _ in 1:8]
+            @test all(w -> first(w) == target, fetch.(option_tasks))
+            @test all(t -> fetch(t; raw=true).processor.innerProc.tid == last(Dagger.default_pool_tids()), option_tasks)
             # a chain across two rank-level scopes, and a failure
             a = Dagger.@spawn scope=Dagger.scope(mpi_rank=0) elide_inc(1)
             b = Dagger.@spawn scope=Dagger.scope(mpi_rank=nranks-1) elide_add(a, 10)

@@ -137,6 +137,10 @@ cleanup_tasks_accel!(accel::Acceleration, tasks) =
 
 schedule_argument_move(::Acceleration, ::Integer, f::Function) = Threads.@spawn f()
 
+# A proven placement may narrow the scheduler's effective scope without
+# rewriting the user options observed by custom compatibility predicates.
+preplaced_scope(::Acceleration, ::Options) = nothing
+
 """
     sched_move(accel, to_proc, value) -> Any
 

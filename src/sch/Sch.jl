@@ -1037,6 +1037,7 @@ concurrently across threads.
     options = task.options
     Dagger.options_merge!(options, state.sch_options)
     Dagger.populate_defaults!(options, sig)
+    accel = something(options.acceleration, current_acceleration())
 
     # Calculate scope.  Errors are stored in `scope_ex` and applied in Phase 3.
     local scope
@@ -1069,6 +1070,14 @@ concurrently across threads.
         end
     end
 
+    if scope_ex === nothing
+        preplaced = Dagger.preplaced_scope(accel, options)
+        if preplaced !== nothing
+            scope = constrain(scope, preplaced)
+            scope isa InvalidScope && (scope_ex = SchedulingException("Preplaced processor is outside the task scope"))
+        end
+    end
+
     if scope_ex !== nothing
         # scope is invalid — fail the task under state.lock (set_failed! requires it)
         lock(state.lock) do
@@ -1086,8 +1095,6 @@ concurrently across threads.
     # processors, imposes a deterministic processor order, and (under uniform
     # execution) makes selection ignore rank-local capacity/occupancy so every
     # rank picks the same processor for this task.
-    accel = something(options.acceleration, current_acceleration())
-
     sorted_procs = @reusable_vector :schedule_one!_sorted_procs Processor OSProc() 32
     if uniform_execution(accel)
         # Measured costs are rank-local, so under uniform execution the

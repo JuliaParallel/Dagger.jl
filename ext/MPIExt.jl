@@ -854,8 +854,9 @@ mutable struct OwnerElisionState
     owner::Int
     @atomic error::Any
     requested_scope::Any
+    pinned_scope::Any
 end
-OwnerElisionState(tid, owner, err) = OwnerElisionState(tid, owner, err, nothing)
+OwnerElisionState(tid, owner, err) = OwnerElisionState(tid, owner, err, nothing, nothing)
 struct OwnerFailure
     error::Any
 end
@@ -884,6 +885,7 @@ function Serialization.serialize(s::Serialization.AbstractSerializer, state::Own
     Serialization.serialize(s, state.owner)
     Serialization.serialize(s, @atomic(state.error))
     Serialization.serialize(s, state.requested_scope)
+    Serialization.serialize(s, state.pinned_scope)
 end
 function Serialization.deserialize(s::Serialization.AbstractSerializer, ::Type{OwnerElisionState})
     tid = Serialization.deserialize(s)::UInt32
@@ -907,6 +909,8 @@ function Serialization.deserialize(s::Serialization.AbstractSerializer, ::Type{O
     err === nothing || (@atomic state.error = err)
     scope = Serialization.deserialize(s)
     state.requested_scope === nothing && (state.requested_scope = scope)
+    pinned = Serialization.deserialize(s)
+    state.pinned_scope === nothing && (state.pinned_scope = pinned)
     return state
 end
 
@@ -982,6 +986,7 @@ function schedule_argument_move(::MPIAcceleration, thunk_id::Integer, f::Functio
     end
     return nothing
 end
+
 
 # MPI is the only backend that observes SCHED_MOVE inside moves (to suppress
 # tag creation); the default acceleration performs the move with no scope.
@@ -3162,6 +3167,8 @@ end
 mpi_failure_only(::Nothing) = false
 mpi_failure_only(opts::Options) =
     opts._owner_elision isa OwnerElisionState && opts._owner_elision.owner >= 0
+Dagger.preplaced_scope(::MPIAcceleration, opts::Options) =
+    mpi_failure_only(opts) ? opts._owner_elision.pinned_scope : nothing
 # With the task's processor already worked out (`elide_task!` needs it for other things too)
 function mpi_failure_only(opts::Options, proc::Union{Nothing,MPIProcessor})
     opts._owner_elision isa OwnerElisionState && opts.tag === nothing || return false
@@ -3218,7 +3225,7 @@ end
 function Dagger.Sch.task_failed!(::MPIAcceleration, thunk, value)
     opts = thunk.options
     mpi_failure_only(opts) || return
-    proc = mpi_scope_processor(opts)
+    proc = opts._owner_elision.pinned_scope.processor
     MPI.Comm_rank(proc.comm) == proc.rank || return
     ex = mpi_wire_exception(value isa Dagger.DTaskFailedException ? value.ex : value)
     state = opts._owner_elision::OwnerElisionState
@@ -3342,8 +3349,7 @@ function mpi_preplace!(accel::MPIAcceleration, spec, task)
     end
     pinned = Dagger.ExactScope(proc)
     opts._owner_elision.requested_scope = scope
-    opts.scope = pinned
-    opts.compute_scope = pinned
+    opts._owner_elision.pinned_scope = pinned
     return true
 end
 
@@ -3396,7 +3402,7 @@ function mpi_elide_task!(accel::MPIAcceleration, spec, task)
     # for every scope, then pin the proven decision. A union's syntactic members
     # alone do not account for disabled/custom/incompatible processors.
     mpi_preplace!(accel, spec, task) || return false
-    proc = mpi_task_processor(opts)
+    proc = opts._owner_elision.pinned_scope.processor
     proc === nothing && return false
     proc.innerProc isa ThreadProc || return false
     # Later submissions use this to decide about their own arguments, and `fetch`
