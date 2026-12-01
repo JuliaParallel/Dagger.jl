@@ -78,7 +78,10 @@ task_id() = get_tls().sch_handle.thunk_id.id
 
 Get the current processor executing the current [`DTask`](@ref).
 """
-task_processor() = get_tls().processor
+task_processor() = task_processor(get_tls().processor)
+# Accelerations with migratable CPU tasks can report the thread executing
+# this query rather than the processor selected before the task was launched.
+task_processor(proc::Processor) = proc
 @deprecate(thunk_processor(), task_processor())
 
 """
