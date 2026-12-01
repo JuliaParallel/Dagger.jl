@@ -87,6 +87,44 @@ end
     end)
 end
 
+priority_default_target(x; ignored=nothing) = Dagger.get_tls().task_spec.options.priority
+Dagger.@option :priority priority_default_target(Integer) = 9
+Dagger.default_option(::Val{:priority}, ::Type{typeof(priority_default_target)},
+                      ::Type{T}) where {T<:AbstractFloat} = -4
+
+@testset "Priority signature defaults" begin
+    integer = Dagger.Signature(Any[typeof(priority_default_target), Int])
+    keyword = Dagger.Signature(Any[typeof(Core.kwcall), @NamedTuple{ignored::String},
+                                  typeof(priority_default_target), Int])
+    floating = Dagger.Signature(Any[typeof(priority_default_target), Float64])
+    for _ in 1:3, (sig, expected) in ((integer, 9), (keyword, 9), (floating, -4))
+        @test Dagger.populate_defaults!(Dagger.Options(), sig).priority === expected
+        @test Dagger.populate_defaults!(Dagger.Options(; priority=7), sig).priority === 7
+        memo = Dagger.memo_for(Dagger.SIGNATURE_DEFAULT_MEMO[], sig)
+        @test length(memo.vals) == 25 && memo.vals[25] === expected
+    end
+    # Defaults belong to each call's signature, including after an Options reset.
+    pooled = Dagger.take_options!(; priority=7)
+    Dagger.recycle_options!(pooled)
+    @test pooled.priority === nothing
+    reused = Dagger.take_options!()
+    try
+        @test reused.priority === nothing
+        @test Dagger.populate_defaults!(reused, integer).priority === 9
+    finally
+        Dagger.recycle_options!(reused)
+    end
+    sc = Dagger.scope(worker=1)
+    @test fetch(Dagger.@spawn scope=sc priority_default_target(1)) === 9
+    @test fetch(Dagger.@spawn scope=sc priority_default_target(1; ignored="kw")) === 9
+    @test fetch(Dagger.@spawn scope=sc priority_default_target(1.0)) === -4
+    @test fetch(Dagger.@spawn scope=sc priority=7 priority_default_target(1)) === 7
+    @test fetch(Dagger.@spawn scope=sc priority_default_target("none")) === nothing
+    @test Dagger.with_options(; priority=-2) do
+        fetch(Dagger.@spawn scope=sc priority_default_target(1)) === -2
+    end
+end
+
 @testset "Scope propagation" begin
     first_wid = first(workers())
     last_wid = last(workers())
@@ -166,4 +204,65 @@ end
     task_props = Symbol[:meta]
     @test fetch(Dagger.@spawn propagates=task_props meta=false 1+1) == 2
     @test task_props == Symbol[:meta]
+end
+
+# Tasks waiting in one processor queue are ordered by `priority` among equal occupancies.
+const PRIORITY_LOG = Int[]
+const PRIORITY_LOCK = ReentrantLock()
+const PRIORITY_STARTED = Threads.Atomic{Bool}(false)
+const PRIORITY_GO = Threads.Atomic{Bool}(false)
+function priority_blocker()
+    PRIORITY_STARTED[] = true
+    while !PRIORITY_GO[]
+        sleep(0.005)
+    end
+    return 0
+end
+function priority_record(i::Int)
+    @lock PRIORITY_LOCK push!(PRIORITY_LOG, i)
+    return i
+end
+
+@testset "Task priority" begin
+    registered = sort!(filter(p -> p isa Dagger.ThreadProc && p.owner == 1,
+                              collect(Dagger.get_processors(Dagger.OSProc(1)))); by=p -> p.tid)
+    default_first = Threads.threadpoolsize(:interactive) + 1
+    default_tids = default_first:(default_first + Threads.nthreads(:default) - 1)
+    preferred = filter(p -> p.tid in default_tids, registered)
+    # Older registries can contain only the interactive CPU on a one-default-
+    # thread process. Keep the fixture on a processor it actually registered.
+    sc = Dagger.ExactScope(first(isempty(preferred) ? registered : preferred))
+    empty!(PRIORITY_LOG)
+    PRIORITY_STARTED[] = false
+    PRIORITY_GO[] = false
+    blocker = Dagger.@spawn scope=sc priority_blocker()
+    while !PRIORITY_STARTED[]
+        sleep(0.005)
+    end
+    # The blocker holds the processor, so the following tasks queue up in submission order
+    neg = Dagger.@spawn scope=sc priority=-5 priority_record(9)      # queued first, but with a priority below the default
+    low = [Dagger.@spawn(scope=sc, priority_record(i)) for i in 1:6]
+    mid = Dagger.@spawn scope=sc priority=3 priority_record(7)
+    high = Dagger.@spawn scope=sc priority=9 priority_record(8)
+    sleep(0.2)
+    PRIORITY_GO[] = true
+    fetch(blocker)
+    foreach(fetch, low)
+    fetch(mid); fetch(high); fetch(neg)
+    @test sort(PRIORITY_LOG) == 1:9
+    @test PRIORITY_LOG[1] == 8
+    @test PRIORITY_LOG[2] == 7
+    @test PRIORITY_LOG[end] == 9
+    @test Dagger.Sch.QueueKey(UInt32(1), 9) < Dagger.Sch.QueueKey(UInt32(1), 0) < Dagger.Sch.QueueKey(UInt32(1), -5)
+    @test Dagger.Sch.QueueKey(UInt32(1), 9) < Dagger.Sch.QueueKey(UInt32(2), 100)     # occupancy still comes first
+end
+
+@testset "Task priority preserves the entire Int range" begin
+    priorities = [typemax(Int), 2^30 + 1, 2^30, 1, 0, -1, -2^30, -2^30 - 1, typemin(Int)]
+    keys = [Dagger.Sch.QueueKey(UInt32(1), p) for p in priorities]
+    @test all(i -> isless(keys[i], keys[i + 1]), 1:length(keys)-1)
+    reversed = reverse(priorities)
+    @test sort(reversed; by=p -> Dagger.Sch.QueueKey(UInt32(1), p)) == priorities
+    @test Dagger.Sch.QueueKey(UInt32(0), typemin(Int)) < Dagger.Sch.QueueKey(UInt32(1), typemax(Int))
+    @test isbitstype(Dagger.Sch.QueueKey)
 end
