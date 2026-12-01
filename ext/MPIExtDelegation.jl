@@ -430,9 +430,15 @@ function lend_handle!(st::LendState, src::Int, msg)
             failed = true
             err
         end
-        if lend_pool_complete!(st.pool, uid, failed, value) !== nothing
-            Threads.atomic_add!(st.n_lent, 1)
-            failed && Threads.atomic_add!(st.n_failed, 1)
+        @lock st.pool.lock begin
+            if haskey(st.pool.lent, uid)
+                # Publish completion after its accounting. Warm-up waits for
+                # DONE before resetting counters, and owners may query stats
+                # as soon as their completion event is delivered.
+                Threads.atomic_add!(st.n_lent, 1)
+                failed && Threads.atomic_add!(st.n_failed, 1)
+                lend_pool_complete!(st.pool, uid, failed, value)
+            end
         end
     end
     return
@@ -511,23 +517,28 @@ function Dagger.enable_delegation!(accel::MPIAcceleration; slots::Integer=max(Th
     return nothing
 end
 
+lend_pool_done(pool::LendPool, rec::LendRecord) = @lock pool.lock rec.state == LEND_DONE
+
 # Lend one trivial task to ourselves through the real path (grant, job, result), so that the first real
 # lend does not compile it: measured at 4 ranks x 16 threads, the first round of a process took 2.3-2.6x
 # the ideal and the warm rounds 1.2x. Self-addressed, hence not collective. The counters are reset after.
 function lend_warmup!(st::LendState)
     me = MPI.Comm_rank(st.comm)
     rec = LendRecord(lend_pool_new_uid!(st.pool), identity, (1,), (;))
-    @lock st.pool.lock push!(st.pool.queue, rec)
-    # N.B. Not through the waiters: another rank's request may already be registered and would get the record
-    claimed = lend_pool_steal!(st.pool, me)
+    # Publish and claim together: the service must not lend the private
+    # warm-up record to another rank between these two transitions.
+    claimed = @lock st.pool.lock begin
+        push!(st.pool.queue, rec)
+        lend_pool_steal!(st.pool, me)
+    end
     claimed === rec || error("lend warm-up: claimed the wrong record")
     lend_send!(st, me, (LEND_GRANT, rec.uid, me, lend_encode((rec.f, rec.args, rec.kwargs))))
     lend_serve_waiters!(st)      # compile only (nobody has to be waiting)
     deadline = time() + 30
-    while rec.state != LEND_DONE && time() < deadline
+    while !lend_pool_done(st.pool, rec) && time() < deadline
         sleep(0.001)
     end
-    if rec.state != LEND_DONE
+    if !lend_pool_done(st.pool, rec)
         @warn "MPI delegation: the self-addressed warm-up task did not come back"
         lend_pool_requeue!(st.pool, rec.uid; nolend=true)
         @lock st.pool.lock filter!(r -> r !== rec, st.pool.queue)
