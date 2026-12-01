@@ -8,7 +8,7 @@ end
 
 using Dagger
 
-function serve_gantt(svg_path, prof_path; port=8000, delay=5)
+function Dagger.serve_gantt(svg_path, prof_path; port=8000, delay=5)
     # Setup Mux app
     @app gantt_app = (
         Mux.defaults,

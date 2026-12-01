@@ -10,7 +10,7 @@ end
 
 import Dagger
 
-function draw_gantt(ctx, svg_path, prof_path; delay=2, width=1000, height=640, window_length=20)
+function Dagger.draw_gantt(ctx, svg_path, prof_path; delay=2, width=1000, height=640, window_length=20)
     root_time = time_ns()
     window_logs = []
     if window_length !== nothing
@@ -31,10 +31,10 @@ function draw_gantt(ctx, svg_path, prof_path; delay=2, width=1000, height=640, w
     end
 
     image_idx = 0
-    while continue_rendering[]
+    while Dagger.continue_rendering[]
         sleep(delay)
         logs = Dagger.get_logs!(ctx.log_sink, true) # get raw events
-        update_window_logs!(window_logs, logs; root_time=root_time, window_start=window_start)
+        Dagger.update_window_logs!(window_logs, logs; root_time=root_time, window_start=window_start)
         isempty(window_logs) && continue
 
         # Concatenate and render profile data
@@ -56,11 +56,11 @@ function draw_gantt(ctx, svg_path, prof_path; delay=2, width=1000, height=640, w
             Drawing(width, height, joinpath(svg_path, repr(image_idx) * ".svg"))
         end
         background("white")
-        for (proc_idx, proc) in enumerate(sort(collect(procs); lt=proclt))
+        for (proc_idx, proc) in enumerate(sort(collect(procs); lt=Dagger.proclt))
             ypos = (proc_idx-0.5)*(height/procs_len)
             sethue("grey15")
             fontsize(round(Int,proc_height))
-            text(getname(proc), Point(width/2,ypos-(proc_height/2)))
+            text(Dagger.getname(proc), Point(width/2,ypos-(proc_height/2)))
             rect(Point(1,ypos+(proc_height/3)),width-2,proc_height,:stroke)
             fontsize(8)
             text("$(window_start) s", Point(0,ypos); halign=:left)
@@ -109,12 +109,12 @@ function draw_gantt(ctx, svg_path, prof_path; delay=2, width=1000, height=640, w
             @error "Image-to-video failed" exception=err
             ("", "")
         end
-        continue_rendering[] = true
-        put!(render_results, final_paths)
+        Dagger.continue_rendering[] = true
+        put!(Dagger.render_results, final_paths)
     end
 end
 
-function show_gantt(ctx; delay=2, port=8000, width=1000, height=640, window_length=20, live=false)
+function Dagger.show_gantt(ctx; delay=2, port=8000, width=1000, height=640, window_length=20, live=false)
     svg_prefix = "/tmp/dagger-gantt-$(String(rand(UInt8(97):UInt8(122), 16)))"
     prof_prefix = "/tmp/dagger-gantt-$(String(rand(UInt8(97):UInt8(122), 16)))"
     if live
@@ -138,7 +138,7 @@ function show_gantt(ctx; delay=2, port=8000, width=1000, height=640, window_leng
     # Start drawing task
     Threads.@spawn begin
         try
-            draw_gantt(ctx, svg_path, prof_path; delay=delay, width=width,
+            Dagger.draw_gantt(ctx, svg_path, prof_path; delay=delay, width=width,
                        height=height, window_length=window_length)
         catch err
             @error exception=(err,catch_backtrace())
@@ -146,7 +146,7 @@ function show_gantt(ctx; delay=2, port=8000, width=1000, height=640, window_leng
     end
 
     if live
-        serve_gantt(svg_path, prof_path; port=port, delay=delay)
+        Dagger.serve_gantt(svg_path, prof_path; port=port, delay=delay)
     end
 end
 

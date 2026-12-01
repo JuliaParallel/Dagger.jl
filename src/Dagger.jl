@@ -62,6 +62,12 @@ include("ui/gantt-text.jl")
 # Logging
 include("lib/logging-events.jl")
 
+# Optional Gantt integrations extend core-owned generics so callers and other
+# extensions share one binding regardless of extension load order.
+function draw_gantt end
+function show_gantt end
+function serve_gantt end
+
 # For interoperation of gantt-luxor and video:
 _combine_gantt_images(::Any, ::Any, ::Any, ::Any) = ("", "")
 
