@@ -11,8 +11,6 @@ Pages = ["functions.md"]
 ```@docs
 @spawn
 spawn
-delayed
-@par
 ```
 
 ## Task Options Functions/Macros
@@ -26,25 +24,21 @@ default_option
 ## Data Management Functions
 ```@docs
 tochunk
+mutable
 @mutable
 @shard
 shard
+```
+
+## Data Dependencies Functions
+```@docs
+spawn_datadeps
 ```
 
 ## Scope Functions
 ```@docs
 scope
 constrain
-```
-
-## Lazy Task Functions
-```@docs
-domain
-compute
-dependents
-noffspring
-order
-treereduce
 ```
 
 ## Processor Functions
@@ -65,13 +59,18 @@ addprocs!
 rmprocs!
 ```
 
-## Thunk Execution Environment Functions
+## Distributed Package Selection Functions
+```@docs
+set_distributed_package!
+```
 
-These functions are used within the function called by a `Thunk`.
+## DTask Execution Environment Functions
+
+These functions are used within the function called by a `DTask`.
 
 ```@docs
-in_thunk
-thunk_processor
+in_task
+task_processor
 ```
 
 ### Dynamic Scheduler Control Functions
