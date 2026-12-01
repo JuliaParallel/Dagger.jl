@@ -336,9 +336,11 @@ const MPIClusterProcChildren = Dict{MPI.Comm, Set{Processor}}()
 # processors the current scope admits (see `uniform_mpi_processors`), not just
 # on the communicator.
 const MPIUniformProcsCache = Dict{Tuple{MPI.Comm, Dagger.AbstractScope}, Vector{Processor}}()
+const MPI_LOCAL_SCOPE_CACHE = Dict{MPI.Comm,Dagger.AbstractScope}()
 
 # Drop every cached uniform listing for `comm`, across all scopes.
 function invalidate_uniform_cache!(comm::MPI.Comm)
+    delete!(MPI_LOCAL_SCOPE_CACHE, comm)
     for key in collect(keys(MPIUniformProcsCache))
         key[1] == comm && delete!(MPIUniformProcsCache, key)
     end
@@ -2726,21 +2728,22 @@ accel_matches_proc(accel::MPIAcceleration, proc) = false
 # rank plans the same tasks, so a scope that differs per rank would make them disagree about where a worker runs), so it is an
 # error there and the caller passes the same `scope=` on every rank. Built once per communicator (a union scope has one member
 # per thread).
-const MPI_LOCAL_SCOPE_CACHE = LockedObject(Dict{MPI.Comm,Any}())
 function Dagger.local_scope(accel::MPIAcceleration)
     comm = accel.comm
     MPI.Comm_size(comm) == 1 || throw(ArgumentError(
         "the default scope of a self-scheduling loop is ambiguous in a graph shared by $(MPI.Comm_size(comm)) ranks; pass the same `scope=` on every rank, e.g. `Dagger.scope(mpi_rank=r)`"))
-    sc = lock(MPI_LOCAL_SCOPE_CACHE) do cache
-        get(cache, comm, nothing)
+    ensure_children!(comm)
+    # Build and publish under the children-cache lock: a processor refresh
+    # invalidates this scope atomically with replacing its child set.
+    @lock MPI_PROC_CACHE_LOCK begin
+        sc = get(MPI_LOCAL_SCOPE_CACHE, comm, nothing)
+        sc === nothing || return sc
+        rank = MPI.Comm_rank(comm)
+        sc = Dagger.UnionScope(Dagger.ExactScope[
+            Dagger.ExactScope(MPIProcessor(p, comm, rank)) for p in MPIClusterProcChildren[comm]])
+        MPI_LOCAL_SCOPE_CACHE[comm] = sc
+        return sc
     end
-    sc === nothing || return sc
-    procs = collect(Dagger.get_processors(MPIOSProc(comm, MPI.Comm_rank(comm))))
-    sc = Dagger.UnionScope(Dagger.ExactScope[Dagger.ExactScope(p) for p in procs])
-    lock(MPI_LOCAL_SCOPE_CACHE) do cache
-        cache[comm] = sc
-    end
-    return sc
 end
 
 # The workers of a loop under MPI. A scope over several threads of a rank does not bind a task to any of them, and the

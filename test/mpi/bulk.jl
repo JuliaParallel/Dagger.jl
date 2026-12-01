@@ -83,3 +83,27 @@ MPI.Barrier(comm)
     end
 end
 MPI.Barrier(comm)
+
+@testset "local loop scopes follow refreshed processor children" begin
+    if Threads.nthreads() >= 2
+        name = Symbol("__cpu_thread_2__")
+        callback = Dagger.PROCESSOR_CALLBACKS[name]
+        accel = MPIExt.MPIAcceleration(MPI.COMM_SELF)
+        try
+            Dagger.delete_processor_callback!(name)
+            MPIExt.populate_children!(MPI.COMM_SELF)
+            old = Dagger.local_scope(accel)
+            restored = MPIExt.MPIProcessor(Dagger.ThreadProc(Dagger.myid(), 2), MPI.COMM_SELF, 0)
+            @test !Dagger.proc_in_scope(restored, old)
+            Dagger.add_processor_callback!(callback, name)
+            MPIExt.populate_children!(MPI.COMM_SELF)
+            current = Dagger.local_scope(accel)
+            @test current !== old
+            @test Dagger.proc_in_scope(restored, current)
+        finally
+            haskey(Dagger.PROCESSOR_CALLBACKS, name) || Dagger.add_processor_callback!(callback, name)
+            MPIExt.populate_children!(MPI.COMM_SELF)
+            MPIExt.populate_children!(comm)
+        end
+    end
+end

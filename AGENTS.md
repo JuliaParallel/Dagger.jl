@@ -1239,3 +1239,11 @@ this section verbatim). Each entry is one bullet starting with `- `.
     has returned. Preserve the fast success path, but wait for every worker
     on the failure path before rethrowing the original exception. A gated
     sibling makes the premature return deterministic in a regression test.
+
+112. **Invalidate derived scopes with the processor list they summarize.**
+     A cached local UnionScope keeps omitting a restored processor even after
+     the MPI child cache refreshes unless the scope is invalidated too. Use
+     the child-cache lock for scope lookup, construction, publication and
+     invalidation: separate locks allow an old build to repopulate after a
+     refresh. Test callback removal/restoration with an explicit child refresh
+     so the regression isolates the derived cache's lifecycle.
