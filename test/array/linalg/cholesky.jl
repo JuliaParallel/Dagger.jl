@@ -51,7 +51,7 @@ function test_cholesky(AT)
 end
 
 for (kind, AT, scope) in ALL_SCOPES
-    kind == :oneAPI || kind == :Metal || kind == :OpenCL && continue
+    kind in (:oneAPI, :Metal, :OpenCL) && continue
     @testset "$kind" begin
         Dagger.with_options(;scope) do
             test_cholesky(AT)
