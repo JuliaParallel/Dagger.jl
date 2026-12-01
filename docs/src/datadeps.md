@@ -413,6 +413,14 @@ can retain more memory than individually freed slots. MPI acceleration and
 GPU/non-dense slot types use the existing allocation path instead. This is an
 implementation policy of the current arena prototype, not a device memory pool.
 
+Arenas also require an outer task queue that submits work immediately. The
+default queue and its `wait_all`/`spawn_sequential` wrappers qualify; deferred
+queues such as an enclosing `spawn_bulk`, and unknown custom queues, use
+ordinary per-slot allocations and queued frees. An enclosing `spawn_bulk`
+retains its existing unlaunched-task error behavior, with buffers kept alive
+for any queued work. Datadeps' own `launch_wait=true` batching remains eligible
+because it flushes its tasks before the region waits.
+
 ### Bounding retained AOT plans
 
 AOT plans reuse structural metadata without retaining task payloads. Each

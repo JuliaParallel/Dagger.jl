@@ -708,6 +708,13 @@ end
 RegionSlotArenas() = RegionSlotArenas(ReentrantLock(), Tuple{Int,UInt}[], nothing)
 const DATADEPS_REGION_ARENAS = ScopedValue{Union{RegionSlotArenas,Nothing}}(nothing)
 
+# Region-end cleanup may skip unstarted tasks only when the outer queue cannot
+# retain them for a later launch. Unknown queues use ordinary per-slot frees.
+_slot_arenas_eager_queue(::AbstractTaskQueue) = false
+_slot_arenas_eager_queue(::DefaultTaskQueue) = true
+_slot_arenas_eager_queue(queue::WaitAllQueue) = _slot_arenas_eager_queue(queue.upper_queue)
+_slot_arenas_eager_queue(queue::InOrderTaskQueue) = _slot_arenas_eager_queue(queue.upper_queue)
+
 """
     SlotPool
 
@@ -1771,6 +1778,8 @@ function prefill_slot_pool!(state::DataDepsState, pairs::Vector{DTaskPair}, sche
     DATADEPS_REGION_ARENAS[] === nothing && return
     state.slot_pool === nothing && (state.slot_pool = SlotPool())
     state.slot_pool.enabled = true
+    # JIT planning enables lazy arenas without any AOT reservations.
+    isempty(schedule) && return
     bytes = Dict{CPURAMMemorySpace,Int}()
     seen = Set{Tuple{UInt,MemorySpace}}()
     for pair in pairs
@@ -1846,7 +1855,8 @@ function free_region_arenas_when_done!(region::RegionSlotArenas)
     tasks = region.tasks === nothing ? DTask[] : copy(region.tasks)
     errormonitor(Threads.@spawn begin
         for task in tasks
-            # A task that was never launched has nothing to wait for
+            # Deferred outer queues never enable arenas. An unstarted task
+            # here was not submitted and cannot be launched by them later.
             istaskstarted(task) || continue
             try
                 wait(task)

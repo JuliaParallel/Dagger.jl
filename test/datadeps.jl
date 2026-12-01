@@ -1475,3 +1475,67 @@ Dagger.enqueue!(::FailingArenaSubmitQueue, ::Vector{Dagger.DTaskPair}) = error("
         wait(queue.submitter)
     end
 end
+struct UnknownArenaQueue <: Dagger.AbstractTaskQueue end
+@testset "Arena eligibility follows eager outer queues" begin
+    default = Dagger.DefaultTaskQueue()
+    lazy = Dagger.LazyTaskQueue()
+    @test Dagger._slot_arenas_eager_queue(default)
+    @test Dagger._slot_arenas_eager_queue(Dagger.WaitAllQueue(default,Dagger.DTask[]))
+    @test Dagger._slot_arenas_eager_queue(Dagger.InOrderTaskQueue(default))
+    @test !Dagger._slot_arenas_eager_queue(lazy)
+    @test !Dagger._slot_arenas_eager_queue(Dagger.WaitAllQueue(lazy,Dagger.DTask[]))
+    @test !Dagger._slot_arenas_eager_queue(Dagger.InOrderTaskQueue(lazy))
+    @test !Dagger._slot_arenas_eager_queue(UnknownArenaQueue())
+end
+
+if !Dagger.uniform_execution() && length(Dagger.procs()) > 1
+    @testset "Deferred outer queues retain ordinary slots with their users" begin
+        owner = last(Dagger.workers())
+        chunk = Dagger.remotecall_fetch(owner) do
+            Dagger.tochunk(ones(4,4))
+        end
+        for wrapped in (false,true)
+            lazy = Dagger.LazyTaskQueue()
+            outer = wrapped ? Dagger.WaitAllQueue(lazy,Dagger.DTask[]) : lazy
+            before = Dagger.SLOT_ARENA_NEXT_ID[]
+            disabled = Ref(false)
+            failure = try
+                Dagger.with_options(;task_queue=outer) do
+                    Dagger.spawn_datadeps(;hierarchical=false) do
+                        disabled[] = Dagger.DATADEPS_REGION_ARENAS[] === nothing
+                        Dagger.@spawn scope=Dagger.scope(;worker=Dagger.myid()) identity(Dagger.In(chunk))
+                    end
+                end
+                nothing
+            catch err
+                err
+            end
+            try
+                @test failure isa ConcurrencyViolationError
+                @test disabled[]
+                @test Dagger.SLOT_ARENA_NEXT_ID[] == before
+                @test !isempty(lazy.tasks)
+                @test all(pair->!istaskstarted(pair.task),lazy.tasks)
+                arena_refs = Any[]
+                slots = Any[]
+                for pair in lazy.tasks, arg in pair.spec.fargs
+                    value = Dagger.value(arg)
+                    value isa Dagger.Chunk || continue
+                    if value.handle isa Dagger.ArenaRef
+                        push!(arena_refs,value.handle)
+                    elseif Dagger.root_worker_id(value) == Dagger.myid() && Dagger.chunktype(value) <: Array
+                        push!(slots,value)
+                    end
+                end
+                @test isempty(arena_refs)
+                @test count(pair->Dagger.value(first(pair.spec.fargs)) === Dagger.unsafe_free!,lazy.tasks) == 1
+                @test !isempty(slots)
+                # Inspect only registered ordinary buffers. Never dereference or
+                # launch an ArenaRef if this regression fails on an old tree.
+                @test any(slot->Dagger.is_libc_allocated(Dagger.unwrap(slot)),slots)
+            finally
+                empty!(lazy.tasks)
+            end
+        end
+    end
+end

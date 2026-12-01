@@ -81,7 +81,12 @@ function spawn_datadeps(f::Base.Callable; static::Bool=true,
     # free task run. When the region succeeds, `wait_all` has waited for them
     # all; when a task fails, it rethrows right away, possibly with others
     # still running, so the arenas are freed in the background once those end.
-    arenas = current_acceleration() isa DistributedAcceleration ? RegionSlotArenas() : nothing
+    arenas = if current_acceleration() isa DistributedAcceleration &&
+                _slot_arenas_eager_queue(get_options(:task_queue, DefaultTaskQueue()))
+        RegionSlotArenas()
+    else
+        nothing
+    end
     ok = false
     try
         result = with(DATADEPS_REGION_ARENAS => arenas) do

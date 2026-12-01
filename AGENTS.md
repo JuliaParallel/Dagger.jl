@@ -968,3 +968,13 @@ lesson.
 44. **GPU peer-copy ordering must include callable captures and keyword arguments.** A task can enqueue device work through a closure or a keyword-only buffer even when its positional argument tuple is empty. Recording only positional arguments and the result leaves the copy stream waiting on an older allocation event. Treat non-isbits callable state and keyword values as potentially accessed memory, using the existing device-stream fallback when the allocation cannot be identified. Named singleton functions and plain bits values need no fallback.
 
 45. **A metrics checkpoint and journal reset are one cache transaction.** Snapshotting under the cache lock and later truncating only under the journal lock loses a sample committed between those steps: it is absent from the snapshot and its new journal entry is discarded. Hold the cache write lock through base serialization and log reset; use the same boundary for attaching/detaching journals and looking up the journal during a commit. A serialization gate plus a real concurrent writer reproduced this loss deterministically.
+
+111. **An unstarted task can still retain a future arena use.** An enclosing
+    `spawn_bulk` keeps tasks in a `LazyTaskQueue`. An inner Datadeps wait then
+    rejects those unlaunched tasks, but a caller can catch that error and let
+    the outer bulk submit them later. Skipping unstarted tasks during arena
+    cleanup freed their buffers before that later submission. Enable arenas
+    only under known eager outer queues and their forwarding wrappers;
+    deferred or unknown queues need the ordinary per-slot allocation/free
+    path, which keeps buffers alive with their queued users. Datadeps' own
+    launch batching is different: it flushes before the region waits.
