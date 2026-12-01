@@ -39,6 +39,15 @@ the same success requirements.
 
 ---
 
+Multi-node execution requires an explicit site bootstrap that connects Dagger
+workers across the requested hosts before including `tuolumne_oneshot.jl`.
+A Flux node allocation alone does not register Julia workers. `JULIA_BIN` may
+name that executable wrapper; its implementation must match the configured
+Distributed backend and the site's GPU setup. The default plain `julia`
+executable starts one process. Topology preflight rejects an M2/M4-only request
+when too few connected worker hosts are visible, before opening CSV output.
+No multi-node coverage is established by a single-process smoke run.
+
 ## 2. Recommended allocation
 
 - **4 MI300a nodes**, **8 hours** wall-time (≈6 h expected; the margin covers
