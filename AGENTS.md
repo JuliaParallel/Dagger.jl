@@ -885,6 +885,16 @@ this section verbatim). Each entry is one bullet starting with `- `.
    adding it only to the driver's environment leaves remote codegen unchanged.
    Keep both comparison revisions on the same backend.
 
+   Pair the compiler and backend APIs explicitly: GPUCompiler 1.23.0 expects
+   `AMDGPU_LLVM_Backend_jll` 22.1.8+2's `llc` executable, whereas the 23.x
+   JLL exports a library API. With the latter unconstrained, the resolver can
+   retain GPUCompiler 1.22.7, which has no external GCN backend at all, so
+   importing the JLL still leaves embedded LLVM selected. On EOS gfx1030,
+   the unchanged mixed-boundary kernel and original metadata observer pass
+   with the 1.23.0/22.1.8+2 pair; the observer's actual helper coordinates
+   change from the old pair's incorrect `2, 3` to `1, 2`. This identifies a
+   working local configuration, not a specific compiler pass or full CI parity.
+
 81. **Small Intel MPI smokes do not validate the benchmark workload.** On this
    Arc Pro B60 with oneAPI 2.9.2, two-rank functional tests pass all 171/174
    assertions with host staging and the legacy Level Zero adapter, and the

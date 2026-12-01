@@ -217,7 +217,7 @@ if USE_GPU || USE_FINCH || "extlang/python" in to_test
     using Pkg
     optional_packages = String[]
     USE_CUDA && push!(optional_packages, "CUDA")
-    USE_ROCM && append!(optional_packages, ["AMDGPU", "AMDGPU_LLVM_Backend_jll"])
+    USE_ROCM && append!(optional_packages, ["AMDGPU", "GPUCompiler", "AMDGPU_LLVM_Backend_jll"])
     USE_ONEAPI && push!(optional_packages, "oneAPI")
     USE_METAL && push!(optional_packages, "Metal")
     USE_OPENCL && append!(optional_packages, ["OpenCL", "pocl_jll"])
@@ -225,7 +225,23 @@ if USE_GPU || USE_FINCH || "extlang/python" in to_test
     if "extlang/python" in to_test
         append!(optional_packages, ["CondaPkg", "PythonCall"])
     end
-    Pkg.add(optional_packages)
+    if USE_ROCM
+        # GPUCompiler 1.22 ignores the external AMDGPU backend; 1.23 uses
+        # its LLVM 22 llc interface, rather than the newer JLL's library API.
+        packages = Pkg.PackageSpec[]
+        for name in optional_packages
+            if name == "GPUCompiler"
+                push!(packages, Pkg.PackageSpec(; name, version=v"1.23.0"))
+            elseif name == "AMDGPU_LLVM_Backend_jll"
+                push!(packages, Pkg.PackageSpec(; name, version=v"22.1.8+2"))
+            else
+                push!(packages, Pkg.PackageSpec(; name))
+            end
+        end
+        Pkg.add(packages)
+    else
+        Pkg.add(optional_packages)
+    end
 end
 
 # Select the transport before loading Dagger, MemPool, or TimespanLogging:
