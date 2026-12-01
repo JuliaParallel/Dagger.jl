@@ -2953,4 +2953,25 @@ function Dagger.per_rank(f, ::Type{T}) where {T}
     return mpi_handoff(f, T, comm, ids)
 end
 
+# A Datadeps input already owned by this physical rank is the same storage in
+# SELF's graph. Keep the DRef alive, but give the planning handle graph-local
+# processors, spaces and IDs; no payload fetch, collective or copy is needed.
+function Dagger.localize_datadeps_arg(accel::MPIAcceleration, c::Chunk)
+    accel.comm == MPI.COMM_SELF || return c
+    ref = c.handle
+    ref isa MPIRef && ref.comm != accel.comm || return c
+    ref.rank == MPI.Comm_rank(ref.comm) && ref.innerRef !== nothing ||
+        throw(ArgumentError("rank-local Datadeps requires a locally owned input Chunk"))
+    proc = MPIProcessor(c.processor.innerProc, accel.comm, 0)
+    space = MPIMemorySpace(c.space.innerSpace, accel.comm, 0)
+    scope = Dagger.localize_scope(accel, c.scope)
+    local_ref = MPIRef(accel.comm, 0, ref.size, ref.innerRef, take_ref_id!())
+    T = chunktype(c)
+    return Chunk{T,typeof(local_ref),typeof(proc),typeof(scope),typeof(space)}(T, c.domain, local_ref, proc, scope, space)
+end
+function Dagger.localize_datadeps_arg(accel::MPIAcceleration, v::ChunkView)
+    chunk = Dagger.localize_datadeps_arg(accel, v.chunk)
+    return chunk === v.chunk ? v : ChunkView(chunk, v.slices)
+end
+
 end # module MPIExt

@@ -407,6 +407,9 @@ from another communicator directly is invalid: return a result of the rank-local
 Rules for data crossing the two graphs:
 
 - A rank-local task may read a chunk of the shared graph that this rank owns, in place.
+  Datadeps also accepts these owned chunks and their views: its graph-local
+  metadata retains the original storage, so aliases with the original array
+  and region-end writes stay coherent without a WORLD collective.
 - A shared task cannot read a rank-local chunk; use `per_rank`. This is an error.
 - A rank-local task cannot read a chunk owned by another rank. This is an error.
 - A scope `Dagger.scope(mpi_rank=me)` inside a rank-local block means this rank's
