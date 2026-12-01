@@ -479,6 +479,18 @@ end
             @test orphan.value === nothing
         end
 
+        @testset "declared return type preserves failure-only protocol" begin
+            target = nranks - 1
+            # Bottom inference must not switch a captured task back to the
+            # ordinary metadata FIFO: spectator tasks no longer consume it.
+            bad = Dagger.@spawn scope=pinned(target) return_type=Int error("declared failure")
+            @test bad.owner_elision isa MPIExt.OwnerElisionState
+            @test_throws Exception fetch(bad)
+            @test_throws Exception fetch(bad)
+            relay = MPIExt.bcast_state_for(comm)
+            @test (@lock relay.cond !haskey(relay.slots, (target, UInt32(bad.uid))))
+        end
+
         @testset "later SPMD work is unaffected" begin
             y = Dagger.@spawn scope=Dagger.scope(mpi_rank=nranks-1) fill(2.0, 8)
             s = Dagger.@spawn scope=Dagger.scope(mpi_rank=0) sum(y)
