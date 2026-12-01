@@ -4,8 +4,8 @@ module DaggerLuxorExt
     import Colors
     import Luxor: Drawing, finish, Point, background, sethue, fontsize, rect, text
 else
-    import .Colors
-    import .Luxor: Drawing, finish, Point, background, sethue, fontsize, rect, text
+    import ..Colors
+    import ..Luxor: Drawing, finish, Point, background, sethue, fontsize, rect, text
 end
 
 import Dagger

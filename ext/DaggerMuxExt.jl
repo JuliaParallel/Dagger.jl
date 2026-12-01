@@ -3,7 +3,7 @@ module DaggerMuxExt
 @static if isdefined(Base, :get_extension)
     using Mux
 else
-    using .Mux
+    using ..Mux
 end
 
 using Dagger

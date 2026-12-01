@@ -3,7 +3,7 @@ module DaggerColorsExt
 @static if isdefined(Base, :get_extension)
     import Colors
 else
-    import .Colors
+    import ..Colors
 end
 
 import Dagger

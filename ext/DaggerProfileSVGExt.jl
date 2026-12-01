@@ -3,7 +3,7 @@ module DaggerProfileSVGExt
 @static if isdefined(Base, :get_extension)
     import ProfileSVG
 else
-    import .ProfileSVG
+    import ..ProfileSVG
 end
 
 import Dagger

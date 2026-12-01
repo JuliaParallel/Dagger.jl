@@ -3,7 +3,7 @@ module DaggerFFMPEGExt
 @static if isdefined(Base, :get_extension)
     import FFMPEG
 else
-    import .FFMPEG
+    import ..FFMPEG
 end
 
 import Dagger
