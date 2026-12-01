@@ -2973,11 +2973,14 @@ function coll_allgather_rounds(comm::MPI.Comm, mine::Vector{UInt8})
     blocks[rank + 1] = mine
     sz == 1 && return blocks
     tag = allgather_rounds_tag()
-    k = max(1, MPI_ALLGATHER_FANOUT[])
+    k = clamp(MPI_ALLGATHER_FANOUT[], 1, sz - 1)
     have = 1
     while have < sz
+        # Only partners with a nonempty contribution participate. This bounds
+        # every j*have below sz, even for a typemax(Int) requested fanout.
+        partners = min(k, (sz - 1) ÷ have)
         sreqs = Tuple{MPI.Request,Int}[]
-        for j in 1:k
+        for j in 1:partners
             cnt = min(have, sz - j * have)
             cnt <= 0 && break
             out = Vector{Vector{UInt8}}(undef, cnt)
@@ -2987,7 +2990,7 @@ function coll_allgather_rounds(comm::MPI.Comm, mine::Vector{UInt8})
             to = mod(rank - j * have, sz)
             push!(sreqs, (MPI.isend(out, comm; dest=to, tag), to))
         end
-        for j in 1:k
+        for j in 1:partners
             cnt = min(have, sz - j * have)
             cnt <= 0 && break
             from = mod(rank + j * have, sz)
@@ -2999,7 +3002,7 @@ function coll_allgather_rounds(comm::MPI.Comm, mine::Vector{UInt8})
         for (req, to) in sreqs
             __wait_for_request(req, comm, rank, to, tag, "allgather", "send")
         end
-        have = min(have * (k + 1), sz)
+        have += min(have * partners, sz - have)
     end
     return blocks
 end

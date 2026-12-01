@@ -87,7 +87,7 @@ end
     end
 
     # the two implementations and every fanout of the hand-written one give the same answer
-    @testset "allgather, native = $native, fanout $k" for (native, k) in ((false, 1), (false, 2), (false, 4), (true, 4))
+    @testset "allgather, native = $native, fanout $k" for (native, k) in ((false, 1), (false, 2), (false, 4), (false, typemax(Int)), (true, 4))
         MPIExt.with(MPIExt.MPI_ALLGATHER_NATIVE => native, MPIExt.MPI_ALLGATHER_FANOUT => k) do
             got = Dagger.allgather(coll_payload(rank + 1))
             @test all(r -> got[r + 1] == coll_payload(r + 1), 0:nranks-1)
