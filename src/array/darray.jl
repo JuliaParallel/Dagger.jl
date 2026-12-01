@@ -327,15 +327,16 @@ Base.:(/)(x::DArray{T,N,B,F}, y::U) where {T<:Real,U<:Real,N,B,F} =
     (x ./ y)::DArray{Base.promote_op(/, T, U),N,B,F}
 
 """
-    view(c::DArray, d)
+    view(c::DArray, d::Union{ArrayDomain,CartesianIndices})
 
-A `view` of a `DArray` chunk returns a `DArray` of `Thunk`s.
+Return a tiled `DArray` whose chunks view the selected source regions. Use a
+domain with the same dimensionality as `c`; the result's indices start at one.
 """
-#=function Base.view(c::DArray, d)
+function Base.view(c::DArray, d::Union{ArrayDomain,CartesianIndices})
     subchunks, subdomains = lookup_parts(c, chunks(c), domainchunks(c), d)
     d1 = alignfirst(d)
     DArray(eltype(c), d1, subdomains, subchunks, c.partitioning, c.concat)
-end=#
+end
 
 function group_indices(cumlength, idxs,at=1, acc=Any[])
     at > length(idxs) && return acc

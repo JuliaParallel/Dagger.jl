@@ -4,3 +4,8 @@
    columns coincide in square fixtures, hiding a mistaken bound. Check both
    one-row/wide and tall/narrow destination grids when applying Q from the right;
    the former omits work and the latter can index past the column extent.
+
+2. **Restore domain views without capturing other view APIs.** A DArray domain
+   view needs the existing tile lookup and domain alignment path. Restrict its
+   selector to the supported domain types so it does not conflict with the
+   separate `view(AbstractArray, Blocks)` allocation method.

@@ -22,6 +22,20 @@
     end
 end
 
+@testset "DArray domain views retain tiled results" begin
+    original = reshape(collect(1.0:24.0), 6, 4)
+    distributed = distribute(original, Blocks(2, 2))
+    for domain in (Dagger.ArrayDomain((2:4, 2:3)), CartesianIndices((2:4, 2:3)))
+        selected = view(distributed, domain)
+        @test selected isa DArray
+        @test size(selected) == (3, 2)
+        @test collect(selected) == original[2:4, 2:3]
+    end
+    # Domain views do not intercept the separate Blocks-based allocation API.
+    method = which(view, (typeof(distributed), typeof(Blocks(2, 2))))
+    @test occursin("Blocks", string(method.sig))
+end
+
 @testset "Getindex" begin
     function test_getindex(x)
         X = distribute(x, Blocks(3,3))
