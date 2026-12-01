@@ -823,7 +823,7 @@ function _collect_arg_value!(all_deps::Vector{HierarchicalTaskInfo},
         # Match `populate_task_info!`: acceleration-aware wrap (MPIRef under
         # MPI) rather than a bare `tochunk` that can produce a rank-local DRef
         # when TLS acceleration is unset.
-        arg isa Chunk ? arg : datadeps_arg_wrap(arg)
+        datadeps_arg_wrap(arg)
     end
 
     for (dep_mod, readdep, writedep) in deps

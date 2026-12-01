@@ -1217,3 +1217,35 @@ this section verbatim). Each entry is one bullet starting with `- `.
     the protocol alone is not enough for them. Test with a remote reader
     *and* a remote writer, in both orders: in one process every slot is the
     argument itself, so none of this is visible.
+
+
+109. **A collective handoff must exchange owner metadata and failures together.**
+    Never construct remote placeholders from the caller's local result: result types,
+    domains, processor kinds, memory spaces and scopes can differ by rank. Validate the
+    actual owned value and its source communicator locally, serialize a status even on
+    failure, and drain every producer's report before any rank returns or throws. Encode
+    communicator-bearing scopes without process-local MPI handles and rebuild them on
+    the destination communicator.
+
+
+110. **Localize both sides of a scope constraint and recurse through taints.**
+     Rank-local scopes must map own-rank WORLD processors to COMM_SELF before
+     matching. ProcessorTypeScope carries its inner scope in TaintScope, and
+     result_scope is constrained against the compute scope: leaving either
+     wrapper or result side unchanged rejects the same physical processors.
+     Preserve the taint set and return unchanged scopes directly on the common path.
+
+
+111. **Rendering a producer error is part of the collective failure protocol.**
+     A user exception's showerror method can itself throw. Guard diagnostic
+     rendering with a constant fallback so every failed producer still sends
+     its status and every peer drains the same reports before throwing.
+
+112. **Localize planning handles before aliasing and slot selection.**
+     An owned WORLD Chunk is locally accessible inside COMM_SELF, but its
+     rank, processor and memory-space metadata still belong to WORLD. Fixing
+     only the aliasing broadcast root leaves copy/rewrap planning using a
+     WORLD rank as a SELF rank. Give Datadeps a graph-local metadata view
+     retaining the same DRef, with a fresh local ID, before either planner
+     inspects it. Preserve shared storage aliases with plain inputs and
+     ChunkViews, and leave user-owned storage alive at region end.
