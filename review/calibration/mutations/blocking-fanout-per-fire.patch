@@ -1,0 +1,17 @@
+diff --git a/src/sch/Sch.jl b/src/sch/Sch.jl
+index 2700fbb..7b13a85 100644
+--- a/src/sch/Sch.jl
++++ b/src/sch/Sch.jl
+@@ -1302,6 +1302,12 @@ end
+     gproc, proc = task_loc.gproc, task_loc.proc
+     to_send = @reusable_vector :fire_tasks!_to_send Union{TaskSpec,Nothing} nothing 1024
+ 
++    # Make sure every worker is responsive before committing work to any of them
++    for wid in procs()
++        wid == myid() && continue
++        remotecall_fetch(() -> nothing, wid)
++    end
++
+     # Borrow recycled `TaskSpec`s from the destination processor's pool.
+     # N.B. Only for local fires: remote fires serialize the spec, and we'd have
+     # to keep the local copy alive/untouched for the duration of the send.

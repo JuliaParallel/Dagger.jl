@@ -47,6 +47,7 @@ else
 end
 
 import TaskLocalValues: TaskLocalValue
+import DataStructures: PriorityQueue
 
 import Random
 import Serialization
@@ -987,6 +988,17 @@ function Dagger.inplace_mpi_alloc(::Type{T}, shape::Tuple) where {T<:DenseArray}
 end
 Dagger.inplace_mpi_build(::Type{<:DenseArray}, (A,), ::Tuple) = A
 
+# Host buffers for a Datadeps slot received into CPU memory. Datadeps frees its
+# slot copies eagerly at region end, which only releases memory that is
+# Libc-backed (see `libc_backed`), so a dense isbits payload is received
+# straight into Libc memory: making it freeable afterwards would cost a second,
+# GC-managed buffer of the same size plus a copy. Anything else is allocated as
+# usual. Not the default allocator: an ordinary received value (a task result,
+# a fetch) is never freed eagerly, and malloc'd memory exerts no GC pressure.
+mpi_slot_alloc(::Type{T}, shape::Dims) where {T<:DenseArray} =
+    isbitstype(eltype(T)) ? (Dagger.alloc_libc_array(eltype(T), shape),) : inplace_mpi_alloc(T, shape)
+mpi_slot_alloc(::Type{T}, header) where {T} = inplace_mpi_alloc(T, header)
+
 function supports_inplace_mpi(value)
     if value isa DenseArray && isbitstype(eltype(value))
         return true
@@ -1069,7 +1081,9 @@ function recv_yield!(buffer, comm, src, tag)
     end
 end
 
-function recv_yield(comm, src, tag)
+# `alloc(T, header)` supplies the buffers a raw-bytes (`InplaceInfo`) payload is
+# received into; see `mpi_slot_alloc` for why a caller would pick another one.
+function recv_yield(comm, src, tag, alloc=inplace_mpi_alloc)
     rank = MPI.Comm_rank(comm)
     #Core.println("[rank $(MPI.Comm_rank(comm))][tag $tag] Starting recv from [$src]")
 
@@ -1078,7 +1092,7 @@ function recv_yield(comm, src, tag)
     try
         value = recv_yield_serialized(comm, rank, src, tag)
         if value isa InplaceInfo
-            return recv_yield_inplace(value, comm, rank, src, tag)
+            return recv_yield_inplace(value, comm, rank, src, tag, alloc)
         end
         return value
     finally
@@ -1130,9 +1144,9 @@ function _recv_yield_inplace_raw!(array, comm, my_rank, their_rank, tag)
     end
 end
 
-function recv_yield_inplace(_value::InplaceInfo, comm, my_rank, their_rank, tag)
+function recv_yield_inplace(_value::InplaceInfo, comm, my_rank, their_rank, tag, alloc=inplace_mpi_alloc)
     T = _value.type
-    parts = inplace_mpi_alloc(T, _value.header)
+    parts = alloc(T, _value.header)
     parts = map(p -> recv_yield_inplace!(p, comm, my_rank, their_rank, tag), parts)
     return inplace_mpi_build(T, parts, _value.header)
 end
@@ -1693,7 +1707,8 @@ function move!(dep_mod, to_space::MPIMemorySpace, from_space::MPIMemorySpace, to
         # source handle's tag outside of task context
         tag = Dagger.in_task() ? to_tag() : to_tag(from.handle)
         @dagdebug nothing :mpi "[$local_rank][$tag] Moving from  $(from_space.rank)  to  $(to_space.rank)\n"
-        if dep_mod === identity
+        # A whole-object wrapper transports its aliasing root as a full value.
+        if dep_mod === identity || dep_mod === Dagger.aliasing_root
             # Below the crossover, handle+ack overhead makes host staging
             # competitive; each side checks its own (equal-sized) buffer
             local_nbytes = local_rank == from_space.rank ? from.handle.size :
@@ -1710,15 +1725,16 @@ function move!(dep_mod, to_space::MPIMemorySpace, from_space::MPIMemorySpace, to
                 end
             # Full copy: receive directly into the destination buffer when possible
             elseif local_rank == from_space.rank
-                send_yield!(poolget(from.handle; uniform=false), to_space.comm, to_space.rank, tag)
+                from_val = dep_mod(poolget(from.handle; uniform=false))
+                send_yield!(from_val, to_space.comm, to_space.rank, tag)
             elseif local_rank == to_space.rank
-                to_val = poolget(to.handle; uniform=false)
+                to_val = dep_mod(poolget(to.handle; uniform=false))
                 val, inplace = recv_yield!(to_val, from_space.comm, from_space.rank, tag)
                 if !inplace
                     # Dense payloads may arrive host-staged; materialize in
                     # dest storage so inner move! sees matching spaces
                     val = mpi_localize(to_space.innerSpace, val)
-                    move!(dep_mod, to_space.innerSpace, from_space.innerSpace, to_val, val)
+                    move!(identity, to_space.innerSpace, from_space.innerSpace, to_val, val)
                 end
             end
         else
@@ -2031,6 +2047,15 @@ end
 # uniform Chunk (real payload on the destination, placeholder elsewhere).
 # Both ranks run move: owner does egress before send, dest does ingress after
 # recv. Chunk type is computed uniformly on every rank via move_type.
+#
+# The result is a Datadeps slot copy, which Datadeps frees at region end. Like
+# the generic leaf (`tochunk(libc_backed(move(...)))`), the payload is made
+# Libc-backed so that free actually releases it; this has to happen here, on
+# the rank holding the payload, because the Chunk returned to every rank is
+# only a handle (`libc_backed` passes a Chunk through unchanged). Only the
+# destination rank's local storage is affected, never the Chunk's type or the
+# messages exchanged, so the ranks stay uniform. `libc_backed` leaves anything
+# but a CPU isbits `Array` alone, so device payloads are unaffected.
 function mpi_endpoint_transfer(accel::MPIAcceleration, from_proc, to_proc, from_space, to_space, w::MPIWireValue{T}) where T
     local_rank = MPI.Comm_rank(accel.comm)
     from_mpi = as_mpi_proc(from_proc, from_space)
@@ -2043,6 +2068,11 @@ function mpi_endpoint_transfer(accel::MPIAcceleration, from_proc, to_proc, from_
         # converting between inner spaces (e.g. CPU -> GPU) when they differ
         if local_rank == from_space.rank
             value = move(from_mpi, to_mpi, wire_value(w))
+            # Within one space `move` is the identity: the "copy" is the value
+            # itself, which must be neither duplicated nor ever freed.
+            if from_space != to_space
+                value = Dagger.libc_backed(value)
+            end
             return tochunk(value, to_proc, to_space; type=T_new)
         else
             return tochunk(nothing, to_proc, to_space; type=T_new)
@@ -2069,9 +2099,14 @@ function mpi_endpoint_transfer(accel::MPIAcceleration, from_proc, to_proc, from_
         send_yield(value, accel.comm, to_space.rank, tag)
         return tochunk(nothing, to_proc, to_space; type=T_new)
     elseif local_rank == to_space.rank
-        value = recv_yield(accel.comm, from_space.rank, tag)
-        # Dest: ingress move into this space's native storage
+        # Dest: receive a CPU slot's dense payload straight into Libc memory
+        # (see `mpi_slot_alloc`); a device slot's host staging stays ordinary
+        alloc = to_space.innerSpace isa CPURAMMemorySpace ? mpi_slot_alloc : inplace_mpi_alloc
+        value = recv_yield(accel.comm, from_space.rank, tag, alloc)
+        # Ingress move into this space's native storage
         value = move(from_mpi, to_mpi, value)
+        # A no-op for a payload received into Libc memory; covers any other
+        value = Dagger.libc_backed(value)
         return tochunk(value, to_proc, to_space; type=T_new)
     else
         return tochunk(nothing, to_proc, to_space; type=T_new)
@@ -2146,8 +2181,9 @@ function move_rewrap(accel::MPIAcceleration, cache::AliasedObjectCache, from_pro
                 return mpi_endpoint_alloc(accel, to_proc, to_space, T_dest, w)
             end
         end
+        # The transfer makes its payload freeable on the destination rank
         return aliased_object!(cache, w) do w
-            return Dagger.libc_backed(mpi_endpoint_transfer(accel, from_proc, to_proc, from_space, to_space, w))
+            return mpi_endpoint_transfer(accel, from_proc, to_proc, from_space, to_space, w)
         end
     end
 
@@ -2250,8 +2286,8 @@ end
 # The aliased-object cache is a per-rank replicated store; every rank updates
 # its own copy at the same logical point during SPMD planning, so no
 # cross-rank communication is required here.
-function set_stored!(accel::MPIAcceleration, cache::AliasedObjectCache, value::Chunk, ainfo::AbstractAliasing)
-    set_stored!(unwrap(cache.chunk)::AliasedObjectCacheStore, cache.space, value, ainfo)
+function set_stored!(accel::MPIAcceleration, cache::AliasedObjectCache, value::Chunk, ainfo::AbstractAliasing, original::Bool=false)
+    set_stored!(unwrap(cache.chunk)::AliasedObjectCacheStore, cache.space, value, ainfo, original)
     return
 end
 function set_key_stored!(accel::MPIAcceleration, cache::AliasedObjectCache, space::MemorySpace, ainfo::AbstractAliasing, value::Chunk)
@@ -2439,16 +2475,25 @@ end
 # for urgent tasks (`priority > 0`), and waiting tasks are granted slots by priority, then arrival. It wraps only the
 # call of the task's function (arguments are already moved, the result is not yet broadcast), so a task holds a slot
 # only while it computes. Opt-in: `Dagger.mpi_rank_gate!(true)`.
+# Compare priorities without negation so the full Int range is ordered.
+# Equal priorities retain FIFO order even when heap layout changes.
+struct RankGateKey
+    priority::Int
+    seq::UInt64
+end
+Base.isless(a::RankGateKey, b::RankGateKey) =
+    a.priority > b.priority || (a.priority == b.priority && a.seq < b.seq)
+
 mutable struct RankGate
     const lock::ReentrantLock
     const cap::Int
     const reserve::Int
     running::Int
     seq::UInt64
-    const waiters::Vector{Tuple{Int,UInt64,Base.Event}}      # (priority, arrival, wake-up)
+    const waiters::PriorityQueue{Base.Event,RankGateKey,Base.Order.ForwardOrdering}
 end
 RankGate(cap::Int, reserve::Int) = RankGate(ReentrantLock(), max(1, cap), clamp(reserve, 0, max(0, cap - 1)), 0, UInt64(0),
-                                           Tuple{Int,UInt64,Base.Event}[])
+                                           PriorityQueue{Base.Event,RankGateKey}())
 const MPI_RANK_GATE = Ref{Union{Nothing,RankGate}}(nothing)
 function Dagger.mpi_rank_gate!(on::Bool=true; cap::Int=Threads.nthreads(:default), reserve::Int=1)
     MPI_RANK_GATE[] = on ? RankGate(cap, reserve) : nothing
@@ -2463,7 +2508,7 @@ function gate_acquire!(g::RankGate, priority::Int)
             g.running += 1
         else
             ev = Base.Event()
-            push!(g.waiters, (priority, g.seq += 1, ev))
+            g.waiters[ev] = RankGateKey(priority, g.seq += 1)
             # a slot may be free for this task even though others wait (they may be ordinary tasks blocked by the reserve)
             gate_grant!(g)
         end
@@ -2475,11 +2520,10 @@ function gate_acquire!(g::RankGate, priority::Int)
         # Interrupted (a cancelled task) while waiting: leave the queue, or give back the slot that was
         # granted in the meantime. Otherwise the slot is lost for good.
         @lock g.lock begin
-            i = findfirst(w -> w[3] === ev, g.waiters)
-            if i === nothing
-                g.running -= 1
+            if haskey(g.waiters, ev)
+                delete!(g.waiters, ev)
             else
-                deleteat!(g.waiters, i)
+                g.running -= 1
             end
             gate_grant!(g)
         end
@@ -2490,17 +2534,11 @@ end
 # Grant free slots to the best waiters (highest priority, then earliest); the lock is held
 function gate_grant!(g::RankGate)
     while !isempty(g.waiters)
-        best = 0
-        for i in eachindex(g.waiters)
-            pr, sq, _ = g.waiters[i]
-            g.running < gate_limit(g, pr) || continue
-            if best == 0 || pr > g.waiters[best][1] || (pr == g.waiters[best][1] && sq < g.waiters[best][2])
-                best = i
-            end
-        end
-        best == 0 && return
-        _, _, ev = g.waiters[best]
-        deleteat!(g.waiters, best)
+        _, key = first(g.waiters)
+        # A blocked highest-priority head means no later entry is eligible:
+        # positive priorities share cap; all others share cap - reserve.
+        g.running < gate_limit(g, key.priority) || return
+        ev, _ = popfirst!(g.waiters)
         g.running += 1
         notify(ev)
     end

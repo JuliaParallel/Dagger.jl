@@ -1,0 +1,25 @@
+diff --git a/src/datadeps/aliasing.jl b/src/datadeps/aliasing.jl
+index f8de251..4563807 100644
+--- a/src/datadeps/aliasing.jl
++++ b/src/datadeps/aliasing.jl
+@@ -904,19 +904,8 @@ function _populate_one_arg!(state::DataDepsState, infos::Vector{TaskArgInfo},
+     arg = arg_pre_unwrap isa DTask ? fetch(arg_pre_unwrap; raw=true) : arg_pre_unwrap
+ 
+     # Bare sparse storage has no identity Datadeps can track; adopt a wrapper.
+-    #
+-    # N.B. The wrapper re-enters through the barrier below as a *fresh*
+-    # argument, rather than being assigned back over `arg`. Assigning it back
+-    # would give `arg` a second, unrelated type, and inference must then widen
+-    # it for the entire remaining body -- so on the `TypedArgument` path, where
+-    # every use below otherwise infers concretely, the value would be boxed and
+-    # each of `type_may_alias`, `supports_inplace_move`, `ArgumentWrapper`, and
+-    # `get_or_make_arg_chunk!` would dispatch dynamically. This is the same
+-    # single-assignment discipline `get_or_make_arg_chunk!` exists for.
+     if wraps_as_sparse_tile(arg)
+-        return _populate_arg_deps!(state, infos, deps_vec,
+-                                   adopt_sparse_arg!(state, arg, raw_deps),
+-                                   pos, raw_deps, task)
++        arg = adopt_sparse_arg!(state, arg, raw_deps)
+     end
+     return _populate_arg_deps!(state, infos, deps_vec, arg, pos, raw_deps, task)
+ end
