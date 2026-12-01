@@ -2,6 +2,7 @@
 # driver's thread stalls behind a driver parked in a blocking call (a long non-yielding computation,
 # an `MPI` collective), and the ranks that wait for what it forwards wait with it.
 relay_union_value() = rand() < 2 ? 1 : "never"      # non-concrete result type: broadcast to every rank
+relay_delayed_union_value(delay::Float64) = (sleep(delay); relay_union_value())
 relay_stamp(x) = time()
 relay_hog(seconds::Float64) = (t0 = time(); while time() - t0 < seconds; end; nothing)
 
@@ -15,26 +16,42 @@ relay_hog(seconds::Float64) = (t0 = time(); while time() - t0 < seconds; end; no
     @test Base.current_task().sticky
     MPI.Barrier(comm)
     MPIExt.stop_bcast_relay!(accel.comm)
-    MPIExt.start_bcast_relay!(accel.comm)
+    Dagger.with_options(; scope=pin(0)) do
+        MPIExt.start_bcast_relay!(accel.comm)
+    end
+    relay = lock(MPIExt.BCAST_STATES) do states
+        states[accel.comm].relay
+    end
+    @static if VERSION >= v"1.11-"
+        @test getfield(relay, :scope) === nothing
+    else
+        @test getfield(relay, :logstate) === nothing
+    end
     MPI.Barrier(comm)
     # Whatever its placement, it forwards broadcasts
     w = Dagger.@spawn scope=pin(0) relay_union_value()
     @test fetch(Dagger.@spawn scope=pin(nranks - 1) relay_stamp(w)) isa Float64
     MPI.Barrier(comm)
     if nranks >= 2 && Threads.nthreads(:default) >= 4
-        # The last rank's driver is busy for 1.5 s without yielding. Rank 0 produces a value whose type
-        # is broadcast, and a task on the last rank consumes it: it can only start once that rank's relay
-        # has delivered the value, so its start time measures the relay, not the driver.
-        t0 = time()
-        x = Dagger.@spawn scope=pin(0) relay_union_value()
+        # Warm the delayed producer and its consumer before measuring. Its
+        # metadata must arrive after the destination driver starts its hog,
+        # rather than slipping through during the planning sleep below.
+        warm = Dagger.@spawn scope=pin(0) relay_delayed_union_value(0.0)
+        fetch(Dagger.@spawn scope=pin(nranks - 1) relay_stamp(warm))
+        MPI.Barrier(comm)
+        x = Dagger.@spawn scope=pin(0) relay_delayed_union_value(0.6)
         s = Dagger.@spawn scope=pin(nranks - 1) relay_stamp(x)
+        hog_start = hog_end = 0.0
         if rank == nranks - 1
             sleep(0.2)           # let the tasks be planned
+            hog_start = time()
             relay_hog(1.5)
+            hog_end = time()
         end
         started = fetch(s)
-        # The hog still has well over a second to run when the task starts
-        rank == nranks - 1 || @test started - t0 < 1.0
+        # All three timestamps come from the destination. The consumer must
+        # actually start while its driver is unable to forward the metadata.
+        rank == nranks - 1 && @test hog_start < started < hog_end
         MPI.Barrier(comm)
     end
 end

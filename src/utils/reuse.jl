@@ -195,8 +195,11 @@ macro reusable(name, T, null, N, var, ex)
     if !hasproperty(__module__, cache_name)
         __module__.eval(:(#=const=# $cache_name = $TaskLocalValue{$ReusableCache{$T}}(()->$ReusableCache($T, $null, $N))))
     end
+    # The task-local global is non-const: assert the cache type, or `var` (and
+    # everything computed from it in `ex`) infers as `Any` (see `@reusable_vector`).
+    # The fallback constructor must also resolve caller-defined types.
     quote
-        @take_or_alloc! $(esc(cache_name))[] $T $(esc(var)) $(esc(ex))
+        @take_or_alloc! $(esc(cache_name))[]::$ReusableCache{$(esc(T))} $(esc(T)) $(esc(var)) $(esc(ex))
     end
 end
 macro reusable(name, T, null, N, len, var, ex)
@@ -205,7 +208,7 @@ macro reusable(name, T, null, N, len, var, ex)
         __module__.eval(:(#=const=# $cache_name = $TaskLocalValue{$ReusableCache{$T}}(()->$ReusableCache($T, $null, $N; sized=true))))
     end
     quote
-        @take_or_alloc! $(esc(cache_name))[] $T $(esc(len)) $(esc(var)) $(esc(ex))
+        @take_or_alloc! $(esc(cache_name))[]::$ReusableCache{$(esc(T))} $(esc(T)) $(esc(len)) $(esc(var)) $(esc(ex))
     end
 end
 
@@ -630,6 +633,7 @@ function initialize_reusable_task_slot!(cache::ReusableTaskCache, idx::Int)
 end
 function reusable_task_loop(chan::Channel{Any}, ready::Threads.Atomic{Bool})
     r = rand(1:128)
+    initially_migratable = !current_task().sticky
     while true
         f = try
             take!(chan)
@@ -645,6 +649,15 @@ function reusable_task_loop(chan::Channel{Any}, ready::Threads.Atomic{Bool})
         catch err
             @error "[$r] Error in reusable task" exception=(err, catch_backtrace())
         end
+        if initially_migratable && current_task().sticky
+            # Scheduling @async can pin a formerly migratable slot. Do not
+            # unset sticky while its children may still need that affinity:
+            # retire it, and publish the closed channel before releasing the
+            # slot so the next dispatch creates a fresh migratable task.
+            close(chan)
+            Threads.atomic_xchg!(ready, true)
+            return
+        end
         Threads.atomic_xchg!(ready, true)
     end
 end
@@ -658,7 +671,11 @@ function (cache::ReusableTaskCache)(f, name::String, register=nothing)
     idx = findfirst(getindex, cache.ready)
     if idx !== nothing
         @assert Threads.atomic_xchg!(cache.ready[idx], false)
-        t = isassigned(cache.tasks, idx) ? cache.tasks[idx] : initialize_reusable_task_slot!(cache, idx)
+        t = if isassigned(cache.tasks, idx) && isopen(cache.chans[idx])
+            cache.tasks[idx]
+        else
+            initialize_reusable_task_slot!(cache, idx)
+        end
         register === nothing || register(t)
         put!(cache.chans[idx], f)
         # N.B. No errormonitor_tracked_set! here: pooled tasks are registered
