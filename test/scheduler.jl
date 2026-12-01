@@ -910,3 +910,14 @@ end
     prefix = repeat("a", 95)
     @test Dagger.Sch.scheduling_name(Symbol(prefix * "é")) == prefix * "…"
 end
+
+@testset "Retired schedulers do not accumulate in registry snapshots" begin
+    before = length(@atomic Dagger.Sch.PROCESSOR_TASK_STATE.table)
+    for _ in 1:32
+        uid = Threads.atomic_add!(Dagger.Sch.UID_COUNTER, UInt64(1))
+        Dagger.Sch.proc_states(uid)
+        Dagger.Sch._cleanup_proc(uid, nothing)
+    end
+    # The last retired entry may remain until the following scheduler starts.
+    @test length(@atomic Dagger.Sch.PROCESSOR_TASK_STATE.table) <= before + 1
+end
