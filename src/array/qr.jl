@@ -42,6 +42,21 @@ end
 Base.collect(Q::QRCompactWYQ{T, <:Dagger.DArray{T, 2}}) where {T} = collect(Dagger.DMatrix(Q))
 Base.collect(AQ::AdjointQ{T, <:QRCompactWYQ{T, <:Dagger.DArray{T, 2}}}) where {T} = collect(Dagger.DMatrix(AQ))
 
+"""
+    pormqr!(side, trans, A::DMatrix, Tm::LowerTrapezoidal, C::DMatrix) -> C
+
+Apply the tiled reflectors stored in factorized `A` and workspace `Tm` to `C`,
+overwriting and returning `C`. Use `side='L'` for `op(Q)*C` or `'R'` for
+`C*op(Q)`. Use `trans='N'`, or `'T'` for real transpose / `'C'` for complex
+adjoint. The multiplied axis of `C` must match `A`'s row dimension and tiling.
+Pass the factors and workspace from the same factorization, e.g. `F.factors`
+and `F.T` from `qr!(A)`.
+
+This experimental path requires dense host tiles of `Float32`, `Float64`,
+`ComplexF32` or `ComplexF64` and a compatible CoreBLAS library. Native package
+registration/product loading and numerical integration remain unresolved in
+this proposal; accelerator execution is unvalidated.
+"""
 function pormqr!(side::Char, trans::Char, A::Dagger.DArray{T, 2}, Tm::LowerTrapezoidal{T, <:Dagger.DMatrix{T}}, C::Dagger.DArray{T, 2}) where {T<:Number}
     m, n = size(C)
     Ac = A.chunks
@@ -103,6 +118,19 @@ function pormqr!(side::Char, trans::Char, A::Dagger.DArray{T, 2}, Tm::LowerTrape
     return C
 end
 
+"""
+    cageqrf!(A::DMatrix, Tm::LowerTrapezoidal; static=true, traversal=:inorder, p=1)
+
+Factor `A` in place with a row-domain reduction tree, storing block-reflector
+coefficients in `Tm.data`. `p` is a positive number of row domains and must
+divide the number of tile rows; `p=1` delegates to [`geqrf!`](@ref). The caller
+provides writable workspace with the same tile grid as the factors and
+`ib`-by-`nb` tiles, where `nb` is the matrix tile width. Returns `nothing`.
+`static` and `traversal` are forwarded to the Datadeps planner.
+
+Uses the same experimental dense-host CoreBLAS backend and supported element
+types as [`pormqr!`](@ref); native integration remains unvalidated.
+"""
 function cageqrf!(A::Dagger.DArray{T, 2}, Tm::LowerTrapezoidal{T, <:Dagger.DMatrix{T}}; static::Bool=true, traversal::Symbol=:inorder, p::Int64=1) where {T<: Number}
     if p == 1 
         return geqrf!(A, Tm; static, traversal)
@@ -158,6 +186,19 @@ function cageqrf!(A::Dagger.DArray{T, 2}, Tm::LowerTrapezoidal{T, <:Dagger.DMatr
     end
 end
 
+"""
+    geqrf!(A::DMatrix, Tm::LowerTrapezoidal; static=true, traversal=:inorder)
+
+Build the flat tiled QR factorization in place. The upper part of `A` stores
+`R`; its remaining factor data and the coefficients written to `Tm.data`
+represent `Q`. The caller provides writable `Tm` workspace with a tile grid
+matching `A` and `ib`-by-`nb` tiles (`nb` is the matrix tile width). Use square
+matrix tiles with this prototype. Returns `nothing`; planner keywords are
+forwarded to `spawn_datadeps`.
+
+The element type must be one of the four dense-host CoreBLAS floating types
+listed by [`pormqr!`](@ref). Native dependency/product integration is unresolved.
+"""
 function geqrf!(A::Dagger.DArray{T, 2}, Tm::LowerTrapezoidal{T, <:Dagger.DMatrix{T}}; static::Bool=true, traversal::Symbol=:inorder) where {T<: Number}
     Ac = A.chunks
     mt, nt = size(Ac)
@@ -180,6 +221,21 @@ function geqrf!(A::Dagger.DArray{T, 2}, Tm::LowerTrapezoidal{T, <:Dagger.DMatrix
     end
 end
 
+"""
+    porgqr!(trans, A::DMatrix, Tm::LowerTrapezoidal, Q::DMatrix;
+            static=true, traversal=:inorder)
+
+Apply the stored QR reflectors to the preallocated destination `Q`, mutating
+its initial contents and returning `nothing`. To form the full explicit Q
+matrix, initialize this destination to an identity of order `size(A,1)` with
+the factorization's row tiling. `trans='N'` forms Q; use `'T'` for a real
+transpose or `'C'` for a complex adjoint. `A` and `Tm` come from the same
+factorization. Planner keywords are forwarded to `spawn_datadeps`.
+
+This uses the experimental host CoreBLAS path described by [`pormqr!`](@ref).
+The current `DMatrix(F.Q)` convenience path first builds a dense local identity,
+requiring quadratic host memory before distribution.
+"""
 function porgqr!(trans::Char, A::Dagger.DArray{T, 2}, Tm::LowerTrapezoidal{T, <:Dagger.DMatrix{T}}, Q::Dagger.DArray{T, 2}; static::Bool=true, traversal::Symbol=:inorder) where {T<:Number} 
     Ac = A.chunks
     Tc = Tm.data.chunks
@@ -222,6 +278,20 @@ function meas_ws(A::Dagger.DArray{T, 2}, ib::Int64) where {T<: Number}
     lm, ln
 end
 
+"""
+    qr!(A::DMatrix; ib=1, p=1) -> QRCompactWY
+
+Allocate the prototype block-reflector workspace and factor `A` in place using
+[`geqrf!`](@ref). `ib` is the workspace tile height; use a positive value no
+larger than the matrix tile width. The returned factorization retains the
+mutated `A` and workspace, with `F.Q` representing the reflectors. The `p`
+keyword is currently accepted but unused here; call [`cageqrf!`](@ref) directly
+to select its row-domain algorithm.
+
+Requires the experimental dense-host CoreBLAS integration described by
+[`pormqr!`](@ref). Forming or collecting full Q currently allocates a local
+identity of order `size(A,1)` before distribution.
+"""
 function LinearAlgebra.qr!(A::Dagger.DArray{T, 2}; ib::Int64=1, p::Int64=1) where {T<:Number}   
     lm, ln = meas_ws(A, ib)
     Ac = A.chunks

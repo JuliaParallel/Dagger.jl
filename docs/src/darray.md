@@ -442,3 +442,87 @@ From `LinearAlgebra`:
 - `*` (Out-of-place Matrix-(Matrix/Vector) multiply)
 - `mul!` (In-place Matrix-Matrix multiply)
 - `cholesky`/`cholesky!` (In-place/Out-of-place Cholesky factorization)
+
+### Trapezoidal matrices
+
+[`LowerTrapezoidal`](@ref) and [`UpperTrapezoidal`](@ref) wrap rectangular
+matrices without copying their storage. Indexing exposes the main lower or
+upper trapezoid and returns zero on the other side. The unit variants,
+[`UnitLowerTrapezoidal`](@ref) and [`UnitUpperTrapezoidal`](@ref), expose ones
+on the main diagonal without changing the stored diagonal. `parent` retrieves
+the original matrix.
+
+```julia
+A = reshape(collect(1.0:12.0), 3, 4)
+L = Dagger.LowerTrapezoidal(A)
+L[1, 4] == 0.0
+parent(L) === A
+U = Dagger.UnitUpperTrapezoidal(A)
+U[2, 2] == 1.0
+```
+
+The nonunit constructors can also allocate tiled backing storage:
+`LowerTrapezoidal(f, Blocks(bm, bn), [T,] [k,] m, n)` and the corresponding
+`UpperTrapezoidal` form accept an allocator `f(T, dims::Tuple)` or `undef`.
+The element type defaults to `Float64`. The optional `k` controls which
+diagonal of the *backing storage* is zeroed (`j-i=k`); scalar indexing of the
+wrapper always uses the main diagonal. Access the offset layout with `parent`.
+The square-only `LowerTriangular(f, Blocks(...), [T,] m, n)` and
+`UpperTriangular` overloads allocate the standard LinearAlgebra wrappers.
+
+```julia
+L = Dagger.LowerTrapezoidal(ones, Blocks(2, 2), Float64, 3, 4)
+backing = parent(L)             # a 3-by-4 DArray
+A = distribute(reshape(collect(1.0:12.0), 3, 4), Blocks(2, 2))
+B = Dagger.trau(A, 1)           # copied upper trapezoid above j-i=1
+Dagger.tral!(A)                 # replace/modify A's tiles in place
+```
+
+[`trau`](@ref)/[`tral`](@ref) return masked copies;
+[`trau!`](@ref)/[`tral!`](@ref) mutate and return their input. The DArray
+`triu`/`tril` and `triu!`/`tril!` overloads provide the main-diagonal forms,
+including rectangular inputs. These wrappers, allocation helpers and masks
+do not invoke CoreBLAS.
+
+### [Experimental tiled QR](@id tiled-qr)
+
+The tiled QR proposal adds a `LinearAlgebra.qr!(A::DMatrix; ib=1, p=1)`
+method and the low-level [`geqrf!`](@ref), [`cageqrf!`](@ref),
+[`pormqr!`](@ref), and [`porgqr!`](@ref) operations. It targets dense host
+tiles of `Float32`, `Float64`, `ComplexF32`, or `ComplexF64`, with square matrix
+tiles. `ib` is the reflector blocking size and should be positive and no
+larger than the tile width.
+
+This proposal depends on the historical `libcoreblas_jll` package. Its UUID
+is not available in the checked General registry, and registration, library
+product loading and native numerical integration remain unresolved. The
+following example describes the intended API once a compatible CoreBLAS
+environment is supplied; it has not been validated against that backend.
+GPU execution and MPI/backend combinations are also unvalidated.
+
+```julia
+using Dagger, LinearAlgebra
+A = distribute(rand(Float64, 8, 8), Blocks(4, 4))
+F = qr!(A; ib=2)                # overwrites A, retains factors and workspace
+C = distribute(rand(Float64, 4, 8), Blocks(4, 4))
+rmul!(C, F.Q)                   # C := C*Q, in place
+Dagger.pormqr!('R', 'N', F.factors, F.T, C)  # apply Q again
+Q = Dagger.DMatrix(F.Q)          # explicitly form the full 8-by-8 Q
+```
+
+`qr!` returns a `QRCompactWY` factorization whose factors alias the mutated
+input and whose workspace holds block-reflector coefficients. Its `p` keyword
+is currently accepted but does not select the row-domain algorithm; call
+`cageqrf!` directly with compatible workspace to select that algorithm.
+`geqrf!` and `cageqrf!` overwrite factors/workspace and return `nothing`.
+`pormqr!` overwrites and returns its destination. Its side is `'L'` or `'R'`;
+the operation is `'N'`, `'T'` for real transpose, or `'C'` for complex adjoint.
+The multiplied destination axis must match the factors' row dimension and
+tile boundaries.
+
+`porgqr!` overwrites a caller-initialized identity matrix and returns `nothing`.
+The full-Q conversion currently constructs an `m`-by-`m` dense identity on the
+calling process before distributing it. It therefore needs quadratic local
+host memory even for a tall, narrow input. Large-scale explicit-Q formation
+requires a separate design decision; applying reflectors avoids this identity
+construction.

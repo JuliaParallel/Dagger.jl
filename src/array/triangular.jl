@@ -28,11 +28,29 @@ function _GenericTriangular(f::Union{Function, UndefInitializer}, p::Blocks{2}, 
     return wrap(Dagger.DArray(eltype, d, dc, thunks, p))
 end
 
+"""
+    LowerTriangular(f, p::Blocks{2}, [T,] m, n)
+    LowerTriangular(f, p::Blocks{2}, [T,] (m, n))
+
+Allocate a square tiled backing matrix and wrap it with LinearAlgebra's lower
+triangular view. `f` accepts `(T, dims::Tuple)`, or is `undef`; `T` defaults to
+`Float64`. Entries above the main diagonal are initialized to zero. The two
+dimensions must be equal. `parent` returns the backing `DArray`.
+"""
 LinearAlgebra.LowerTriangular(f::Union{Function, UndefInitializer}, p::Blocks{2}, dims::Integer...) = _GenericTriangular(f, p, Float64, LowerTriangular, dims)
 LinearAlgebra.LowerTriangular(f::Union{Function, UndefInitializer}, p::Blocks{2}, dims::Tuple) = _GenericTriangular(f, p, Float64, LowerTriangular, dims)
 LinearAlgebra.LowerTriangular(f::Union{Function, UndefInitializer}, p::Blocks{2}, eltype::Type, dims::Integer...) = _GenericTriangular(f, p, eltype, LowerTriangular, dims)
 LinearAlgebra.LowerTriangular(f::Union{Function, UndefInitializer}, p::Blocks{2}, eltype::Type, dims::Tuple) = _GenericTriangular(f, p, eltype, LowerTriangular, dims)
 
+"""
+    UpperTriangular(f, p::Blocks{2}, [T,] m, n)
+    UpperTriangular(f, p::Blocks{2}, [T,] (m, n))
+
+Allocate a square tiled backing matrix and wrap it with LinearAlgebra's upper
+triangular view. `f` accepts `(T, dims::Tuple)`, or is `undef`; `T` defaults to
+`Float64`. Entries below the main diagonal are initialized to zero. The two
+dimensions must be equal. `parent` returns the backing `DArray`.
+"""
 LinearAlgebra.UpperTriangular(f::Union{Function, UndefInitializer}, p::Blocks{2}, dims::Integer...) = _GenericTriangular(f, p, Float64, UpperTriangular, dims)
 LinearAlgebra.UpperTriangular(f::Union{Function, UndefInitializer}, p::Blocks{2}, dims::Tuple) = _GenericTriangular(f, p, Float64, UpperTriangular, dims)
 LinearAlgebra.UpperTriangular(f::Union{Function, UndefInitializer}, p::Blocks{2}, eltype::Type, dims::Integer...) = _GenericTriangular(f, p, eltype, UpperTriangular, dims)
@@ -58,6 +76,12 @@ function _GenericTri!(A::Dagger.DArray{T, 2}, wrap) where {T}
     return A
 end
 
+"""
+    triu!(A::DMatrix) -> A
+
+Zero the entries below the main diagonal of tiled `A`, replacing or modifying
+its tiles, and return `A`. Rectangular inputs use [`trau!`](@ref).
+"""
 function LinearAlgebra.triu!(A::Dagger.DArray{T,2}) where {T}
     if size(A, 1) != size(A, 2)
         trau!(A)
@@ -65,8 +89,19 @@ function LinearAlgebra.triu!(A::Dagger.DArray{T,2}) where {T}
         _GenericTri!(A, triu!)
     end
 end
+"""
+    triu(A::DMatrix) -> DMatrix
+
+Return a copied tiled matrix with entries below the main diagonal zeroed.
+"""
 LinearAlgebra.triu(A::Dagger.DArray{T,2}) where {T} = triu!(copy(A))
 
+"""
+    tril!(A::DMatrix) -> A
+
+Zero the entries above the main diagonal of tiled `A`, replacing or modifying
+its tiles, and return `A`. Rectangular inputs use [`tral!`](@ref).
+"""
 function LinearAlgebra.tril!(A::Dagger.DArray{T,2}) where {T}
     if size(A, 1) != size(A, 2)
         tral!(A)
@@ -74,6 +109,11 @@ function LinearAlgebra.tril!(A::Dagger.DArray{T,2}) where {T}
         _GenericTri!(A, tril!)
     end
 end
+"""
+    tril(A::DMatrix) -> DMatrix
+
+Return a copied tiled matrix with entries above the main diagonal zeroed.
+"""
 LinearAlgebra.tril(A::Dagger.DArray{T,2}) where {T} = tril!(copy(A))
 
 #TODO: matmul

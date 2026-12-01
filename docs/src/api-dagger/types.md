@@ -55,6 +55,10 @@ DArray
 Blocks
 ArrayDomain
 UnitDomain
+LowerTrapezoidal
+UpperTrapezoidal
+UnitLowerTrapezoidal
+UnitUpperTrapezoidal
 ```
 
 ## Logging Event Types

@@ -36,6 +36,26 @@ for t in (:LowerTrapezoidal, :UnitLowerTrapezoidal, :UpperTrapezoidal, :UnitUppe
     end
 end
 
+"""
+    UnitLowerTrapezoidal(A::AbstractMatrix)
+
+Wrap a one-based numeric matrix without copying it. Entries below the main
+diagonal use the parent's indexing, diagonal entries are `oneunit(eltype(A))`,
+and entries above it are zero. Rectangular parents are supported; `parent`
+returns the original matrix. This wrapper does not overwrite the stored values.
+"""
+UnitLowerTrapezoidal
+
+"""
+    UnitUpperTrapezoidal(A::AbstractMatrix)
+
+Wrap a one-based numeric matrix without copying it. Entries above the main
+diagonal use the parent's indexing, diagonal entries are `oneunit(eltype(A))`,
+and entries below it are zero. Rectangular parents are supported; `parent`
+returns the original matrix. This wrapper does not overwrite the stored values.
+"""
+UnitUpperTrapezoidal
+
 function Base.getindex(A::UnitLowerTrapezoidal{T}, i::Integer, j::Integer) where {T}
     @boundscheck Base.checkbounds(A, i, j)
     return i > j ? ifelse(A.data[i,j] == nothing, zero(eltype(A.data)), A.data[i,j]) : ifelse(i == j, oneunit(T), zero(T))
@@ -92,6 +112,19 @@ function _GenericTrapezoidal(f::Union{Function, UndefInitializer}, p::Blocks{2},
     return wrap(Dagger.DArray(eltype, d, dc, thunks, p))
 end
 
+"""
+    LowerTrapezoidal(A::AbstractMatrix)
+    LowerTrapezoidal(f, p::Blocks{2}, [T,] [k,] m, n)
+    LowerTrapezoidal(f, p::Blocks{2}, [T,] [k,] (m, n))
+
+Wrap a one-based numeric matrix, sharing its storage and exposing its main
+lower trapezoid with zeros above the diagonal. Alternatively allocate an
+`m`-by-`n` tiled backing `DArray`. `f` is a `Function` accepting `(T, dims::Tuple)`
+(such as `ones` or `rand`), or `undef`; `T` defaults to `Float64` and `k` to zero.
+Backing entries above diagonal `j-i=k` are zeroed during allocation. The wrapper
+still exposes the main lower mask; use `parent` for the offset backing layout,
+as the QR workspace does. Wrapping an existing matrix performs no mutation.
+"""
 LowerTrapezoidal(f::Union{Function, UndefInitializer}, p::Blocks{2}, m::Integer, n::Integer) = _GenericTrapezoidal(f, p, Float64, LowerTrapezoidal, 0, (m, n))
 LowerTrapezoidal(f::Union{Function, UndefInitializer}, p::Blocks{2}, dims::Tuple) = _GenericTrapezoidal(f, p, Float64, LowerTrapezoidal, 0, dims)
 LowerTrapezoidal(f::Union{Function, UndefInitializer}, p::Blocks{2}, eltype::Type, m::Integer, n::Integer) = _GenericTrapezoidal(f, p, eltype, LowerTrapezoidal, 0, (m, n))
@@ -101,6 +134,19 @@ LowerTrapezoidal(f::Union{Function, UndefInitializer}, p::Blocks{2}, k::Integer,
 LowerTrapezoidal(f::Union{Function, UndefInitializer}, p::Blocks{2}, eltype::Type, k::Integer, m::Integer, n::Integer) = _GenericTrapezoidal(f, p, eltype, LowerTrapezoidal, k, (m, n))
 LowerTrapezoidal(f::Union{Function, UndefInitializer}, p::Blocks{2}, eltype::Type, k::Integer, dims::Tuple) = _GenericTrapezoidal(f, p, eltype, LowerTrapezoidal, k, dims)
 
+"""
+    UpperTrapezoidal(A::AbstractMatrix)
+    UpperTrapezoidal(f, p::Blocks{2}, [T,] [k,] m, n)
+    UpperTrapezoidal(f, p::Blocks{2}, [T,] [k,] (m, n))
+
+Wrap a one-based numeric matrix, sharing its storage and exposing its main
+upper trapezoid with zeros below the diagonal. Allocation forms create an
+`m`-by-`n` tiled backing `DArray`; `f` is a `Function` accepting `(T, dims::Tuple)`
+or `undef`. `T` defaults to `Float64` and `k` to zero. Backing entries below
+diagonal `j-i=k` are zeroed. The wrapper's scalar mask remains the main upper
+trapezoid; `parent` exposes the offset backing layout. Wrapping does not mutate
+the existing matrix.
+"""
 UpperTrapezoidal(f::Union{Function, UndefInitializer}, p::Blocks{2}, m::Integer, n::Integer) = _GenericTrapezoidal(f, p, Float64, UpperTrapezoidal, 0, (m, n))
 UpperTrapezoidal(f::Union{Function, UndefInitializer}, p::Blocks{2}, dims::Tuple) = _GenericTrapezoidal(f, p, Float64, UpperTrapezoidal, 0, dims)
 UpperTrapezoidal(f::Union{Function, UndefInitializer}, p::Blocks{2}, eltype::Type, m::Integer, n::Integer) = _GenericTrapezoidal(f, p, eltype, UpperTrapezoidal, 0, (m, n))
@@ -137,13 +183,37 @@ end
 
 
 
+"""
+    trau!(A::DMatrix, k=0) -> A
+
+Overwrite a rectangular tiled matrix with its upper trapezoid, zeroing entries
+below diagonal `j-i=k`. Tiles may be replaced or transformed; returns `A`.
+"""
 trau!(A::Dagger.DArray{T,2}, k::Integer) where {T} = _GenericTra!(A, triu!, k)
 trau!(A::Dagger.DArray{T,2}) where {T} = _GenericTra!(A, triu!, 0)
+"""
+    trau(A::DMatrix, k=0) -> DMatrix
+
+Copy `A` and retain its upper trapezoid relative to diagonal `j-i=k`.
+The original matrix is unchanged; returns the masked copy.
+"""
 trau(A::Dagger.DArray{T,2}) where {T} = trau!(copy(A))
 trau(A::Dagger.DArray{T,2}, k::Integer) where {T} = trau!(copy(A), k)
 
+"""
+    tral!(A::DMatrix, k=0) -> A
+
+Overwrite a rectangular tiled matrix with its lower trapezoid, zeroing entries
+above diagonal `j-i=k`. Tiles may be replaced or transformed; returns `A`.
+"""
 tral!(A::Dagger.DArray{T,2}, k::Integer) where {T} = _GenericTra!(A, tril!, k)
 tral!(A::Dagger.DArray{T,2}) where {T} = _GenericTra!(A, tril!, 0)
+"""
+    tral(A::DMatrix, k=0) -> DMatrix
+
+Copy `A` and retain its lower trapezoid relative to diagonal `j-i=k`.
+The original matrix is unchanged; returns the masked copy.
+"""
 tral(A::Dagger.DArray{T,2}) where {T} = tral!(copy(A))
 tral(A::Dagger.DArray{T,2}, k::Integer) where {T} = tral!(copy(A), k)
 

@@ -7,6 +7,22 @@ CurrentModule = Dagger
 Pages = ["functions.md"]
 ```
 
+## Tiled QR and Trapezoidal Functions
+
+These experimental QR functions require the CoreBLAS backend described in the
+[DArray manual](@ref tiled-qr). Trapezoidal masking does not require CoreBLAS.
+
+```@docs
+geqrf!
+cageqrf!
+pormqr!
+porgqr!
+trau!
+trau
+tral!
+tral
+```
+
 ## Task Functions/Macros
 ```@docs
 @spawn
