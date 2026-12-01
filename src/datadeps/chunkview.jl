@@ -88,7 +88,10 @@ isremotehandle_type(::Type{<:ChunkView}) = true
 # Under uniform (SPMD) execution, a ChunkView is replicated metadata on every
 # rank (inner chunk record + slices); wrapping it in a rank-0-owned Chunk
 # would strand the other ranks' inner chunk records, so keep it raw
-datadeps_arg_wrap(arg::ChunkView) = uniform_execution() ? arg : tochunk(arg)
+function datadeps_arg_wrap(arg::ChunkView)
+    localized = localize_datadeps_arg(current_acceleration(), arg)
+    return uniform_execution() ? localized : tochunk(localized)
+end
 
 # ChunkView is a remote handle: its move_rewrap accesses the underlying chunk
 # remotely itself, so dispatch directly from the caller

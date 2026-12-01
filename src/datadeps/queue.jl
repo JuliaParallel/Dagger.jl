@@ -278,7 +278,8 @@ function distribute_task!(queue::DataDepsTaskQueue, state::DataDepsState, all_pr
 
     DATADEPS_CURRENT_TASK[] = task
 
-    task_scope = @something(spec.options.compute_scope, spec.options.scope, DefaultScope())
+    task_scope = localize_scope(current_acceleration(),
+        @something(spec.options.compute_scope, spec.options.scope, DefaultScope()))
     scheduler = queue.scheduler
     our_proc = datadeps_schedule_task(scheduler, state, all_procs, all_scope, task_scope, spec, task)
     @assert our_proc in all_procs
