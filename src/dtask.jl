@@ -12,7 +12,7 @@ mutable struct LocalFuture
 
     LocalFuture() = new(Base.Event(), false, nothing)
 end
-Base.isready(f::LocalFuture) = f.ready.set # FIXME: Use isready(f.ready)
+Base.isready(f::LocalFuture) = @atomic :acquire f.ready.set
 function Base.wait(f::LocalFuture)
     wait(f.ready)
     return
@@ -23,6 +23,13 @@ mutable struct ThunkFuture
     const from::Int
     local_future::Union{LocalFuture, Nothing}
     remote_future::Union{Future, Nothing}
+    const lock::ReentrantLock
+end
+function ThunkFuture(from::Int, local_future, remote_future)
+    # Reuse the Event's existing reentrant lock on the common local path.
+    # Serialization recreates AbstractLocks unlocked on the receiving process.
+    future_lock = local_future === nothing ? ReentrantLock() : local_future.ready.notify.lock
+    return ThunkFuture(from, local_future, remote_future, future_lock)
 end
 function ThunkFuture(from::Int=myid())
     if from == myid()
@@ -39,7 +46,7 @@ function Base.isready(t::ThunkFuture)
     end
 end
 Base.wait(t::ThunkFuture) = Dagger.Sch.thunk_yield() do
-    if t.from == myid()
+    if t.local_future !== nothing
         wait(t.local_future)
     else
         wait(t.remote_future)
@@ -47,7 +54,7 @@ Base.wait(t::ThunkFuture) = Dagger.Sch.thunk_yield() do
     return
 end
 function Base.fetch(t::ThunkFuture; proc=OSProc(), raw=false)
-    if t.from == myid()
+    if t.local_future !== nothing
         if !isready(t.local_future)
             Dagger.Sch.thunk_yield() do
                 wait(t.local_future)
@@ -70,30 +77,36 @@ function Base.fetch(t::ThunkFuture; proc=OSProc(), raw=false)
     end
 end
 function Base.put!(t::ThunkFuture, x; error=false)
-    if isready(t)
-        throw(ConcurrencyViolationError("ThunkFuture can't be set twice"))
-    end
+    lock(t.lock) do
+        if isready(t)
+            throw(ConcurrencyViolationError("ThunkFuture can't be set twice"))
+        end
 
-    # Notify either or both futures
-    if t.local_future !== nothing
-        t.local_future.value = Some{Any}(x)
-        t.local_future.errored = error
-        notify(t.local_future.ready)
+        # Serialize and completion share the same publication lock: whichever
+        # creates the remote Future must publish an already completed result,
+        # or leave it installed for this completion to fill exactly once.
+        if t.local_future !== nothing
+            t.local_future.value = Some{Any}(x)
+            t.local_future.errored = error
+            notify(t.local_future.ready)
+        end
+        if t.remote_future !== nothing
+            put!(t.remote_future, (error, x))
+        end
     end
-    if t.remote_future !== nothing
-        put!(t.remote_future, (error, x))
-    end
-
     return x
 end
 function Serialization.serialize(io::AbstractSerializer, t::ThunkFuture)
-    if t.remote_future === nothing
-        # Add a Future
-        t.remote_future = Future()
+    lock(t.lock) do
+        if t.remote_future === nothing
+            remote_future = Future()
+            if t.local_future !== nothing && isready(t.local_future)
+                put!(remote_future, (t.local_future.errored, something(t.local_future.value)))
+            end
+            t.remote_future = remote_future
+        end
+        return invoke(serialize, Tuple{typeof(io), Any}, io, t)
     end
-
-    # Serialize normally
-    return invoke(serialize, Tuple{typeof(io), Any}, io, t)
 end
 function Serialization.deserialize(io::AbstractSerializer, ::Type{ThunkFuture})
     # Deserialize normally

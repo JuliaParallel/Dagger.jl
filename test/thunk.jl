@@ -404,3 +404,46 @@ end
         @test Dagger.fetch_all(fetch(t; raw=true)) == 2
     end
 end
+
+@testset "ThunkFuture cross-process publication" begin
+    F=Dagger
+    peer=first(filter(!=(myid()),workers()))
+    roundtrip(f)=remotecall_fetch(identity,peer,f)
+@testset "Completed values and errors survive a local serialization round trip" begin
+ for value in (42,nothing,"payload")
+  f=F.ThunkFuture();put!(f,value);copy=roundtrip(f)
+  @test isready(f.remote_future)
+  @test isready(copy)
+  if isready(copy)
+   @test wait(copy)===nothing
+   @test fetch(copy;raw=true)==value
+  end
+ end
+ f=F.ThunkFuture();put!(f,ErrorException("expected");error=true);copy=roundtrip(f)
+ @test isready(copy)
+ if isready(copy);@test_throws ErrorException fetch(copy;raw=true);end
+end
+@testset "Serialization and completion publish one result" begin
+ for i in 1:100
+  f=F.ThunkFuture();gate=Base.Event()
+  writer=Threads.@spawn (wait(gate);put!(f,i))
+  serializer=Threads.@spawn (wait(gate);roundtrip(f))
+  notify(gate);wait(writer);copy=fetch(serializer)
+  @test isready(copy)
+  if isready(copy);@test fetch(copy;raw=true)==i;end
+ end
+end
+@testset "Concurrent completion rejects a second value" begin
+ f=F.ThunkFuture();gate=Base.Event()
+ tasks=map(1:2) do i
+  Threads.@spawn begin
+   wait(gate)
+   try put!(f,i);true catch e;e isa ConcurrencyViolationError ? false : rethrow() end
+  end
+ end
+ notify(gate)
+ @test count(fetch,tasks)==1
+ @test fetch(f;raw=true) in (1,2)
+end
+
+end
