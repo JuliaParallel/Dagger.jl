@@ -1217,3 +1217,28 @@ this section verbatim). Each entry is one bullet starting with `- `.
     the protocol alone is not enough for them. Test with a remote reader
     *and* a remote writer, in both orders: in one process every slot is the
     argument itself, so none of this is visible.
+
+109. **A backend's generic scan and native product scan may initialize
+    differently.** AMDGPU and oneAPI default generic `accumulate` to a zero
+    initializer, even for multiplication; their native `cumprod` supplies the
+    product initialization. Lowering every product partition to generic
+    `accumulate(Base.mul_prod, ...)` therefore turns it into zeros. Use the
+    native product operation for partitions without an explicit initializer,
+    retaining the explicit initializer only on the first partition and the
+    existing carry combination afterwards. Preserve small-integer promotion
+    when choosing the native operation: generic `*` and `Base.mul_prod` are
+    different contracts. This does not supply a generic scan initializer:
+    without one, every independent scan lane starts from its own first value.
+
+110. **Validate the private GPU compilation cache before blaming a change.**
+    With an incomplete private cache, `--compiled-modules=existing` produced
+    `LLVM.Interop.pointerset` InvalidIR errors even for a tiny broadcast in a
+    pinned Julia 1.11.9 / AMDGPU 2.1.0 environment. Allowing normal precompilation
+    into that private depot made the unchanged scan probe run: three controls
+    passed and three genuine numerical scan failures became visible. Package
+    sources and versions were unchanged. This does not make existing-only mode
+    universally invalid; it means a clean backend copy/kernel preflight and a
+    coherent private cache are prerequisites for interpreting a compiler error.
+    Never repair this by modifying installed package caches or disabling GPU
+    validation, and keep backend-only preflight and Dagger integration in
+    separate processes to isolate process-level state during diagnosis.

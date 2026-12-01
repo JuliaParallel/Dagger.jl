@@ -104,7 +104,9 @@ end
             return
         end
         @test collect(cumsum(DA; dims=1)) ≈ cumsum(A; dims=1)
+        @test collect(cumprod(DA; dims=1)) ≈ cumprod(A; dims=1)
         @test collect(cumprod(DA; dims=2)) ≈ cumprod(A; dims=2)
+        @test collect(accumulate(Base.mul_prod, DA; dims=2, init=2f0)) ≈ accumulate(Base.mul_prod, A; dims=2, init=2f0)
         @test collect(accumulate(max, DA; dims=1)) == accumulate(max, A; dims=1)
         @test collect(accumulate(+, DA; dims=2, init=1f0)) ≈ accumulate(+, A; dims=2, init=1f0)
         # Metal has no Float64
