@@ -37,10 +37,15 @@ function searchmax_pivot!(piv_idx::AbstractVector{Int}, piv_val::AbstractVector{
     piv_val[1] = A[max_idx]
 end
 
-function update_ipiv!(ipivl::AbstractVector{Int}, piv_idx::AbstractVector{Int}, piv_val::AbstractVector{T}, k::Int, nb::Int) where T
+function update_ipiv!(ipivl::AbstractVector{Int}, piv_idx::AbstractVector{Int}, piv_val::AbstractVector{T}, k::Int, nb::Int,
+                      p::Int=1, info::Union{Nothing,AbstractVector{Int}}=nothing,
+                      check::Bool=true) where T
     max_piv_idx = LinearAlgebra.BLAS.iamax(piv_val)
     max_piv_val = piv_val[max_piv_idx]
-    iszero(max_piv_val) && throw(LinearAlgebra.SingularException(k))
+    column = (k-1)*nb + p
+    singular = iszero(max_piv_val)
+    info === nothing || (info[1] = singular ? column : 0)
+    check && singular && throw(LinearAlgebra.SingularException(column))
     ipivl[1] = (max_piv_idx+k-2)*nb + piv_idx[max_piv_idx]
 end
 
@@ -53,6 +58,9 @@ function swaprows_panel!(A::AbstractMatrix{T}, M::AbstractMatrix{T}, ipivl::Abst
 end
 
 function update_panel!(M::AbstractMatrix{T}, A::AbstractMatrix{T}, p::Int) where T
+    # A zero pivot means this remaining column is zero. Leave its multipliers
+    # unchanged rather than turning zeros into NaNs when check=false.
+    iszero(A[p,p]) && return
     Acinv = one(T) / A[p,p]
     LinearAlgebra.BLAS.scal!(Acinv, view(M, :, p))
     LinearAlgebra.BLAS.ger!(-one(T), view(M, :, p), conj.(view(A, p, p+1:size(A,2))), view(M, :, p+1:size(M,2)))
@@ -88,6 +96,9 @@ function LinearAlgebra.lu!(A::DMatrix{T}, ::LinearAlgebra.RowMaximum; check::Boo
 
     max_piv_idx = zeros(Int,mt)
     max_piv_val = zeros(T, mt)
+    # Checked factorizations already fail at the first zero pivot. Only the
+    # unchecked path needs per-column status and its dependency bookkeeping.
+    info = check ? nothing : zeros(Int, min(m,n))
 
     Dagger.spawn_datadeps() do
         for k in 1:min(mt, nt)
@@ -96,7 +107,13 @@ function LinearAlgebra.lu!(A::DMatrix{T}, ::LinearAlgebra.RowMaximum; check::Boo
                 for i in k+1:mt
                     Dagger.@spawn searchmax_pivot!(Out(view(max_piv_idx, i:i)), Out(view(max_piv_val, i:i)), In(view(Ac[i,k],:,p:p)))
                 end
-                Dagger.@spawn update_ipiv!(InOut(view(ipivc[k],p:p)), In(view(max_piv_idx, k:mt)), In(view(max_piv_val, k:mt)), k, nb)
+                if check
+                    Dagger.@spawn update_ipiv!(InOut(view(ipivc[k],p:p)), In(view(max_piv_idx, k:mt)), In(view(max_piv_val, k:mt)), k, nb, p)
+                else
+                    column = (k-1)*nb + p
+                    Dagger.@spawn update_ipiv!(InOut(view(ipivc[k],p:p)), In(view(max_piv_idx, k:mt)), In(view(max_piv_val, k:mt)), k, nb, p,
+                                              Out(view(info::Vector{Int}, column:column)), false)
+                end
                 for i in k:mt
                     Dagger.@spawn swaprows_panel!(InOut(Ac[k, k]), InOut(Ac[i, k]), In(view(ipivc[k],p:p)), i, p, nb)
                 end
@@ -119,5 +136,14 @@ function LinearAlgebra.lu!(A::DMatrix{T}, ::LinearAlgebra.RowMaximum; check::Boo
         end
     end
 
-    return LinearAlgebra.LU{T,DMatrix{T},DVector{Int}}(A, ipiv, 0)
+    lu_info = 0
+    if info !== nothing
+        for column in info
+            if column != 0
+                lu_info = column
+                break
+            end
+        end
+    end
+    return LinearAlgebra.LU{T,DMatrix{T},DVector{Int}}(A, ipiv, lu_info)
 end

@@ -54,3 +54,5 @@ end
         @test_throws SingularException Dagger.update_ipiv!(pivot, [1], T[0], 1, 4)
     end
 end
+
+include("lu_singular.jl")
