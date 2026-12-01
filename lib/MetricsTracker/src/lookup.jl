@@ -87,6 +87,7 @@ struct LookupExact{M<:AbstractMetric,T} <: AbstractLookup
 end
 lookup_match_metric(l::LookupExact, metric::AbstractMetric) = l.metric == metric
 lookup_match_value(l::LookupExact{M,T}, value::T) where {M,T} = l.target == value
+lookup_match_value(::LookupExact{M,T}, value) where {M,T} = false
 
 struct LookupSubtype{M<:AbstractMetric,T} <: AbstractLookup
     metric::M

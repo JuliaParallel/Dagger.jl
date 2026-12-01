@@ -46,3 +46,11 @@ struct ProbeProcessor <: AbstractProbeProcessor end
     @test !MT.lookup_match_value(query,String)
     @test MT.lookup_match_value(MT.LookupSubtype(SubtypeProbeMetric(),Number),Int)
 end
+
+struct OtherProbeProcessor <: AbstractProbeProcessor end
+@testset "Exact queries reject other recorded value types" begin
+    query=MT.LookupExact(SubtypeProbeMetric(),ProbeProcessor())
+    @test MT.lookup_match_value(query,ProbeProcessor())
+    @test !MT.lookup_match_value(query,OtherProbeProcessor())
+    @test !MT.lookup_match_value(query,nothing)
+end
