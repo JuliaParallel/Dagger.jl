@@ -3250,12 +3250,6 @@ end
 # processor list, a processor that rejects the function or an argument) is left to
 # the scheduler and nothing is elided.
 
-struct MPIPlacementRequest
-    id::Int
-    pref::Union{Int,Nothing}
-end
-Dagger.task_processor_preference(::MPIAcceleration, req::MPIPlacementRequest, state) = req.pref
-
 # Rank that owns `v`, `nothing` for a plain value (the scheduler ignores those when it
 # looks for the owner), `-1` when it cannot be told at spawn time
 function mpi_arg_owner(v)
@@ -3316,12 +3310,25 @@ function mpi_preplace!(accel::MPIAcceleration, spec, task)
         scope isa Dagger.InvalidScope && return false
     end
     ctx = Dagger.Sch.eager_context()
-    procs = filter(p -> haskey(state.worker_chans, root_worker_id(p)), Dagger.Sch.procs_to_use(ctx, state.sch_options))
+    procs = Dagger.@reusable_vector :mpi_elision_procs Processor OSProc() 32
+    for candidate in Dagger.Sch.procs_to_use(ctx, state.sch_options)
+        haskey(state.worker_chans, root_worker_id(candidate)) && push!(procs, candidate)
+    end
     isempty(procs) && return false
-    candidates = Processor[p for p in Dagger.Sch.compatible_processors_cached(accel, scope, procs)]
+    # The scheduler's own rule (`schedule_one!`): the compatible processors, re-ordered under uniform
+    # execution by the canonical key with the owner of the first MPI argument in front, then rotated by the id
+    candidates = Dagger.Sch.compatible_processors_ordered(accel, scope, procs)
     isempty(candidates) && return false
-    Dagger.select_processors_uniform!(candidates, accel, MPIPlacementRequest(Int(task.uid), pref), nothing)
-    proc = first(candidates)
+    # Only the first candidate is needed. Select the same preferred rank/ring
+    # offset as place_processors_uniform!, without copying or rotating the cache.
+    lo, hi = 1, length(candidates)
+    if pref !== nothing
+        first_pref, last_pref = Dagger.preferred_processor_range(candidates, accel, pref)
+        if first_pref <= last_pref
+            lo, hi = first_pref, last_pref
+        end
+    end
+    proc = candidates[lo + mod(Int(task.uid) - 1, hi - lo + 1)]
     proc isa MPIProcessor || return false
     proc.innerProc isa ThreadProc || return false
     # What `can_use_proc` would check of the processor the scheduler picks first
