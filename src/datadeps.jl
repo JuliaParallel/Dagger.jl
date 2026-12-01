@@ -51,6 +51,9 @@ struct DataDepsTaskQueue <: AbstractTaskQueue
     end
 end
 
+_datadeps_signature_arg(arg) = arg
+_datadeps_signature_arg(arg::Union{In,Out,InOut,Deps}) = arg.x
+
 function unwrap_inout(arg)
     readdep = false
     writedep = false
@@ -537,7 +540,9 @@ function distribute_tasks!(queue::DataDepsTaskQueue)
         scheduler = queue.scheduler
         if scheduler == :naive
             raw_args = map(arg->tochunk(last(arg)), spec.args)
-            our_proc = remotecall_fetch(1, all_procs, raw_args) do all_procs, raw_args
+            sig = Sch.signature(spec.f,
+                (pos => _datadeps_signature_arg(arg) for (pos, arg) in spec.args))
+            our_proc = remotecall_fetch(1, all_procs, raw_args, sig) do all_procs, raw_args, sig
                 Sch.init_eager()
                 sch_state = Sch.EAGER_STATE[]
 
@@ -546,7 +551,7 @@ function distribute_tasks!(queue::DataDepsTaskQueue)
                     # FIXME: This should consider any already-allocated slots,
                     # whether they are up-to-date, and if not, the cost of moving
                     # data to them
-                    procs, costs = Sch.estimate_task_costs(sch_state, all_procs, nothing, raw_args)
+                    procs, costs = Sch.estimate_task_costs(sch_state, all_procs, nothing, raw_args; sig)
                     return first(procs)
                 end
             end

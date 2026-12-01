@@ -474,10 +474,12 @@ function estimate_task_costs(state, procs, task, inputs; sig=nothing)
     end
 
     # Estimate the cost of executing the task itself
-    if sig === nothing
-        sig = signature(task.f, inputs)
+    if sig === nothing && task !== nothing
+        # Materialized inputs here are raw values; the Thunk retains positional
+        # and keyword names needed by signature's paired-input contract.
+        sig = signature(state, task)
     end
-    est_time_util = get(state.signature_time_cost, sig, 1000^3)
+    est_time_util = sig === nothing ? 1000^3 : get(state.signature_time_cost, sig, 1000^3)
 
     # Estimate total cost for executing this task on each candidate processor
     costs = Dict{Processor,Float64}()

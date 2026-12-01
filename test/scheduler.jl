@@ -382,8 +382,8 @@ end
         tproc2 = Dagger.ThreadProc(first(workers()), 1)
         procs = [tproc1, tproc2]
 
-        pres1 = state.worker_time_pressure[1][tproc1]
-        pres2 = state.worker_time_pressure[first(workers())][tproc2]
+        pres1 = get(state.worker_time_pressure[1], tproc1, 0)
+        pres2 = get(state.worker_time_pressure[first(workers())], tproc2, 0)
         tx_rate = state.transfer_rate[]
 
         for (args, tx_size) in [
@@ -408,20 +408,24 @@ end
             @test est_tx_size == tx_size
 
             t = delayed(mynothing)(args...)
-            inputs = Dagger.Sch.collect_task_inputs(state, t)
+            paired_inputs = Dagger.Sch.collect_task_inputs(state, t)
+            sig = Dagger.Sch.signature(t.f, paired_inputs)
+            inputs = map(last, paired_inputs)
             sorted_procs, costs = Dagger.Sch.estimate_task_costs(state, procs, t, inputs)
+            _, explicit_costs = Dagger.Sch.estimate_task_costs(state, procs, nothing, inputs; sig)
+            @test explicit_costs == costs
+            runtime_cost = get(state.signature_time_cost, sig, 1000^3)
 
             @test tproc1 in sorted_procs
             @test tproc2 in sorted_procs
-            if length(cargs) > 0
-                @test sorted_procs[1] == tproc1
-                @test sorted_procs[2] == tproc2
-            end
+            # Processor pressure can outweigh input locality; ranking follows
+            # the complete runtime/pressure/transfer/launch cost below.
+            @test issorted(sorted_procs; by=proc -> costs[proc])
 
             @test haskey(costs, tproc1)
             @test haskey(costs, tproc2)
-            @test costs[tproc1] ≈ pres1 # All chunks are local
-            @test costs[tproc2] ≈ (tx_size/tx_rate) + pres2 # All chunks are remote
+            @test costs[tproc1] ≈ runtime_cost + pres1 # All chunks are local
+            @test costs[tproc2] ≈ runtime_cost + (tx_size/tx_rate) + pres2 + 1_000_000 # Remote launch penalty
         end
     end
 end
@@ -533,5 +537,22 @@ end
         else
             @test MemPool.approx_size(obj) !== nothing
         end
+    end
+end
+
+@testset "Cost estimation supports a missing task and explicit runtime signature" begin
+    state=Dagger.Sch.EAGER_STATE[]
+    proc=Dagger.ThreadProc(myid(),Threads.threadid())
+    _,costs=Dagger.Sch.estimate_task_costs(state,[proc],nothing,Any[])
+    pressure=get(state.worker_time_pressure[myid()],proc,0)
+    @test costs[proc]==1_000_000_000 + pressure
+    sig=DataType[typeof(identity),Int]
+    previous=get(state.signature_time_cost,sig,nothing)
+    try
+        state.signature_time_cost[sig]=UInt64(75_000_000)
+        _,costs=Dagger.Sch.estimate_task_costs(state,[proc],nothing,Any[1];sig)
+        @test costs[proc]==75_000_000 + pressure
+    finally
+        previous===nothing ? delete!(state.signature_time_cost,sig) : (state.signature_time_cost[sig]=previous)
     end
 end
