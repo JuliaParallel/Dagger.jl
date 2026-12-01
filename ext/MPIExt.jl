@@ -2599,8 +2599,13 @@ function Dagger.task_blocked(::MPIAcceleration, f)
         get(slots, id, nothing)
     end
     (slot === nothing || !slot.held) && return f()
-    slot.held = false
-    gate_release!(slot.gate)
+    @lock slot.gate.lock begin
+        # Waiting for the lock can be interrupted: retain ownership until the
+        # counter changes, so the executor's outer cleanup can still release it.
+        slot.gate.running -= 1
+        slot.held = false
+        gate_grant!(slot.gate)
+    end
     try
         return f()
     finally

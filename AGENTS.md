@@ -1250,3 +1250,24 @@ this section verbatim). Each entry is one bullet starting with `- `.
     `@option`/`default_option` method or writes outside the memo's storage.
     Extend both together and exercise real tasks, keyword signatures, memo
     hits, explicit overrides, and a recycled Options object.
+
+113. **A slot's ownership flag and capacity count must commit under one lock.**
+    Clearing `held` before acquiring the gate lock lets forced cancellation
+    interrupt the release while the outer cleanup already believes no slot
+    remains. Acquire the lock first, change the count and ownership together,
+    then grant waiters. Moving the flag after an entire release is also too
+    late if granting a waiter can block: cleanup could release capacity twice.
+
+114. **Forced-cancellation readiness does not mean executor cleanup is done.**
+    The owner's `DTask` can become ready before its executor releases a gate
+    slot or broadcasts the failure to peer ranks. A test that fetches that
+    future and immediately enters a blocking `MPI.Barrier` can pin the thread
+    still needed by cleanup and status delivery. Synchronize such phases with
+    `MPI.Ibarrier` and bounded cooperative polling, then check the resources.
+    `ThreadProc` can also hand the body to another Task: executor cleanup
+    alone does not prove that body caught its interruption. For deterministic
+    cancellation windows, use a test CPU processor that runs the body inline
+    through the public scheduler and assert the body/executor Task identity.
+    Observe ownership before cancellation while the release lock is held,
+    then unlock before waiting for executor cleanup: detached delivery may
+    need that lock in order to unwind.

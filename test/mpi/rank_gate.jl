@@ -277,6 +277,139 @@ end
     MPI.Barrier(comm)
 end
 
+# An inline CPU processor keeps the cancelled body and the gate cleanup in the
+# same scheduler task. ThreadProc may hand off to a second Task, which makes
+# executor cleanup an unsuitable signal that the body has been interrupted.
+struct RGInlineCPUProc <: Dagger.Processor
+    owner::Int
+end
+Dagger.get_parent(proc::RGInlineCPUProc) = Dagger.OSProc(proc.owner)
+Dagger.memory_spaces(proc::RGInlineCPUProc) = Dagger.memory_spaces(Dagger.OSProc(proc.owner))
+Dagger.short_name(proc::RGInlineCPUProc) = "rank-gate inline CPU $(proc.owner)"
+Dagger.iscompatible(::RGInlineCPUProc, opts, f, args...) = true
+function Dagger.execute!(::RGInlineCPUProc, f, args...; kwargs...)
+    Dagger.in_task() || error("inline CPU processor must run inside a Dagger task")
+    f === rg_cancel_parent && (RG_CANCEL_EXECUTOR_TASK[] = current_task())
+    return Base.invokelatest(f, args...; kwargs...)
+end
+const RG_CANCEL_EXECUTOR_TASK = Ref{Union{Nothing,Task}}(nothing)
+const RG_CANCEL_BODY_TASK = Ref{Union{Nothing,Task}}(nothing)
+const RG_CANCEL_CHILD_STARTED = Threads.Atomic{Bool}(false)
+const RG_CANCEL_CHILD_GO = Threads.Atomic{Bool}(false)
+const RG_CANCEL_PARENT_STARTED = Threads.Atomic{Bool}(false)
+const RG_CANCEL_PARENT_GO = Threads.Atomic{Bool}(false)
+const RG_CANCEL_PARENT_FETCHING = Threads.Atomic{Bool}(false)
+const RG_CANCEL_CHILD = Ref{Any}(nothing)
+function rg_cancel_child()
+    RG_CANCEL_CHILD_STARTED[] = true
+    for _ in 1:30_000
+        RG_CANCEL_CHILD_GO[] && return 123
+        sleep(0.002)
+    end
+    error("child cancellation fixture timed out")
+end
+function rg_cancel_parent()
+    RG_CANCEL_BODY_TASK[] = current_task()
+    RG_CANCEL_PARENT_STARTED[] = true
+    for _ in 1:30_000
+        if RG_CANCEL_PARENT_GO[]
+            RG_CANCEL_PARENT_FETCHING[] = true
+            return fetch(RG_CANCEL_CHILD[])
+        end
+        sleep(0.002)
+    end
+    error("parent cancellation fixture timed out")
+end
+
+@testset "Rank gate: interrupted capacity release retains ownership" begin
+    Dagger.check_uniformity!(false)
+    Dagger.add_processor_callback!(() -> RGInlineCPUProc(Dagger.myid()), :rg_inline_cancel)
+    MPIExt.populate_children!(comm)
+    try
+        for flag in (RG_CANCEL_CHILD_STARTED, RG_CANCEL_CHILD_GO,
+                     RG_CANCEL_PARENT_STARTED, RG_CANCEL_PARENT_GO,
+                     RG_CANCEL_PARENT_FETCHING)
+            flag[] = false
+        end
+        Dagger.mpi_rank_gate!(true; cap=2, reserve=1)
+        g = MPIExt.MPI_RANK_GATE[]
+        sc = Dagger.ExactScope(MPIExt.MPIProcessor(RGInlineCPUProc(Dagger.myid()), comm, 0))
+        RG_CANCEL_CHILD[] = Dagger.@spawn scope=sc rg_cancel_child()
+        rank == 0 && @test timedwait(() -> RG_CANCEL_CHILD_STARTED[], 20.0) == :ok
+        MPI.Barrier(comm)
+        parent = Dagger.@spawn scope=sc priority=1 rg_cancel_parent()
+        if rank == 0
+            @test timedwait(() -> RG_CANCEL_PARENT_STARTED[], 20.0) == :ok
+            @test RG_CANCEL_BODY_TASK[] === RG_CANCEL_EXECUTOR_TASK[]
+            lock(g.lock)
+            try
+                RG_CANCEL_PARENT_GO[] = true
+                @test timedwait(() -> RG_CANCEL_PARENT_FETCHING[], 20.0) == :ok
+                # Only this parent can wait for the gate lock: the child
+                # still waits for GO. Observe its parked lock waiter under
+                # the condition's own lock instead of guessing a delay.
+                @test timedwait(() -> lock(g.lock.cond_wait) do
+                    !isempty(g.lock.cond_wait.waitq)
+                end, 20.0) == :ok
+                @test lock(MPIExt.GATE_SLOTS) do slots
+                    slot = get(slots, Int(parent.uid), nothing)
+                    slot !== nothing && slot.held
+                end
+                cancel_task = Threads.@spawn Dagger.cancel!(parent;
+                    force=true, graceful=false, warn=false)
+                @test timedwait(() -> istaskdone(cancel_task), 20.0) == :ok
+                fetch(cancel_task)
+            finally
+                unlock(g.lock)
+            end
+            # Cancellation delivery is detached. Let the executor take the
+            # gate lock while unwinding before observing its cleanup; waiting
+            # for cleanup while holding that lock would constrain delivery.
+            @test timedwait(() -> lock(MPIExt.GATE_SLOTS) do slots
+                !haskey(slots, Int(parent.uid))
+            end, 20.0) == :ok
+        end
+        # Peers must not start their readiness timeout while the owner is
+        # still setting up the interrupted release. Keep MPI progress live.
+        phase = MPI.Ibarrier(comm)
+        aligned = timedwait(() -> MPI.Test(phase), 90.0)
+        @test aligned == :ok
+        aligned == :ok || MPI.Abort(comm, 1)
+        ready = timedwait(() -> isready(parent), 20.0)
+        @test ready == :ok
+        ready == :ok || MPI.Abort(comm, 1)
+        @test_throws Exception fetch(parent)
+        # Forced cancellation can resolve the owner's future before its
+        # executor finishes sending the failure to peers. Let that pinned
+        # executor run while peers catch up.
+        delivered = MPI.Ibarrier(comm)
+        synced = timedwait(() -> MPI.Test(delivered), 90.0)
+        @test synced == :ok
+        synced == :ok || MPI.Abort(comm, 1)
+        RG_CANCEL_CHILD_GO[] = true
+        @test timedwait(() -> isready(RG_CANCEL_CHILD[]), 20.0) == :ok
+        @test fetch(RG_CANCEL_CHILD[]) == 123
+        @test @lock(g.lock, g.running == 0 && isempty(g.waiters))
+        @test lock(isempty, MPIExt.GATE_SLOTS)
+        following = Dagger.@spawn scope=sc return_type=Int rg_maythrow(456)
+        progressed = timedwait(() -> isready(following), 2.0)
+        @test progressed == :ok
+        if rank == 0 && progressed != :ok
+            MPIExt.gate_release!(g) # bounded teardown after recording the leak
+        end
+        @test timedwait(() -> isready(following), 20.0) == :ok
+        @test fetch(following) == 457
+    finally
+        RG_CANCEL_CHILD_GO[] = true
+        RG_CANCEL_PARENT_GO[] = true
+        Dagger.mpi_rank_gate!(false)
+        Dagger.delete_processor_callback!(:rg_inline_cancel)
+        MPIExt.populate_children!(comm)
+        Dagger.check_uniformity!(true)
+    end
+    MPI.Barrier(comm)
+end
+
 # A task that waits for another task inside its function must not starve it of gate slots: the waiters below hold
 # every slot, and the task that releases them can only run if they give their slots back while they wait
 const RG_FLAG = Threads.Atomic{Bool}(false)
