@@ -969,6 +969,8 @@ lesson.
 
 45. **A metrics checkpoint and journal reset are one cache transaction.** Snapshotting under the cache lock and later truncating only under the journal lock loses a sample committed between those steps: it is absent from the snapshot and its new journal entry is discarded. Hold the cache write lock through base serialization and log reset; use the same boundary for attaching/detaching journals and looking up the journal during a commit. A serialization gate plus a real concurrent writer reproduced this loss deterministically.
 
+46. **A scoped-value read can allocate even when its payload is already cached.** On Julia 1.13, reading `CHUNK_AINFO_MEMO[]` boxes its immutable `ChunkAinfoMemo` wrapper and a tuple: two allocations, 64 GC-counted bytes per read. Making the wrapper mutable leaves a tuple allocation. For the optional remote-alias prefetch scan, collect candidates with typed reusable scratch first and return for local-only inputs before reading the scoped memo; that path then measures zero allocations. Clear scratch containing DRefs in `finally`, so a long-lived planner does not retain the previous region's payloads until its next call.
+
 111. **An unstarted task can still retain a future arena use.** An enclosing
     `spawn_bulk` keeps tasks in a `LazyTaskQueue`. An inner Datadeps wait then
     rejects those unlaunched tasks, but a caller can catch that error and let

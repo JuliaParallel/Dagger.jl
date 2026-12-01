@@ -1639,3 +1639,36 @@ if !Dagger.uniform_execution() && length(Dagger.procs()) > 1
         end
     end
 end
+
+if !Dagger.uniform_execution() && length(Dagger.procs()) > 1
+    @testset "Batched remote alias prefetch and scratch lifetime" begin
+        owner = last(Dagger.workers())
+        chunk = Dagger.remotecall_fetch(owner) do
+            Dagger.tochunk(ones(4,4))
+        end
+        pair_for(args...) = Dagger.DTaskPair(
+            Dagger.DTaskSpec((Dagger.TypedArgument(1,identity),
+                map(((i,arg),)->Dagger.TypedArgument(i+1,arg),enumerate(args))...),Dagger.Options()),
+            Dagger.DTask(rand(UInt),Dagger.ThunkFuture(),Dagger.DTaskMetadata(Nothing)))
+        expected = Dagger.remotecall_fetch(owner,chunk) do c
+            [Dagger.aliasing_unwrapped(Dagger.unwrap(c),f) for f in (identity,UpperTriangular)]
+        end
+        memo = Dagger.ChunkAinfoMemo()
+        Dagger.with(Dagger.CHUNK_AINFO_MEMO=>memo) do
+            pair = pair_for(In(chunk),Deps(chunk,In(UpperTriangular)),In(chunk))
+            Dagger.prefetch_chunk_aliasing!([pair])
+            @test length(memo.entries)==2
+            for (f,ainfo) in zip((identity,UpperTriangular),expected)
+                actual=memo.entries[Dagger.ainfo_memo_key(chunk,f)]
+                @test typeof(actual)===typeof(ainfo)
+                @test Dagger.memory_spans(actual)==Dagger.memory_spans(ainfo)
+            end
+            @test isempty(Dagger.PREFETCH_ALIASING_CANDIDATES[])
+            @test isempty(Dagger.PREFETCH_ALIASING_SEEN[])
+            invalid = pair_for(In(chunk),Deps(chunk,In(:missing_field)))
+            @test_throws CompositeException Dagger.prefetch_chunk_aliasing!([invalid])
+            @test isempty(Dagger.PREFETCH_ALIASING_CANDIDATES[])
+            @test isempty(Dagger.PREFETCH_ALIASING_SEEN[])
+        end
+    end
+end
