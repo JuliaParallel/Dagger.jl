@@ -56,8 +56,12 @@ do not automatically append journal entries.
 restart; `Dagger.set_metrics_path!(path)` selects its path. Opening is deferred
 until the scheduler/backend is selected. Distributed worker 1 owns the path;
 under MPI, only communicator rank 0 owns it. Other ranks do not attach a writer.
-Use different paths for independent jobs. Closing writes the base snapshot and
+Use different paths for independent jobs. Completed task measurements and their
+signature/processor identities append to the journal. Automatic compaction
+checks its threshold after each task. Closing writes the base snapshot and
 detaches the journal; a later session reloads the recorded cache values.
+Runtime summaries learn from current-session executions; the persisted cache
+provides recorded samples and transfer-rate queries.
 
 For explicit caches, `MT.attach_journal!` journals samples committed by
 `with_metrics`. Low-level storage writes and bulk merges require an explicit
