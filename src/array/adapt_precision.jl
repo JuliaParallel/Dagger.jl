@@ -27,11 +27,11 @@ function tile_precision(A, global_norm, scalar_factor, tolerance)
     #if decision_fp8
     #    return Float8
     if decision_hp
-        return Float16
+        return eltype(A) <: Complex ? Complex{Float16} : Float16
     elseif decision_sp
-        return Float32
+        return eltype(A) <: Complex ? ComplexF32 : Float32
     else
-        return Float64
+        return eltype(A) <: Complex ? ComplexF64 : Float64
     end
 end
 
@@ -42,13 +42,16 @@ Return a host matrix of precision types, one per tile of `A`. For a triangular
 `DArray`, return the corresponding triangular wrapper and inspect only its
 stored triangle. Diagonal tiles of a full matrix retain its element type.
 The selection uses each tile's norm relative to the whole matrix and the
-requested tolerance; the input tiles are not converted.
+requested real tolerance; the input tiles are not converted. Complex tiles select
+complex precisions with Float16, Float32 or Float64 components, preserving their
+imaginary parts. This local norm heuristic is not an end-to-end factorization
+error guarantee.
 """
-adapt_precision(A::UpperTriangular{T,<:DArray{T,2}}, tolerance::Float64) where {T} =
+adapt_precision(A::UpperTriangular{T,<:DArray{T,2}}, tolerance::Real) where {T} =
     _adapt_precision(parent(A), UpperTriangular, tolerance)
-adapt_precision(A::LowerTriangular{T,<:DArray{T,2}}, tolerance::T) where {T} =
+adapt_precision(A::LowerTriangular{T,<:DArray{T,2}}, tolerance::Real) where {T} =
     _adapt_precision(parent(A), LowerTriangular, tolerance)
-adapt_precision(A::DArray{T,2}, tolerance::T) where {T} =
+adapt_precision(A::DArray{T,2}, tolerance::Real) where {T} =
     _adapt_precision(A, identity, tolerance)
 
 # Wrap a resolved tile inside its task, rather than wrapping its DTask input.

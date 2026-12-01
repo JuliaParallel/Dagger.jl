@@ -122,3 +122,22 @@ end
         end
     end
 end
+
+@testset "Complex adaptive precision preserves component types" begin
+    for T in (ComplexF32,ComplexF64), wrap in (identity,LowerTriangular,UpperTriangular), tol in (0.01f0,0.01)
+        G = Matrix{T}(I,4,4) .+ reshape(T.(1:16),4,4).*T(0.001+0.002im)
+        A = G*G'
+        DA = Dagger.distribute(A,Dagger.Blocks(2,2))
+        MP = Dagger.adapt_precision(wrap(DA),tol)
+        @test size(MP) == size(DA.chunks)
+        @test all(MP[i,j] === (wrap === identity && i == j ? T : Complex{Float16})
+                  for i in 1:2, j in 1:2
+                  if wrap === identity || (wrap === LowerTriangular ? i>=j : i<=j))
+        if wrap !== identity
+            factor,info = Dagger.MixedPrecisionChol!(DA,wrap,MP)
+            @test info == 0
+            F = wrap(collect(factor))
+            @test (wrap === LowerTriangular ? F*F' : F'*F) ≈ A rtol=0.01
+        end
+    end
+end
