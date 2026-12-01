@@ -2737,6 +2737,8 @@ end
 
 module BenchmarkSweepRegression
 include(joinpath(@__DIR__, "..", "..", "bench", "datadeps_schedulers", "driver.jl"))
+struct ColdPlanner <: Dagger.DataDepsScheduler end
+Dagger.datadeps_plan_informed(::ColdPlanner, dag_spec)=false
 end
 
 using Logging: with_logger, NullLogger
@@ -2825,4 +2827,14 @@ Dagger.datadeps_schedule_task(s::CustomJITSeed,args...)=s.proc
  @test only(values(schedule))==p1
  s=Dagger.IteratedGreedyScheduler(CustomSeed(Dagger.ThreadProc(9,1),calls);n_iters=0)
  @test_throws Dagger.Sch.SchedulingException Dagger.datadeps_schedule_dag_aot!(s,schedule,dag,ps,scope)
+end
+
+@testset "Benchmark wrappers preserve scheduler matching and plan status" begin
+    wrapper=BenchmarkSweepRegression.TimedScheduler(Dagger.GreedyScheduler())
+    arg=Dagger.DatadepsArgSpec(1,Vector{Float64},identity,Dagger.aliasing(zeros(4)))
+    @test Dagger.datadeps_argspec_equivalent(wrapper,arg,arg)
+    @test Dagger.datadeps_ainfo_equivalent(wrapper,arg.ainfo,arg.ainfo)
+    cold=BenchmarkSweepRegression.TimedScheduler(BenchmarkSweepRegression.ColdPlanner())
+    @test !Dagger.datadeps_plan_informed(cold,Dagger.DAGSpec())
+    @test similar(wrapper).last_aot_ns===wrapper.last_aot_ns
 end

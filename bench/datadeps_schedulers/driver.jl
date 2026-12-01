@@ -51,6 +51,8 @@ end
 # "MILP" cell in a sweep would actually measure round-robin, and the comparison
 # would be meaningless rather than merely wrong.
 Dagger.datadeps_uses_aot(sched::TimedScheduler) = Dagger.datadeps_uses_aot(sched.inner)
+Dagger.datadeps_plan_informed(sched::TimedScheduler, dag_spec) =
+    Dagger.datadeps_plan_informed(sched.inner, dag_spec)
 
 # Hierarchical scheduling calls `similar` per partition to obtain a fresh
 # scheduler shard. The default `Base.similar(::DataDepsScheduler) = typeof(s)()`
@@ -72,9 +74,9 @@ Dagger.datadeps_schedule_cache(sched::TimedScheduler) =
 # triggers an equivalence lookup on the hierarchical path.
 Dagger.datadeps_dag_equivalent(sched::TimedScheduler, dspec1::Dagger.DAGSpec, dspec2::Dagger.DAGSpec) =
     Dagger.datadeps_dag_equivalent(sched.inner, dspec1, dspec2)
-Dagger.datadeps_argspec_equivalent(sched::TimedScheduler, a1, a2) =
+Dagger.datadeps_argspec_equivalent(sched::TimedScheduler, a1::Dagger.DatadepsArgSpec, a2::Dagger.DatadepsArgSpec) =
     Dagger.datadeps_argspec_equivalent(sched.inner, a1, a2)
-Dagger.datadeps_ainfo_equivalent(sched::TimedScheduler, a1, a2) =
+Dagger.datadeps_ainfo_equivalent(sched::TimedScheduler, a1::Dagger.AbstractAliasing, a2::Dagger.AbstractAliasing) =
     Dagger.datadeps_ainfo_equivalent(sched.inner, a1, a2)
 
 scheduler_name(s::TimedScheduler) = scheduler_name(s.inner)

@@ -61,6 +61,7 @@ Dagger.datadeps_schedule_task(s::NTCap, a...) = Dagger.datadeps_schedule_task(s.
 # See the note on `TimedScheduler` in driver.jl: without this the wrapper
 # silently turns AOT planning off.
 Dagger.datadeps_uses_aot(s::NTCap) = Dagger.datadeps_uses_aot(s.inner)
+Dagger.datadeps_plan_informed(s::NTCap, dag_spec) = Dagger.datadeps_plan_informed(s.inner, dag_spec)
 Dagger.datadeps_schedule_cache(s::NTCap) = Dagger.datadeps_schedule_cache(s.inner)
 Base.similar(s::NTCap) = NTCap(similar(s.inner), s.maxn)
 function capture_ntasks(wl, nt, bs)

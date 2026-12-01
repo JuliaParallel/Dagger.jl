@@ -220,7 +220,9 @@ function Dagger.datadeps_schedule_dag_aot!(s::DagCap, sc, dag, pr, sco)
     end
     Dagger.datadeps_schedule_dag_aot!(s.inner, sc, dag, pr, sco)
 end
-Dagger.datadeps_schedule_task_jit!(s::DagCap, a...) = Dagger.datadeps_schedule_task_jit!(s.inner, a...)
+Dagger.datadeps_schedule_task(s::DagCap, a...) = Dagger.datadeps_schedule_task(s.inner, a...)
+Dagger.datadeps_uses_aot(s::DagCap) = Dagger.datadeps_uses_aot(s.inner)
+Dagger.datadeps_plan_informed(s::DagCap, dag_spec) = Dagger.datadeps_plan_informed(s.inner, dag_spec)
 Dagger.datadeps_schedule_cache(s::DagCap) = Dagger.datadeps_schedule_cache(s.inner)
 Base.similar(s::DagCap) = DagCap(similar(s.inner), s.grab)
 function capture_dag(wl, nt, bs, scope)
@@ -272,11 +274,11 @@ const OPTGAP_HDR = "regime,n_nodes,workload,nt,bs,scheduler,seed,cost_of_schedul
 # For each config with at least one MILP=OPTIMAL cell, capture the DAG once and
 # invoke Greedy/IG/SA in AOT-only mode (no execution) to get cost_of_schedule of
 # the produced ScheduleState. Chains match the real schedulers: standalone
-# Greedy uses producer_finish=true; IG/SA seed with plain greedy (as their
-# actual construction does) then refine.
+# Greedy and the IG/SA seed use the current EFT producer-finish model; the
+# refinements use the same placement cost cache.
 function aot_greedy(snap, dag, procs, cache)
     st = ScheduleState()
-    greedy_schedule!(st, snap, dag, procs; cache=cache, producer_finish=true)
+    greedy_schedule!(st, snap, dag, procs; cache=cache)
     return cost_of_schedule(st)
 end
 function aot_ig(snap, dag, procs, cache, seed)
