@@ -86,6 +86,8 @@ have been without Reactant, and a warning is issued.
   overlapping storage (for example, partially overlapping views) also take this
   path: converting them to independent buffers would lose their shared writes.
   Repeated identical inputs and disjoint views remain eligible for compilation.
+  Regions with explicit nonempty `syncdeps` also fall back, so their waits and
+  dependency failures retain ordinary Datadeps behavior.
   With `must_opt=true`, an overlapping-input region instead errors before any
   input is mutated. Nothing in the region has
   run at that point (Reactant works on copies of the region's data), so the
