@@ -719,6 +719,10 @@ for a runtime the AOT pass has already computed.
 is stored keyed by `typeof(proc)` with the runtime in seconds. Non-finite or
 non-positive estimates are ignored, leaving `options.time_util` unset so
 `has_capacity` takes its usual fallback.
+
+An existing entry for `typeof(proc)` is an explicit hint and takes priority.
+Supplied option dictionaries remain caller-owned: adding a missing processor
+type copies the map instead of modifying the caller or sibling tasks.
 """
 function _propagate_aot_time_util!(spec::DTaskSpec, proc::Processor, task_time_ns::Real)
     task_time_ns > 0 || return
