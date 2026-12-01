@@ -101,10 +101,14 @@ end
 
 function atomic_write(f::Function, path::String)
     tmp_path = path * ".tmp." * string(getpid()) * "." * string(rand(UInt32); base=16)
-    open(tmp_path, "w") do io
-        f(io)
+    try
+        open(tmp_path, "w") do io
+            f(io)
+        end
+        Base.Filesystem.rename(tmp_path, path)
+    finally
+        isfile(tmp_path) && rm(tmp_path; force=true)
     end
-    Base.Filesystem.rename(tmp_path, path)
     return
 end
 
@@ -128,33 +132,52 @@ function Base.lock(f, registry::JournalRegistry)
 end
 const JOURNALS = JournalRegistry(WeakKeyDict{MetricsCache, MetricsJournal}(), ReentrantLock())
 
+"""
+attach_journal!(cache, path; compact_threshold=UInt64(1024))
+
+Open an append-only journal for samples committed by `with_metrics` to `cache`,
+replacing any previously attached journal. The threshold is used when the caller
+invokes `compact_journal!`. One process must own a path; this is not a multiwriter
+file protocol. Low-level storage/bulk mutations are not automatically journaled.
+"""
 function attach_journal!(cache::MetricsCache, path::String;
                          compact_threshold::UInt64=UInt64(1024))
-    journal = MetricsJournal(path; compact_threshold)
-    existing = lock(JOURNALS) do dict
-        prev = get(dict, cache, nothing)
-        dict[cache] = journal
-        return prev
+    return with_write_lock(cache) do
+        journal = MetricsJournal(path; compact_threshold)
+        existing = lock(JOURNALS) do dict
+            prev = get(dict, cache, nothing)
+            dict[cache] = journal
+            return prev
+        end
+        if existing !== nothing
+            close_journal!(existing)
+        end
+        open_journal!(journal)
+        return journal
     end
-    if existing !== nothing
-        close_journal!(existing)
-    end
-    open_journal!(journal)
-    return journal
 end
 
+"""
+detach_journal!(cache)
+
+Detach and close a cache's journal if present; return that journal or `nothing`.
+This does not write a base snapshot; use `save_metrics!` before detaching when
+all low-level cache mutations must be preserved.
+"""
 function detach_journal!(cache::MetricsCache)
-    journal = lock(JOURNALS) do dict
-        prev = get(dict, cache, nothing)
-        if prev !== nothing
-            delete!(dict, cache)
+    return with_write_lock(cache) do
+        journal = lock(JOURNALS) do dict
+            prev = get(dict, cache, nothing)
+            if prev !== nothing
+                delete!(dict, cache)
+            end
+            return prev
         end
-        return prev
+        if journal !== nothing
+            close_journal!(journal)
+        end
+        return journal
     end
-    if journal !== nothing
-        close_journal!(journal)
-    end
-    return journal
 end
 
 function get_journal(cache::MetricsCache)
@@ -163,6 +186,15 @@ function get_journal(cache::MetricsCache)
     end
 end
 
+"""
+load_metrics!(cache, path)
+    load_metrics!(path)
+
+Merge a saved `path * ".base"` snapshot and subsequent journal entries into a
+cache (the global cache when omitted). Existing matching keys are replaced.
+Missing files are ignored; corrupt trailing journal data is reported and stops
+replay. Context key types must agree with existing destination contexts.
+"""
 function load_metrics!(cache::MetricsCache, path::String)
     base_path = path * ".base"
     base = load_base_snapshot(base_path)
@@ -194,38 +226,59 @@ function load_metrics!(path::String)
     return load_metrics!(GLOBAL_METRICS_CACHE, path)
 end
 
+"""
+save_metrics!(cache, path)
+    save_metrics!(path)
+
+Write a base snapshot at `path * ".base"` (global cache when omitted). Hold the
+cache write lock through snapshot creation and journal reset so concurrent
+commits remain in either the base or the following journal. The caller must own
+the output path; no coordination with other processes is provided. Saving to a
+different path creates a backup snapshot and leaves the attached primary journal
+intact. Only a snapshot of the attached journal path resets that journal.
+"""
 function save_metrics!(cache::MetricsCache, path::String)
-    snap = snapshot(cache)
-    base_path = path * ".base"
-    write_base_snapshot(base_path, snap.contexts)
-    journal = get_journal(cache)
-    if journal !== nothing
-        lock(journal.write_lock) do
-            s = @atomic journal.stream
-            if s !== nothing
+    # Snapshot and journal reset form one transaction with cache commits.
+    return with_write_lock(cache) do
+        snap = snapshot(cache)
+        base_path = path * ".base"
+        write_base_snapshot(base_path, snap.contexts)
+        journal = get_journal(cache)
+        if journal !== nothing && abspath(journal.path) == abspath(path)
+            lock(journal.write_lock) do
+                s = @atomic journal.stream
+                if s !== nothing
+                    try
+                        flush(s)
+                        close(s)
+                    catch
+                    end
+                end
                 try
-                    flush(s)
-                    close(s)
+                    isfile(journal.path) && rm(journal.path)
                 catch
                 end
+                new_stream = open(journal.path, "a")
+                @atomic journal.stream = new_stream
+                @atomic journal.write_count = UInt64(0)
+                return
             end
-            try
-                isfile(journal.path) && rm(journal.path)
-            catch
-            end
-            new_stream = open(journal.path, "a")
-            @atomic journal.stream = new_stream
-            @atomic journal.write_count = UInt64(0)
-            return
         end
+        return path
     end
-    return path
 end
 
 function save_metrics!(path::String)
     return save_metrics!(GLOBAL_METRICS_CACHE, path)
 end
 
+"""
+compact_journal!(cache)
+
+Save a base snapshot and reset the attached journal once its write count reaches
+the configured threshold. Does nothing when no journal is attached or the
+threshold is not reached; callers choose when to invoke compaction.
+"""
 function compact_journal!(cache::MetricsCache)
     journal = get_journal(cache)
     journal === nothing && return

@@ -43,6 +43,7 @@ function accelerate!(accel::Acceleration)
         initialize_acceleration!(accel)
     end
     ACCELERATION[] = accel
+    _initialize_metrics_persistence!(accel)
 end
 
 accel_matches_proc(accel::DistributedAcceleration, proc::OSProc) = true

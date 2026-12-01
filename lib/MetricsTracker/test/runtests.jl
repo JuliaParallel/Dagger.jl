@@ -710,3 +710,80 @@ end
         @test all(k->MetricsTracker.index_keys_by_value(snap,Main,:index,TimeMetric(),UInt64(k)) == [k],1:200)
     end
 end
+
+struct JournalGateMetric <: MetricsTracker.AbstractMetric end
+struct JournalGateValue
+ value::Int
+end
+MetricsTracker.metric_type(::Type{JournalGateMetric})=JournalGateValue
+MetricsTracker.metric_applies(::JournalGateMetric,_)=true
+MetricsTracker.stop_metric(::JournalGateMetric,_)=JournalGateValue(1)
+const GATE_ACTIVE=Threads.Atomic{Bool}(false)
+const GATE_ENTERED=Channel{Nothing}(1)
+const GATE_RELEASE=Channel{Nothing}(1)
+function Serialization.serialize(s::Serialization.AbstractSerializer,v::JournalGateValue)
+    Serialization.serialize_type(s,JournalGateValue)
+    if Threads.atomic_xchg!(GATE_ACTIVE,false)
+        put!(GATE_ENTERED,nothing);take!(GATE_RELEASE)
+    end
+    serialize(s,v.value)
+end
+Serialization.deserialize(s::Serialization.AbstractSerializer,::Type{JournalGateValue})=JournalGateValue(deserialize(s))
+function journal_write!(cache,key)
+    MetricsTracker.with_metrics(MetricsTracker.MetricsSpec(MetricsTracker.TimeMetric()),Main,:concurrent_save,key,MetricsTracker.SyncInto(cache)) do
+        7
+    end
+end
+@testset "Saving does not truncate concurrent journal commits" begin
+    path=joinpath(mktempdir(),"metrics.dat");cache=MetricsTracker.MetricsCache()
+    journal_write!(cache,99) # compile the writer before the gated save
+    MetricsTracker.attach_journal!(cache,path)
+    MetricsTracker.with_metrics(MetricsTracker.MetricsSpec(JournalGateMetric()),Main,:gate,1,MetricsTracker.SyncInto(cache)) do
+        1
+    end
+    MetricsTracker.save_metrics!(cache,path)
+    GATE_ACTIVE[]=true
+    saver=Threads.@spawn MetricsTracker.save_metrics!(cache,path)
+    @test timedwait(()->isready(GATE_ENTERED)||istaskdone(saver),10)==:ok
+    isready(GATE_ENTERED)||fetch(saver)
+    take!(GATE_ENTERED)
+    started=Threads.Atomic{Bool}(false);done=Channel{Nothing}(1)
+    writer=Threads.@spawn begin
+        started[]=true;journal_write!(cache,2);put!(done,nothing)
+    end
+    @test timedwait(()->started[],10)==:ok
+    sleep(0.1)
+    blocked=!isready(done)
+    put!(GATE_RELEASE,nothing)
+    fetch(saver);fetch(writer)
+    @test blocked
+    MetricsTracker.detach_journal!(cache)
+    loaded=MetricsTracker.MetricsCache();MetricsTracker.load_metrics!(loaded,path)
+    @test MetricsTracker.lookup_value(MetricsTracker.snapshot(loaded),Main,:concurrent_save,MetricsTracker.TimeMetric(),2) isa UInt64
+    @test MetricsTracker.lookup_value(MetricsTracker.snapshot(loaded),Main,:gate,JournalGateMetric(),1).value==1
+end
+
+function write_sample(cache,k)
+    with_metrics(MetricsSpec(TimeMetric()),Main,:backup,k,SyncInto(cache)) do
+        k
+    end
+end
+@testset "Backup saves preserve the primary journal" begin
+    mktempdir() do dir
+        primary=joinpath(dir,"primary.dat");backup=joinpath(dir,"backup.dat")
+        cache=MetricsCache();j=attach_journal!(cache,primary)
+        write_sample(cache,1);save_metrics!(cache,primary)
+        write_sample(cache,2);n=filesize(primary);count=@atomic j.write_count
+        save_metrics!(cache,backup)
+        @test filesize(primary)==n
+        @test (@atomic j.write_count)==count
+        write_sample(cache,3);detach_journal!(cache)
+        restored=MetricsCache();load_metrics!(restored,primary)
+        snap=snapshot(restored)
+        @test all(k->lookup_value(snap,Main,:backup,TimeMetric(),k) isa UInt64,1:3)
+        restored_backup=MetricsCache();load_metrics!(restored_backup,backup)
+        snap_backup=snapshot(restored_backup)
+        @test all(k->lookup_value(snap_backup,Main,:backup,TimeMetric(),k) isa UInt64,1:2)
+        @test lookup_value(snap_backup,Main,:backup,TimeMetric(),3)===nothing
+    end
+end

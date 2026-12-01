@@ -1,15 +1,74 @@
+"""
+Abstract descriptor for a collected metric. Extend `metric_type`,
+`metric_applies` and either the start/stop hooks or `result_metric`.
+Descriptors identify a storage within a `(Module, Symbol)` context; reuse the
+same descriptor identity for mutable metric objects. Hooks should not throw.
+They execute on the collecting Julia task and must synchronize any shared state.
+See the Metrics manual for the complete lifecycle and exception behavior.
+"""
 abstract type AbstractMetric end
 
+"""
+metric_type(metric_or_type) -> Type
+
+The type stored for this metric's non-`nothing` values. Extend the type method
+`metric_type(::Type{MyMetric})`; the default is `Any`. Start-state types may
+differ from this type. `nothing` results are omitted from storage.
+"""
 metric_type(::M) where {M<:AbstractMetric} = metric_type(M)
 metric_type(::Type{<:AbstractMetric}) = Any
 
+"""
+metric_applies(metric, ::Val{context}) -> Bool
+
+Whether to collect `metric` in the named context. Defaults to `false`.
+The module and key additionally identify the destination storage, but are not
+passed to this hook. Return a Boolean without mutating collection state.
+"""
 metric_applies(::AbstractMetric, _) = false
+"""
+is_result_metric(metric) -> Bool
+
+Select result-derived sampling rather than start/stop sampling. Defaults to
+`false`. A result metric skips `start_metric`; after a non-`nothing` body result
+it calls `result_metric`. If the body fails or returns `nothing`, it instead
+calls `stop_metric(metric, nothing)`, whose default returns `nothing`.
+"""
 is_result_metric(::AbstractMetric) = false
 
+"""
+start_metric(metric) -> state
+
+Capture task-local start state before the measured body. The default returns
+`nothing`. Pass no shared mutable state without synchronization. This hook runs
+before the body's metric-region scoped values are installed.
+"""
 start_metric(::AbstractMetric) = nothing
+"""
+stop_metric(metric, state) -> value_or_nothing
+
+Finish a started sample in the body's `finally` path, even when the body throws.
+`state` is the corresponding start result. Return `metric_type(metric)` or
+`nothing` to omit the sample. The default returns `nothing`. A throwing hook
+can replace the body's exception, so metric hooks should not throw.
+"""
 stop_metric(::AbstractMetric, _) = nothing
+"""
+result_metric(metric, result) -> value_or_nothing
+
+Derive a sample from a non-`nothing`, successfully returned body result when
+`is_result_metric(metric)` is true. Return the declared metric value type or
+`nothing`. The default returns `nothing`; this hook does not run on failure.
+"""
 result_metric(::AbstractMetric, _) = nothing
 
+"""
+MetricsSpec(metrics::AbstractMetric...)
+
+A typed tuple of metric descriptors collected by `with_metrics`. Each applicable
+metric starts/stops once per body execution, or derives one value from its result.
+Nested collection is rejected. Metric hooks run in tuple order.
+"""
 struct MetricsSpec{M<:Tuple}
     metrics::M
 
@@ -32,6 +91,13 @@ struct MetricStorage{M<:AbstractMetric, K, T} <: AbstractMetricStorage
         new{M, K, T}(metric, data, order)
 end
 
+"""
+set_metric_value!(storage, key, value) -> value
+
+Set a metric storage entry and record first insertion order. Key and value must
+match the storage's declared types. This low-level mutation does not take a cache
+lock or append a journal; callers must provide synchronization and persistence.
+"""
 function set_metric_value!(s::MetricStorage{M, K, T}, key::K, value::T) where {M, K, T}
     if !haskey(s.data, key)
         push!(s.insertion_order, key)
@@ -40,6 +106,13 @@ function set_metric_value!(s::MetricStorage{M, K, T}, key::K, value::T) where {M
     return value
 end
 
+"""
+delete_metric_value!(storage, key)
+
+Remove an entry and its insertion-order record. Missing keys are ignored.
+Like `set_metric_value!`, this is a low-level mutation requiring caller-owned
+synchronization; it does not append a journal.
+"""
 function delete_metric_value!(s::MetricStorage{M, K, T}, key::K) where {M, K, T}
     if haskey(s.data, key)
         delete!(s.data, key)
@@ -90,7 +163,18 @@ function sync_insertion_order!(s::MetricStorage{M, K, T}) where {M, K, T}
     return s
 end
 
+"""
+key_type(storage) -> Type
+
+The key type of a metric or context storage. All metrics within one context use
+the same concrete key type, selected when that context is first populated.
+"""
 key_type(::MetricStorage{M, K, T}) where {M, K, T} = K
+"""
+value_type(storage) -> Type
+
+The declared stored value type of a metric storage, as given by `metric_type`.
+"""
 value_type(::MetricStorage{M, K, T}) where {M, K, T} = T
 
 Base.length(s::MetricStorage) = length(s.data)
@@ -143,8 +227,17 @@ function get_or_create_storage!(c::ContextStorage{K}, m::M) where {M<:AbstractMe
 end
 
 abstract type SyncLocation end
+"""
+Commit collected samples to the collecting Julia task's local cache.
+"""
 struct SyncTask <: SyncLocation end
+"""
+Commit collected samples to this process's global metrics cache.
+"""
 struct SyncGlobal <: SyncLocation end
+"""
+Commit collected samples to the explicit `cache` supplied to `SyncInto(cache)`.
+"""
 struct SyncInto{C} <: SyncLocation
     cache::C
 end

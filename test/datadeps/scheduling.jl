@@ -2760,3 +2760,69 @@ using Logging: with_logger, NullLogger
         @test length(partial.results) == 1
     end
 end
+
+@testset "Bounded structural plan retention" begin
+    cache=Dagger.datadeps_schedule_cache(Dagger.GreedyScheduler())
+    empty!(cache); old=Dagger.datadeps_schedule_cache_budget!(2)
+    try
+        for n in 1:3
+            dag=Dagger.DAGSpec()
+            for _ in 1:n; Dagger.add_vertex!(dag.g); end
+            Dagger._schedule_cache_store!(cache,dag,Dagger.DAGSpecSchedule(),nothing)
+        end
+        @test length(cache)==2
+        @test Dagger.nv(first(cache).first.g)==2
+        Dagger.datadeps_schedule_cache_budget!(1)
+        @test length(cache)==1
+        @test Dagger.nv(first(cache).first.g)==3
+        Dagger.datadeps_schedule_cache_budget!(0)
+        Dagger._schedule_cache_store!(cache,Dagger.DAGSpec(),Dagger.DAGSpecSchedule(),nothing)
+        @test isempty(cache)
+        @test_throws ArgumentError Dagger.datadeps_schedule_cache_budget!(-1)
+    finally
+        empty!(cache);Dagger.datadeps_schedule_cache_budget!(old)
+    end
+end
+
+struct SeedCapture <: Dagger.AbstractTaskQueue
+ tasks::Vector{Dagger.DTaskPair}
+end
+Dagger.enqueue!(q::SeedCapture,p::Dagger.DTaskPair)=(push!(q.tasks,p);nothing)
+struct CustomSeed <: Dagger.DataDepsScheduler
+ proc::Dagger.Processor
+ calls::Base.RefValue{Int}
+end
+Dagger.datadeps_uses_aot(::CustomSeed)=true
+function Dagger.datadeps_schedule_dag_aot!(s::CustomSeed,schedule,dag,ps,scope)
+ s.calls[]+=1
+ for t in values(dag.id_to_task);schedule[t]=s.proc;end
+end
+struct CustomJITSeed <: Dagger.DataDepsScheduler
+ proc::Dagger.Processor
+end
+Dagger.datadeps_schedule_task(s::CustomJITSeed,args...)=s.proc
+@testset "IG honors its seed provider" begin
+ q=SeedCapture(Dagger.DTaskPair[])
+ Dagger.with_options(task_queue=q) do
+  Dagger.@spawn identity(1)
+ end
+ dag=Dagger.DAGSpec();state=Dagger.DataDepsState()
+ for (spec,t) in q.tasks; Dagger.dag_add_task!(dag,spec,t);end
+ p1=Dagger.ThreadProc(1,1);p2=Dagger.ThreadProc(1,2)
+ ps=Dagger.Processor[p1,p2];scope=Dagger.UnionScope(map(Dagger.ExactScope,ps))
+ calls=Ref(0);schedule=Dict{Dagger.DTask,Dagger.Processor}()
+ s=Dagger.IteratedGreedyScheduler(CustomSeed(p2,calls);n_iters=0)
+ Dagger.datadeps_schedule_dag_aot!(s,schedule,dag,ps,scope)
+ @test calls[]==1
+ @test only(values(schedule))==p2
+ empty!(schedule)
+ s=Dagger.IteratedGreedyScheduler(CustomJITSeed(p2);n_iters=0)
+ Dagger.datadeps_schedule_dag_aot!(s,schedule,dag,ps,scope)
+ @test only(values(schedule))==p2
+ empty!(schedule)
+ s=Dagger.IteratedGreedyScheduler(;n_iters=0)
+ Dagger.datadeps_schedule_dag_aot!(s,schedule,dag,ps,scope)
+ @test only(values(schedule))==p1
+ s=Dagger.IteratedGreedyScheduler(CustomSeed(Dagger.ThreadProc(9,1),calls);n_iters=0)
+ @test_throws Dagger.Sch.SchedulingException Dagger.datadeps_schedule_dag_aot!(s,schedule,dag,ps,scope)
+end

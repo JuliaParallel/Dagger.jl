@@ -325,6 +325,11 @@ default_processor(accel::MPIAcceleration, x) = MPIOSProc(accel.comm, 0)
 default_processor(accel::MPIAcceleration, x::Chunk) = MPIOSProc(x.handle.comm, x.handle.rank)
 default_processor(accel::MPIAcceleration, x::Function) = MPIOSProc(accel.comm, MPI.Comm_rank(accel.comm))
 default_processor(accel::MPIAcceleration, T::Type) = MPIOSProc(accel.comm, MPI.Comm_rank(accel.comm))
+# Only rank zero owns the shared persistence path. The hook is called after
+# acceleration initialization, so MPI is initialized and the rank is real.
+Dagger._metrics_persistence_path(accel::MPIAcceleration, path::String) =
+    MPI.Comm_rank(accel.comm) == 0 ? path : nothing
+
 uniform_execution(accel::MPIAcceleration) = true
 accel_kind(::MPIAcceleration) = :mpi
 
