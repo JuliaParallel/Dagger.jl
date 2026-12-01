@@ -652,3 +652,17 @@ end
 end
 
 end
+
+@testset "Reused cache snapshots keep their generation" begin
+    cache=MetricsCache()
+    MetricsTracker.write_metric_value!(cache, Main, :reuse, 1, TimeMetric(), UInt64(11))
+    old=snapshot(cache)
+    MetricsTracker.reset_pending!(cache)
+    MetricsTracker.write_metric_value!(cache, Main, :reuse, 2, TimeMetric(), UInt64(22))
+    fresh=snapshot(cache)
+    @test lookup_value(fresh, Main, :reuse, TimeMetric(), 1) === nothing
+    @test lookup_value(fresh, Main, :reuse, TimeMetric(), 2) === UInt64(22)
+    @test lookup_value(old, Main, :reuse, TimeMetric(), 1) === UInt64(11)
+    MetricsTracker.reset_pending!(cache)
+    @test isempty(MetricsTracker.metric_storage(snapshot(cache), Main, :reuse, TimeMetric()))
+end
