@@ -14,9 +14,11 @@
     # both chunks and both tasks are in this process's one memory space; see below for the copy path)
     c1 = tochunk(zeros(4, 4))
     c2 = tochunk(zeros(4, 4))
-    spawn_datadeps() do
-        spawn(copyto!, InOut(c1), In(c2))
-        spawn(copyto!, InOut(c2), In(c1))
+    with(DATADEPS_FLAT_ASYNC_FORCE=>true) do
+        spawn_datadeps() do
+            spawn(copyto!, InOut(c1), In(c2))
+            spawn(copyto!, InOut(c2), In(c1))
+        end
     end
     fetch(c1); fetch(c2)
     c1 = nothing; c2 = nothing
