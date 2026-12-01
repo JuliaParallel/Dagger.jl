@@ -66,7 +66,7 @@ end
 if USE_ROCM
     push!(GPU_SCOPES, (:ROCm, ROCArray, Dagger.scope(;worker=1, rocm_gpu=1)))
     if length(AMDGPU.devices()) > 1
-        push!(GPU_SCOPES, (:ROCm, ROCmrray, Dagger.scope(;worker=1, rocm_gpu=2)))
+        push!(GPU_SCOPES, (:ROCm, ROCArray, Dagger.scope(;worker=1, rocm_gpu=2)))
     end
 end
 if USE_ONEAPI
