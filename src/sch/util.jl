@@ -128,7 +128,11 @@ processes cannot see this failure on their own override it for the tasks they
 need to tell; it must not block. Does nothing by default.
 """
 function task_failed!(thunk, value)
-    accel = thunk.options.acceleration
+    opts = thunk.options
+    # Failure propagation can visit a thunk whose optional execution metadata
+    # is absent. It has no acceleration to notify; still finish its futures.
+    opts === nothing && return
+    accel = opts.acceleration
     accel === nothing || task_failed!(accel, thunk, value)
     return
 end
