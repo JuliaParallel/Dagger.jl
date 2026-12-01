@@ -399,7 +399,7 @@ jobs:
     needs: [benchmarks, benchmarks-distributed, benchmarks-mpi]
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    if: ${{ always() && github.event_name == 'pull_request' }}
+    if: ${{ !cancelled() && github.event_name == 'pull_request' }}
     permissions:
       contents: read
     steps:
