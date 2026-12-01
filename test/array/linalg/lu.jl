@@ -51,3 +51,16 @@ end
         @test ipiv[1] == 3
     end
 end
+
+@testset "Non-square tile LU preserves in-place storage" begin
+    for T in (Float32,Float64,ComplexF32,ComplexF64), pivot in (NoPivot(),RowMaximum())
+        input=T[4 2 1 0;2 5 1 1;1 1 6 2;0 1 2 7]
+        A=DArray(copy(input),Blocks(2,4));wait(A)
+        result=lu!(A,pivot;check=false)
+        wait(result.factors);wait(A)
+        reference=lu!(copy(input),pivot;check=false)
+        @test collect(A)≈reference.factors
+        @test result.factors===A
+        @test collect(result.L)*collect(result.U)≈input[collect(result.p),:]
+    end
+end
