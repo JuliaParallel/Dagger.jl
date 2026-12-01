@@ -31,4 +31,19 @@ end
     end
 end
 
+import SparseArrays
 
+@testset "ArrayDomain indexing remains available for ordinary arrays" begin
+    dense = reshape(collect(1:12), 3, 4)
+    selected = ArrayDomain(1:2, 2:3)
+    @test dense[selected] == [4 7; 5 8]
+    sparse_result = SparseArrays.sparse(dense)[selected]
+    @test sparse_result == [4 7; 5 8]
+    @test SparseArrays.issparse(sparse_result)
+    values = [1, 0, 3, 0, 5, 0]
+    selected_vector = ArrayDomain(2:5)
+    @test values[selected_vector] == [0, 3, 0, 5]
+    sparse_vector = SparseArrays.sparse(values)[selected_vector]
+    @test sparse_vector == [0, 3, 0, 5]
+    @test SparseArrays.issparse(sparse_vector)
+end

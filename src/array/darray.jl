@@ -30,6 +30,7 @@ chunks(a::ArrayDomain{N}) where {N} = DomainBlocks(
     ntuple(i->first(indexes(a)[i]), Val(N)), map(x->[length(x)], indexes(a)))
 
 (==)(a::ArrayDomain, b::ArrayDomain) = indexes(a) == indexes(b)
+Base.getindex(arr::AbstractArray, d::ArrayDomain) = arr[indexes(d)...]
 
 function intersect(a::ArrayDomain, b::ArrayDomain)
     if a === b
