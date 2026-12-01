@@ -2476,3 +2476,35 @@ end
     @test_throws Dagger.Sch.SchedulingException Dagger.partition_by_assigned_worker(pairs,
         Dict{Dagger.DTask,Dagger.Processor}(pairs[1].task=>p1),metas,Dagger.Processor[p1])
 end
+
+@testset "AOT runtime hints preserve explicit and shared options" begin
+    proc=Dagger.ThreadProc(1,1);T=typeof(proc)
+    provided=Dict{Type,Any}(T=>0.5)
+    spec=Dagger.DTaskSpec(Dagger.Argument[],Dagger.Options(;time_util=provided))
+    Dagger._propagate_aot_time_util!(spec,proc,1e6)
+    @test spec.options.time_util[T]===0.5
+    @test provided[T]===0.5
+    @test spec.options.time_util===provided
+    shared=Dict{Type,Any}(Dagger.OSProc=>0.25)
+    spec1=Dagger.DTaskSpec(Dagger.Argument[],Dagger.Options(;time_util=shared))
+    spec2=Dagger.DTaskSpec(Dagger.Argument[],Dagger.Options(;time_util=shared))
+    Dagger._propagate_aot_time_util!(spec1,proc,1e6)
+    @test !haskey(shared,T)
+    @test spec2.options.time_util===shared
+    @test spec1.options.time_util!==shared
+    @test spec1.options.time_util[T]===0.001
+    @test spec1.options.time_util[Dagger.OSProc]===0.25
+    empty_shared=Dict{Type,Any}()
+    spec=Dagger.DTaskSpec(Dagger.Argument[],Dagger.Options(;time_util=empty_shared))
+    Dagger._propagate_aot_time_util!(spec,proc,2e6)
+    @test isempty(empty_shared)
+    @test spec.options.time_util[T]===0.002
+    spec=Dagger.DTaskSpec(Dagger.Argument[],Dagger.Options())
+    Dagger._propagate_aot_time_util!(spec,proc,3e6)
+    @test spec.options.time_util[T]===0.003
+    for invalid in (0.0,-1.0,NaN,Inf)
+        spec=Dagger.DTaskSpec(Dagger.Argument[],Dagger.Options())
+        Dagger._propagate_aot_time_util!(spec,proc,invalid)
+        @test spec.options.time_util===nothing
+    end
+end
