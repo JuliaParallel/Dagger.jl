@@ -175,26 +175,34 @@ using Dagger, Test, Random
         returned_task = tfetch(ltd(@light (() -> d2)()))
         @test returned_task isa DTask
         @test fetch(returned_task) == 5
-        failed_handle = Dagger.@spawn error("returned task failure")
+        failed_handle = Dagger.with_options(; scope=Dagger.scope(worker=Dagger.myid())) do
+            Dagger.@spawn error("returned task failure")
+        end
         # Establish the already-failed fixture separately: its first ordinary
         # error path may compile, while the handle bridge keeps its 5 s bound.
         @test_throws Dagger.DTaskFailedException fetch(await(failed_handle; secs=60))
+        ordinary_returned = tfetch(Dagger.spawn(Returns(failed_handle)))
+        @test ordinary_returned.uid == failed_handle.uid
         returned_failure = tfetch(ltd(@light (() -> failed_handle)()))
         @test returned_failure isa DTask
-        @test returned_failure === failed_handle
+        @test returned_failure.uid == failed_handle.uid
         @test_throws Dagger.DTaskFailedException fetch(returned_failure)
         gate = Base.Event()
-        pending_handle = Dagger.@spawn (() -> begin
-            # Yield the processor while gated so the bridge can run with one
-            # default thread too; the producer cannot fail before release.
-            Dagger.Sch.thunk_yield() do
-                wait(gate)
-            end
-            error("pending returned task failure")
-        end)()
+        # The gate is process-local, so keep its producer on this process even
+        # when ordinary tasks in this suite can run on Distributed workers.
+        pending_handle = Dagger.with_options(; scope=Dagger.scope(worker=Dagger.myid())) do
+            Dagger.@spawn (() -> begin
+                # Yield the processor while gated so the bridge can run with
+                # one default thread too.
+                Dagger.Sch.thunk_yield() do
+                    wait(gate)
+                end
+                error("pending returned task failure")
+            end)()
+        end
         try
             returned_pending = tfetch(ltd(@light (() -> pending_handle)()))
-            @test returned_pending === pending_handle
+            @test returned_pending.uid == pending_handle.uid
             @test !istaskdone(pending_handle)
         finally
             notify(gate)
@@ -216,6 +224,37 @@ using Dagger, Test, Random
             acc isa DTask && (acc = @light identity(acc))
         end
         @test tfetch(acc) == sum(1:20)
+    end
+
+    @testset "DTask value size accounts for the handle" begin
+        gate = Base.Event()
+        pending = Dagger.with_options(; scope=Dagger.scope(worker=Dagger.myid())) do
+            Dagger.@spawn (() -> begin
+                Dagger.Sch.thunk_yield() do
+                    wait(gate)
+                end
+                zeros(1024)
+            end)()
+        end
+        try
+            @test Dagger.MemPool.approx_size(pending) == sizeof(pending)
+            @test !istaskdone(pending)
+        finally
+            notify(gate)
+        end
+        value = tfetch(pending; secs=60)
+        cached = fetch(pending.future.future)
+        @test Dagger.MemPool.approx_size(pending) == sizeof(pending)
+        @test fetch(pending.future.future) === cached
+        @test fetch(pending) === value
+        failed = Dagger.with_options(; scope=Dagger.scope(worker=Dagger.myid())) do
+            Dagger.@spawn error("handle accounting failure")
+        end
+        @test_throws Dagger.DTaskFailedException fetch(await(failed; secs=60))
+        cached_failure = fetch(failed.future.future)
+        @test Dagger.MemPool.approx_size(failed) == sizeof(failed)
+        @test fetch(failed.future.future) === cached_failure
+        @test_throws Dagger.DTaskFailedException fetch(failed)
     end
 
     @testset "a DTask waits on a light task that depends on a task needing the same processor" begin
