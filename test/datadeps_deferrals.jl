@@ -1,3 +1,5 @@
+using Distributed
+
 # Observe real queue dispatch, so launch_wait retains bulk submission when
 # every input is ready and can make progress when an input is unfinished.
 mutable struct DeferralQueueObserver <: Dagger.AbstractTaskQueue
@@ -5,6 +7,7 @@ mutable struct DeferralQueueObserver <: Dagger.AbstractTaskQueue
     singles::Int
     bulks::Int
 end
+
 function Dagger.enqueue!(queue::DeferralQueueObserver, pair::Pair{Dagger.DTaskSpec,Dagger.DTask})
     queue.singles += 1
     return Dagger.enqueue!(queue.upper, pair)
@@ -95,5 +98,50 @@ end
             notify(gate)
         end
         @test deferral_test_fetch(caller) isa Dagger.DTaskFailedException
+    end
+end
+
+@testset "A worker-owned region waits on the existing task future" begin
+    for worker in procs()
+        worker == myid() && continue
+        for should_fail in (false, true)
+            gate = RemoteChannel(() -> Channel{Bool}(1), myid())
+            started = RemoteChannel(() -> Channel{Bool}(1), myid())
+            phase = RemoteChannel(() -> Channel{Bool}(1), myid())
+            caller = remotecall(worker, gate, started, phase, should_fail) do gate, started, phase, should_fail
+                producer = Dagger.@spawn scope=Dagger.scope(worker=1) (() -> begin
+                    put!(started, true)
+                    take!(gate)
+                    should_fail && error("remote deferred producer failure")
+                    1
+                end)()
+                take!(started)
+                region = Threads.@spawn try
+                    Dagger.with_options(; scope=Dagger.scope(worker=myid())) do
+                        Dagger.spawn_datadeps(; launch_wait=true) do
+                            Dagger.@spawn identity(In(producer))
+                            :body_result
+                        end
+                    end
+                catch err
+                    err isa Dagger.DTaskFailedException || rethrow()
+                    :producer_failed
+                end
+                pending = timedwait(() -> istaskdone(region), 0.5) === :timed_out
+                put!(phase, true)
+                timedwait(() -> istaskdone(region), 30) === :ok ||
+                    error("Worker-owned Datadeps region did not finish")
+                (pending, fetch(region))
+            end
+            try
+                @test timedwait(() -> isready(phase), 60) === :ok
+            finally
+                put!(gate, true)
+            end
+            @test timedwait(() -> isready(caller), 60) === :ok
+            pending, result = fetch(caller)
+            @test pending
+            @test result === (should_fail ? :producer_failed : :body_result)
+        end
     end
 end

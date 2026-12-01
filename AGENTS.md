@@ -17,3 +17,9 @@
    annotation values without building dependency descriptions. With ten warmups,
    GC and five samples, 100000 plain-input checks fell from 600000 allocations /
    48 MB to zero; region constructors also avoid unused maps and conditions.
+
+4. A Datadeps region can be planned on a Distributed worker while its tasks
+   belong to the driver scheduler. Wait on the DTask's existing future instead
+   of looking up scheduler-local IDs or registering another future directly.
+   Waiting preserves failed-producer notification without fetching its value;
+   normal argument resolution remains responsible for propagating the failure.

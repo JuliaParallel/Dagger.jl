@@ -325,21 +325,15 @@ function try_watch_deferred!(dstate, task)
         return
     end
 
-    # Start watching
-    ctx = Sch.eager_context()
-    sch_state = Sch.EAGER_STATE[]
-    future = ThunkFuture()
-    thunk_id = Sch.ThunkID(lock(Sch.EAGER_ID_MAP) do id_map
-        id_map[task.uid]
-    end, task.thunk_ref)
+    # The existing future can be waited on from any worker. Scheduler state
+    # and task-id maps belong to the scheduler process, not the region owner.
     dstate.tasks[task] = Sch.errormonitor_tracked("datadeps future listener", Threads.@spawn begin
-        wait(future)
+        wait(task)
         lock(dstate.cond) do
             push!(dstate.ready, task)
             notify(dstate.cond)
         end
     end)
-    Sch._register_future!(ctx, sch_state, current_task(), 0, (future, thunk_id, false))
     @dagdebug nothing :spawn_datadeps "Waiting on task UID $(task.uid)"
 end
 "Waits for deferred tasks to become unblocked."
