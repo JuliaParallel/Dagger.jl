@@ -112,6 +112,6 @@ end
     @test count[] == 1
     for worker in workers()
         @test (Dagger.@remotecall_fetch_fast worker +(local_value,2)) == 42
-        @test (Dagger.@remotecall_fetch_fast worker repeat("x";outer=3)) == "xxx"
+        @test (Dagger.@remotecall_fetch_fast worker round(local_value/3;digits=2)) == 13.33
     end
 end
