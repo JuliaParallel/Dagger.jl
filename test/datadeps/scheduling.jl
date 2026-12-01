@@ -2473,31 +2473,40 @@ end
             @test milp_cost <= greedy_cost
         end
 
-        @testset "Parallelism: MILP uses parallel processors when no precedence" begin
-            # Two independent tasks on ≥2 procs must land on distinct procs
-            # (makespan = single-task cost, not 2×). Regression guard.
-            A1 = rand(64); B1 = rand(64)
-            A2 = rand(64); B2 = rand(64)
-
-            sched = Dagger.JuMPScheduler(HiGHS.Optimizer; time_limit_sec=30.0)
-            cache = datadeps_schedule_cache(sched); empty!(cache)
-
-            Dagger.with(DATADEPS_SCHEDULER => sched) do
-                Dagger.spawn_datadeps() do
-                    Dagger.@spawn add!(InOut(A1), In(B1))
-                    Dagger.@spawn add!(InOut(A2), In(B2))
+        @testset "Parallelism follows explicit positive processor runtimes" begin
+            # Independent tasks only favor separate processors when their costs
+            # justify it. Earlier end-to-end tests learn unequal add! runtimes;
+            # reusing that signature made an otherwise valid fast-CPU schedule
+            # fail the old unconditional two-processor assertion.
+            procs = Dagger.Processor[Dagger.ThreadProc(1,1), Dagger.ThreadProc(1,2)]
+            for (tag, costs, expected_distinct) in
+                    ((Val(:milp_parallel_equal), (1_000_000,1_000_000),2),
+                     (Val(:milp_parallel_unequal), (1_000_000,1_000_000_000),1))
+                dag = DAGSpec()
+                args = Dagger.Argument[Dagger.Argument(1,identity), Dagger.Argument(2,tag)]
+                spec = Dagger.DTaskSpec(args,Dagger.Options())
+                sig = Dagger._eft_task_signature(spec)
+                # Unique Val types keep the fixture independent of learned
+                # production signatures without clearing the global summary.
+                for (proc,cost) in zip(procs,costs), _ in 1:2
+                    Dagger.summarize_task_metrics!(Dagger.global_cost_summary(),sig.hash,proc,1;
+                                                   kernel_ns=UInt64(cost))
                 end
-            end
-
-            @test !isempty(cache)
-            spec_schedule = first(cache).second
-            assigned_procs = collect(values(spec_schedule.id_to_proc))
-            @test length(assigned_procs) == 2
-            # Multi-proc machines: distinct procs; single-proc: sharing is fine.
-            n_distinct_procs = length(unique(assigned_procs))
-            n_available_procs = length(Dagger.all_processors())
-            if n_available_procs >= 2
-                @test n_distinct_procs == 2
+                for id in 1:2
+                    Dagger.add_vertex!(dag.g)
+                    dag.id_to_spec[id] = Dagger.DTaskSpec(copy(args),Dagger.Options())
+                    dag.id_to_task[id] = Dagger.DTask(UInt(id),Dagger.ThunkFuture(),Dagger.DTaskMetadata(Any))
+                end
+                times=zeros(2,2); compatible=falses(2,2)
+                Dagger._eft_fill_task_times!(times,compatible,dag,procs)
+                @test times == [costs[1] costs[2]; costs[1] costs[2]]
+                @test all(compatible)
+                schedule=Dict{Dagger.DTask,Dagger.Processor}()
+                sched=Dagger.JuMPScheduler(HiGHS.Optimizer;time_limit_sec=30.0)
+                Dagger.datadeps_schedule_dag_aot!(sched,schedule,dag,procs,
+                    Dagger.UnionScope(map(Dagger.ExactScope,procs)))
+                @test length(schedule)==2
+                @test length(unique(values(schedule)))==expected_distinct
             end
         end
 
