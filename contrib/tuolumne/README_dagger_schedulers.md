@@ -100,7 +100,8 @@ This is what the previous run tried. Progress prints per config/cell so you can
 see forward motion. Partial CSVs are flushed every 5 minutes, so a wall-time
 expiry won't lose completed work. Any single cell that fails (correctness
 residual over threshold, MILP exception, worker crash) is caught, logged, marked
-in the CSV, and the run continues. Only use this if you have a 24 h+ Flux
+in the CSV, and the run continues. Empty runs and failed/non-finite/out-of-gate results produce
+a nonzero exit status after available CSVs and the summary are written. Only use this if you have a24h+Flux
 allocation confirmed — otherwise use (b) above.
 
 ---

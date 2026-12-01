@@ -383,7 +383,7 @@ function verify_tree(log)
         return (false, sha)
     end
     if !milp_instrumentation_ok()
-        log("FATAL: JuMPExt.LAST_MILP_SOLVE not found -- the MILP-objective")
+        log("FATAL: JuMPExt solve-diagnostic helpers are unavailable -- the MILP-objective")
         log("instrumentation commit is missing; cost-diagnostic numbers unavailable.")
         return (false, sha)
     end
@@ -411,10 +411,10 @@ function run_smoke()
         for name in ("RoundRobinScheduler", "GreedyScheduler")
             r = run_cell("smoke", 1, wl, nt, bs, name, 1, k, scope; placement_procs=rprocs)
             gate = RESID_GATE[wl]
-            status = r.failed ? "FAILED" : (r.residual > gate ? "RESID>gate" : "ok")
+            status = r.failed ? "FAILED" : (!isfinite(r.residual) || r.residual > gate ? "RESIDUAL GATE" : "ok")
             @printf("  %-22s wall=%.1fms aot=%.1fms resid=%.2e -> %s\n",
                     name, r.wall_ms, r.aot_ms, r.residual, status)
-            (r.failed || r.residual > gate) && (println("SMOKE: FAIL"); return false)
+            (r.failed || !isfinite(r.residual) || r.residual > gate) && (println("SMOKE: FAIL"); return false)
         end
     catch e
         println("SMOKE: FAIL (exception)"); showerror(stdout, e, catch_backtrace()); println()
@@ -484,7 +484,7 @@ function main()
                 println(io, main_row(r)); push!(all_rows, r)
                 r.failed && (fail_count += 1)
                 gate = RESID_GATE[wl]
-                if !r.failed && isfinite(r.residual) && r.residual > gate
+                if !r.failed && (!isfinite(r.residual) || r.residual > gate)
                     log(@sprintf("    *** RESIDUAL GATE %s %s nt=%d seed=%d resid=%.2e", rtag, name, nt, seed, r.residual))
                     fail_count += 1
                 end
@@ -499,6 +499,13 @@ function main()
         end
         close(io)
         log(@sprintf("REGIME %s done in %.1f min", uppercase(rtag), (time()-rstart)/60))
+    end
+
+    if isempty(all_rows)
+        close(optgap_io)
+        log("FATAL: no measured cells were produced by the selected configurations")
+        write_summary(summary, sha, started, 1)
+        error("Tuolumne benchmark produced no measured cells")
     end
 
     # Cache demo runs only if this partition includes cholesky (the demo config)
@@ -520,6 +527,8 @@ function main()
     write_summary(summary, sha, started, fail_count)
     log(@sprintf("ALL DONE. %d cells, %d flagged/failed. Elapsed %.1f min.",
                  length(all_rows), fail_count, (now()-started).value/60000))
+    fail_count == 0 || error("Tuolumne benchmark finished with $fail_count failed or invalid cells")
+    return nothing
 end
 
 # ---- 12. Aggregates ---------------------------------------------------------

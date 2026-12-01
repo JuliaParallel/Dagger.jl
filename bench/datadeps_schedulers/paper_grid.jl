@@ -138,6 +138,9 @@ function main()
     nts       = smoke ? [parse(Int, get(ENV,"SMOKE_NT","4"))] : NTS
     seeds     = smoke ? (1:1)       : SEEDS
 
+    completed_cells = Ref(0)
+    failed_cells = Ref(0)
+
     open(outcsv, "w") do io
         println(io, CSV_HDR); flush(io)
         for wl in workloads, nt in nts
@@ -160,13 +163,17 @@ function main()
                 r = run_cell(regime, wl, nt, bs, name, seed, ntk)
                 println(io, csv_row(r)); flush(io)
                 gate = get(RESID_GATE, wl, 1e-8)
+                completed_cells[] += 1
+                (r.failed || !isfinite(r.residual) || r.residual > gate) && (failed_cells[] += 1)
                 flag = r.failed ? "  *** FAILED ***" :
-                       (isfinite(r.residual) && r.residual > gate ? "  *** RESIDUAL GATE ***" : "")
+                       (!isfinite(r.residual) || r.residual > gate ? "  *** RESIDUAL GATE ***" : "")
                 @printf("  %-28s seed=%d wall=%.1fms aot=%.1fms resid=%.1e%s\n",
                         name, seed, r.wall_ms, r.aot_ms, r.residual, flag); flush(stdout)
             end
         end
     end
+    completed_cells[] > 0 || error("paper_grid produced no measured cells")
+    failed_cells[] == 0 || error("paper_grid finished with $(failed_cells[]) failed or invalid cells")
     (smoke && get(ENV,"TIMECAP","1")!="0") && verify_time_cap()
     println("paper_grid DONE -> $outcsv")
 end
