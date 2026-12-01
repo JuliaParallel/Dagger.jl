@@ -177,7 +177,7 @@ function with_state(g::DGraph, f, args...; kwargs...)
         @assert !any(x->x isa ELTYPE, args)
         return f(g.state, args...; kwargs...)
     else
-        return fetch(Dagger.@spawn f(g.state, args...; kwargs...))
+        return fetch(Dagger.@spawn scope=Dagger.scope(worker=g.state.handle.owner) f(g.state, args...; kwargs...))
     end
 end
 

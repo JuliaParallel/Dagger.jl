@@ -369,3 +369,24 @@ end
         @test DaggerGraphs.partition_for(g,4) == 1
     end
 end
+
+@testset "Mutable graph state stays on its owner" begin
+    Dagger = DaggerGraphs.Dagger
+    Distributed = DaggerGraphs.Distributed
+    workers = Distributed.addprocs(1;exeflags=`--project=$(dirname(Base.active_project())) -t1`)
+    try
+        Distributed.remotecall_eval(Main,workers,:(using DaggerGraphs))
+        g = DGraph()
+        owner = g.state.handle.owner
+        observed = Dagger.with_options(;scope=Dagger.scope(worker=only(workers))) do
+            DaggerGraphs.with_state(g,state->begin
+                state.frozen[] = true
+                Distributed.myid()
+            end)
+        end
+        @test observed == owner
+        @test fetch(g.state).frozen[]
+    finally
+        Distributed.rmprocs(workers)
+    end
+end
