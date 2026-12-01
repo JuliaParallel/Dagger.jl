@@ -2508,3 +2508,40 @@ end
         @test spec.options.time_util===nothing
     end
 end
+
+mutable struct ReplaySlotCapacityFixture <: Dagger.Processor
+    slots::Int
+end
+Dagger.proc_concurrency(proc::ReplaySlotCapacityFixture)=proc.slots
+@testset "Replay slots retain storage and refresh custom capacity" begin
+    state=Dagger.ScheduleState();proc=ReplaySlotCapacityFixture(2)
+    slots=state.proc_slots[proc]=[4.0,8.0]
+    for capacity in (2,4,1,0,-1)
+        proc.slots=capacity
+        Dagger._reset_replay_slots!(state)
+        @test state.proc_slots[proc]===slots
+        @test length(slots)==max(1,capacity)
+        @test all(iszero,slots)
+    end
+end
+
+@testset "Schedule replay reuses processor slot vectors" begin
+    procs=Dagger.Processor[Dagger.ThreadProc(1,1),Dagger.ThreadProc(1,2)]
+    dag=Dagger.DAGSpec()
+    for id in 1:4
+        Dagger.add_vertex!(dag.g)
+        dag.id_to_spec[id]=Dagger.DTaskSpec(Dagger.Argument[Dagger.Argument(1,identity),Dagger.Argument(2,Val(:slot_reuse))],Dagger.Options())
+        dag.id_to_task[id]=Dagger.DTask(UInt(id),Dagger.ThunkFuture(),Dagger.DTaskMetadata(Any))
+    end
+    snap=Dagger.MT.snapshot(Dagger.MT.global_metrics_cache())
+    cache=Dagger._build_eft_cost_cache(snap,dag,procs)
+    state=Dagger.ScheduleState()
+    for id in 1:4;state.task_proc[id]=procs[mod1(id,2)];end
+    destroyed=Set{Int}()
+    Dagger._replay_schedule!(state,snap,dag,procs,destroyed,cache)
+    finish=copy(state.task_finish_ns)
+    slots=copy(state.proc_slots)
+    Dagger._replay_schedule!(state,snap,dag,procs,destroyed,cache)
+    @test state.task_finish_ns==finish
+    for proc in procs;@test state.proc_slots[proc]===slots[proc];end
+end

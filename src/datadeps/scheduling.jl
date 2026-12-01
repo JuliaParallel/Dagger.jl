@@ -539,6 +539,16 @@ end
 Per-slot completion timestamps for `proc`, allocated on first use with one
 entry per concurrent execution unit. Entries start at `0.0` (idle).
 """
+# Reset replay occupancy while retaining each processor's allocated vector.
+# A custom processor may change capacity between replays, so resize first.
+function _reset_replay_slots!(state::ScheduleState)
+    for (proc, slots) in state.proc_slots
+        resize!(slots, max(1, Dagger.proc_concurrency(proc)))
+        fill!(slots, 0.0)
+    end
+    return nothing
+end
+
 function _slots_for(state::ScheduleState, proc::Processor)
     slots = get(state.proc_slots, proc, nothing)
     if slots === nothing
@@ -1127,7 +1137,7 @@ function _replay_schedule!(state::ScheduleState, snap::MT.MetricsSnapshot,
     # through here.
     empty!(state.task_finish_ns)
     empty!(state.proc_ready_ns)
-    empty!(state.proc_slots)
+    _reset_replay_slots!(state)
 
     @inbounds for idx in 1:nv(dag_spec.g)
         if idx in destroyed
