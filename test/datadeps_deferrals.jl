@@ -99,6 +99,16 @@ end
         end
         @test deferral_test_fetch(caller) isa Dagger.DTaskFailedException
     end
+
+    @testset "nested planning releases its processor while waiting" begin
+        scope = Dagger.ExactScope(Dagger.ThreadProc(1, 1))
+        caller = Dagger.@spawn scope=scope (() -> Dagger.spawn_datadeps(; launch_wait=true) do
+            producer = Dagger.@spawn identity(1)
+            Dagger.@spawn identity(In(producer))
+            :nested_result
+        end)()
+        @test deferral_test_fetch(caller) === :nested_result
+    end
 end
 
 @testset "A worker-owned region waits on the existing task future" begin

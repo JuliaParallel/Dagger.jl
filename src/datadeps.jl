@@ -348,13 +348,15 @@ function wait_deferrals!(state::DataDepsState)
     end
 
     # Wait for upstreams to become ready
-    ready = lock(dstate.cond) do
-        while isempty(dstate.ready)
-            wait(dstate.cond)
+    ready = Sch.thunk_yield() do
+        lock(dstate.cond) do
+            while isempty(dstate.ready)
+                wait(dstate.cond)
+            end
+            snapshot = copy(dstate.ready)
+            empty!(dstate.ready)
+            return snapshot
         end
-        ready = copy(dstate.ready)
-        empty!(dstate.ready)
-        return ready
     end
 
     # The controller retains the original task vector and resume index.

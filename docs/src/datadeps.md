@@ -157,3 +157,20 @@ useful for declaring aliasing with `Diagonal`, `Bidiagonal`, `Tridiagonal`, and
 and thus can't be used to "mask" access to the parent like `UpperTriangular`
 and `UnitLowerTriangular` can (which is valuable for writing memory-efficient,
 generic algorithms in Julia).
+
+Task results can also be arguments to a region's tasks:
+
+```julia
+Dagger.spawn_datadeps(; launch_wait=true) do
+    producer = Dagger.@spawn zeros(4)
+    Dagger.@spawn fill!(InOut(producer), 2)
+end
+```
+
+Planning pauses at the first task with an unfinished task argument, then resumes
+in the chosen task order after that argument finishes. Later tasks do not pass
+the paused task, since the unfinished result's memory and aliases are unknown.
+With `launch_wait=true`, such regions submit tasks progressively so their
+producers can run; regions whose task arguments are already ready retain bulk
+submission. An explicitly enclosing `spawn_bulk` must not buffer producers that
+the region needs to finish.

@@ -23,3 +23,8 @@
    of looking up scheduler-local IDs or registering another future directly.
    Waiting preserves failed-producer notification without fetching its value;
    normal argument resolution remains responsible for propagating the failure.
+
+5. Planning inside a Dagger task must release processor occupancy while it
+   waits for an unfinished input. A bare condition wait deschedules the Julia
+   task but keeps its Dagger occupancy, so children pinned to the same processor
+   cannot start. Wrap the condition wait in `Sch.thunk_yield`, as task futures do.
