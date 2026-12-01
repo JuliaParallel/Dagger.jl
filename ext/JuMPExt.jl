@@ -28,7 +28,7 @@ function Dagger.datadeps_create_schedule(sched::JuMPScheduler, state, specs_task
     # and the time it will take to transfer data between processors
     task_times = zeros(UInt64, ntasks, nprocs)
     xfer_times = zeros(Int, nprocs, nprocs)
-    lock(MT.GLOBAL_METRICS_CACHE) do cache
+    MT.global_metrics_cache() do cache
         for (spec, task) in specs_tasks
             id = task_to_id[task]
             for p in 1:nprocs

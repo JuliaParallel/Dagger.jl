@@ -23,3 +23,14 @@ end
     @test first isa UInt64
     @test MT.stop_metric(MT.ThreadTimeMetric(), first) isa UInt64
 end
+
+@testset "Global metrics cache helper" begin
+    @test MT.global_metrics_cache(identity) === MT.GLOBAL_METRICS_CACHE
+    MT.global_metrics_cache() do global_cache
+        local_cache = MT.MetricsCache()
+        MT.with_metrics(()->42, (MT.TimeMetric(),), Main, :completion_probe, :task, MT.SyncInto(local_cache))
+        MT.sync_results_into!(global_cache, local_cache)
+        @test MT.cache_lookup(global_cache, Main, :completion_probe, :task, MT.TimeMetric()) isa UInt64
+        delete!(global_cache.results, (Main, :completion_probe))
+    end
+end

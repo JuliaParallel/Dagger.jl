@@ -1728,7 +1728,7 @@ function do_task(to_proc, task_desc)
         RemoteException(myid(), CapturedException(ex, bt))
     end
 
-    lock(MT.GLOBAL_METRICS_CACHE) do global_cache
+    MT.global_metrics_cache() do global_cache
         MT.sync_results_into!(global_cache, local_cache)
     end
 
