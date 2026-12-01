@@ -133,7 +133,7 @@ end
 
 Run `f(i, args...)` for every `i` in `1:n` and wait for all of it; rethrows the first failure.
 Returns the number of indices each worker took (see [`dynamic_for_async`](@ref)), whose sum is `n`. Called from inside a task, this blocks that task until the
-workers are done and the task keeps its processor meanwhile; from a task, prefer
+workers are done, yielding its processor occupancy while waiting; from a task, prefer
 `dynamic_for_async` and hand the returned tasks to a follow-up task as arguments.
 """
 function dynamic_for(f, n::Integer, args...; kwargs...)
