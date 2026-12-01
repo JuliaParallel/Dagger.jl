@@ -2011,7 +2011,7 @@ end
         greedy_schedule!(greedy_seed, snap, dag_spec, all_procs)
 
         ig_seed = copy(greedy_seed)
-        iterated_greedy_schedule!(ig_seed, snap, dag_spec, all_procs;
+        ig_seed = iterated_greedy_schedule!(ig_seed, snap, dag_spec, all_procs;
                                    rng=MersenneTwister(99))
 
         if greedy_seed.task_proc != ig_seed.task_proc ||
@@ -2448,7 +2448,7 @@ end
             greedy_cost = cost_of_schedule(greedy_state)
 
             ig_state = copy(greedy_state)
-            iterated_greedy_schedule!(ig_state, snap, dag_spec, all_procs;
+            ig_state = iterated_greedy_schedule!(ig_state, snap, dag_spec, all_procs;
                                        n_iters=16, destroy_frac=0.3,
                                        rng=MersenneTwister(2026))
             ig_cost = cost_of_schedule(ig_state)
