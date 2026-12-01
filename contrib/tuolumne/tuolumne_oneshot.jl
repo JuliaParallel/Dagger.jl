@@ -145,10 +145,10 @@ end
 _milp_ext() = Base.get_extension(Dagger, :JuMPExt)
 function milp_instrumentation_ok()
     ext = _milp_ext()
-    return ext !== nothing && isdefined(ext, :LAST_MILP_SOLVE)
+    return ext !== nothing && isdefined(ext, :_reset_milp_solve_info!) && isdefined(ext, :_read_milp_solve_info)
 end
-reset_milp_info!() = (ext = _milp_ext(); ext === nothing || (ext.LAST_MILP_SOLVE[] = ("NONE", NaN)); nothing)
-read_milp_info()   = (ext = _milp_ext(); ext === nothing ? ("NA", NaN) : ext.LAST_MILP_SOLVE[])
+reset_milp_info!() = (ext = _milp_ext(); ext === nothing || ext._reset_milp_solve_info!(); nothing)
+read_milp_info()   = (ext = _milp_ext(); ext === nothing ? ("NA", NaN) : ext._read_milp_solve_info())
 
 # ---- 4. Node topology from the workers Dagger sees --------------------------
 struct Topology

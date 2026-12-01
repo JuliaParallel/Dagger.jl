@@ -2838,3 +2838,22 @@ end
     @test !Dagger.datadeps_plan_informed(cold,Dagger.DAGSpec())
     @test similar(wrapper).last_aot_ns===wrapper.last_aot_ns
 end
+
+@static if Base.find_package("JuMP") !== nothing && Base.find_package("HiGHS") !== nothing
+    @testset "MILP benchmark solve diagnostics" begin
+        extension=Base.get_extension(Dagger,:JuMPExt)
+        extension._reset_milp_solve_info!()
+        status,objective=extension._read_milp_solve_info()
+        @test status=="NONE" && isnan(objective)
+        scheduler=Dagger.JuMPScheduler(HiGHS.Optimizer;time_limit_sec=10.0)
+        empty!(Dagger.datadeps_schedule_cache(scheduler))
+        A=zeros(4)
+        Dagger.spawn_datadeps(;scheduler=scheduler,hierarchical=false) do
+            Dagger.@spawn fill!(Dagger.InOut(A),1.0)
+        end
+        status,objective=extension._read_milp_solve_info()
+        @test A==ones(4)
+        @test status=="OPTIMAL"
+        @test isfinite(objective)
+    end
+end

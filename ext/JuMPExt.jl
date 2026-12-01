@@ -20,6 +20,32 @@ import Dagger.Sch
 import Dagger.MetricsTracker as MT
 import Graphs: nv, outdegree, edges, src, dst
 
+# Last completed solve diagnostics for the serial research harnesses. The
+# lock protects the shared tuple when independent regions plan concurrently.
+const _MILP_SOLVE_INFO_LOCK = ReentrantLock()
+const _LAST_MILP_SOLVE_INFO = Ref{Tuple{String,Float64}}(("NONE", NaN))
+
+"""Reset the extension's last-solve diagnostic before a benchmark cell."""
+function _reset_milp_solve_info!()
+    lock(_MILP_SOLVE_INFO_LOCK) do
+        _LAST_MILP_SOLVE_INFO[] = ("NONE", NaN)
+    end
+    return
+end
+"""Read the last solve's termination status and incumbent objective, if any."""
+function _read_milp_solve_info()
+    return lock(_MILP_SOLVE_INFO_LOCK) do
+        _LAST_MILP_SOLVE_INFO[]
+    end
+end
+"""Publish one completed solve; absent incumbents have a NaN objective."""
+function _record_milp_solve_info!(status, objective::Float64)
+    lock(_MILP_SOLVE_INFO_LOCK) do
+        _LAST_MILP_SOLVE_INFO[] = (string(status), objective)
+    end
+    return
+end
+
 function _milp_compatible_procs(spec, all_procs::Vector{Dagger.Processor})
     task_scope = @something(spec.options.compute_scope, spec.options.scope, DefaultScope())
     return filter(p -> proc_in_scope(p, task_scope), all_procs)
@@ -51,6 +77,7 @@ end
 const JUMP_MAX_ASSIGNMENT_VARS = 10_000
 
 function Dagger.datadeps_schedule_dag_aot!(sched::JuMPScheduler, schedule, dag_spec, all_procs, all_scope)
+    _reset_milp_solve_info!()
     n_tasks = nv(dag_spec.g)
     n_tasks == 0 && return
 
@@ -184,6 +211,7 @@ function Dagger.datadeps_schedule_dag_aot!(sched::JuMPScheduler, schedule, dag_s
     optimize!(model)
 
     status = termination_status(model)
+    _record_milp_solve_info!(status, has_values(model) ? Float64(objective_value(model)) : NaN)
     if !(status == MOI.OPTIMAL || status == MOI.TIME_LIMIT)
         throw(Sch.SchedulingException("JuMPScheduler: solver returned $status; no feasible schedule found"))
     end

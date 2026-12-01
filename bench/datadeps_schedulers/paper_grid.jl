@@ -39,11 +39,11 @@ end
 
 milp_ext() = Base.get_extension(Dagger, :JuMPExt)
 function reset_milp_info!()
-    ext = milp_ext(); ext === nothing || (ext.LAST_MILP_SOLVE[] = ("NONE", NaN))
+    ext = milp_ext(); ext === nothing || ext._reset_milp_solve_info!()
 end
 function read_milp_info()
     ext = milp_ext(); ext === nothing && return ("NA", NaN)
-    return ext.LAST_MILP_SOLVE[]
+    return ext._read_milp_solve_info()
 end
 
 # n_tasks (full-DAG K) captured once per (workload, nt, bs): deterministic in
