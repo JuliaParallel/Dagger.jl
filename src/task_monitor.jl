@@ -8,7 +8,7 @@ mutable struct MonitorTaskQueue <: AbstractTaskQueue
     prune_at::Int
     MonitorTaskQueue(upper_queue::AbstractTaskQueue) = new(upper_queue, WeakRef[], MONITOR_PRUNE_MIN)
 end
-MonitorTaskQueue() = MonitorTaskQueue(get_options(:task_queue, EagerTaskQueue()))
+MonitorTaskQueue() = MonitorTaskQueue(get_options(:task_queue, DefaultTaskQueue()))
 
 function monitor_task_pending(task_weak::WeakRef)
     task = task_weak.value
@@ -27,20 +27,20 @@ function track_monitor_task!(queue::MonitorTaskQueue, task)
     push!(queue.running_tasks, WeakRef(task))
     return
 end
-function enqueue!(queue::MonitorTaskQueue, spec::Pair{EagerTaskSpec,EagerThunk})
-    track_monitor_task!(queue, spec[2])
-    enqueue!(queue.upper_queue, spec)
+function enqueue!(queue::MonitorTaskQueue, pair::DTaskPair)
+    track_monitor_task!(queue, pair.task)
+    enqueue!(queue.upper_queue, pair)
 end
 
-function enqueue!(queue::MonitorTaskQueue, specs::Vector{Pair{EagerTaskSpec,EagerThunk}})
-    for (_, task) in specs
-        track_monitor_task!(queue, task)
+function enqueue!(queue::MonitorTaskQueue, pairs::Vector{DTaskPair})
+    for pair in pairs
+        track_monitor_task!(queue, pair.task)
     end
-    enqueue!(queue.upper_queue, specs)
+    enqueue!(queue.upper_queue, pairs)
 end
 
 # The long-lived default must not capture whichever scoped queue first needs it.
-const MONITOR_QUEUE = TaskLocalValue{MonitorTaskQueue}(() -> MonitorTaskQueue(EagerTaskQueue()))
+const MONITOR_QUEUE = TaskLocalValue{MonitorTaskQueue}(() -> MonitorTaskQueue(DefaultTaskQueue()))
 
 """
     monitor() -> nothing

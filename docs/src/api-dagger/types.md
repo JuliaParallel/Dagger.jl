@@ -10,20 +10,27 @@ Pages = ["types.md"]
 ## Task Types
 ```@docs
 Thunk
-EagerThunk
+DTask
 ```
 
 ## Task Options Types
-```
+```@docs
 Options
-Sch.ThunkOptions
 Sch.SchedulerOptions
 ```
 
 ## Data Management Types
-```
+```@docs
 Chunk
 Shard
+```
+
+## Data Dependencies Types
+```@docs
+In
+Out
+InOut
+Deps
 ```
 
 ## Processor Types
@@ -62,4 +69,7 @@ UnitDomain
 Events.BytesAllocd
 Events.ProcessorSaturation
 Events.WorkerSaturation
+Events.GCStats
+Events.LockContentionMetrics
+Events.CompileTimeMetrics
 ```

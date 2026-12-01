@@ -14,7 +14,7 @@ queues".
 A task queue in Dagger is an object that can be configured to accept unlaunched
 tasks from `@spawn`/`spawn` and either modify them or delay their launching
 arbitrarily. By default, a task-local `MonitorTaskQueue` records submitted handles
-and forwards them to `EagerTaskQueue`, which submits tasks into the scheduler
+and forwards them to `DefaultTaskQueue`, which submits tasks into the scheduler
 before `@spawn`/`spawn` returns. The standard queue helpers retain this monitored
 parent unless an explicit task queue is selected. Dagger also has an
 `InOrderTaskQueue`, which ensures that tasks enqueued through it execute sequentially with respect to

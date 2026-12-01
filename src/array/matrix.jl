@@ -1,54 +1,22 @@
-struct Transpose{T,N} <: ArrayOp{T,N}
-    f::Function
-    input::ArrayOp
-end
+# Transpose/Adjoint
 
-function Transpose(f,x::ArrayOp)
-    @assert 1 <= ndims(x) && ndims(x) <= 2
-    Transpose{eltype(x), 2}(f,x)
-end
-function size(x::Transpose)
-    sz = size(x.input)
-    if length(sz) == 1
-        (1, sz[1])
-    else
-        (sz[2], sz[1])
+function copydiag(f, A::DArray{T, 2}) where T
+    Ac = A.chunks
+    Ac_copy = Matrix{DTask}(undef, size(Ac, 2), size(Ac, 1))
+    _copytile(f, Ac) = copy(f(Ac))
+    for i in 1:size(Ac, 1), j in 1:size(Ac, 2)
+        Ac_copy[j, i] = Dagger.@spawn _copytile(f, Ac[i, j])
     end
+    return DArray(T, ArrayDomain(1:size(A,2), 1:size(A,1)), domainchunks(A)', Ac_copy, A.partitioning)
 end
+Base.fetch(A::Adjoint{T, <:DArray{T, 2}}) where T = copydiag(Adjoint, parent(A))
+Base.fetch(A::Transpose{T, <:DArray{T, 2}}) where T = copydiag(Transpose, parent(A))
+Base.copy(A::Adjoint{T, <:DArray{T, 2}}) where T = fetch(A)
+Base.copy(A::Transpose{T, <:DArray{T, 2}}) where T = fetch(A)
+Base.collect(A::Adjoint{T, <:DArray{T, 2}}) where T = collect(copy(A))
+Base.collect(A::Transpose{T, <:DArray{T, 2}}) where T = collect(copy(A))
 
-transpose(x::ArrayOp) = _to_darray(Transpose(transpose, x))
-transpose(x::Union{Chunk, EagerThunk}) = @spawn transpose(x)
-
-adjoint(x::ArrayOp) = _to_darray(Transpose(adjoint, x))
-adjoint(x::Union{Chunk, EagerThunk}) = @spawn adjoint(x)
-
-function adjoint(x::ArrayDomain{2})
-    d = indexes(x)
-    ArrayDomain(d[2], d[1])
-end
-function adjoint(x::ArrayDomain{1})
-    d = indexes(x)
-    ArrayDomain(1:1, d[1])
-end
-
-function adjoint(x::Blocks{2})
-    d = x.blocksize
-    Blocks(d[2], d[1])
-end
-function adjoint(x::Blocks{1})
-    d = x.blocksize
-    Blocks(1, d[1])
-end
-
-function _ctranspose(x::AbstractArray)
-    Any[Dagger.@spawn(adjoint(x[j,i])) for i=1:size(x,2), j=1:size(x,1)]
-end
-
-function stage(ctx::Context, node::Transpose)
-    inp = stage(ctx, node.input)
-    thunks = _ctranspose(chunks(inp))
-    return DArray(eltype(inp), domain(inp)', domainchunks(inp)', thunks, inp.partitioning', inp.concat)
-end
+# Matrix-(Matrix/Vector) multiply
 
 import Base: *, +
 
@@ -67,10 +35,9 @@ end
 size(x::MatMul) = mul_size(x.a, x.b)
 MatMul(a,b) =
     MatMul{promote_type(eltype(a), eltype(b)), length(mul_size(a,b))}(a,b)
-(*)(a::ArrayOp, b::ArrayOp) = _to_darray(MatMul(a,b))
+
 # Bonus method for matrix-vector multiplication
 (*)(a::ArrayOp, b::Vector) = _to_darray(MatMul(a,PromotePartition(b)))
-(*)(a::AbstractArray, b::ArrayOp) = _to_darray(MatMul(PromotePartition(a), b))
 
 function (*)(a::ArrayDomain{2}, b::ArrayDomain{2})
     if size(a, 2) != size(b, 1)
@@ -99,7 +66,7 @@ function (+)(a::ArrayDomain, b::ArrayDomain)
 end
 
 struct BinaryComputeOp{F} end
-BinaryComputeOp{F}(x::Union{Chunk,EagerThunk}, y::Union{Chunk,EagerThunk}) where F = @spawn F(x, y)
+BinaryComputeOp{F}(x::Union{Chunk,DTask}, y::Union{Chunk,DTask}) where F = @spawn F(x, y)
 BinaryComputeOp{F}(x, y) where F = F(x, y)
 
 const AddComputeOp = BinaryComputeOp{+}
@@ -190,7 +157,7 @@ function stage(ctx::Context, mul::MatMul{T,N}) where {T,N}
     # TODO: Pick a better partitioning
     p = ndims(a) == N ? a.partitioning : b.partitioning
     DArray(ET, d, domainchunks(a)*domainchunks(b),
-           _mul(chunks(a), chunks(b); T=Any), p)
+           _mul(chunks(a), chunks(b); T=DTask), p)
 end
 
 Base.power_by_squaring(x::DArray, i::Int) = foldl(*, ntuple(idx->x, i))
@@ -223,7 +190,7 @@ function stage_operand(ctx::Context, ::Scale, a, b)
 end
 
 function _scale(l, r)
-    res = similar(r, Any)
+    res = similar(r, DTask)
     for i=1:length(l)
         res[i,:] = map(x->Dagger.spawn((a,b) -> Diagonal(a)*b, l[i], x), r[i,:])
     end
@@ -268,7 +235,11 @@ function stage(ctx::Context, c::Concat)
     inp = Any[stage(ctx, x) for x in c.inputs]
 
     dmns = map(domain, inp)
-    dims = [[i == c.axis ? 0 : i for i in size(d)] for d in dmns]
+    # Zero out the concat axis so only the *other* dimensions are compared: inputs
+    # are compatible iff they agree on every dimension except the one we cat along.
+    # (`enumerate` is required here; iterating `size(d)` directly compares dimension
+    # sizes against the axis number, which spuriously fails for unequal block sizes.)
+    dims = [[i == c.axis ? 0 : s for (i, s) in enumerate(size(d))] for d in dmns]
     if !all(map(x -> x == dims[1], dims[2:end]))
         error("Inputs to cat do not have compatible dimensions.")
     end

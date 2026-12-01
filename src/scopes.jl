@@ -4,8 +4,11 @@ abstract type AbstractScope end
 
 "Widest scope that contains all processors."
 struct AnyScope <: AbstractScope end
+proc_in_scope(::Processor, ::AnyScope) = true
 
 abstract type AbstractScopeTaint end
+proc_in_scope(proc::Processor, scope::AbstractScope) =
+    !isa(constrain(scope, ExactScope(proc)), InvalidScope)
 
 "Taints a scope for later evaluation."
 struct TaintScope <: AbstractScope
@@ -20,8 +23,11 @@ Base.:(==)(ts1::TaintScope, ts2::TaintScope) =
 struct DefaultEnabledTaint <: AbstractScopeTaint end
 
 "Default scope that contains the set of `default_enabled` processors."
-DefaultScope() = TaintScope(AnyScope(),
-                            Set{AbstractScopeTaint}([DefaultEnabledTaint()]))
+# Singleton: `TaintScope` and its taint set are never mutated, so all callers
+# can share one instance instead of allocating a fresh Set per call.
+const DEFAULT_SCOPE_INSTANCE = TaintScope(AnyScope(),
+                                          Set{AbstractScopeTaint}([DefaultEnabledTaint()]))
+DefaultScope() = DEFAULT_SCOPE_INSTANCE
 
 "Union of two or more scopes."
 struct UnionScope <: AbstractScope
@@ -37,6 +43,9 @@ struct UnionScope <: AbstractScope
                 push!(scope_set, scope)
             end
         end
+        if isempty(scope_set)
+            throw(ArgumentError("Cannot construct UnionScope with no inner scopes"))
+        end
         return new((collect(scope_set)...,))
     end
 end
@@ -44,13 +53,14 @@ UnionScope(scopes...) = UnionScope((scopes...,))
 UnionScope(scopes::Vector{<:AbstractScope}) = UnionScope((scopes...,))
 UnionScope(s::AbstractScope) = UnionScope((s,))
 UnionScope() = UnionScope(())
+proc_in_scope(proc::Processor, scope::UnionScope) =
+    any(subscope->proc_in_scope(proc, subscope), scope.scopes)
 
 function Base.:(==)(us1::UnionScope, us2::UnionScope)
     if length(us1.scopes) != length(us2.scopes)
         return false
     end
-    scopes = Set{AbstractScope}()
-    for scope in us2.scopes
+    for scope in us1.scopes
         if !(scope in us2.scopes)
             return false
         end
@@ -78,12 +88,14 @@ function ProcessScope(wid::Integer)
 end
 ProcessScope(p::OSProc) = ProcessScope(p.pid)
 ProcessScope() = ProcessScope(myid())
+proc_in_scope(proc::Processor, scope::ProcessScope) =
+    root_worker_id(proc) == scope.wid
 
 struct ProcessorTypeTaint{T} <: AbstractScopeTaint end
 
 "Scoped to any processor with a given supertype."
-ProcessorTypeScope(T) =
-    TaintScope(AnyScope(),
+ProcessorTypeScope(T, inner_scope=AnyScope()) =
+    TaintScope(inner_scope,
                Set{AbstractScopeTaint}([ProcessorTypeTaint{T}()]))
 
 "Scoped to a specific processor."
@@ -91,13 +103,15 @@ struct ExactScope <: AbstractScope
     parent::ProcessScope
     processor::Processor
 end
-ExactScope(proc) = ExactScope(ProcessScope(get_parent(proc).pid), proc)
+ExactScope(proc) = ExactScope(ProcessScope(root_worker_id(get_parent(proc))), proc)
+proc_in_scope(proc::Processor, scope::ExactScope) = proc == scope.processor
 
 "Indicates that the applied scopes `x` and `y` are incompatible."
 struct InvalidScope <: AbstractScope
     x::AbstractScope
     y::AbstractScope
 end
+proc_in_scope(::Processor, ::InvalidScope) = false
 
 # Show methods
 
@@ -150,8 +164,8 @@ Constructs a scope that is the intersection of scopes `x` and `y`.
 constrain(x, y) = x < y ? constrain(y, x) : throw(MethodError(constrain, x, y))
 
 Base.isless(::AnyScope, ::AnyScope) = false
-Base.isless(::AnyScope, x) = false
-Base.isless(x, ::AnyScope) = true
+Base.isless(::AnyScope, ::AbstractScope) = false
+Base.isless(::AbstractScope, ::AnyScope) = true
 constrain(::AnyScope, ::AnyScope) = AnyScope()
 constrain(::AnyScope, y) = y
 
@@ -161,8 +175,8 @@ taint_match(::DefaultEnabledTaint, x::Processor) = default_enabled(x)
 taint_match(::ProcessorTypeTaint{T}, x::Processor) where T = x isa T
 Base.isless(::TaintScope, ::TaintScope) = false
 Base.isless(::TaintScope, ::AnyScope) = true
-Base.isless(::TaintScope, x) = false
-Base.isless(x, ::TaintScope) = true
+Base.isless(::TaintScope, ::AbstractScope) = false
+Base.isless(::AbstractScope, ::TaintScope) = true
 function constrain(x::TaintScope, y::TaintScope)
     scope = constrain(x.scope, y.scope)
     if scope isa InvalidScope
@@ -239,6 +253,17 @@ constrain(x::ProcessScope, y::ExactScope) =
     x == y.parent ? y : InvalidScope(x, y)
 constrain(x::NodeScope, y::ExactScope) =
     x == y.parent.parent ? y : InvalidScope(x, y)
+
+
+function constrain(scope1, scope2, scopes...)
+    scope1 = constrain(scope1, scope2)
+    scope1 isa InvalidScope && return scope1
+    for s in scopes
+        scope1 = constrain(scope1, s)
+        scope1 isa InvalidScope && return scope1
+    end
+    return scope1
+end
 
 ### Scopes helper
 
@@ -318,47 +343,86 @@ function to_scope(sc::NamedTuple)
         return to_scope(Val(max_prec_key), sc)
     end
 
+    all_workers = false
     workers = if haskey(sc, :worker)
         Int[sc.worker]
     elseif haskey(sc, :workers)
-        Int[sc.workers...]
+        if sc.workers == Colon()
+            all_workers = true
+            nothing
+        else
+            Int[sc.workers...]
+        end
     else
+        all_workers = true
         nothing
     end
+
+    all_threads = false
+    want_threads = false
     threads = if haskey(sc, :thread)
+        want_threads = true
         Int[sc.thread]
     elseif haskey(sc, :threads)
-        Int[sc.threads...]
+        want_threads = true
+        if sc.threads == Colon()
+            all_threads = true
+            nothing
+        else
+            Int[sc.threads...]
+        end
     else
+        all_threads = true
         nothing
     end
 
     # Simple cases
+    if workers !== nothing && isempty(workers)
+        throw(ArgumentError("Cannot construct scope with workers=[]"))
+    end
+    if threads !== nothing && isempty(threads)
+        throw(ArgumentError("Cannot construct scope with threads=[]"))
+    end
     if workers !== nothing && threads !== nothing
         subscopes = AbstractScope[]
         for w in workers, t in threads
             push!(subscopes, ExactScope(ThreadProc(w, t)))
         end
         return simplified_union_scope(subscopes)
-    elseif workers !== nothing && threads === nothing
-        subscopes = AbstractScope[ProcessScope(w) for w in workers]
-        return simplified_union_scope(subscopes)
+    end
+    if workers !== nothing && threads === nothing
+        subscopes = simplified_union_scope(AbstractScope[ProcessScope(w) for w in workers])
+        if all_threads
+            return constrain(subscopes, ProcessorTypeScope(ThreadProc))
+        else
+            return subscopes
+        end
+    end
+    if all_threads && want_threads
+        if all_workers
+            return ProcessorTypeScope(ThreadProc)
+        end
+        return UnionScope([ProcessorTypeScope(ThreadProc, ProcessScope(w)) for w in workers])
     end
 
     # More complex cases that require querying the cluster
     # FIXME: Use per-field scope taint
     if workers === nothing
-        workers = procs()
+        workers = map(p->p.pid, filter(p->p isa OSProc, procs(Dagger.Sch.eager_context())))
     end
     subscopes = AbstractScope[]
     for w in workers
-        if threads === nothing
-            threads = map(c->c.tid,
-                          filter(c->c isa ThreadProc,
-                                 collect(children(OSProc(w)))))
-        end
-        for t in threads
-            push!(subscopes, ExactScope(ThreadProc(w, t)))
+        if want_threads
+            if threads === nothing
+                threads = map(c->c.tid,
+                              filter(c->c isa ThreadProc,
+                                     collect(children(OSProc(w)))))
+            end
+            for t in threads
+                push!(subscopes, ExactScope(ThreadProc(w, t)))
+            end
+        else
+            push!(subscopes, ProcessScope(w))
         end
     end
     return simplified_union_scope(subscopes)
@@ -373,3 +437,82 @@ to_scope(::Val{key}, sc::NamedTuple) where key =
 
 # Base case for all Dagger-owned keys
 scope_key_precedence(::Val) = 0
+
+### GPU scope helpers
+#
+# Shared by each GPU extension's `to_scope(::Val{:xxx_gpus}, sc)` handler (e.g.
+# `cuda_gpus`, `rocm_gpus`, ...). A single `gpu_scope` name is extended per
+# acceleration kind (multiple dispatch on a trailing `Val{kind}` argument,
+# `kind` being whatever `accel_kind`/`accelerate!` use, e.g. `:distributed`/
+# `:mpi`), so adding a new SPMD-style backend (UCX, LCI, ...) just means
+# adding one more `gpu_scope(..., ::Val{:their_kind})` method — no new
+# per-backend function name, and no reaching into extensions, required here.
+
+"""
+    gpu_scope(DeviceProc::Type{<:Processor}, dev_id::Function, dev_ids, sc::NamedTuple) -> AbstractScope
+
+Constructs a scope containing every `DeviceProc` processor whose device index
+(`dev_id(proc)`) is in `dev_ids` (or all of them, if `dev_ids == Colon()`).
+
+- If `worker`/`workers` is present in `sc`, always constructs a Distributed-specific scope
+  (restricted to those workers).
+- Else if `mpi_rank`/`mpi_ranks` is present in `sc`, always constructs an MPI-specific scope
+  (restricted to those ranks), even if `current_acceleration()` hasn't been
+  switched to MPI yet.
+- Otherwise, dispatches on `accel_kind(current_acceleration())`.
+"""
+function gpu_scope(DeviceProc::Type{<:Processor}, dev_id::Function, dev_ids, sc::NamedTuple)
+    if haskey(sc, :worker) || haskey(sc, :workers)
+        return gpu_scope(DeviceProc, dev_id, dev_ids, sc, Val(:distributed))
+    elseif haskey(sc, :mpi_rank) || haskey(sc, :mpi_ranks)
+        return gpu_scope(DeviceProc, dev_id, dev_ids, sc, Val(:mpi))
+    else
+        return gpu_scope(DeviceProc, dev_id, dev_ids, sc, Val(accel_kind(current_acceleration())))
+    end
+end
+
+function gpu_scope(DeviceProc::Type{<:Processor}, dev_id::Function, dev_ids, sc::NamedTuple, ::Val{:distributed})
+    workers = if haskey(sc, :worker)
+        Int[sc.worker]
+    elseif haskey(sc, :workers) && sc.workers != Colon()
+        Int[sc.workers...]
+    else
+        map(gproc->gproc.pid, procs(Dagger.Sch.eager_context()))
+    end
+    scopes = ExactScope[]
+    for worker in workers
+        for proc in get_processors(OSProc(worker))
+            proc isa DeviceProc || continue
+            if dev_ids == Colon() || dev_id(proc) in dev_ids
+                push!(scopes, ExactScope(proc))
+            end
+        end
+    end
+    return UnionScope(scopes)
+end
+
+gpu_scope(::Type{<:Processor}, ::Function, dev_ids, ::NamedTuple, ::Val{kind}) where kind =
+    throw(ArgumentError("No GPU scope construction registered for acceleration kind: $(repr(kind)) (is the relevant package loaded?)"))
+
+### Scope comparison helpers
+
+function Base.issetequal(scopes::AbstractScope...)
+    scope1 = scopes[1]
+    scope1_procs = Dagger.compatible_processors(scope1)
+    for scope2 in scopes[2:end]
+        scope2_procs = Dagger.compatible_processors(scope2)
+        if !issetequal(scope1_procs, scope2_procs)
+            return false
+        end
+    end
+    return true
+end
+
+function Base.issubset(scope1::AbstractScope, scope2::AbstractScope)
+    scope1_procs = compatible_processors(scope1)
+    scope2_procs = compatible_processors(scope2)
+    for proc in scope1_procs
+        proc in scope2_procs || return false
+    end
+    return true
+end
