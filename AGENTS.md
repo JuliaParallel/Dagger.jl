@@ -1287,3 +1287,10 @@ this section verbatim). Each entry is one bullet starting with `- `.
     Observe ownership before cancellation while the release lock is held,
     then unlock before waiting for executor cleanup: detached delivery may
     need that lock in order to unwind.
+
+117. **A lending signature default carries the same promise as `lend=true`.**
+    Add `lend` to the explicit default fill list and grow its memo together.
+    Preserve explicit `false` before looking up a default, and keep scoped
+    overrides and pooled Options resets intact. Test the filled options in
+    real tasks with delegation disabled when the fixture inspects task-local
+    state; that introspection is not itself a pure lendable function.

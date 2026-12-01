@@ -408,6 +408,9 @@ never lent. `slots` limits how many lendable tasks a rank runs at once, and `max
 arguments at home. [`Dagger.disable_delegation!`](@ref) undoes it (collective); tasks still lent at that moment
 fail with an error.
 
+A signature default such as `Dagger.@option :lend f(Int) = true` makes the same purity
+promise; an explicit `lend=false` overrides it.
+
 `max_bytes` estimates storage of positional and keyword argument values, including
 isbits values. It excludes the function and serialization framing.
 
