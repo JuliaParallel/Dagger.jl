@@ -1217,3 +1217,10 @@ this section verbatim). Each entry is one bullet starting with `- `.
     the protocol alone is not enough for them. Test with a remote reader
     *and* a remote writer, in both orders: in one process every slot is the
     argument itself, so none of this is visible.
+
+109. **Locking writers does not protect an unlocked dictionary reader.** Lazy
+     logging-category registration can resize its ID dictionary while another
+     thread is looking up an existing category, causing a missing key or an
+     undefined reference. Publish a complete new dictionary with release/acquire
+     ordering and never mutate an already published snapshot. The 64-category
+     limit bounds cold copying; warmed lookups need neither a lock nor a copy.

@@ -9,18 +9,30 @@ shape at collect time.
 abstract type LogCategory end
 
 const _CATEGORY_LOCK = Threads.SpinLock()
-const _CATEGORY_IDS = Dict{Type,UInt8}()
+mutable struct CategoryIdRegistry
+    @atomic ids::Dict{Type,UInt8}
+end
+const _CATEGORY_IDS = CategoryIdRegistry(Dict{Type,UInt8}())
+# These vectors are only accessed by writers holding _CATEGORY_LOCK.
 const _CATEGORY_TYPES = Type[]
 const _CATEGORY_SYMBOLS = Symbol[]
 
+@inline category_ids_snapshot() = @atomic :acquire _CATEGORY_IDS.ids
+
 function register_category!(::Type{C}, name::Symbol) where C <: LogCategory
     @lock _CATEGORY_LOCK begin
-        haskey(_CATEGORY_IDS, C) && return _CATEGORY_IDS[C]
+        previous = category_ids_snapshot()
+        existing = get(previous, C, nothing)
+        existing === nothing || return existing
         length(_CATEGORY_TYPES) < 64 || error("TimespanLogging supports at most 64 categories")
         id = UInt8(length(_CATEGORY_TYPES))
+        # Readers never lock, so never mutate a published Dict. Registration
+        # happens at most 64 times; copying stays bounded and off the hot path.
+        ids = copy(previous)
+        ids[C] = id
         push!(_CATEGORY_TYPES, C)
         push!(_CATEGORY_SYMBOLS, name)
-        _CATEGORY_IDS[C] = id
+        @atomic :release _CATEGORY_IDS.ids = ids
         return id
     end
 end
@@ -34,7 +46,9 @@ package's precompilation (those mutations would be discarded when
 TimespanLogging loads from its own image).
 """
 function category_id(::Type{C}) where C <: LogCategory
-    haskey(_CATEGORY_IDS, C) && return _CATEGORY_IDS[C]
+    ids = category_ids_snapshot()
+    id = get(ids, C, nothing)
+    id === nothing || return id
     return register_category!(C, category_symbol(C))
 end
 
