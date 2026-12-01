@@ -1217,3 +1217,23 @@ this section verbatim). Each entry is one bullet starting with `- `.
     the protocol alone is not enough for them. Test with a remote reader
     *and* a remote writer, in both orders: in one process every slot is the
     argument itself, so none of this is visible.
+
+109. **Collective planners must compare every input before scheduling.** A
+    rank-local `tolerance` or `max_moves` can make one rank return while another
+    launches migration tasks that require all ranks, hanging the job. Compare
+    owners and every planning option together in an unconditional handshake;
+    optional inputs must not change how many handshakes each rank enters.
+
+110. **Uniformity checks must preserve the precision the planner uses.**
+    Converting `horizon::Real` to Float64 before hashing made distinct BigFloat
+    horizons compare equal while they chose different sides of a move's
+    break-even threshold. Compare the original value when the planner uses
+    it unchanged; normalize only inputs that the planner itself normalizes.
+
+
+111. **A collective plan hash must bind arithmetic representation as well as value.**
+    Equal Float64 and BigFloat options can hash alike while rounding a break-even
+    product differently. Unnormalized options must agree in type; BigFloat also
+    needs stored precision and the active precision/rounding context. Bind scalar
+    versus vector option forms when their planner validation differs. Otherwise
+    one rank may accept or choose a migration that its peers never enter.
