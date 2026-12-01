@@ -6,6 +6,14 @@ struct JournalEntry
     value::Any
 end
 
+"""
+    JournalDeletion()
+
+Internal journal tombstone for an explicitly removed sample. Replay deletes that
+key from its metric storage instead of treating the marker as a sample value.
+"""
+struct JournalDeletion end
+
 mutable struct MetricsJournal
     const path::String
     const base_path::String
@@ -216,7 +224,11 @@ function load_metrics!(cache::MetricsCache, path::String)
             K = typeof(entry.key)
             ctx = pending_context!(c, entry.context[1], entry.context[2], K)
             storage = get_or_create_storage!(ctx, entry.metric)
-            set_metric_value!(storage, entry.key, entry.value)
+            if entry.value isa JournalDeletion
+                delete_metric_value!(storage, entry.key)
+            else
+                set_metric_value!(storage, entry.key, entry.value)
+            end
         end
     end
     return cache

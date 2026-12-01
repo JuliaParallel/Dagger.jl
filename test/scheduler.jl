@@ -1437,3 +1437,31 @@ end
     @test MetricsTracker.lookup_value(MetricsTracker.snapshot(cache), Dagger, :execute!, MetricsTracker.TimeMetric(), 1) == UInt64(7)
     @test !any(startswith("task-metrics.dat.base.tmp."), readdir(dirname(path)))
 end
+
+struct ReusedTaskCustomMetric <: Dagger.MetricsTracker.AbstractMetric end
+Dagger.MetricsTracker.metric_type(::Type{ReusedTaskCustomMetric})=UInt64
+@testset "Reused task IDs replace optional Dagger measurements" begin
+    MT=Dagger.MetricsTracker
+    source=Dagger.CPURAMMemorySpace(1);destination=Dagger.CPURAMMemorySpace(2)
+    difference=Base.GC_Diff(Base.gc_num(),Base.gc_num())
+    copy_sig=Dagger.Sch.signature(identity,[Dagger.Argument(1,1)])
+    normal_sig=Dagger.Sch.signature(+,[Dagger.Argument(1,1),Dagger.Argument(2,2)])
+    copied=Dagger.TaskMetrics(UInt64(1_000_000),UInt64(500),difference,UInt64(1024),UInt64(1000),UInt64(1_024_000_000),source,destination,UInt64(1_048_576))
+    ordinary=Dagger.TaskMetrics(UInt64(10_000),UInt64(0),difference,UInt64(0),UInt64(0),UInt64(0),nothing,nothing,UInt64(0))
+    mktempdir() do directory
+        path=joinpath(directory,"session.dat");cache=MT.MetricsCache()
+        Dagger.apply_task_metrics!(cache,1,copied,copy_sig,Dagger.ThreadProc(1,1),1)
+        MT.write_metric_value!(cache,Dagger,:execute!,1,ReusedTaskCustomMetric(),UInt64(99))
+        MT.save_metrics!(cache,path)
+        reloaded=MT.MetricsCache();MT.load_metrics!(reloaded,path)
+        Dagger.apply_task_metrics!(reloaded,1,ordinary,normal_sig,Dagger.ThreadProc(1,1),1)
+        snap=MT.snapshot(reloaded)
+        @test MT.lookup_value(snap,Dagger,:execute!,MT.TimeMetric(),1)==UInt64(10_000)
+        @test MT.lookup_value(snap,Dagger,:execute!,Dagger.SignatureMetric(),1)==normal_sig.sig
+        for metric in (Dagger.KernelTimeMetric(),Dagger.TransferSizeMetric(),Dagger.TransferTimeMetric(),Dagger.TransferRateMetric(),Dagger.FromSpaceMetric(),Dagger.ToSpaceMetric(),Dagger.MoveSizeMetric())
+            @test MT.lookup_value(snap,Dagger,:execute!,metric,1)===nothing
+        end
+        @test MT.lookup_value(snap,Dagger,:execute!,ReusedTaskCustomMetric(),1)===UInt64(99)
+        @test Dagger.metrics_lookup_move_rate(snap,source,destination)===nothing
+    end
+end

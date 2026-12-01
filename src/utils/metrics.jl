@@ -912,7 +912,9 @@ end
 
 Fold a finished task's [`TaskMetrics`](@ref) into `cache` under `key`, tagged
 with the signature, processor and worker the scheduler knows the task by, and
-blend its measurements into the [`CostSummary`](@ref).
+blend its measurements into the [`CostSummary`](@ref). Reusing a key replaces
+Dagger-owned optional fields, including omitted measurements; unrelated custom
+metric values under that key are preserved.
 """
 function apply_task_metrics!(cache::MT.MetricsCache, key::Int, m::TaskMetrics,
                              sig::Signature, proc::Processor, worker_id::Int)
@@ -925,7 +927,13 @@ function apply_task_metrics!(cache::MT.MetricsCache, key::Int, m::TaskMetrics,
     MT.bulk_update!(cache) do c
         journal = reuse_metrics ? MT.get_journal(c) : nothing
         ctx = MT.pending_context!(c, Dagger, :execute!, Int)
-        MT.set_metric_value!(MT.get_or_create_storage!(ctx, MT.TimeMetric()), key, m.time)
+        time_storage = MT.get_or_create_storage!(ctx, MT.TimeMetric())
+        if haskey(time_storage.data, key)
+            # A persisted session or precompile workload can reuse task ids.
+            # Replace our optional fields while preserving custom metric data.
+            _clear_omitted_task_metrics!(ctx, key, m, journal)
+        end
+        MT.set_metric_value!(time_storage, key, m.time)
         if m.kernel_time != 0
             MT.set_metric_value!(MT.get_or_create_storage!(ctx, KernelTimeMetric()), key, m.kernel_time)
         end
@@ -963,6 +971,37 @@ function apply_task_metrics!(cache::MT.MetricsCache, key::Int, m::TaskMetrics,
         end
     end
     reuse_metrics && _compact_task_metrics!(cache)
+    return
+end
+
+function _clear_omitted_task_metrics!(ctx, key::Int, m::TaskMetrics, journal)
+    m.kernel_time == 0 && _delete_task_metric!(ctx, KernelTimeMetric(), key, journal)
+    m.transfer_size == 0 && _delete_task_metric!(ctx, TransferSizeMetric(), key, journal)
+    m.transfer_time == 0 && _delete_task_metric!(ctx, TransferTimeMetric(), key, journal)
+    m.transfer_rate == 0 && _delete_task_metric!(ctx, TransferRateMetric(), key, journal)
+    if m.move_from === nothing || m.move_to === nothing
+        _delete_task_metric!(ctx, FromSpaceMetric(), key, journal)
+        _delete_task_metric!(ctx, ToSpaceMetric(), key, journal)
+        _delete_task_metric!(ctx, MoveSizeMetric(), key, journal)
+    elseif m.move_size == 0
+        _delete_task_metric!(ctx, MoveSizeMetric(), key, journal)
+    end
+    return
+end
+
+function _delete_task_metric!(ctx, metric, key::Int, journal)
+    storage = get(ctx.storages, metric, nothing)
+    storage === nothing && return
+    _delete_task_metric_storage!(storage, metric, key, journal)
+    return
+end
+# Keep the storage's concrete key/value parameters across the abstract lookup.
+function _delete_task_metric_storage!(storage::MT.MetricStorage, metric, key::Int, journal)
+    haskey(storage.data, key) || return
+    MT.delete_metric_value!(storage, key)
+    if journal !== nothing
+        MT.append_journal!(journal, (Dagger, :execute!), metric, key, MT.JournalDeletion())
+    end
     return
 end
 
