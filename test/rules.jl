@@ -99,7 +99,6 @@ mktempdir() do dir
     end
 
     squared = [Dagger.@spawn r() for r in squared_rules]
-    @warn "running first summary_file"
     summary_file = Dagger.@spawn make_summary(squared...)
     
     out = readfile(fetch(summary_file)[1])
@@ -108,12 +107,11 @@ mktempdir() do dir
 
     @test Dagger.needs_update(make_summary) == false
     sleep(1)
-    run(`touch $(squared_rule_outputs[1])`)
+    touch(squared_rule_outputs[1])
     sleep(1)
     @test Dagger.needs_update(make_summary) == true
 
-    run(`rm $(squared_rule_outputs[1])`)
-    @warn "running second summary_file"
+    rm(squared_rule_outputs[1])
     summary_file = Dagger.@spawn make_summary(squared...)
     @test_throws Dagger.DTaskFailedException fetch(summary_file)
 

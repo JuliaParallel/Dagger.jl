@@ -1,3 +1,17 @@
+"""
+    Rule(action, inputs => outputs; forcerun=false)
+
+Create a file rule whose `action(inputs, outputs)` receives vectors of path
+strings. Calling the rule checks its input/output modification times, runs the
+action if needed, and returns the output paths. Missing inputs throw an
+`AssertionError`; a missing output or `forcerun=true` requests execution.
+
+Dependencies between rules must be passed explicitly when spawning tasks:
+`Dagger.@spawn downstream(upstream_task)`. These positional arguments establish
+task dependencies; their values do not replace the declared input paths. Paths
+are interpreted on the executing worker, so distributed callers must arrange
+for those files to be accessible there. Rules do not infer a DAG from filenames.
+"""
 struct Rule
     action::Function
     inputs::Vector{String}
@@ -47,6 +61,13 @@ function Base.show(io::IO, ::MIME"text/plain", r::Rule)
     println(io, "  Outputs:     ", r.outputs)
 end
 
+"""
+    needs_update(rule::Rule)
+
+Check whether a rule's declared output files need rebuilding. Every input must
+exist, even for a forced rule. Missing outputs and forced rules return `true`;
+otherwise compare the latest input timestamp with the earliest output timestamp.
+"""
 function needs_update(task::Rule)
     
     # all input files should be present so I can check their dates
