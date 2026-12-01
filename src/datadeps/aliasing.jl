@@ -1705,7 +1705,7 @@ function generate_slot!(state::DataDepsState, dest_space, data)
     id = logging ? rand(Int) : 0
     logging && @logstart ctx LogMove LogMoveId(0, ArgPosition(), to_proc, id) data
     tid = something(DATADEPS_CURRENT_TASK[], (;uid=0)).uid
-    timing = HIER_TIMING[]
+    timing = hier_timing_enabled()
     t0 = timing ? time_ns() : UInt64(0)
     cache_keys = state.ainfo_backing.keys
     n_keys = length(cache_keys)
