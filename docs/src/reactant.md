@@ -82,7 +82,12 @@ have been without Reactant, and a warning is issued.
   directly. Because whether a function can be traced is a property of its code,
   it is only attempted once per function.
 - In `:full` mode, a region which Reactant cannot compile or run is handed back
-  to Datadeps, which plans and schedules it as usual. Nothing in the region has
+  to Datadeps, which plans and schedules it as usual. Distinct inputs with
+  overlapping storage (for example, partially overlapping views) also take this
+  path: converting them to independent buffers would lose their shared writes.
+  Repeated identical inputs and disjoint views remain eligible for compilation.
+  With `must_opt=true`, an overlapping-input region instead errors before any
+  input is mutated. Nothing in the region has
   run at that point (Reactant works on copies of the region's data), so the
   result is the same as if `Dagger.@reactant` had not been used.
 

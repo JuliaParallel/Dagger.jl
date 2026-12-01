@@ -1432,3 +1432,10 @@ this section verbatim). Each entry is one bullet starting with `- `.
     or donate it differently from two distinct arrays. Label identities by
     first occurrence across all positional and keyword inputs, including nested
     containers, so fresh buffers with the same pattern still reuse the program.
+
+130. A full-region program cannot independently convert distinct overlapping
+    inputs and preserve their shared writes. Detect aliases in original source
+    storage before conversion, including Chunk owners: separately pulled remote
+    values can already be disjoint copies. Use Datadeps' alias precision so
+    disjoint strided views remain compilable, and let unsupported regions fall
+    back (or fail before mutation when must_opt is required).

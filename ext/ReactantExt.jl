@@ -417,6 +417,7 @@ recover the parallelism from the data flow it can see.
 function build_program(pairs::Vector{DTaskPair})
     program = RegionProgram()
     input_indices = Dict{Any,Int}()
+    input_aliases = Dagger.AliasingLookup()
     task_indices = IdDict{DTask,Int}()
 
     for pair in pairs
@@ -432,7 +433,7 @@ function build_program(pairs::Vector{DTaskPair})
                 f = value isa Chunk ? pull_local(value) : value
                 continue
             end
-            source = describe_argument!(program, input_indices, task_indices, value)
+            source = describe_argument!(program, input_indices, input_aliases, task_indices, value)
             if Dagger.ispositional(arg)
                 push!(args, source)
             else
@@ -446,7 +447,7 @@ function build_program(pairs::Vector{DTaskPair})
     return program
 end
 
-function describe_argument!(program::RegionProgram, input_indices, task_indices, value)
+function describe_argument!(program::RegionProgram, input_indices, input_aliases, task_indices, value)
     value = unwrap_dep(value)
 
     if value isa DTask
@@ -466,6 +467,7 @@ function describe_argument!(program::RegionProgram, input_indices, task_indices,
         if idx === nothing
             data = pull_local(value)
             is_traceable(data) || return as_constant(data)
+            check_input_aliasing!(input_aliases, value)
             push!(program.sources, value)
             push!(program.data, data)
             idx = length(program.data)
@@ -475,6 +477,22 @@ function describe_argument!(program::RegionProgram, input_indices, task_indices,
     end
 
     return as_constant(value)
+end
+
+# Independently converted inputs cannot preserve distinct overlapping views.
+# Inspect source storage, including Chunk owners: pulling two remote aliases
+# separately can already have turned them into disjoint local copies.
+function check_input_aliasing!(lookup::Dagger.AliasingLookup, source)
+    ainfo = Dagger.AliasingWrapper(Dagger.aliasing(source, identity))
+    idx = push!(lookup, ainfo)
+    candidates = intersect(lookup, ainfo; ainfo_idx=idx)
+    for other_idx in candidates.to_consider
+        other_idx == idx && continue
+        if Dagger.will_alias(ainfo, lookup.ainfos[other_idx])
+            throw(RegionUnsupported("distinct region inputs share storage; full mode cannot preserve their aliases"))
+        end
+    end
+    return
 end
 
 # Anything Reactant cannot hold in a buffer is baked into the program instead,
