@@ -1241,3 +1241,11 @@ this section verbatim). Each entry is one bullet starting with `- `.
     and use its size before extracting that field. Keep the counting result
     inferred as Int, include keyword values, and state whether the budget is
     an argument-storage estimate or a strict serialized-wire bound.
+
+112. **Measure endpoint operations before replacing a Julia Vector.**
+    `popfirst!` does not imply a shift of every remaining element: Julia
+    1.12/1.13 advances its MemoryRef, and 1.10 uses an offset with occasional
+    capacity-relative compaction. A delegation-pool drain measured linear,
+    allocation-free behavior; a deque added complexity without a benefit.
+    This is different from a full best-candidate scan and arbitrary interior
+    deletion, which did make the rank-gate drain quadratic.
