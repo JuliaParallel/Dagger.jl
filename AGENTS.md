@@ -28,3 +28,9 @@
    waits for an unfinished input. A bare condition wait deschedules the Julia
    task but keeps its Dagger occupancy, so children pinned to the same processor
    cannot start. Wrap the condition wait in `Sch.thunk_yield`, as task futures do.
+
+6. Snapshot ready deferrals into region-owned scratch rather than copying the
+   Set on every completion wave. Only the controller reads this vector; listeners
+   keep publishing to the locked Set. Clear scratch after processing so it does
+   not retain completed tasks. Over 10000 warmed waves, copying allocated
+   40000 objects / 3840000 bytes; the reused vector allocated nothing.

@@ -146,6 +146,9 @@ struct DeferralState
     # The set of tasks that are ready to be executed
     ready::Set{DTask}
 
+    # Reused by the sole planning controller, outside the condition lock
+    ready_snapshot::Vector{DTask}
+
     # The Julia tasks waiting on Futures to trigger
     tasks::IdDict{DTask,Task}
 
@@ -154,9 +157,10 @@ struct DeferralState
         waiting_downstream = Dict{DTask,Set{DTask}}()
         cond = Threads.Condition()
         ready = Set{DTask}()
+        ready_snapshot = DTask[]
         tasks = IdDict{DTask,Task}()
         return new(waiting_upstream, waiting_downstream,
-                   cond, ready, tasks)
+                   cond, ready, ready_snapshot, tasks)
     end
 end
 mutable struct DataDepsState{State<:Union{DataDepsAliasingState,DataDepsNonAliasingState}}
@@ -336,6 +340,14 @@ function try_watch_deferred!(dstate, task)
     end)
     @dagdebug nothing :spawn_datadeps "Waiting on task UID $(task.uid)"
 end
+"Moves ready tasks into the controller's scratch vector; caller holds `cond`."
+function take_ready_deferrals!(dstate::DeferralState)
+    snapshot = dstate.ready_snapshot
+    empty!(snapshot)
+    append!(snapshot, dstate.ready)
+    empty!(dstate.ready)
+    return snapshot
+end
 "Waits for deferred tasks to become unblocked."
 function wait_deferrals!(state::DataDepsState)
     dstate = state.deferral_state
@@ -353,9 +365,7 @@ function wait_deferrals!(state::DataDepsState)
             while isempty(dstate.ready)
                 wait(dstate.cond)
             end
-            snapshot = copy(dstate.ready)
-            empty!(dstate.ready)
-            return snapshot
+            return take_ready_deferrals!(dstate)
         end
     end
 
@@ -377,6 +387,7 @@ function wait_deferrals!(state::DataDepsState)
         end
         delete!(dstate.tasks, upstream)
     end
+    empty!(ready)
 
     unblocked || @goto wait
     return
