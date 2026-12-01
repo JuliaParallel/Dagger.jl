@@ -801,3 +801,18 @@ end
   @test lookup_value(snapshot(restored),Main,:alias,TimeMetric(),1)===UInt64(999)
  end
 end
+
+@testset "Journal deletions survive replay" begin
+    mktempdir() do directory
+        path=joinpath(directory,"deleted.dat");cache=MetricsCache()
+        MetricsTracker.write_metric_value!(cache,Main,:deleted,1,TimeMetric(),UInt64(11))
+        MetricsTracker.write_metric_value!(cache,Main,:deleted,2,TimeMetric(),UInt64(22))
+        save_metrics!(cache,path);journal=attach_journal!(cache,path)
+        MetricsTracker.append_journal!(journal,(Main,:deleted),TimeMetric(),1,MetricsTracker.JournalDeletion())
+        detach_journal!(cache)
+        restored=MetricsCache();load_metrics!(restored,path)
+        @test lookup_value(snapshot(restored),Main,:deleted,TimeMetric(),1)===nothing
+        @test lookup_value(snapshot(restored),Main,:deleted,TimeMetric(),2)===UInt64(22)
+        @test !(1 in metric_storage(snapshot(restored),Main,:deleted,TimeMetric()).insertion_order)
+    end
+end

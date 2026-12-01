@@ -51,6 +51,8 @@ end
 # "MILP" cell in a sweep would actually measure round-robin, and the comparison
 # would be meaningless rather than merely wrong.
 Dagger.datadeps_uses_aot(sched::TimedScheduler) = Dagger.datadeps_uses_aot(sched.inner)
+Dagger.datadeps_plan_informed(sched::TimedScheduler, dag_spec) =
+    Dagger.datadeps_plan_informed(sched.inner, dag_spec)
 
 # Hierarchical scheduling calls `similar` per partition to obtain a fresh
 # scheduler shard. The default `Base.similar(::DataDepsScheduler) = typeof(s)()`
@@ -72,9 +74,9 @@ Dagger.datadeps_schedule_cache(sched::TimedScheduler) =
 # triggers an equivalence lookup on the hierarchical path.
 Dagger.datadeps_dag_equivalent(sched::TimedScheduler, dspec1::Dagger.DAGSpec, dspec2::Dagger.DAGSpec) =
     Dagger.datadeps_dag_equivalent(sched.inner, dspec1, dspec2)
-Dagger.datadeps_argspec_equivalent(sched::TimedScheduler, a1, a2) =
+Dagger.datadeps_argspec_equivalent(sched::TimedScheduler, a1::Dagger.DatadepsArgSpec, a2::Dagger.DatadepsArgSpec) =
     Dagger.datadeps_argspec_equivalent(sched.inner, a1, a2)
-Dagger.datadeps_ainfo_equivalent(sched::TimedScheduler, a1, a2) =
+Dagger.datadeps_ainfo_equivalent(sched::TimedScheduler, a1::Dagger.AbstractAliasing, a2::Dagger.AbstractAliasing) =
     Dagger.datadeps_ainfo_equivalent(sched.inner, a1, a2)
 
 scheduler_name(s::TimedScheduler) = scheduler_name(s.inner)
@@ -87,18 +89,18 @@ function reset_scheduler!(inner::Dagger.DataDepsScheduler)
     return
 end
 
-function build_inputs(workload::Symbol, nt::Int, bs::Int)
+function build_inputs(workload::Symbol, nt::Int, bs::Int; placement_procs=nothing)
     sz = nt * bs
     if workload === :cholesky
-        M = make_spd_tiles(sz, bs)
+        M = make_spd_tiles(sz, bs; placement_procs)
         return (; M, dense_reference = _assemble_dense(M))
     elseif workload === :matmul
-        A, B, C = make_matmul_tiles(sz, bs)
+        A, B, C = make_matmul_tiles(sz, bs; placement_procs)
         return (; A, B, C,
                   dense_A = _assemble_dense(A),
                   dense_B = _assemble_dense(B))
     elseif workload === :lu
-        A = make_lu_tiles(sz, bs)
+        A = make_lu_tiles(sz, bs; placement_procs)
         return (; A, dense_reference = _assemble_dense(A))
     elseif workload === :random_dag
         # For random_dag, `nt` is reinterpreted as `n_tasks` (total DAG
@@ -112,7 +114,7 @@ function build_inputs(workload::Symbol, nt::Int, bs::Int)
         # the 2-parent cap, matching typical HEFT benchmark densities.
         n_tasks = nt
         n_levels = max(2, round(Int, sqrt(nt)))
-        s = make_random_dag_tiles(n_tasks, n_levels, 0.3, bs; seed=42)
+        s = make_random_dag_tiles(n_tasks, n_levels, 0.3, bs; seed=42, placement_procs)
         return (; tiles = s.tiles,
                   parents = s.parents,
                   initial_A = s.initial_A,

@@ -195,7 +195,7 @@ function datadeps_build_schedule!(scheduler::DataDepsScheduler,
     stale = nothing
     if schedule_cache !== nothing
         found, stale = _schedule_cache_find(scheduler, schedule_cache, dag_spec)
-        if found !== nothing && any(p -> !(p in all_procs), values(found.id_to_proc))
+        if found !== nothing && !_schedule_processors_available(found, all_procs)
             # Processor availability may change without changing task scopes.
             # Replace this plan after replanning over the current processors.
             stale = found
@@ -203,12 +203,7 @@ function datadeps_build_schedule!(scheduler::DataDepsScheduler,
         end
         if found !== nothing
             @dagdebug nothing :spawn_datadeps "Found matching DAG spec!"
-            for (id, proc) in found.id_to_proc
-                uid = dag_spec.id_to_uid[id]
-                task_idx = findfirst(spec_task -> spec_task.task.uid == uid, pairs)
-                task = pairs[task_idx].task
-                schedule[task] = proc
-            end
+            _schedule_cache_replay!(schedule, found, dag_spec)
             cache_hit = true
         end
     end
