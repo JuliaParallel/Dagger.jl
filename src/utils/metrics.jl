@@ -920,7 +920,10 @@ function apply_task_metrics!(cache::MT.MetricsCache, key::Int, m::TaskMetrics,
                             kernel_ns=m.kernel_time,
                             alloc_bytes=UInt64(max(m.alloc.allocd, 0)),
                             rate=m.transfer_rate)
+    # The default path compiles this branch out. Opt-in persistence journals
+    # the measurements and scheduler-supplied identity fields together.
     MT.bulk_update!(cache) do c
+        journal = reuse_metrics ? MT.get_journal(c) : nothing
         ctx = MT.pending_context!(c, Dagger, :execute!, Int)
         MT.set_metric_value!(MT.get_or_create_storage!(ctx, MT.TimeMetric()), key, m.time)
         if m.kernel_time != 0
@@ -946,6 +949,9 @@ function apply_task_metrics!(cache::MT.MetricsCache, key::Int, m::TaskMetrics,
                 MT.set_metric_value!(MT.get_or_create_storage!(ctx, MoveSizeMetric()), key, m.move_size)
             end
         end
+        if journal !== nothing
+            _journal_task_metrics!(journal, ctx, key)
+        end
         # Trim in batches: let the context overshoot its bound by a slack
         # before cutting it back. `trim_context!` is O(keys) per call, so
         # trimming on every insert made each task completion cost O(bound) on
@@ -956,6 +962,31 @@ function apply_task_metrics!(cache::MT.MetricsCache, key::Int, m::TaskMetrics,
             MT.trim_context!(ctx, keep)
         end
     end
+    reuse_metrics && _compact_task_metrics!(cache)
+    return
+end
+
+function _compact_task_metrics!(cache::MT.MetricsCache)
+    try
+        MT.compact_journal!(cache)
+    catch err
+        # Metrics I/O must not lose a scheduler completion on failure.
+        MT.detach_journal!(cache)
+        @warn "Failed to compact Dagger metrics journal; journaling disabled" exception=err
+    end
+    return
+end
+
+function _journal_task_metrics!(journal, ctx, key)
+    for (metric, storage) in ctx.storages
+        _journal_task_metric!(journal, storage, metric, key)
+    end
+    return
+end
+# Keep the storage's key/value types concrete across the dictionary iteration.
+function _journal_task_metric!(journal, storage::MT.MetricStorage, metric, key)
+    haskey(storage.data, key) || return
+    MT.append_journal!(journal, (Dagger, :execute!), metric, key, storage.data[key])
     return
 end
 
@@ -1084,4 +1115,54 @@ function metrics_lookup_transfer_rate(snap::MT.MetricsSnapshot, proc::Processor,
         return rate::UInt64
     end
     return nothing
+end
+
+# Persistence begins only when a scheduler/backend is selected, after MPI has
+# a real rank identity. Package initialization itself must never open the file.
+"""
+    _metrics_persistence_path(accel, configured_path) -> Union{String,Nothing}
+
+Select this process's persistence path after backend initialization. Return
+`nothing` for non-writers. The fallback disables persistence; Distributed uses
+worker1. Backend extensions must select one writer per shared path (or return
+process-specific paths). The hook must not perform collectives or start work.
+"""
+_metrics_persistence_path(::Acceleration, path::String) = nothing
+_metrics_persistence_path(::DistributedAcceleration, path::String) = myid() == 1 ? path : nothing
+const METRICS_PERSISTENCE_LOCK = ReentrantLock()
+const METRICS_PERSISTENCE_ACTIVE_PATH = Ref{Union{String,Nothing}}(nothing)
+
+function _close_metrics_persistence!()
+    @lock METRICS_PERSISTENCE_LOCK begin
+        path = METRICS_PERSISTENCE_ACTIVE_PATH[]
+        path === nothing && return
+        try
+            MT.save_metrics!(MT.global_metrics_cache(), path)
+        finally
+            MT.detach_journal!(MT.global_metrics_cache())
+            METRICS_PERSISTENCE_ACTIVE_PATH[] = nothing
+        end
+    end
+    return
+end
+
+function _initialize_metrics_persistence!(accel::Acceleration)
+    reuse_metrics || return
+    ccall(:jl_generating_output, Cint, ()) != 0 && return
+    try
+        path = _metrics_persistence_path(accel, metrics_path)
+        @lock METRICS_PERSISTENCE_LOCK begin
+            METRICS_PERSISTENCE_ACTIVE_PATH[] == path && return
+            _close_metrics_persistence!()
+            path === nothing && return
+            if isfile(path * ".base") || isfile(path)
+                MT.load_metrics!(MT.global_metrics_cache(), path)
+            end
+            MT.attach_journal!(MT.global_metrics_cache(), path)
+            METRICS_PERSISTENCE_ACTIVE_PATH[] = path
+        end
+    catch err
+        @warn "Failed to initialize Dagger metrics persistence" exception=err
+    end
+    return
 end

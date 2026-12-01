@@ -32,6 +32,7 @@ function init_eager()
     end
 
     # Primary path: we won the CAS, so we're responsible for starting the scheduler.
+    Dagger._initialize_metrics_persistence!(Dagger.current_acceleration())
     ctx = eager_context()
     # N.B. Built as a `@task` (rather than `@async`) so that its dynamic scope
     # can be cleared before it starts: `init_eager` runs on whichever task

@@ -12,8 +12,8 @@
 # whatever `Dagger.all_processors()` reports and groups them into nodes. See
 # README_dagger_schedulers.md.
 #
-#   Validate first:   julia bench/datadeps_schedulers/tuolumne_oneshot.jl --smoke
-#   Full run:         julia bench/datadeps_schedulers/tuolumne_oneshot.jl
+#   Validate first:   julia contrib/tuolumne/tuolumne_oneshot.jl --smoke
+#   Full run:         julia contrib/tuolumne/tuolumne_oneshot.jl
 #
 # Outputs land in the invocation directory:
 #   tuolumne_regime_m1_1node.csv / _m2_2node.csv / _m4_4node.csv
@@ -54,7 +54,7 @@ import Dagger.MetricsTracker as MT
 # Building blocks (build_inputs, run_workload!/_run_workload_inner!, verify_workload,
 # TimedScheduler, ...). driver.jl is backend-agnostic (no CUDA/AMDGPU import) and
 # sets metrics_cache_max_tasks!(5000).
-include(joinpath(SCRIPT_DIR, "driver.jl"))
+include(joinpath(REPO_ROOT, "bench", "datadeps_schedulers", "driver.jl"))
 
 const SMOKE = ("--smoke" in ARGS)
 
@@ -518,7 +518,8 @@ function write_medians(rows)
         sdv(xs) = (ys = filter(isfinite, xs); length(ys) < 2 ? 0.0 : std(ys))
         for (key, rs) in sort(collect(groups), by = k -> string(k[1]))
             wl = [r.wall_ms for r in rs]; ao = [r.aot_ms for r in rs]
-            resid = maximum(filter(isfinite, [r.residual for r in rs]); init=NaN)
+            finite_residuals = filter(isfinite, [r.residual for r in rs])
+            resid = isempty(finite_residuals) ? NaN : maximum(finite_residuals)
             mstat = any(r -> r.milp_status == "OPTIMAL", rs) ? "OPTIMAL" :
                     (isempty(rs) ? "" : rs[1].milp_status)
             mobj = med([r.milp_obj for r in rs])

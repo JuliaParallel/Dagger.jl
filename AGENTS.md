@@ -962,3 +962,9 @@ lesson.
    pool caches freed blocks), and give MemPool's work queue time to drain
    first: dropping a DArray only *queues* its release, so "the last array is
    still alive right after `GC.gc()`" is expected, not a leak.
+
+43. **Reused metrics caches must keep generations monotonic, and lazy indexes need their own lock.** `reset_pending!` retains the active snapshot while emptying its reusable storages. Resetting its generation to zero lets later writes collide with the retained snapshot's generation and return the previous task's values. Advance the generation when resetting. Likewise, atomically publishing a lazy index dictionary protects its pointer only: concurrent snapshot readers still need to serialize dictionary lookup and insertion, or Julia detects concurrent writes during a rehash.
+
+44. **GPU peer-copy ordering must include callable captures and keyword arguments.** A task can enqueue device work through a closure or a keyword-only buffer even when its positional argument tuple is empty. Recording only positional arguments and the result leaves the copy stream waiting on an older allocation event. Treat non-isbits callable state and keyword values as potentially accessed memory, using the existing device-stream fallback when the allocation cannot be identified. Named singleton functions and plain bits values need no fallback.
+
+45. **A metrics checkpoint and journal reset are one cache transaction.** Snapshotting under the cache lock and later truncating only under the journal lock loses a sample committed between those steps: it is absent from the snapshot and its new journal entry is discarded. Hold the cache write lock through base serialization and log reset; use the same boundary for attaching/detaching journals and looking up the journal during a commit. A serialization gate plus a real concurrent writer reproduced this loss deterministically.

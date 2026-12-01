@@ -405,9 +405,25 @@ Row sums: [499.8765, 500.1234, ..., 499.9876]
 
 Under Distributed acceleration, AOT scheduling enables arenas for eligible dense
 CPU slots by default. An AOT plan reserves space for the slots it can determine
-in advance; slots discovered later reserve arenas on demand, starting at64KiB
-and growing up to64MiB per arena. The region retains those buffers until every
+in advance; slots discovered later reserve arenas on demand, starting at 64 KiB
+and growing up to 64 MiB per arena. The region retains those buffers until every
 task it launched has finished, including after a failed task, so large regions
 can retain more memory than individually freed slots. MPI acceleration and
 GPU/non-dense slot types use the existing allocation path instead. This is an
 implementation policy of the current arena prototype, not a device memory pool.
+
+### Bounding retained AOT plans
+
+AOT plans reuse structural metadata without retaining task payloads. Each
+scheduler cache retains at most 64 distinct plans by default, in insertion
+order. To change this process-local budget:
+
+```julia
+previous = Dagger.datadeps_schedule_cache_budget!(16)
+# Set to zero to disable retention, or restore `previous` later.
+```
+
+Lowering the budget immediately evicts old entries from existing default
+caches. Cache hits do not refresh insertion order. The budget counts plans,
+not bytes; a large graph still requires metadata for its tasks and arguments.
+Set the budget on each worker/rank if its local cache also needs a limit.
