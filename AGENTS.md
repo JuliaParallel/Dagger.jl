@@ -1217,3 +1217,17 @@ this section verbatim). Each entry is one bullet starting with `- `.
     the protocol alone is not enough for them. Test with a remote reader
     *and* a remote writer, in both orders: in one process every slot is the
     argument itself, so none of this is visible.
+
+109. **Finch task kernels must avoid its shared lazy executor.** Finch 1's
+   `@einsum` and generic tensor arithmetic enter a global `LogicExecutor` cache
+   without synchronization. Two Dagger threads doing complex GEMM reproduced
+   `Multiple concurrent writes to Dict detected!`, while serial tile tests
+   passed. Explicit `@finch` contraction and accumulation loops avoid that
+   executor and work on both Finch 1 and 2. Keep both majors in CI with two
+   threads per process; single-thread tests conceal the race.
+
+110. **Optional dependency setup must permit an empty remaining batch.** A
+   backend installed separately with a pinned `PackageSpec` may be the only
+   requested backend. `Pkg.add(String[])` throws before any tests run; skip
+   that call when the remaining optional package list is empty. Exercise the
+   actual setup block as well as the backend kernels when changing its batch.

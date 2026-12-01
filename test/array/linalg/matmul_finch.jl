@@ -73,6 +73,22 @@ else
         end
     end
 
+    @testset "Tile contractions preserve transpose and conjugation" begin
+        ext = Base.get_extension(Dagger, :FinchExt)
+        for T in (Float64, ComplexF64), ta in ('N', 'T', 'C'), tb in ('N', 'T', 'C')
+            A = rand(T, ta == 'N' ? (3, 4) : (4, 3))
+            B = rand(T, tb == 'N' ? (4, 2) : (2, 4))
+            A[1, 1] = 0
+            B[1, 1] = 0
+            FA = Finch.Tensor(Finch.Dense(Finch.SparseList(Finch.Element(zero(T)))), A)
+            FB = Finch.Tensor(Finch.Dense(Finch.SparseList(Finch.Element(zero(T)))), B)
+            C = ext._finch_einsum_matmul!(Finch.fspzeros(T, 3, 2), FA, FB, ta, tb, T(2))
+            opA = ta == 'N' ? A : ta == 'T' ? transpose(A) : adjoint(A)
+            opB = tb == 'N' ? B : tb == 'T' ? transpose(B) : adjoint(B)
+            @test Array(C) ≈ 2 * opA * opB
+        end
+    end
+
     # Sparse matrix-vector multiply (SpMV): Finch sparse matrix tiles, dense vectors.
     function test_finch_spmv!(T, n, part)
         bs = part.blocksize[1]
