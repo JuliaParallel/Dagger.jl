@@ -1217,3 +1217,13 @@ this section verbatim). Each entry is one bullet starting with `- `.
     the protocol alone is not enough for them. Test with a remote reader
     *and* a remote writer, in both orders: in one process every slot is the
     argument itself, so none of this is visible.
+
+109. **Span offsets must use the backend's address domain.** An array's
+    `pointer` need not convert to an integer: Metal before 1.10 returns an
+    opaque `MtlPtr`, while its `data_address` method supplies the numeric
+    address already used by aliasing. Use that same hook for span descriptor,
+    gather and scatter base addresses. A remote `MethodError` can retain the
+    opaque handle in its arguments and then fail again during exception
+    serialization, hiding the original conversion error. An opaque-pointer
+    CPU fixture can protect the address-hook contract; it does not replace
+    native backend validation.
