@@ -196,6 +196,57 @@ end
 rg_nothrow(x::Int) = x + 1
 rg_maythrow(x::Int) = x < 0 ? error("negative") : x + 1
 rg_unstable(x::Int) = x % 2 == 0 ? x : Float64(x)
+@testset "Rank gate: cancellation during registration returns capacity" begin
+    if Threads.nthreads(:default) >= 2
+        Dagger.check_uniformity!(false)
+        try
+            Dagger.mpi_rank_gate!(true; cap=1, reserve=0)
+            g = MPIExt.MPI_RANK_GATE[]
+            sc = Dagger.scope(mpi_rank=0)
+            # Registration must wait after taking the sole slot. Force cancellation
+            # through the public API while the executor is blocked on this lock.
+            lock(MPIExt.GATE_SLOTS)
+            cancelled = Dagger.@spawn scope=sc return_type=Int rg_maythrow(123)
+            try
+                if rank == 0
+                    @test timedwait(() -> @lock(g.lock, g.running == 1), 20.0) == :ok
+                    cancel_task = Threads.@spawn Dagger.cancel!(cancelled;
+                        force=true, graceful=false, warn=false)
+                    @test timedwait(() -> istaskdone(cancel_task), 20.0) == :ok
+                    fetch(cancel_task)
+                    # The API's interruption injector is detached.
+                    sleep(0.5)
+                end
+            finally
+                unlock(MPIExt.GATE_SLOTS)
+            end
+            @test timedwait(() -> isready(cancelled), 20.0) == :ok
+            @test_throws Exception fetch(cancelled)
+            @test timedwait(() -> @lock(g.lock, g.running == 0 && isempty(g.waiters)), 20.0) == :ok
+            @test lock(isempty, MPIExt.GATE_SLOTS)
+            MPI.Barrier(comm)
+
+            following = Dagger.@spawn scope=sc return_type=Int rg_maythrow(456)
+            progressed = timedwait(() -> isready(following), 2.0)
+            @test progressed == :ok
+            if rank == 0 && progressed != :ok
+                # Bound a broken implementation's test teardown after recording
+                # the failure; the next assertion still checks real public work.
+                MPIExt.gate_release!(g)
+            end
+            @test timedwait(() -> isready(following), 20.0) == :ok
+            @test fetch(following) == 457
+            @test @lock(g.lock, g.running == 0 && isempty(g.waiters))
+        finally
+            Dagger.mpi_rank_gate!(false)
+            Dagger.check_uniformity!(true)
+        end
+    else
+        @test_skip false
+    end
+    MPI.Barrier(comm)
+end
+
 @testset "Rank gate: every way of executing a task goes through it" begin
     Dagger.check_uniformity!(false)
     try

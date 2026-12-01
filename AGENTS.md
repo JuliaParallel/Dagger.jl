@@ -1233,3 +1233,12 @@ this section verbatim). Each entry is one bullet starting with `- `.
     Event for cancellation. Repeated full-vector scans and shifts turn a
     backlog drain quadratic. Profile large drains and retained storage: the
     heap adds a linear index but needs no per-grant allocation.
+
+111. **Guard a resource before publishing its owner.** A task can be cancelled
+    while waiting for the registry lock after it has acquired a gate slot.
+    Starting the `try/finally` only after registration leaks that capacity and
+    blocks every later task at a one-slot gate. Compute the owner key before
+    acquisition, include registration in the resource guard, and put release
+    in a nested `finally` so a registry-cleanup exception cannot skip it. Test
+    cancellation through the public task API with registration deliberately
+    contended, then require a later ordinary task to complete.
