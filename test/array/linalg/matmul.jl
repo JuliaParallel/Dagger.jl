@@ -176,3 +176,22 @@ parts_to_test = vcat(part_sets_to_test...)
         end
     end
 end
+
+@testset "Dense and sparse tile multiplication preserves N/T/C semantics" begin
+    op(A, flag) = flag == 'N' ? A : flag == 'T' ? transpose(A) : adjoint(A)
+    for T in (Float32, Float64, ComplexF32, ComplexF64), ta in ('N', 'T', 'C'), tb in ('N', 'T', 'C')
+        A = rand(T, ta == 'N' ? (8, 12) : (12, 8))
+        B = rand(T, tb == 'N' ? (12, 10) : (10, 12))
+        C = rand(T, 8, 10)
+        alpha = T <: Complex ? T(0.75 + 0.25im) : T(0.75)
+        beta = T <: Complex ? T(-0.5 + 0.125im) : T(-0.5)
+        expected = alpha * op(A, ta) * op(B, tb) + beta * C
+        add = LinearAlgebra.MulAddMul(alpha, beta)
+        dense = copy(C)
+        Dagger.matmatmul_tile!(dense, ta, tb, A, B, add)
+        @test dense ≈ expected
+        sparse = copy(C)
+        Dagger.matmatmul_tile!(sparse, ta, tb, SparseArrays.sparse(A), SparseArrays.sparse(B), add)
+        @test sparse ≈ expected
+    end
+end

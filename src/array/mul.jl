@@ -1,3 +1,13 @@
+# Julia 1.8's generic_matmatmul! does not dispatch dense tiles to BLAS.
+# Preserve the previous dense tile path while admitting sparse/custom tiles.
+matmatmul_tile!(C, transA::Char, transB::Char, A, B, add::LinearAlgebra.MulAddMul) =
+    LinearAlgebra.generic_matmatmul!(C, transA, transB, A, B, add)
+function matmatmul_tile!(C::StridedMatrix{T}, transA::Char, transB::Char,
+                         A::StridedMatrix{T}, B::StridedMatrix{T},
+                         add::LinearAlgebra.MulAddMul) where {T<:LinearAlgebra.BlasFloat}
+    return BLAS.gemm!(transA, transB, add.alpha, A, B, add.beta, C)
+end
+
 function LinearAlgebra.generic_matmatmul!(
     C::DMatrix{T},
     transA::Char,
@@ -125,7 +135,7 @@ function gemm_dagger!(
                         # A: NoTrans / B: NoTrans
                         for k in range(1, Ant)
                             mzone = k == 1 ? beta : T(1.0)
-                            Dagger.@spawn LinearAlgebra.generic_matmatmul!(
+                            Dagger.@spawn matmatmul_tile!(
                                 InOut(Cc[m, n]),
                                 transA,
                                 transB,
@@ -138,7 +148,7 @@ function gemm_dagger!(
                         # A: NoTrans / B: [Conj]Trans
                         for k in range(1, Ant)
                             mzone = k == 1 ? beta : T(1.0)
-                            Dagger.@spawn LinearAlgebra.generic_matmatmul!(
+                            Dagger.@spawn matmatmul_tile!(
                                 InOut(Cc[m, n]),
                                 transA,
                                 transB,
@@ -153,7 +163,7 @@ function gemm_dagger!(
                         # A: [Conj]Trans / B: NoTrans
                         for k in range(1, Amt)
                             mzone = k == 1 ? beta : T(1.0)
-                            Dagger.@spawn LinearAlgebra.generic_matmatmul!(
+                            Dagger.@spawn matmatmul_tile!(
                                 InOut(Cc[m, n]),
                                 transA,
                                 transB,
@@ -166,7 +176,7 @@ function gemm_dagger!(
                         # A: [Conj]Trans / B: [Conj]Trans
                         for k in range(1, Amt)
                             mzone = k == 1 ? beta : T(1.0)
-                            Dagger.@spawn LinearAlgebra.generic_matmatmul!(
+                            Dagger.@spawn matmatmul_tile!(
                                 InOut(Cc[m, n]),
                                 transA,
                                 transB,
