@@ -56,6 +56,13 @@ function dynamic_add_thunk(x)
     wait(h, id)
     return fetch(h, id)
 end
+function dynamic_add_thunk_ids(x)
+    h = sch_handle()
+    first_id = Dagger.Sch.add_thunk!(identity,h,nothing=>x)
+    second_id = Dagger.Sch.add_thunk!(identity,h,nothing=>(x+1))
+    wait(h,first_id)
+    return first_id.id,second_id.id,fetch(h,first_id),fetch(h,second_id)
+end
 function dynamic_add_thunk_self_dominated(x)
     h = sch_handle()
     id = Dagger.Sch.add_thunk!(h, nothing=>h.thunk_id, nothing=>x) do y
@@ -560,6 +567,15 @@ end
         @testset "self as input" begin
             a = delayed(dynamic_add_thunk_self_dominated)(1)
             @test_throws_unwrap (RemoteException, Dagger.Sch.DynamicThunkException) reason="Cannot fetch result of dominated thunk" collect(Context(), a)
+        end
+    end
+    @testset "Dynamic child IDs are positive and unique" begin
+        for x in 1:20
+            first_id,second_id,first_value,second_value = collect(Context(),delayed(dynamic_add_thunk_ids)(x))
+            @test first_id > 0
+            @test second_id > 0
+            @test first_id != second_id
+            @test (first_value,second_value) == (x,x+1)
         end
     end
     @testset "Fetch/Wait" begin
