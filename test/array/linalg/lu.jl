@@ -75,3 +75,24 @@ end
         end
     end
 end
+
+@testset "LU compatibility and singularity checks" begin
+    @test Dagger._lu_check_success(0,false) === nothing
+    @test Dagger._lu_check_success(1,true) === nothing
+    @test_throws LinearAlgebra.SingularException Dagger._lu_check_success(1,false)
+    @test_throws LinearAlgebra.ZeroPivotException Dagger._lu_check_success(-1,true)
+    for T in (Float32,Float64,ComplexF32,ComplexF64), pivot in (NoPivot(),RowMaximum())
+        input=T[4 2;1 3]
+        result=Dagger._lu_generic_lufact!(copy(input),pivot)
+        @test result.L*result.U ≈ input[result.p,:]
+        @test_throws ArgumentError Dagger._lu_generic_lufact!(fill(T(Inf),2,2),pivot;allowsingular=true)
+        singular=T[1 0;0 0]
+        @test Dagger._lu_generic_lufact!(copy(singular),pivot;check=false).info != 0
+        if pivot isa NoPivot
+            @test_throws LinearAlgebra.ZeroPivotException Dagger._lu_generic_lufact!(copy(singular),pivot;allowsingular=true)
+        else
+            @test_throws LinearAlgebra.SingularException Dagger._lu_generic_lufact!(copy(singular),pivot)
+            @test Dagger._lu_generic_lufact!(copy(singular),pivot;allowsingular=true).info > 0
+        end
+    end
+end

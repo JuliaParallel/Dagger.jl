@@ -1,8 +1,30 @@
+# Julia 1.9/1.10 do not accept `allowsingular` in generic_lufact!.
+# Keep finite-input and unpivoted-zero checks while matching the newer API.
+function _lu_generic_lufact!(A, pivot; check::Bool=true, allowsingular::Bool=false)
+    @static if VERSION < v"1.11"
+        check && LinearAlgebra.LAPACK.chkfinite(A)
+        factorization = LinearAlgebra.generic_lufact!(A, pivot; check=false)
+        if check && (pivot isa LinearAlgebra.NoPivot || !allowsingular)
+            LinearAlgebra.checknonsingular(factorization.info, pivot)
+        end
+        return factorization
+    else
+        return LinearAlgebra.generic_lufact!(A, pivot; check=check, allowsingular=allowsingular)
+    end
+end
+
+# This check has the same success/error convention on every supported Julia.
+function _lu_check_success(info, allowsingular)
+    info < 0 && throw(LinearAlgebra.ZeroPivotException(-info))
+    !allowsingular && info > 0 && throw(LinearAlgebra.SingularException(info))
+    return nothing
+end
+
 LinearAlgebra.lu!(A::DMatrix{T}, pivot::Union{LinearAlgebra.RowMaximum,LinearAlgebra.NoPivot} = LinearAlgebra.RowMaximum(); check::Bool=true, allowsingular::Bool=false) where {T<:LinearAlgebra.BlasFloat} = LinearAlgebra.lu(A, pivot; check=check, allowsingular=allowsingular)
 
 function LinearAlgebra.lu(A::DMatrix{T}, ::LinearAlgebra.NoPivot; check::Bool = true, allowsingular::Bool = false) where {T<:LinearAlgebra.BlasFloat}
     A_copy = LinearAlgebra._lucopy(A, LinearAlgebra.lutype(T))
-    return LinearAlgebra.lu!(A_copy, LinearAlgebra.NoPivot(); check=check)
+    return LinearAlgebra.lu!(A_copy, LinearAlgebra.NoPivot(); check=check, allowsingular=allowsingular)
 end
 function LinearAlgebra.lu!(A::DMatrix{T}, ::LinearAlgebra.NoPivot; check::Bool = true, allowsingular::Bool = false) where {T<:LinearAlgebra.BlasFloat}
   
@@ -28,7 +50,7 @@ function LinearAlgebra.lu!(A::DMatrix{T}, ::LinearAlgebra.NoPivot; check::Bool =
 
     Dagger.spawn_datadeps() do
         for k in range(1, min(mt, nt))
-            Dagger.@spawn LinearAlgebra.generic_lufact!(InOut(Ac[k, k]), LinearAlgebra.NoPivot(); check=check, allowsingular=allowsingular)
+            Dagger.@spawn _lu_generic_lufact!(InOut(Ac[k, k]), LinearAlgebra.NoPivot(); check=check, allowsingular=allowsingular)
             for m in range(k+1, mt)
                 Dagger.@spawn BLAS.trsm!('R', 'U', 'N', 'N', zone, In(Ac[k, k]), InOut(Ac[m, k]))
             end
@@ -43,7 +65,7 @@ function LinearAlgebra.lu!(A::DMatrix{T}, ::LinearAlgebra.NoPivot; check::Bool =
 
     ipiv = DVector([i for i in 1:min(size(A)...)])
 
-    check && LinearAlgebra._check_lu_success(info, allowsingular)
+    check && _lu_check_success(info, allowsingular)
 
     return LinearAlgebra.LU{T,DMatrix{T},DVector{Int}}(A, ipiv, info)
 end
@@ -174,7 +196,7 @@ function LinearAlgebra.lu!(A::DMatrix{T}, ::LinearAlgebra.RowMaximum; check::Boo
         end
     end
 
-    check && LinearAlgebra._check_lu_success(info[], allowsingular)
+    check && _lu_check_success(info[], allowsingular)
 
     return LinearAlgebra.LU{T,DMatrix{T},DVector{Int}}(A, ipiv, info[])
 end
