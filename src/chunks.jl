@@ -69,13 +69,21 @@ Base.hash(c::Chunk, x::UInt64) = hash(c.handle, hash(Chunk, x))
 
 macro remotecall_fetch_fast(id, ex)
     @assert Meta.isexpr(ex, :call)
-    f = ex.args[1]
-    args = ex.args[2:end]
-    quote
-        if $myid() == id
-            $(ex)
+    target = gensym(:target)
+    remote_call = Expr(:call, remotecall_fetch, esc(ex.args[1]), target)
+    for arg in ex.args[2:end]
+        if Meta.isexpr(arg, :parameters)
+            insert!(remote_call.args, 2, esc(arg))
         else
-            $remotecall_fetch($f, id, $(args...))
+            push!(remote_call.args, esc(arg))
+        end
+    end
+    quote
+        local $target = $(esc(id))
+        if $myid() == $target
+            $(esc(ex))
+        else
+            $remote_call
         end
     end
 end

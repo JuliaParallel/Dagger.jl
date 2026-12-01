@@ -103,3 +103,15 @@ end
         @test Dagger.num_processors(;all=true) == length(all_procs)
     end
 end
+
+@testset "Fast remote call lexical arguments" begin
+    count = Ref(0)
+    next_target() = (count[] += 1; myid())
+    local_value = 40
+    @test (Dagger.@remotecall_fetch_fast next_target() +(local_value,2)) == 42
+    @test count[] == 1
+    for worker in workers()
+        @test (Dagger.@remotecall_fetch_fast worker +(local_value,2)) == 42
+        @test (Dagger.@remotecall_fetch_fast worker repeat("x";outer=3)) == "xxx"
+    end
+end
