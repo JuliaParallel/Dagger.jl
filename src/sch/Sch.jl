@@ -26,6 +26,7 @@ Fields
 - cache::Dict{Thunk, Any} - Maps from a finished `Thunk` to it's cached result, often a DRef
 - running::Set{Thunk} - The set of currently-running `Thunk`s
 - running_worker::Dict{Thunk,Int} - Map from running `Thunk` to its worker
+- prefetch_seen::Set{Thunk} - Reused scan scratch, empty between scheduling passes
 - thunk_dict::Dict{Int, Thunk} - Maps from thunk IDs to a `Thunk`
 - node_order::Any - Function that returns the order of a thunk
 - worker_pressure::Dict{Int,Int} - Cache of worker pressure
@@ -46,6 +47,7 @@ struct ComputeState
     cache::Dict{Thunk, Any}
     running::Set{Thunk}
     running_worker::Dict{Thunk, Int}
+    prefetch_seen::Set{Thunk}
     thunk_dict::Dict{Int, Thunk}
     node_order::Any
     worker_pressure::Dict{Int,Int}
@@ -352,17 +354,25 @@ function schedule!(ctx, state, procs=procs_to_use(ctx))
 end
 
 function schedule_memory!(ctx, state)
-    sent = Set{Thunk}() # TODO: Store this in state
-    for up in state.running
-        proc = state.running_worker[up]
-        for down in state.dependents[up]
-            down in sent && continue
-            push!(sent, down)
-            for (idx,input) in filter(x->!istask(x[2]), collect(enumerate(down.inputs)))
-                remote_do(prefetch, proc, down.id, idx, Dagger.tochunk(input))
+    sent = state.prefetch_seen
+    empty!(sent)
+    try
+        for up in state.running
+            proc = state.running_worker[up]
+            for down in state.dependents[up]
+                down in sent && continue
+                push!(sent, down)
+                for (idx, input) in enumerate(down.inputs)
+                    istask(input) && continue
+                    remote_do(prefetch, proc, down.id, idx, Dagger.tochunk(input))
+                end
             end
         end
+    finally
+        # Scratch must not keep completed thunks alive between passes.
+        empty!(sent)
     end
+    return nothing
 end
 
 const CACHED_INPUTS = Dict{Int,Dict{Int,Any}}()
@@ -557,6 +567,7 @@ function start_state(deps::Dict, node_order, chan)
                   Dict{Thunk, Any}(),
                   Set{Thunk}(),
                   Dict{Thunk, Int}(),
+                  Set{Thunk}(),
                   Dict{Int, Thunk}(),
                   node_order,
                   Dict{Int,Int}(),
