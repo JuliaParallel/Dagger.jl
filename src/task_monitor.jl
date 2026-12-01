@@ -3,10 +3,12 @@ using TaskLocalValues
 
 const MONITOR_PRUNE_MIN = 1024
 mutable struct MonitorTaskQueue <: AbstractTaskQueue
+    upper_queue::AbstractTaskQueue
     running_tasks::Vector{WeakRef}
     prune_at::Int
-    MonitorTaskQueue() = new(WeakRef[], MONITOR_PRUNE_MIN)
+    MonitorTaskQueue(upper_queue::AbstractTaskQueue) = new(upper_queue, WeakRef[], MONITOR_PRUNE_MIN)
 end
+MonitorTaskQueue() = MonitorTaskQueue(get_options(:task_queue, EagerTaskQueue()))
 
 function monitor_task_pending(task_weak::WeakRef)
     task = task_weak.value
@@ -22,21 +24,18 @@ function track_monitor_task!(queue::MonitorTaskQueue, task)
 end
 function enqueue!(queue::MonitorTaskQueue, spec::Pair{EagerTaskSpec,EagerThunk})
     track_monitor_task!(queue, spec[2])
-    upper = get_options(:task_queue, EagerTaskQueue())
-    upper === queue && (upper = EagerTaskQueue())
-    enqueue!(upper, spec)
+    enqueue!(queue.upper_queue, spec)
 end
 
 function enqueue!(queue::MonitorTaskQueue, specs::Vector{Pair{EagerTaskSpec,EagerThunk}})
     for (_, task) in specs
         track_monitor_task!(queue, task)
     end
-    upper = get_options(:task_queue, EagerTaskQueue())
-    upper === queue && (upper = EagerTaskQueue())
-    enqueue!(upper, specs)
+    enqueue!(queue.upper_queue, specs)
 end
 
-const MONITOR_QUEUE = TaskLocalValue{MonitorTaskQueue}(MonitorTaskQueue)
+# The long-lived default must not capture whichever scoped queue first needs it.
+const MONITOR_QUEUE = TaskLocalValue{MonitorTaskQueue}(() -> MonitorTaskQueue(EagerTaskQueue()))
 
 "Monitors and displays the progress of any still-executing tasks."
 function monitor()

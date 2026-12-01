@@ -74,7 +74,7 @@ function enqueue!(queue::InOrderTaskQueue, specs::Vector{Pair{EagerTaskSpec,Eage
     enqueue!(queue.upper_queue, specs)
 end
 function spawn_sequential(f::Base.Callable)
-    queue = InOrderTaskQueue(get_options(:task_queue, EagerTaskQueue()))
+    queue = InOrderTaskQueue(get_options(:task_queue, MONITOR_QUEUE[]))
     return with_options(f; task_queue=queue)
 end
 
@@ -93,7 +93,7 @@ function enqueue!(queue::WaitAllQueue, specs::Vector{Pair{EagerTaskSpec,EagerThu
     enqueue!(queue.upper_queue, specs)
 end
 function wait_all(f; check_errors::Bool=false)
-    queue = WaitAllQueue(get_options(:task_queue, EagerTaskQueue()), EagerThunk[])
+    queue = WaitAllQueue(get_options(:task_queue, MONITOR_QUEUE[]), EagerThunk[])
     result = with_options(f; task_queue=queue)
     for task in queue.tasks
         if check_errors

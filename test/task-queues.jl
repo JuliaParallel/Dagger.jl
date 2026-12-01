@@ -138,3 +138,49 @@ end
     @test fetch(task) == 19
     @test length(queue.running_tasks) == 1
 end
+
+@testset "MonitorTaskQueue composes with nested queues" begin
+    parent = Dagger.LazyTaskQueue()
+    queue = Dagger.with_options(; task_queue=parent) do
+        Dagger.MonitorTaskQueue()
+    end
+    tasks = Dagger.with_options(; task_queue=queue) do
+        Dagger.spawn_sequential() do
+            first = Dagger.@spawn identity(21)
+            rest = Dagger.spawn_bulk() do
+                [Dagger.@spawn identity(i) for i in 22:23]
+            end
+            [first; rest]
+        end
+    end
+    @test length(parent.tasks) == 3
+    @test length(queue.running_tasks) == 3
+    @test all(last(pair) in tasks for pair in parent.tasks)
+    Dagger.enqueue!(Dagger.EagerTaskQueue(), parent.tasks)
+    @test fetch.(tasks) == [21, 22, 23]
+
+    waiting = Dagger.MonitorTaskQueue()
+    result = Dagger.with_options(; task_queue=waiting) do
+        Dagger.wait_all() do
+            Dagger.@spawn identity(24)
+        end
+    end
+    @test fetch(result) == 24
+    @test length(waiting.running_tasks) == 1
+end
+
+@testset "Default monitor does not retain a scoped parent" begin
+    fetch(@async begin
+        scoped = Dagger.InOrderTaskQueue(Dagger.EagerTaskQueue())
+        queue = Dagger.with_options(; task_queue=scoped) do
+            Dagger.MONITOR_QUEUE[]
+        end
+        @test queue.upper_queue isa Dagger.EagerTaskQueue
+        task = Dagger.spawn_sequential() do
+            Dagger.@spawn identity(25)
+        end
+        @test fetch(task) == 25
+        @test any(ref -> ref.value === task, queue.running_tasks)
+        @test isempty(scoped.prev_tasks)
+    end)
+end
