@@ -388,6 +388,39 @@ it sees the owner's error.
 The task and its result handles retain that failure for repeated fetches, including
 after elision is disabled. Failure state is released when its last handle dies.
 
+### Omitting foreign submissions
+
+For a task that this rank would elide, `Dagger.skip_tasks!(n)` can replace `n`
+consecutive submissions entirely. All ranks must agree on the same task positions;
+each position is either submitted or skipped on every rank. For example, run this
+at the root task on every rank:
+
+```julia
+Dagger.check_uniformity!(false)
+Dagger.elide_foreign_tasks!(true)
+for k in 1:7
+    if MPI.Comm_rank(MPI.COMM_WORLD) == 0
+        Dagger.@spawn scope=Dagger.scope(mpi_rank=0) return_type=Int identity(k)
+    else
+        Dagger.skip_tasks!(1)
+    end
+end
+Dagger.elide_foreign_tasks!(false)  # Wait for this phase before changing modes.
+Dagger.check_uniformity!(true)
+```
+
+A skipped task must have a concrete host result type and a known CPU owner, no
+explicit tag, and no argument data owned by the skipping rank. Its result must
+never be fetched or used on that rank: skipping creates no placeholder, and
+failure notifications for skipped ids are discarded. Callbacks, dependencies,
+and other options that require the rank to participate make skipping invalid.
+These task eligibility conditions are the caller's responsibility.
+
+Positive counts require enabled elision, disabled collective uniformity checks,
+the world communicator, and an ordered root-task call. Counts must fit the
+remaining MPI tag range. Invalid calls leave task ids and eager initialization
+unchanged; zero does nothing. Other accelerations treat skipping as a no-op.
+
 ## Collecting and fetching results
 
 `collect(DA)` performs a deterministic, rank-uniform gather: it returns the full

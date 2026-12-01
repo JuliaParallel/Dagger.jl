@@ -86,3 +86,9 @@ Sch.exec!
 Sch.halt!
 Sch.get_dag_ids
 ```
+
+## MPI Submission Control
+
+```@docs
+skip_tasks!
+```
