@@ -652,10 +652,10 @@ function partition_by_assigned_worker(seen_tasks::Vector{DTaskPair},
         wid = root_worker_id(only(memory_spaces(proc)))
         push!(get!(Vector{Processor}, procs_by_worker, wid), proc)
     end
-    known_workers = Set{Int}(keys(procs_by_worker))
+    valid_procs = Set{Processor}(all_procs)
 
     task_worker = Vector{Int}(undef, n)
-    sorted_workers = sort!(collect(known_workers))
+    sorted_workers = sort!(collect(keys(procs_by_worker)))
     eligible_workers = Set{Int}()
     affinity = Dict{Int,Int}()
     default_scope = DefaultScope()
@@ -663,6 +663,13 @@ function partition_by_assigned_worker(seen_tasks::Vector{DTaskPair},
         task = seen_tasks[v].task
         task_scope = @something(task_metas[v].pair.spec.options.compute_scope,
                                 task_metas[v].pair.spec.options.scope, default_scope)
+        proc = get(schedule, task, nothing)
+        # Full AOT/cache-hit mappings need one validity/scope check per task,
+        # not a scan of every worker's candidates.
+        if proc !== nothing && proc in valid_procs && proc_in_scope(proc, task_scope)
+            task_worker[v] = root_worker_id(only(memory_spaces(proc)))
+            continue
+        end
         empty!(eligible_workers)
         for wid in sorted_workers
             for candidate in procs_by_worker[wid]
@@ -674,14 +681,6 @@ function partition_by_assigned_worker(seen_tasks::Vector{DTaskPair},
         end
         isempty(eligible_workers) && throw(Sch.SchedulingException(
             "No compatible processor for hierarchical task $v"))
-        proc = get(schedule, task, nothing)
-        if proc !== nothing
-            wid = root_worker_id(only(memory_spaces(proc)))
-            if wid in eligible_workers && proc_in_scope(proc, task_scope)
-                task_worker[v] = wid
-                continue
-            end
-        end
         # A partial AOT mapping must still honor every suffix task's scope.
         # Reuse the scratch maps across tasks; affinity never widens eligibility.
         empty!(affinity)

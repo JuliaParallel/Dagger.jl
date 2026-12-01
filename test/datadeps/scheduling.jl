@@ -2555,3 +2555,27 @@ end
     @test Dagger.datadeps_argspec_equivalent(scheduler,arg,arg)
     @test Dagger.datadeps_ainfo_equivalent(scheduler,arg.ainfo,arg.ainfo)
 end
+
+struct AssignedScopeCounter <: Dagger.AbstractScope
+    calls::Base.RefValue{Int}
+end
+Dagger.proc_in_scope(::Dagger.ThreadProc,scope::AssignedScopeCounter)=(scope.calls[]+=1;true)
+@testset "Valid AOT assignments avoid candidate eligibility scans" begin
+    calls=Ref(0);scope=AssignedScopeCounter(calls)
+    for count in (1,4,32)
+        procs=Dagger.Processor[Dagger.ThreadProc(1,i) for i in 1:count] # metadata only
+        pairs=Dagger.DTaskPair[];metas=Dagger.HierarchicalTaskMeta[]
+        for id in 1:16
+            spec=Dagger.DTaskSpec(Dagger.Argument[],Dagger.Options(;compute_scope=scope))
+            task=Dagger.DTask(UInt(id),Dagger.ThunkFuture(),Dagger.DTaskMetadata(Any))
+            pair=Dagger.DTaskPair(spec,task);push!(pairs,pair)
+            push!(metas,Dagger.HierarchicalTaskMeta(pair,nothing,false,false,Dagger.HierarchicalTaskInfo[],Int[]))
+        end
+        mapping=Dict{Dagger.DTask,Dagger.Processor}(pair.task=>first(procs) for pair in pairs)
+        calls[]=0
+        partition,np,pp,multi=Dagger.partition_by_assigned_worker(pairs,mapping,metas,procs)
+        @test all(==(1),partition)
+        @test calls[]==length(pairs)
+    end
+end
+
