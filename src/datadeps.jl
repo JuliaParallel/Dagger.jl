@@ -612,7 +612,46 @@ function generate_slot!(state::DataDepsState, dest_space, data)
     return dest_space_args[data]
 end
 
+"""
+    RoundRobinScheduler()
+
+Assign successive tasks cyclically over the current region's candidate processor
+vector. Candidate order has no cross-session stability guarantee. A reusable
+schedule can bypass new scheduling decisions; see [`datadeps_create_schedule`](@ref).
+"""
 struct RoundRobinScheduler end
+"""
+    datadeps_create_schedule(scheduler, state, specs_tasks) -> Dict{DTask,Processor}
+
+Construct the placement map for the currently schedulable Datadeps task prefix.
+Extend this function for a scheduler type accepted by `spawn_datadeps(; scheduler)`.
+`specs_tasks` contains `DTaskSpec => DTask` pairs with their original task objects.
+`state.all_procs` is the nonempty candidate vector filtered by the region's scope;
+`state.dag_spec`, `state.alias_state`, and `state.dependencies` hold the graph,
+aliasing, and dependency information already computed for this prefix.
+
+Return exactly a `Dict{DTask,Processor}` with exactly the tasks in `specs_tasks`
+as keys, using processors from `state.all_procs`. Keep task identities intact and leave
+submission to the caller. Additional function/argument compatibility requirements
+are the scheduler's responsibility; region membership alone does not establish
+them. The caller checks processor membership and expects each selected processor
+to have one memory space.
+
+The selected processor determines placement in its memory space. Execution uses
+a `UnionScope` of current candidate processors in that space, replacing the queued
+task's `scope` option. This is not an exact-thread pin or a guarantee that separate
+per-task scope options survive unchanged. Prefer a compatible region-wide scope
+when experimenting with this prototype.
+
+The hook is called only on a schedule-cache miss, after dependency metadata is
+prepared and before this prefix is launched. Exceptions propagate to
+`spawn_datadeps`; earlier prefixes are not rolled back. Structural schedule reuse
+can bypass the hook, and the current cache does not distinguish scheduler
+identities or automatically invalidate plans when metrics/options change. Disable
+reuse with `Dagger.with(Dagger.DATADEPS_SCHEDULE_REUSABLE => false) do ... end` when
+each region must call the selected scheduler. The cache and state layouts remain
+experimental internals, not a serialization contract for outside packages.
+"""
 function datadeps_create_schedule(::RoundRobinScheduler, state, specs_tasks)
     astate = state.alias_state
     nprocs = length(state.all_procs)
@@ -627,6 +666,13 @@ function datadeps_create_schedule(::RoundRobinScheduler, state, specs_tasks)
     return task_to_proc
 end
 
+"""
+    RandomScheduler()
+
+Choose a candidate processor independently at random for each task when a new
+schedule is constructed. A cache hit may reuse earlier choices instead of drawing
+again; see [`datadeps_create_schedule`](@ref).
+"""
 struct RandomScheduler end
 function datadeps_create_schedule(::RandomScheduler, state, specs_tasks)
     astate = state.alias_state

@@ -1,11 +1,14 @@
 using Dagger, TimespanLogging, DaggerWebDash, GraphViz, Plots, DataFrames
+# Document the metrics module already loaded by Dagger without adding a new
+# package-source override to this experimental branch's documentation project.
+const MetricsTracker = Dagger.MT
 const GraphVizExt = something(Base.get_extension(Dagger, :GraphVizExt))
 const PlotsExt = something(Base.get_extension(Dagger, :PlotsExt))
 using Documenter
 import Documenter.Remotes: GitHub
 
 makedocs(;
-    modules = [Dagger, TimespanLogging, DaggerWebDash, GraphVizExt, PlotsExt],
+    modules = [Dagger, MetricsTracker, TimespanLogging, DaggerWebDash, GraphVizExt, PlotsExt],
     authors = "JuliaParallel and contributors",
     repo = GitHub("JuliaParallel", "Dagger.jl"),
     sitename = "Dagger.jl",
@@ -27,6 +30,7 @@ makedocs(;
         "Processors" => "processors.md",
         "Task Queues" => "task-queues.md",
         "Datadeps" => "datadeps.md",
+        "Task Metrics" => "metrics.md",
         "Option Propagation" => "propagation.md",
         "Logging and Visualization" => [
             "Logging: Basics" => "logging.md",

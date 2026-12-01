@@ -32,6 +32,8 @@ In
 Out
 InOut
 Deps
+RoundRobinScheduler
+RandomScheduler
 ```
 
 ## Processor Types

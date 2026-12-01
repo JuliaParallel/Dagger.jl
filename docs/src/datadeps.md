@@ -157,3 +157,88 @@ useful for declaring aliasing with `Diagonal`, `Bidiagonal`, `Tridiagonal`, and
 and thus can't be used to "mask" access to the parent like `UpperTriangular`
 and `UnitLowerTriangular` can (which is valuable for writing memory-efficient,
 generic algorithms in Julia).
+
+## [Experimental placement schedulers](@id experimental-placement-schedulers)
+
+This branch accepts a scheduling object through
+`spawn_datadeps(; scheduler=policy)`. An explicit keyword takes precedence over
+the `Dagger.DATADEPS_SCHEDULER` scoped value; the fallback is
+`Dagger.RoundRobinScheduler()`. `Dagger.RandomScheduler()` instead chooses random
+candidates when constructing a new schedule. Neither policy promises an optimal
+placement or stable processor order across sessions.
+
+```julia
+A = zeros(4)
+Dagger.with(Dagger.DATADEPS_SCHEDULE_REUSABLE => false) do
+    Dagger.spawn_datadeps(; scheduler=Dagger.RoundRobinScheduler()) do
+        Dagger.@spawn fill!(Dagger.Out(A), 2.0)
+    end
+end
+```
+
+The reuse switch is disabled in this example so the selected policy is called
+for the region. Leaving it enabled can replay a previous structurally matching
+schedule instead. Disabling reuse bypasses lookup and insertion for those calls;
+it does not delete the process's existing cached plans.
+
+### Implement a scheduling policy
+
+No scheduler superclass is required. Add a method on
+[`datadeps_create_schedule`](@ref) for your type:
+
+```julia
+struct FirstCandidateScheduler end
+
+function Dagger.datadeps_create_schedule(::FirstCandidateScheduler, state, specs_tasks)
+    target = first(state.all_procs)
+    Dict{Dagger.DTask,Dagger.Processor}(task => target for (_, task) in specs_tasks)
+end
+```
+
+This example assumes a region whose candidate processors can all run its
+functions and arguments. `state.all_procs` is already filtered by the region's
+scope. A policy must return exactly `Dict{Dagger.DTask,Dagger.Processor}`, with
+exactly the supplied task objects as keys and a current candidate for each value.
+It does not submit tasks itself. The state, graph and aliasing metadata belong to
+the caller and are reused during launch.
+
+The hook sees only the currently schedulable prefix. An argument referring to a
+task in that same prefix can defer later tasks; the enclosing region processes
+remaining work in subsequent passes. `state.dag_spec` supplies structural graph
+metadata, `state.alias_state` includes dependency information, and
+`state.dependencies` describes the prefix's argument accesses. These layouts are
+experimental internals. Exceptions from a policy propagate to the region caller;
+earlier work is not rolled back.
+
+A returned processor selects the memory space used for data placement. The
+launcher scopes execution to all current candidate processors sharing that
+space, replacing the queued task's `scope` option. Selecting one CPU thread
+therefore does not promise execution on that exact thread, and separate task-local
+scope options are not preserved by this placement step. Use a compatible
+region-wide scope; candidate membership alone does not establish every function
+or argument's compatibility requirements.
+
+### Schedule reuse and current limitations
+
+The current cache compares graph structure and checks that recorded processors
+remain among the candidates. It does not distinguish scheduler identities or
+automatically invalidate a plan after changing metrics or task options. The hook
+can consequently be bypassed even after changing the `scheduler` keyword.
+Disable reuse when fresh policy decisions are required. Cached graphs and plans
+have no eviction bound; this section does not choose a retention policy.
+
+[Task metrics](metrics.md) records what the experimental optimizer can query.
+Its optional JuMP model currently has no processor capacity/non-overlap
+constraints, uses guessed runtimes where measurements are absent, and assumes
+placeholder transfer costs. Do not interpret a solver result as proof of a
+realizable optimal execution time or a speedup.
+
+Compatibility with older Datadeps options remains unresolved in this proposal.
+The current signature no longer accepts `traversal` or `launch_wait`, and
+scheduler values are objects rather than the old symbols. Although the signature
+still accepts `aliasing=false`, the current dependency setup accesses graph fields
+that its non-aliasing state does not contain. `static=false` raises an error.
+These are existing implementation limitations and outstanding compatibility
+questions, not accepted deprecations established by this documentation. The
+existing multi-GPU/multi-worker warning also remains; these examples do not
+certify that backend combination.

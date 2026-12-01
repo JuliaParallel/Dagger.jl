@@ -8,6 +8,42 @@ metric_key() = something(METRIC_KEY[])
 metric_applies(::AbstractMetric, _) = false
 is_result_metric(::AbstractMetric) = false
 
+"""
+    with_metrics(f, metrics, mod::Module, context::Symbol, key, sync_loc)
+    with_metrics(metrics, mod, context, key, sync_loc) do
+        # computation
+    end
+
+Call `f()` and record the requested metrics under `(mod, context)` and `key`.
+`metrics` is a [`MetricsSpec`](@ref) or a tuple of metric instances. Return the
+body's result, including `nothing`; successful result metrics inspect that result.
+
+Applicable interval metrics start in specification order and finish in reverse
+order. After setup succeeds, finalization and cache writes run in `finally`,
+including when the body throws. On body failure, result metrics receive no result
+and are stored as `nothing`. Errors from metric setup prevent entry to the body;
+setup occurs before the finalization guard. A finalization or cache-write error
+can replace the body's exception. Values overwrite the same metric at the same
+cache key; this operation does not aggregate samples.
+
+The destination is [`SyncTask`](@ref), [`SyncGlobal`](@ref), or
+[`SyncInto`](@ref). `SyncInto` does not lock its caller-owned cache. Collection
+cannot be nested in the same dynamic scope. In particular, Dagger already
+collects metrics around task execution, so do not start another collection inside
+a Dagger task kernel. This function does not bind `METRIC_REGION` or `METRIC_KEY`.
+
+# Example
+```julia
+import MetricsTracker as MT
+cache = MT.MetricsCache()
+result = MT.with_metrics((MT.TimeMetric(), MT.ResultShapeMetric()),
+                         Main, :example, :matrix, MT.SyncInto(cache)) do
+    ones(2, 3)
+end
+@assert size(result) == (2, 3)
+@assert cache[(Main, :example)][:matrix][MT.ResultShapeMetric()] == (2, 3)
+```
+"""
 function with_metrics(f, ms::MetricsSpec, mod::Module, context::Symbol, key, sync_loc::SyncLocation)
     @assert !COLLECTING_METRICS[] "Nested metrics collection not yet supported"
     # TODO: Early filter out non-applicable metrics
@@ -49,6 +85,29 @@ end
 function with_metrics(f, ms::Tuple, mod::Module, context::Symbol, key, sync_loc::SyncLocation)
     with_metrics(f, MetricsSpec(ms...), mod, context, key, sync_loc)
 end
+"""
+    @with_metrics metrics context key sync_loc expression
+    @with_metrics metrics mod context key sync_loc expression
+
+Evaluate `expression` in a zero-argument closure passed to [`with_metrics`](@ref),
+using the calling module when `mod` is omitted. Return the expression's value and
+record its metrics in the selected destination. The same nesting, exception and
+cache-overwrite rules as `with_metrics` apply.
+
+The body follows Julia's closure scope rules: `return` returns from that closure,
+not from the surrounding function. Newly introduced locals belong to the closure;
+assignment to an existing captured outer local can update it. Pass a Symbol value
+for `context`, such as `:example`.
+
+```julia
+import MetricsTracker as MT
+cache = MT.MetricsCache()
+answer = MT.@with_metrics (MT.TimeMetric(),) :example :answer MT.SyncInto(cache) begin
+    6 * 7
+end
+@assert answer == 42
+```
+"""
 macro with_metrics(ms, context, key, sync_loc, body)
     esc(quote
         $with_metrics(() -> $body, $ms, $__module__, $context, $key, $sync_loc)
