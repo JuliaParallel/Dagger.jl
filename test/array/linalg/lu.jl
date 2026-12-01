@@ -82,3 +82,13 @@ end
         end
     end
 end
+
+@testset "LU info retains the first global zero column" begin
+    for T in (Float32,Float64,ComplexF32,ComplexF64)
+        for (k,p,initial,expected) in ((1,1,0,1),(1,2,0,2),(2,1,0,3),(2,2,0,4),(2,1,1,1))
+            info=Ref(initial);ipiv=zeros(Int,2)
+            Dagger.update_ipiv!(ipiv,info,[1],T[0],k,2,p)
+            @test info[]==expected
+        end
+    end
+end
