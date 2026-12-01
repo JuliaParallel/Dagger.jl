@@ -17,6 +17,9 @@ record_skip(k) = (lock(() -> push!(SKIP_SEEN, k), SKIP_LOCK); k)
         @test Dagger.ID_COUNTER[] == before
         @test Dagger.Sch.EAGER_STATE[] === eager_before
         Dagger.check_uniformity!(false)
+        @test_throws ArgumentError Dagger.skip_tasks!(big(typemax(Int)) + 1)
+        @test Dagger.ID_COUNTER[] == before
+        @test Dagger.Sch.EAGER_STATE[] === eager_before
         # No warm-up: the first thing a rank does may be to skip (starting the eager scheduler draws an id, see skip_tasks!)
         # ASYMMETRIC on purpose: rank 0 takes part in all N tasks, the others in none (a symmetric batch hides counter drift).
         # No fetch of a skipped task: a fetch is a collective (the owner sends the value to every rank) and draws ids.
