@@ -399,3 +399,19 @@ julia> Dagger.spawn_datadeps() do
 julia> println("Row sums: ", row_sums)
 Row sums: [499.8765, 500.1234, ..., 499.9876]
 ```
+
+### Bounding retained AOT plans
+
+AOT plans reuse structural metadata without retaining task payloads. Each
+scheduler cache retains at most 64 distinct plans by default, in insertion
+order. To change this process-local budget:
+
+```julia
+previous = Dagger.datadeps_schedule_cache_budget!(16)
+# Set to zero to disable retention, or restore `previous` later.
+```
+
+Lowering the budget immediately evicts old entries from existing default
+caches. Cache hits do not refresh insertion order. The budget counts plans,
+not bytes; a large graph still requires metadata for its tasks and arguments.
+Set the budget on each worker/rank if its local cache also needs a limit.

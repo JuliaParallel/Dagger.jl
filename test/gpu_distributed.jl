@@ -187,3 +187,34 @@ for kind in (:CUDA, :ROC, :oneAPI, :Metal, :OpenCL)
         test_multi_gpu_process(kind)
     end
 end
+
+# Hidden state must participate in the conservative device-stream fallback even
+# when no positional argument names it. These metadata controls need one GPU;
+# the peer-copy numerical tests above exercise actual cross-device ordering.
+@testset "Hidden GPU task state ($kind)" for (kind, extname, devfield) in
+    ((:CUDA, :CUDAExt, :device), (:ROC, :ROCExt, :device_id))
+    if Dagger.gpu_can_compute(kind)
+        ext = Base.get_extension(Dagger, extname)
+        proc = first(filter(p -> p isa Dagger.gpu_processor(kind),
+                            collect(Dagger.get_processors(Dagger.OSProc(myid())))))
+        dev = getfield(proc, devfield)
+        Dagger.with_context(proc) do
+            current_event() = lock(ext.BUFFER_EVENTS_LOCK) do
+                get(ext.UNTRACKED_EVENTS, dev, nothing)
+            end
+            prior = current_event()
+            captured = let state = Ref(1)
+                () -> state[]
+            end
+            ext._record_task!(dev, captured, (), nothing, nothing, UInt64(0))
+            @test current_event() !== prior
+            prior = current_event()
+            ext._record_task!(dev, identity, (), nothing, nothing, UInt64(0),
+                              pairs((buffer=Ref(1),)))
+            @test current_event() !== prior
+            prior = current_event()
+            ext._record_task!(dev, identity, (1,), nothing, nothing, UInt64(0))
+            @test current_event() === prior
+        end
+    end
+end

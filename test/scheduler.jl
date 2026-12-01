@@ -1409,3 +1409,31 @@ end
     @test timedwait(()->istaskdone(b), 60) == :ok
     istaskdone(b) && @test fetch(b) == 42
 end
+
+@testset "Task metric journaling survives compaction failure" begin
+    cache = MetricsTracker.MetricsCache()
+    path = joinpath(mktempdir(), "task-metrics.dat")
+    journal = MetricsTracker.attach_journal!(cache, path; compact_threshold=UInt64(1))
+    MetricsTracker.bulk_update!(cache) do c
+        ctx = MetricsTracker.pending_context!(c, Dagger, :execute!, Int)
+        MetricsTracker.set_metric_value!(MetricsTracker.get_or_create_storage!(ctx, MetricsTracker.TimeMetric()), 1, UInt64(7))
+        MetricsTracker.set_metric_value!(MetricsTracker.get_or_create_storage!(ctx, Dagger.SignatureMetric()), 1, Any[typeof(metrics_probe), Int])
+        Dagger._journal_task_metrics!(journal, ctx, 1)
+    end
+    entries = MetricsTracker.load_journal_entries(path)
+    @test length(entries) == 2
+    @test any(e -> e.metric isa Dagger.SignatureMetric, entries)
+    Dagger._compact_task_metrics!(cache)
+    @test isfile(path * ".base")
+    @test (@atomic journal.write_count) == 0
+    MetricsTracker.bulk_update!(cache) do c
+        ctx = MetricsTracker.pending_context!(c, Dagger, :execute!, Int)
+        Dagger._journal_task_metrics!(journal, ctx, 1)
+    end
+    rm(path * ".base")
+    mkdir(path * ".base") # force atomic checkpoint rename to fail
+    @test_logs (:warn, r"Failed to compact Dagger metrics journal") Dagger._compact_task_metrics!(cache)
+    @test MetricsTracker.get_journal(cache) === nothing
+    @test MetricsTracker.lookup_value(MetricsTracker.snapshot(cache), Dagger, :execute!, MetricsTracker.TimeMetric(), 1) == UInt64(7)
+    @test !any(startswith("task-metrics.dat.base.tmp."), readdir(dirname(path)))
+end

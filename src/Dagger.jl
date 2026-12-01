@@ -254,22 +254,12 @@ function __init__()
 
     HIER_TIMING[] = parse(Bool, get(ENV, "JULIA_DAGGER_HIER_TIMING", "0"))
 
-    # Optionally reload scheduler metrics recorded by a previous session, and
-    # keep them journaled so a crash does not lose the cost model. Only the
-    # scheduler's own worker owns the file.
-    if reuse_metrics && myid() == 1
-        try
-            if isfile(metrics_path * ".base") || isfile(metrics_path)
-                MT.load_metrics!(MT.global_metrics_cache(), metrics_path)
-            end
-            MT.attach_journal!(MT.global_metrics_cache(), metrics_path)
-        catch err
-            @warn "Failed to initialize Dagger metrics persistence" exception=err
-        end
+    # Defer opening files until a scheduler/backend is selected: every MPI
+    # process initially has Distributed myid()==1, before it installs MPI.
+    if reuse_metrics
         atexit() do
             try
-                MT.save_metrics!(MT.global_metrics_cache(), metrics_path)
-                MT.detach_journal!(MT.global_metrics_cache())
+                _close_metrics_persistence!()
             catch err
                 @warn "Failed to save Dagger metrics on exit" exception=err
             end

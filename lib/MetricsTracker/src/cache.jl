@@ -1,8 +1,16 @@
+"""
+A point-in-time copy of a cache's metric contexts, with a generation number.
+Later entry replacement does not alter it. Sample values are shallowly shared,
+so do not mutate recorded mutable values while snapshots may reference them.
+Treat its dictionaries/storage as read-only when sharing snapshots between
+tasks; lazy indexes are synchronized.
+"""
 mutable struct MetricsSnapshot
     const contexts::Dict{ContextKey, AbstractContextStorage}
     const generation::UInt64
     # When this snapshot was built, for `snapshot_stale` (see below).
     const built_ns::UInt64
+    const key_indexes_lock::ReentrantLock
     @atomic key_indexes::Union{Dict{Tuple{ContextKey, AbstractMetric, Any}, Any}, Nothing}
     # Derived data a consumer computes from this snapshot (see
     # `snapshot_memo!`): shared by every task that reads the snapshot, and
@@ -11,7 +19,7 @@ mutable struct MetricsSnapshot
 end
 
 MetricsSnapshot(contexts::Dict{ContextKey, AbstractContextStorage}, generation::UInt64) =
-    MetricsSnapshot(contexts, generation, time_ns(), nothing, nothing)
+    MetricsSnapshot(contexts, generation, time_ns(), ReentrantLock(), nothing, nothing)
 
 """
     snapshot_memo!(make, snap::MetricsSnapshot)
@@ -41,6 +49,12 @@ function context_storage(s::MetricsSnapshot, mod::Module, context::Symbol)
     return get(s.contexts, (mod, context), nothing)
 end
 
+"""
+metric_storage(snapshot, mod, context, metric)
+
+Return the snapshot's metric storage, or `nothing` if absent. It is borrowed;
+mutating it requires exclusive ownership of that snapshot.
+"""
 function metric_storage(s::MetricsSnapshot, mod::Module, context::Symbol, m::M) where {M<:AbstractMetric}
     ctx = get(s.contexts, (mod, context), nothing)
     ctx === nothing && return nothing
@@ -49,6 +63,11 @@ function metric_storage(s::MetricsSnapshot, mod::Module, context::Symbol, m::M) 
     return storage
 end
 
+"""
+lookup_value(snapshot, mod, context, metric, key)
+
+Read one stored value, or return `nothing` for an absent context, metric or key.
+"""
 @inline function lookup_value(s::MetricsSnapshot, mod::Module, context::Symbol, m::M, key) where {M<:AbstractMetric}
     T = metric_type(M)
     ctx = get(s.contexts, (mod, context), nothing)
@@ -58,6 +77,14 @@ end
     return get(storage.data, key, nothing)::Union{T, Nothing}
 end
 
+"""
+MetricsCache()
+
+A concurrent cache with locked writes and generation-based snapshots. Contexts
+are keyed by `(Module, Symbol)` and each context uses one concrete key type.
+Use `snapshot` for shared reads; low-level storage mutations require the cache's
+write lock. Reset/reuse invalidates snapshots without changing old snapshots.
+"""
 mutable struct MetricsCache
     @atomic generation::UInt64
     @atomic active_snapshot::MetricsSnapshot
@@ -113,6 +140,13 @@ function bulk_update!(f::Function, cache::MetricsCache)
     return
 end
 
+"""
+snapshot(cache::MetricsCache) -> MetricsSnapshot
+
+Return the current point-in-time sample view, rebuilding only when the cache's
+generation changed. Rebuilding copies contexts and storages under the write lock;
+unchanged generations share a snapshot and its synchronized derived indexes.
+"""
 function snapshot(cache::MetricsCache)
     active = @atomic cache.active_snapshot
     current_gen = @atomic cache.generation
@@ -188,11 +222,29 @@ pending_context(cache::MetricsCache, mod::Module, context::Symbol) =
     get(cache.pending, (mod, context), nothing)
 
 const GLOBAL_METRICS_CACHE = MetricsCache()
+"""
+global_metrics_cache() -> MetricsCache
+
+Return the process-wide cache used by `SyncGlobal`. Other processes have their
+own caches; this function performs no communication.
+"""
 global_metrics_cache() = GLOBAL_METRICS_CACHE
 
 const LOCAL_METRICS_CACHE = TaskLocalValue{MetricsCache}(() -> MetricsCache())
+"""
+local_metrics_cache() -> MetricsCache
+
+Return the current Julia task's cache used by `SyncTask`. Another task has its
+own cache; samples are not automatically merged across task boundaries.
+"""
 local_metrics_cache() = LOCAL_METRICS_CACHE[]
 
+"""
+reset_global_cache!()
+
+Clear this process's global metric samples and publish an empty snapshot.
+Existing snapshots remain valid views of their former values.
+"""
 function reset_global_cache!()
     cache = GLOBAL_METRICS_CACHE
     with_write_lock(cache) do
@@ -223,7 +275,9 @@ function reset_pending!(cache::MetricsCache)
                 _reset_storage!(s)
             end
         end
-        @atomic cache.generation = UInt64(0)
+        # Keep generations monotonic: a retained active snapshot may otherwise
+        # match the generation after the next writes and expose old values.
+        @atomic cache.generation += UInt64(1)
         return
     end
     return cache
@@ -238,6 +292,13 @@ function copy_context(c::AbstractContextStorage)
     return new_storage
 end
 
+"""
+merge_into!(destination, source) -> destination
+
+Copy source snapshot values into a destination cache, replacing equal keys.
+Contexts must agree on their concrete key types. This low-level bulk operation
+does not append destination journal entries; save explicitly when required.
+"""
 function merge_into!(dest::MetricsCache, src::MetricsCache)
     src_snap = snapshot(src)
     bulk_update!(dest) do c
@@ -255,6 +316,13 @@ function merge_into!(dest::MetricsCache, src::MetricsCache)
     return dest
 end
 
+"""
+trim!(cache; keep_per_metric)
+
+Keep at most the requested nonnegative number of most recently inserted keys per
+metric, evicting older insertions. Updating an existing value does not refresh its age.
+Trimming is process-local and invalidates the cache's active snapshot.
+"""
 function trim!(cache::MetricsCache; keep_per_metric::Integer)
     keep = Int(keep_per_metric)
     @assert keep >= 0 "keep_per_metric must be non-negative"

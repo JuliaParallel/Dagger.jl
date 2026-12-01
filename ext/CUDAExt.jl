@@ -291,7 +291,7 @@ function _tracked_buffer(x)
     return s isa CuArray ? s : nothing
 end
 _maybe_device_memory(x) =
-    !(isbits(x) || x isa Union{Symbol,AbstractString,Function,Type,Module} ||
+    !(isbits(x) || x isa Union{Symbol,AbstractString,Type,Module} ||
       (x isa Array && isbitstype(eltype(x))))
 
 _local_value(x) = x
@@ -343,7 +343,8 @@ end
 # `writes` lists the written positional arguments (the `writes` option);
 # `nothing` (no Datadeps) treats every argument as possibly written.
 function _record_task!(dev::Int, @nospecialize(f), @nospecialize(args::Tuple), @nospecialize(result),
-                       writes::Union{Vector{Int},Nothing}, copy_task::UInt64)
+                       writes::Union{Vector{Int},Nothing}, copy_task::UInt64, kwargs=())
+    @nospecialize kwargs
     ev = _record_on(dev, STREAMS[dev])
     @lock BUFFER_EVENTS_LOCK begin
         if Dagger.is_move_task(f) && length(args) == 5
@@ -355,6 +356,13 @@ function _record_task!(dev::Int, @nospecialize(f), @nospecialize(args::Tuple), @
             for i in eachindex(args)
                 _note_use!(dev, ev, args[i], writes === nothing || i in writes)
             end
+        end
+        # A callable may capture device buffers, and keyword arguments do not
+        # appear in `args` or the positional writes annotation. Conservatively
+        # order their possible accesses before another stream's peer copy.
+        _note_use!(dev, ev, f, true)
+        for x in values(kwargs)
+            _note_use!(dev, ev, x, true)
         end
         _note_use!(dev, ev, result, true)
         _prune_buffer_events!()
@@ -772,7 +780,7 @@ function Dagger.execute!(proc::CuArrayDeviceProc, f, args...; kwargs...)
                 Base.@invokelatest f(args...; kwargs...)
             end
         end
-        _record_task!(proc.device, f, args, result, writes, copy_task)
+        _record_task!(proc.device, f, args, result, writes, copy_task, kwargs)
         # N.B. Synchronization must be done when accessing result or args
         return result
     end

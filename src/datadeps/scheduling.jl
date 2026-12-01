@@ -271,6 +271,34 @@ end
 # planned during precompilation is baked into the image.
 const DATADEPS_DAG_SPECS = Dict{Type, Vector{Pair{DAGSpec, DAGSpecSchedule}}}()
 const DATADEPS_DAG_SPECS_LOCK = ReentrantLock()
+const DATADEPS_SCHEDULE_CACHE_MAX_ENTRIES = Threads.Atomic{Int}(64)
+
+"""
+    datadeps_schedule_cache_budget!(entries::Integer) -> previous_budget
+
+Set the process-local maximum number of retained plans per scheduler cache.
+The default is 64. Plans are evicted in insertion order; a cache hit does not
+refresh its age. Zero disables retention. Negative budgets are rejected.
+
+Reducing the budget immediately trims Dagger's existing default caches. Custom
+cache vectors returned by `datadeps_schedule_cache` are bounded on their next
+store. This bounds the number of graph structures, not bytes: each retained
+plan still requires metadata proportional to that graph's tasks and arguments.
+Set the budget separately on each Distributed worker or MPI rank as needed.
+"""
+function datadeps_schedule_cache_budget!(entries::Integer)
+    entries >= 0 || throw(ArgumentError("schedule cache budget must be non-negative"))
+    limit = Int(entries)
+    return @lock DATADEPS_DAG_SPECS_LOCK begin
+        old = DATADEPS_SCHEDULE_CACHE_MAX_ENTRIES[]
+        DATADEPS_SCHEDULE_CACHE_MAX_ENTRIES[] = limit
+        for cache in values(DATADEPS_DAG_SPECS)
+            excess = length(cache) - limit
+            excess > 0 && deleteat!(cache, 1:excess)
+        end
+        old
+    end
+end
 
 """
     datadeps_schedule_cache(scheduler) -> Vector{Pair{DAGSpec, DAGSpecSchedule}}
@@ -281,8 +309,9 @@ per-scheduler-type cache shared by every task in the process, so a region's
 plan is computed once whichever task submits it. Dagger holds
 `DATADEPS_DAG_SPECS_LOCK` while it scans or appends to the returned vector.
 
-Override this to implement custom caching strategies (e.g., bounded LRU, no
-cache at all, task-local cache).
+The default retains at most 64 plans, evicting oldest insertions; configure
+this with [`datadeps_schedule_cache_budget!`](@ref). Override this hook to
+implement custom lookup/retention strategies (e.g., LRU or task-local caches).
 """
 function datadeps_schedule_cache(scheduler::DataDepsScheduler)
     return @lock DATADEPS_DAG_SPECS_LOCK get!(Vector{Pair{DAGSpec, DAGSpecSchedule}},
@@ -329,14 +358,27 @@ end
 function _schedule_cache_store!(schedule_cache, dag_spec::DAGSpec,
                                 spec_schedule::DAGSpecSchedule,
                                 stale::Union{DAGSpecSchedule, Nothing})
+    if DATADEPS_SCHEDULE_CACHE_MAX_ENTRIES[] == 0
+        @lock DATADEPS_DAG_SPECS_LOCK if DATADEPS_SCHEDULE_CACHE_MAX_ENTRIES[] == 0
+            empty!(schedule_cache)
+            return
+        end
+    end
     dag_spec = _schedule_cache_key(dag_spec)
     @lock DATADEPS_DAG_SPECS_LOCK begin
+        limit = DATADEPS_SCHEDULE_CACHE_MAX_ENTRIES[]
+        if limit == 0
+            empty!(schedule_cache)
+            return
+        end
         idx = stale === nothing ? nothing : findfirst(p -> p.second === stale, schedule_cache)
         if idx === nothing
             push!(schedule_cache, dag_spec => spec_schedule)
         else
             schedule_cache[idx] = dag_spec => spec_schedule
         end
+        excess = length(schedule_cache) - limit
+        excess > 0 && deleteat!(schedule_cache, 1:excess)
     end
     return
 end
@@ -1204,7 +1246,7 @@ the greedy seed exactly on every iteration (preserved tasks stay at their
 original procs, destroyed tasks are re-derived identically), so IG could never
 improve on Greedy — its neighborhood was a single point. Randomized
 reconstruction is the stochastic-construction step of Ruiz & Stützle (2007);
-`alpha=0` recovers the deterministic behavior.
+`alpha=0` samples uniformly among equal-best candidates.
 
 Uses the same K-slot peek/claim helpers as `greedy_assign_task!`, so capacity
 accounting is identical; only the choice among near-best procs differs.
@@ -1372,8 +1414,8 @@ const IG_DEFAULT_DESTROY_COUNT = 4
 const IG_DEFAULT_TEMPERATURE = 0.5
 # Restricted-candidate-list width for IG's stochastic reconstruction: a
 # destroyed task is placed uniformly at random among processors whose EFT is
-# within `(1+IG_DEFAULT_ALPHA)` of the best. `alpha=0` collapses to
-# deterministic greedy. NOTE: Ruiz & Stützle's construction is deterministic
+# within `(1+IG_DEFAULT_ALPHA)` of the best. `alpha=0` samples among
+# equal-best candidates. NOTE: Ruiz & Stützle's construction is deterministic
 # NEH best-insertion; the sequence-position neighborhood of the flowshop makes
 # that construction non-trivial. Task->processor assignment has no such
 # neighborhood (a re-derived task returns to the same proc under pinned
@@ -1410,11 +1452,14 @@ Starts from the inner scheduler's full schedule, then repeats: destroy a
 random fraction of task assignments, reinsert them in topological order via
 `greedy_assign_task!`, and keep the new schedule iff its `cost_of_schedule`
 improves on the best-so-far. The inner scheduler is consulted only to build
-the seed schedule; per-iteration reinsertion always uses the greedy primitive
-so the iteration cost is `O(K · W)`.
+the seed schedule through its AOT hook and per-task fallback; per-iteration
+reinsertion always uses the greedy primitive. Missing AOT placements use the
+inner scheduler's JIT hook. Unavailable or scope-incompatible placements are
+rejected before refinement. The iteration cost is `O(K · W)`.
 
-The acceptance rule is strict-improvement (hill-climbing); probabilistic
-acceptance of worsening neighbors is left to `SimulatedAnnealingScheduler`.
+The best-so-far result only improves. The current search incumbent may accept
+worsening neighbors with a constant-temperature probability, allowing the
+search to leave a local optimum without worsening the returned result.
 
 Fields:
 - `inner::S`            — initial-solution provider (default `GreedyScheduler`).
@@ -1558,7 +1603,7 @@ end
 # to evaluate ΔC against the schedule's true makespan.
 function _replay_schedule!(state::ScheduleState, snap::MT.MetricsSnapshot,
                             dag_spec::DAGSpec, all_procs::Vector{Processor},
-                            destroyed::AbstractSet{Int},
+                            destroyed::Union{AbstractSet{Int},Nothing},
                             cache::EFTCostCache;
                             rng::Union{Nothing,Random.AbstractRNG}=nothing,
                             alpha::Float64=IG_DEFAULT_ALPHA)
@@ -1583,7 +1628,7 @@ function _replay_schedule!(state::ScheduleState, snap::MT.MetricsSnapshot,
     # exactly what the seed did and IG/SA compare like with like.
     copies = _eft_copies(cache)
     @inbounds for idx in 1:nv(dag_spec.g)
-        if idx in destroyed
+        if destroyed !== nothing && idx in destroyed
             if rng === nothing
                 greedy_assign_task!(state, snap, dag_spec, all_procs, idx, cache; copies)
             else
@@ -1737,6 +1782,40 @@ function iterated_greedy_schedule!(state::ScheduleState, snap::MT.MetricsSnapsho
     return best_state
 end
 
+# Keep the common Greedy seed direct: it can reuse the already-built EFT
+# cache instead of building a second cost table through the generic AOT hook.
+_ig_seed!(::GreedyScheduler, state::ScheduleState, snap, dag::DAGSpec,
+          procs::Vector{Processor}, scope, cache::EFTCostCache) =
+    greedy_schedule!(state, snap, dag, procs; cache)
+
+function _ig_seed!(inner::DataDepsScheduler, state::ScheduleState, snap, dag::DAGSpec,
+                    procs::Vector{Processor}, scope, cache::EFTCostCache)
+    seed = Dict{DTask,Processor}()
+    if datadeps_uses_aot(inner)
+        datadeps_schedule_dag_aot!(inner, seed, dag, procs, scope)
+    end
+    jit_state = DataDepsState()
+    for idx in 1:nv(dag.g)
+        task = dag.id_to_task[idx]
+        spec = dag.id_to_spec[idx]
+        proc = get(seed, task, nothing)
+        if proc === nothing
+            any(@view cache.proc_compatible[idx, :]) ||
+                throw(Sch.SchedulingException("IteratedGreedyScheduler: no compatible seed processor for task $idx"))
+            task_scope = @something(spec.options.compute_scope, spec.options.scope, DefaultScope())
+            proc = datadeps_schedule_task(inner, jit_state, procs, scope, task_scope, spec, task)
+        end
+        w = get(cache.proc_to_idx, proc, 0)
+        if w == 0 || !cache.proc_compatible[idx, w]
+            throw(Sch.SchedulingException("IteratedGreedyScheduler: inner selected an unavailable or incompatible processor for task $idx"))
+        end
+        state.task_proc[idx] = proc
+    end
+    # Cost the provider's placements under the same model as every later IG
+    # candidate; `nothing` means no assignments are destroyed during replay.
+    return _replay_schedule!(state, snap, dag, procs, nothing, cache)
+end
+
 function datadeps_schedule_dag_aot!(scheduler::IteratedGreedyScheduler,
                                     schedule, dag_spec, all_procs, all_scope)
     n_tasks = nv(dag_spec.g)
@@ -1747,7 +1826,7 @@ function datadeps_schedule_dag_aot!(scheduler::IteratedGreedyScheduler,
     cache = _build_eft_cost_cache(snap, dag_spec, all_procs)
 
     state = ScheduleState()
-    greedy_schedule!(state, snap, dag_spec, all_procs; cache=cache)
+    _ig_seed!(scheduler.inner, state, snap, dag_spec, all_procs, all_scope, cache)
 
     state = iterated_greedy_schedule!(state, snap, dag_spec, all_procs;
                                       time_limit_sec=scheduler.time_limit_sec,
@@ -1784,9 +1863,8 @@ const SA_TF_FLOOR = 1e-12
 const SA_ECP_BIAS_PROB = 0.5
 # See `IG_DEFAULT_TIME_LIMIT_SEC`. When SA wraps an IG seed inside
 # `datadeps_schedule_dag_aot!(::SimulatedAnnealingScheduler, ...)`, both the
-# seed and the SA refinement share the same clock but are governed by their
-# own `time_limit_sec` fields, so setting both to 60 s does NOT double the
-# effective budget of the SA pipeline. See the docstring for details.
+# seed and the SA refinement have separate clocks governed by their own
+# `time_limit_sec` fields. Their worst-case budgets add, as documented below.
 const SA_DEFAULT_TIME_LIMIT_SEC = Inf
 
 """

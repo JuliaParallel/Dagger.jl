@@ -48,6 +48,7 @@ makedocs(;
         "Benchmarking" => "benchmarking.md",
         "Dynamic Scheduler Control" => "dynamic.md",
         "Scheduler Internals" => "scheduler-internals.md",
+        "Scheduler Metrics" => "metrics.md",
         "Dagger API" => [
             "Types" => "api-dagger/types.md",
             "Functions and Macros" => "api-dagger/functions.md",
