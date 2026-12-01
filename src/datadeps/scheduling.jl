@@ -71,6 +71,12 @@ function datadeps_schedule_task(sched::NaiveScheduler, state::DataDepsState, all
     count == 0 && throw(Sch.SchedulingException("No processors available, try widening scope"))
     count == 1 && return candidate
     candidates = filter(proc -> proc_in_scope(proc, task_scope), all_procs)
+    if uniform_execution()
+        # Datadeps canonically orders all_procs before planning; filtering keeps
+        # that order. Rank-local pressure, transfer sizes, and random cost ties
+        # cannot drive an SPMD choice. Use the framework's task-id rotation.
+        return candidates[mod1(task.uid, length(candidates))]
+    end
 
     raw_args = Argument[]
     sizehint!(raw_args, length(spec.fargs))
