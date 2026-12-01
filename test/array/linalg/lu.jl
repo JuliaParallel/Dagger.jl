@@ -64,3 +64,14 @@ end
         @test collect(result.L)*collect(result.U)≈input[collect(result.p),:]
     end
 end
+
+@testset "Small nonzero pivots remain nonsingular" begin
+    for T in (Float32,Float64,ComplexF32,ComplexF64)
+        for value in (T(eps(real(T))/100), zero(T))
+            ipiv=zeros(Int,1);info=Ref(0)
+            Dagger.update_ipiv!(ipiv,info,[1],T[value],1,2,1)
+            @test info[] == (iszero(value) ? 1 : 0)
+            @test ipiv[1] == 1
+        end
+    end
+end
