@@ -47,6 +47,9 @@ Distributed backend and the site's GPU setup. The default plain `julia`
 executable starts one process. Topology preflight rejects an M2/M4-only request
 when too few connected worker hosts are visible, before opening CSV output.
 No multi-node coverage is established by a single-process smoke run.
+Fixture tile owners are restricted to the selected regime hosts during setup,
+including warmup, measured cells, capture and cache demonstrations. Generic
+benchmark builders still use every processor when no candidates are supplied.
 
 ## 2. Recommended allocation
 
