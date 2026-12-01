@@ -158,6 +158,8 @@ lend_rec(pool, i) = MPIExt.LendRecord(MPIExt.lend_pool_new_uid!(pool), identity,
     end
 end
 
+include("delegation_cancel.jl")
+
 # --- across ranks ----------------------------------------------------------------------
 
 deleg_busy(i::Int, secs::Float64) = (sleep(secs); (i * i, MPI.Comm_rank(MPI.COMM_WORLD)))

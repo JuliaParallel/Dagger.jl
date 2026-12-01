@@ -1294,3 +1294,12 @@ this section verbatim). Each entry is one bullet starting with `- `.
     overrides and pooled Options resets intact. Test the filled options in
     real tasks with delegation disabled when the fixture inspects task-local
     state; that introspection is not itself a pure lendable function.
+
+118. **Guard a queued lending record before publishing it.** Serving waiting
+    thieves can block on the service lock before `lend_wait!` installs its
+    abandonment handler. If cancellation lands there, an owner that has
+    already left can still receive the next local slot. Enclose publication,
+    service, and waiting in the same abandonment guard; repeated abandonment
+    is idempotent for a completed record. Exercise public cancellation while
+    an isolated service lock is contended, then require the pool and a later
+    public task to make progress.

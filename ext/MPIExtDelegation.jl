@@ -656,14 +656,22 @@ function mpi_lend_run(st::LendState, proc::MPIProcessor, f, raw_args::Tuple, kwa
         lendable = all(mpi_lend_plain_arg, raw_args)
         if lendable
             rec = LendRecord(lend_pool_new_uid!(pool), f, raw_args, kwargs)
-            if !lend_pool_enter!(pool, rec)
-                # queued: an idle rank may be waiting for exactly this
-                lend_serve_waiters!(st)
-                lend_wait!(pool, rec)
-                if rec.state == LEND_DONE
-                    rec.failed && throw(rec.result)
-                    return rec.result
+            try
+                if !lend_pool_enter!(pool, rec)
+                    # queued: an idle rank may be waiting for exactly this
+                    lend_serve_waiters!(st)
+                    lend_wait!(pool, rec)
+                    if rec.state == LEND_DONE
+                        rec.failed && throw(rec.result)
+                        return rec.result
+                    end
                 end
+            catch
+                # Service can block before lend_wait!'s own guard starts.
+                # Guard publication too, so no interrupted owner leaves a
+                # queued record or an already-granted local lease behind.
+                lend_pool_abandon!(pool, rec)
+                rethrow()
             end
         else
             # arguments that cannot travel: take a slot like any other lendable task, but never lend
