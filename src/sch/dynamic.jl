@@ -121,6 +121,7 @@ const DYNAMIC_EXEC_LOCK = Threads.ReentrantLock()
 
 "Executes an arbitrary function within the scheduler, returning the result."
 function exec!(f, h::SchedulerHandle, args...)
+    @nospecialize f args
     failed, res = lock(DYNAMIC_EXEC_LOCK) do
         put!(h.out_chan, (h.thunk_id.id, f, args))
         take!(h.inp_chan)
@@ -267,12 +268,15 @@ end
 
 "Adds a new Thunk to the DAG."
 function add_thunk!(f, h::SchedulerHandle, args...; future=nothing, ref=nothing, options...)
+    @nospecialize f args
     if ref !== nothing
         @warn "`ref` is no longer supported in `add_thunk!`" maxlog=1
     end
     return exec!(_add_thunk!, h, f, args, options, future)
 end
-function _add_thunk!(ctx, state, task, tid, (f, args, options, future))
+function _add_thunk!(ctx, state, task, tid, payload)
+    @nospecialize payload
+    f, args, options, future = payload
     if future === nothing
         future = ThunkFuture()
     end

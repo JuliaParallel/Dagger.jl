@@ -274,7 +274,7 @@ function Thunk(f, xs...;
                propagates=(),
                kwargs...
               )
-
+    @nospecialize f xs
     spec = ThunkSpec()
     if !(f isa Argument)
         f = Argument(ArgPosition(true, 0, :NULL), f)
