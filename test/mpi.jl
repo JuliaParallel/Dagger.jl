@@ -900,3 +900,9 @@ end # @testset "MPI"
 
 MPI.Barrier(comm)
 Core.println("[$rank] MPI suite OK")
+
+@testset "Metrics persistence has one rank owner" begin
+    path = "metrics-ownership-test.dat"
+    @test Dagger._metrics_persistence_path(Dagger.current_acceleration(), path) ==
+          (rank == 0 ? path : nothing)
+end
