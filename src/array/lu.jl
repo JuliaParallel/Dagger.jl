@@ -88,8 +88,7 @@ function search_and_update_ipiv!(ipiv_chunk::AbstractVector{Int}, info::Ref{Int}
         end
     end
 
-    Tf = real(float(T))
-    if info[] == 0 && best_mag <= eps(Tf)
+    if info[] == 0 && iszero(best_mag)
         info[] = (k-1)*mb + p
     end
 
