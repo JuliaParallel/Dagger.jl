@@ -1217,3 +1217,99 @@ this section verbatim). Each entry is one bullet starting with `- `.
     the protocol alone is not enough for them. Test with a remote reader
     *and* a remote writer, in both orders: in one process every slot is the
     argument itself, so none of this is visible.
+
+109. **Thread 1 is not always a Dagger thread.** Julia numbers interactive
+    threads first and, since 1.12, starts one by default (`-t N` means N
+    default threads plus one interactive; `-t N,1` does the same on 1.10 and
+    1.11). Thread 1 is then interactive, the main task and REPL run on it, and
+    the default pool is threads `2:N+1`. `Threads.nthreads()` counts only the
+    default pool, so `1:nthreads()` is the wrong set: registering ThreadProcs
+    for it ran Dagger tasks on the interactive thread and never on the last
+    default thread. ThreadProcs come from `default_pool_tids()`; where code
+    means "the first thread", use `first_default_tid()` (or, for another
+    worker, its lowest-tid ThreadProc), never a literal `1`. A scope naming a
+    thread with no processor (`ExactScope(ThreadProc(1, 1))`) fails to
+    schedule rather than falling back, so a stray literal breaks only on
+    configurations with an interactive thread. In CI those are the 1.12+
+    multithreaded jobs (`-t auto`) and MPI ranks (`--threads=2`), not 1.10/1.11
+    or the distributed job (`JULIA_NUM_THREADS=1`); the processors suite runs a
+    `-t 2,1` subprocess so every version covers it.
+
+110. **Start Distributed test workers before the first eager Dagger task.**
+     `eager_context()` takes its worker list from `procs()` when it is first
+     created. A local warmup or a processor probe that spawns a task can
+     initialize it before the test calls `addprocs`. The workers will
+     then appear in Distributed's list while exact Dagger scopes naming them
+     fail to schedule. Launch and load Dagger on the workers first, or use
+     `Dagger.addprocs!(ctx, workers)` to extend an existing context.
+
+111. **Mutable metadata changes immutable scope identity.** Adding a `Set` field
+    to `UnionScope` makes separately constructed scopes unequal under `===`,
+    even when their retained tuples and `==` results match. The scheduler
+    keys compatible-processor entries with `objectid(scope)` and checks `===`,
+    so that change loses reuse across equivalent regions. Keep retained
+    membership sets in an external bounded cache and put only deterministic
+    immutable metadata in the scope. Check fresh constructor identity and
+    compatible-set identity, not just equality. A hot cache key must also avoid
+    indexing an abstract `Tuple`: that boxes its immutable elements. Retain a
+    content hash at construction instead, and measure the lookup allocations.
+    Derived hashes must be rebuilt after serialization because member
+    identities can change. Do not serialize cached identity hashes as data.
+    Specializing a function on a large scope tuple also incurs its full tuple
+    ABI cost: a three-member fingerprint prototype took 18 s to compile at 1024
+    members and its lookup scaled with tuple size despite zero allocations.
+
+112. **Async payloads can permanently pin a reusable task.** A cache setup
+    callback runs only when its slot is created. A later payload that schedules
+    `@async` makes that Task sticky, so a pool advertised as migratable can
+    silently accumulate pinned slots. Retire a formerly migratable slot that
+    becomes sticky; do not unset sticky while its children may still rely on
+    the affinity. Close its channel before publishing readiness, and replace
+    closed slots on dispatch, so a new payload cannot be lost during retirement.
+
+113. **Free-thread execution still needs processor compatibility.** A broad
+    MPI scope does not imply that an extension's `iscompatible_func` or
+    `iscompatible_arg` accepts every CPU thread. Before making a task
+    migratable, check those predicates across its rank's CPU candidates with
+    the scheduler's function/argument types. Otherwise a logically compatible
+    selected processor can execute on an incompatible physical thread. Test
+    restrictive hooks while their sole eligible thread is busy.
+
+114. **Stolen Python work still needs Python's GIL.** The CPU work stealer's
+    broad compatibility predicate can select a Python callable even though
+    direct placement prefers `PythonProcessor`. Registering only default-pool
+    CPU threads exposes this when the GIL belongs to interactive thread 1.
+    Delegate typed `ThreadProc`/`Py` execution to the GIL-safe Python executor,
+    retaining CPU profiling and exception handling. Use a private result per
+    offloaded call: PythonCall's shared reply channel can mix concurrent or
+    cancelled callers, and its error printer runs on the receiving thread
+    without the GIL. Remember the interpreter's actual initialization thread
+    rather than assuming thread 1. A one-shot task there can return the original
+    captured exception as a value, without formatting it there. A successful
+    direct-placement test does not exercise the stealing dispatch. Do not give
+    the offloaded task pooled Dagger TLS: cancellation can recycle that metadata
+    while Python is still finishing. Copy only the logging flag and scalar ID.
+
+115. **Immutable identity does not establish a cached tuple's physical
+    reference.** Fresh `UnionScope` constructors can compare `===` while
+    holding distinct, equal tuple objects. The MPI membership cache refreshes
+    its tuple reference so later lookups hit that exact object cheaply.
+    Skipping publication merely because `hit.scopes === scope.scopes` retains
+    an older tuple and can make every lookup recursively compare all members.
+    A 512-member control changed 10,000 lookups from about 0.025 ms to 104 ms.
+    Repeating the private registration function on one existing scope hides
+    this cost. Measure actual fresh constructors and subsequent lookups before
+    treating their copy-on-write publication as redundant.
+
+116. **Assert free-thread progress inside the kernel, before result delivery.**
+    Timing `fetch` in an MPI scheduling test includes result metadata and
+    broadcast progress after the kernel has run. Keep an explicitly pinned
+    thread occupied behind a rank-local atomic gate and record whether a
+    broad-scope kernel runs before release. Waiters must sleep, release the
+    gate in `finally`, and give the non-yielding busy kernel a bounded escape
+    deadline. Record wait statuses while occupied, then report assertions only
+    after release. In the forced-bound control, reporting an assertion before
+    `finally` deferred release past the busy kernel's watchdog. Fetch every
+    busy task before resetting shared test state. An
+    exact-scope negative control must run only after release. This distinguishes
+    execution progress from delivery latency without relaxing a speed bound.

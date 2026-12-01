@@ -61,6 +61,30 @@ proc_for_rank(r) = first(filter(p->p.rank == r, mpi_procs()))
 space_for_rank(r) = MPIExt.MPIMemorySpace(Dagger.CPURAMMemorySpace(1), comm, r)
 rank_scope(r) = Dagger.ExactScope(proc_for_rank(r))
 
+struct SpectatorThreadCopy end
+const spectator_copy_tid = Ref(0)
+function Dagger.move!(::SpectatorThreadCopy, to_space::MPIExt.MPIMemorySpace,
+                      from_space::MPIExt.MPIMemorySpace, to::Dagger.Chunk, from::Dagger.Chunk)
+    spectator_copy_tid[] = Threads.threadid()
+    return Dagger.move!(identity, to_space, from_space, to, from)
+end
+
+@testset "MPI copy spectators use the default thread pool" begin
+    if nranks >= 3
+        src_space, dst_space = space_for_rank(0), space_for_rank(1)
+        payload = collect(1:4)
+        src = Dagger.tochunk(payload, proc_for_rank(0), src_space)
+        dst = Dagger.tochunk(zeros(Int, 4), proc_for_rank(1), dst_space)
+        copy_task = Dagger.@spawn scope=rank_scope(1) meta=true Dagger.move!(
+            SpectatorThreadCopy(), dst_space, src_space, dst, src)
+        wait(copy_task)
+        if rank >= 2
+            @test spectator_copy_tid[] == first(Threads.threadpooltids(:default))
+        end
+        @test fetch(dst) == payload
+    end
+end
+
 # Rank pairs for slot tests (mirrors Distributed's worker pairs), including a
 # same-rank pair to check that origin slots alias the original data
 const rank_pairs = if nranks >= 3
@@ -172,6 +196,7 @@ end
 
 include("spawn.jl")
 include("noaliasing_args.jl")
+include("free_threads.jl")
 
 @testset "Datadeps" begin
 
