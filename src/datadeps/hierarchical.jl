@@ -1434,29 +1434,37 @@ function schedule_slot_window!(state::DataDepsState,
                                           task_scope, spec, task)
     end
 
-    objs = Any[]
-    dep_mods = Any[]
-    seen = Set{UInt}()
-    for (k, v) in enumerate(verts)
-        meta = task_metas[v]
-        meta.may_alias || continue
-        our_space = only(memory_spaces(procs[k]))
-        DATADEPS_CURRENT_TASK[] = meta.pair.task
-        for dep in meta.deps
-            arg = dep.arg_w.arg
-            arg isa Chunk || continue
-            memory_space(arg) == our_space && continue
-            slot = get_or_generate_slot!(state, our_space, arg)
-            key = ainfo_memo_key(slot, dep.arg_w.dep_mod)
-            (key in seen || has_memoized_ainfo(key)) && continue
-            push!(seen, key)
-            push!(objs, slot)
-            push!(dep_mods, dep.arg_w.dep_mod)
+    objs = @reusable_vector(slot_window_objects, Any, nothing, 0)
+    dep_mods = @reusable_vector(slot_window_modifiers, Any, nothing, 0)
+    seen = @reusable_dict(slot_window_seen, UInt, Nothing, UInt(0), nothing, 0)
+    try
+        for (k, v) in enumerate(verts)
+            meta = task_metas[v]
+            meta.may_alias || continue
+            our_space = only(memory_spaces(procs[k]))
+            DATADEPS_CURRENT_TASK[] = meta.pair.task
+            for dep in meta.deps
+                arg = dep.arg_w.arg
+                arg isa Chunk || continue
+                memory_space(arg) == our_space && continue
+                slot = get_or_generate_slot!(state, our_space, arg)
+                key = ainfo_memo_key(slot, dep.arg_w.dep_mod)
+                (haskey(seen, key) || has_memoized_ainfo(key)) && continue
+                seen[key] = nothing
+                push!(objs, slot)
+                push!(dep_mods, dep.arg_w.dep_mod)
+            end
         end
-    end
-    if !isempty(objs)
-        @opcounter :slot_window_ainfos length(objs)
-        batch_ainfos(current_acceleration(), objs, dep_mods)
+        if !isempty(objs)
+            @opcounter :slot_window_ainfos length(objs)
+            batch_ainfos(current_acceleration(), objs, dep_mods)
+        end
+    finally
+        # A planning task outlives the window; do not retain its slots or
+        # dependency modifiers after either a successful or failed exchange.
+        empty!(objs)
+        empty!(dep_mods)
+        empty!(seen)
     end
     return
 end

@@ -59,3 +59,60 @@ end
         filter!(!=(:slot_window_ainfos), Dagger.OPCOUNTER_CATEGORIES)
     end
 end
+# A failed window must release reusable payload references before another
+# window runs on the same planning task.
+mutable struct SlotWindowHashProbe
+    fail::Bool
+    saw_candidate::Bool
+end
+function Base.hash(probe::SlotWindowHashProbe, seed::UInt)
+    if probe.fail
+        probe.saw_candidate = !isempty(Dagger.__slot_window_objects_TLV_ReusableVector[])
+        error("slot window modifier hash failure")
+    end
+    return hash(:SlotWindowHashProbe, seed)
+end
+
+@testset "Slot window scratch lifetime" begin
+    if nranks > 1
+        proc = proc_for_rank(1)
+        scope = Dagger.ExactScope(proc)
+        arg = Dagger.tochunk(ones(4), proc_for_rank(0), space_for_rank(0))
+        # This task is metadata for placement only; it is never submitted.
+        task = Dagger.DTask(UInt(0x828c0001), Dagger.ThunkFuture(), Dagger.DTaskMetadata(Nothing))
+        spec = Dagger.DTaskSpec((Dagger.TypedArgument(1, identity),), Dagger.Options(; scope))
+        pair = Dagger.DTaskPair(spec, task)
+        queues = [Dagger.DataDepsTaskQueue(Dagger.DefaultTaskQueue(); scheduler=Dagger.RoundRobinScheduler())]
+        scopes = [scope]
+        partition_procs = [Dagger.Processor[proc]]
+        selected = Dagger.Processor[]
+        function prepare(state, dependencies)
+            metas = [Dagger.HierarchicalTaskMeta(pair, arg, true, true, dependencies, Int[])]
+            Dagger.schedule_slot_window!(state, metas, [1], selected, queues, scopes, partition_procs, [1])
+        end
+        empty_scratch() = isempty(Dagger.__slot_window_objects_TLV_ReusableVector[]) &&
+                          isempty(Dagger.__slot_window_modifiers_TLV_ReusableVector[]) &&
+                          isempty(Dagger.__slot_window_seen_TLV_ReusableDict[])
+        Dagger.with(Dagger.CHUNK_AINFO_MEMO => Dagger.ChunkAinfoMemo()) do
+            state = Dagger.DataDepsState()
+            dependencies = [Dagger.HierarchicalTaskInfo(Dagger.ArgumentWrapper(arg, identity), true, false)]
+            prepare(state, dependencies)
+            slot = Dagger.get_or_generate_slot!(state, only(Dagger.memory_spaces(proc)), arg)
+            @test Dagger.has_memoized_ainfo(Dagger.ainfo_memo_key(slot, identity))
+            @test selected == [proc]
+            @test empty_scratch()
+        end
+        Dagger.with(Dagger.CHUNK_AINFO_MEMO => Dagger.ChunkAinfoMemo()) do
+            state = Dagger.DataDepsState()
+            probe = SlotWindowHashProbe(false, false)
+            dependencies = [Dagger.HierarchicalTaskInfo(Dagger.ArgumentWrapper(arg, identity), true, false),
+                            Dagger.HierarchicalTaskInfo(Dagger.ArgumentWrapper(arg, probe), true, false)]
+            probe.fail = true
+            @test_throws "slot window modifier hash failure" prepare(state, dependencies)
+            @test probe.saw_candidate
+            @test empty_scratch()
+            prepare(state, dependencies[1:1])
+            @test empty_scratch()
+        end
+    end
+end
