@@ -22,7 +22,7 @@
 # Usage:
 #
 #   cd <repo root>
-#   bash bench/datadeps_schedulers/tuolumne_partition_run.sh
+#   bash contrib/tuolumne/tuolumne_partition_run.sh
 #
 # Environment overrides:
 #   NODES        nodes per job (default 4 so m1+m2+m4 topology fits in every job)
