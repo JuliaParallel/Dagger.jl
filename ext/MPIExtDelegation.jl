@@ -649,25 +649,29 @@ mpi_lend_plain_arg(a) = !(a isa Union{Chunk,WeakChunk,Dagger.DTask,Thunk})
 
 # Called in place of the plain local call on the owner
 function mpi_lend_run(st::LendState, proc::MPIProcessor, f, raw_args::Tuple, kwargs)
-    lendable = all(mpi_lend_plain_arg, raw_args)
     pool = st.pool
-    if lendable
-        rec = LendRecord(lend_pool_new_uid!(pool), f, raw_args, kwargs)
-        if !lend_pool_enter!(pool, rec)
-            # queued: an idle rank may be waiting for exactly this
-            lend_serve_waiters!(st)
-            lend_wait!(pool, rec)
-            if rec.state == LEND_DONE
-                rec.failed && throw(rec.result)
-                return rec.result
+    # A free slot has no queued predecessors. Avoid a lending record, event
+    # and UID entirely when this task can run locally immediately.
+    if !lend_pool_try_take!(pool)
+        lendable = all(mpi_lend_plain_arg, raw_args)
+        if lendable
+            rec = LendRecord(lend_pool_new_uid!(pool), f, raw_args, kwargs)
+            if !lend_pool_enter!(pool, rec)
+                # queued: an idle rank may be waiting for exactly this
+                lend_serve_waiters!(st)
+                lend_wait!(pool, rec)
+                if rec.state == LEND_DONE
+                    rec.failed && throw(rec.result)
+                    return rec.result
+                end
             end
-        end
-    else
-        # arguments that cannot travel: take a slot like any other lendable task, but never lend
-        rec = LendRecord(lend_pool_new_uid!(pool), f, raw_args, kwargs)
-        rec.nolend = true
-        if !lend_pool_enter!(pool, rec)
-            lend_wait!(pool, rec)
+        else
+            # arguments that cannot travel: take a slot like any other lendable task, but never lend
+            rec = LendRecord(lend_pool_new_uid!(pool), f, raw_args, kwargs)
+            rec.nolend = true
+            if !lend_pool_enter!(pool, rec)
+                lend_wait!(pool, rec)
+            end
         end
     end
     Threads.atomic_add!(st.n_local, 1)

@@ -396,6 +396,19 @@ deleg_total(v) = MPI.Allreduce(v, +, comm)
         MPI.Barrier(comm)
     end
 
+    @testset "free local slot needs no lending record" begin
+        MPI.Barrier(comm)
+        st = MPIExt.lend_state_for(comm)
+        uid = @lock st.pool.lock st.pool.next_uid
+        local_count = st.n_local[]
+        result = fetch(Dagger.@spawn lend=true deleg_chunk_busy(chunk, 3, 0.0))
+        @test result == (9, owner_rank)
+        @test (@lock st.pool.lock st.pool.next_uid) == uid
+        @test st.n_local[] == local_count + (rank == owner_rank)
+        @test (@lock st.pool.lock st.pool.free == st.pool.capacity && isempty(st.pool.queue) && isempty(st.pool.lent))
+        MPI.Barrier(comm)
+    end
+
     @testset "stopping fails a task that is still lent" begin
         # a record claimed by a thief that never answers: stopping must fail it, not leave its owner waiting
         MPI.Barrier(comm)
