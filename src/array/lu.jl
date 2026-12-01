@@ -17,9 +17,10 @@ function LinearAlgebra.lu!(A::DMatrix{T}, ::LinearAlgebra.NoPivot; check::Bool =
 
     if mb != nb 
         mb = nb = min(mb, nb)
-        A = maybe_copy_buffered(A => Blocks(nb, nb)) do A
-            A
+        factorization = maybe_copy_buffered(A => Blocks(nb, nb)) do buffer
+            LinearAlgebra.lu!(buffer, LinearAlgebra.NoPivot(); check=check, allowsingular=allowsingular)
         end
+        return LinearAlgebra.LU{T,DMatrix{T},DVector{Int}}(A, factorization.ipiv, factorization.info)
     end
 
     Ac = A.chunks
@@ -104,9 +105,10 @@ function LinearAlgebra.lu!(A::DMatrix{T}, ::LinearAlgebra.RowMaximum; check::Boo
 
     if mb != nb 
         mb = nb = min(mb, nb)
-        A = maybe_copy_buffered(A => Blocks(nb, nb)) do A
-            A
+        factorization = maybe_copy_buffered(A => Blocks(nb, nb)) do buffer
+            LinearAlgebra.lu!(buffer, LinearAlgebra.RowMaximum(); check=check, allowsingular=allowsingular)
         end
+        return LinearAlgebra.LU{T,DMatrix{T},DVector{Int}}(A, factorization.ipiv, factorization.info)
     end
 
     Ac = A.chunks
