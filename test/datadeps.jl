@@ -81,6 +81,48 @@ end
     end
 end
 
+@testset "Flat prefetch of chunk aliasing" begin
+    # Every remote chunk the tasks name, directly or as a finished DTask's
+    # result, is resolved in one batch per owner and memoized under the key
+    # `aliasing` itself would look up. Local chunks are left to `aliasing`, and
+    # unfinished DTasks too: fetching one would block. Each remote chunk is
+    # named under two dep_mods, so its owner's batch must carry its `DRef` once
+    # (the same `DRef` twice in one message used to hang the owner).
+    remote = Chunk[remotecall_fetch(Dagger.tochunk, wid, zeros(4, 4))
+                   for wid in procs() if wid != myid()]
+    done = Dagger.@spawn scope=Dagger.scope(worker=last(procs())) zeros(4, 4)
+    wait(done)
+    done_chunk = fetch(done; raw=true)
+    local_chunk = Dagger.tochunk(zeros(4, 4))
+    unlaunched = Dagger.DTask(rand(UInt), Dagger.ThunkFuture(), Dagger.DTaskMetadata(Any))
+    task = Dagger.DTask(rand(UInt), Dagger.ThunkFuture(), Dagger.DTaskMetadata(Any))
+    pair(fargs) = Dagger.DTaskPair(Dagger.DTaskSpec(fargs, Dagger.Options()), task)
+    pairs = [pair(Dagger.Argument[Dagger.Argument(1, identity), Dagger.Argument(2, In(c)),
+                                  Dagger.Argument(3, Deps(c, InOut(UpperTriangular)))])
+             for c in remote]
+    # A typed spec, as `@spawn` builds for concretely-typed arguments
+    push!(pairs, pair((Dagger.TypedArgument(1, identity), Dagger.TypedArgument(2, InOut(done)),
+                       Dagger.TypedArgument(3, In(local_chunk)), Dagger.TypedArgument(4, In(unlaunched)))))
+    expected = Dict{Tuple{Chunk,Any},AbstractAliasing}((c, dep_mod) => aliasing(c, dep_mod)
+                                                       for c in remote for dep_mod in (identity, UpperTriangular))
+    # With no other workers (`-p 0`) the finished task ran here, so its result
+    # is local and left alone, like every other chunk
+    if Dagger.root_worker_id(done_chunk.processor) != myid()
+        expected[(done_chunk, identity)] = aliasing(done_chunk, identity)
+    end
+    memo = Dagger.ChunkAinfoMemo()
+    Dagger.with(Dagger.CHUNK_AINFO_MEMO => memo) do
+        Dagger.prefetch_chunk_aliasing!(pairs)
+        @test length(memo.entries) == length(expected)
+        for ((c, dep_mod), ainfo) in expected
+            key = Dagger.ainfo_memo_key(c, dep_mod)
+            # A cache miss must fail, not silently recompute the same answer.
+            cached = Dagger.memoized_ainfo(() -> error("prefetch did not memoize"), key)
+            @test cached == ainfo
+        end
+    end
+end
+
 @testset "Memory Aliasing" begin
     A = rand(4)
     a = Dagger.aliasing(A)
@@ -1336,6 +1378,39 @@ end
             for tid in free_tids
                 @test !isempty(taskdeps_for_task(logs, tid))
             end
+        end
+    end
+end
+
+if !Dagger.uniform_execution() && length(Dagger.procs()) > 1
+    @testset "Batched remote alias prefetch and scratch lifetime" begin
+        owner = last(Dagger.workers())
+        chunk = Dagger.remotecall_fetch(owner) do
+            Dagger.tochunk(ones(4,4))
+        end
+        pair_for(args...) = Dagger.DTaskPair(
+            Dagger.DTaskSpec((Dagger.TypedArgument(1,identity),
+                map(((i,arg),)->Dagger.TypedArgument(i+1,arg),enumerate(args))...),Dagger.Options()),
+            Dagger.DTask(rand(UInt),Dagger.ThunkFuture(),Dagger.DTaskMetadata(Nothing)))
+        expected = Dagger.remotecall_fetch(owner,chunk,UpperTriangular) do c,triangular_type
+            [Dagger.aliasing_unwrapped(Dagger.unwrap(c),f) for f in (identity,triangular_type)]
+        end
+        memo = Dagger.ChunkAinfoMemo()
+        Dagger.with(Dagger.CHUNK_AINFO_MEMO=>memo) do
+            pair = pair_for(In(chunk),Deps(chunk,In(UpperTriangular)),In(chunk))
+            Dagger.prefetch_chunk_aliasing!([pair])
+            @test length(memo.entries)==2
+            for (f,ainfo) in zip((identity,UpperTriangular),expected)
+                actual=memo.entries[Dagger.ainfo_memo_key(chunk,f)]
+                @test typeof(actual)===typeof(ainfo)
+                @test Dagger.memory_spans(actual)==Dagger.memory_spans(ainfo)
+            end
+            @test isempty(Dagger.PREFETCH_ALIASING_CANDIDATES[])
+            @test isempty(Dagger.PREFETCH_ALIASING_SEEN[])
+            invalid = pair_for(In(chunk),Deps(chunk,In(:missing_field)))
+            @test_throws CompositeException Dagger.prefetch_chunk_aliasing!([invalid])
+            @test isempty(Dagger.PREFETCH_ALIASING_CANDIDATES[])
+            @test isempty(Dagger.PREFETCH_ALIASING_SEEN[])
         end
     end
 end
