@@ -9,7 +9,7 @@ end
 using Dagger
 import Dagger: JuMPScheduler, DAGSpec, datadeps_schedule_dag_aot!,
                proc_in_scope, DefaultScope,
-               _eft_runtime_ns, _milp_edge_size_bytes, _milp_transfer_time_ns,
+               _eft_runtime_ns, _eft_fill_task_times!, _milp_edge_size_bytes, _milp_transfer_time_ns,
                GREEDY_DEFAULT_RUNTIME_NS,
                ScheduleState, greedy_schedule!,
                _propagate_aot_time_util!
@@ -111,21 +111,8 @@ function Dagger.datadeps_schedule_dag_aot!(sched::JuMPScheduler, schedule, dag_s
     # optimises against an identical cost model.
     task_times = zeros(Float64, n_tasks, nprocs)
     proc_compatible = falses(n_tasks, nprocs)
-    @inbounds for k in 1:n_tasks
-        spec = dag_spec.id_to_spec[k]
-        compatible = _milp_compatible_procs(spec, all_procs)
-        if isempty(compatible)
-            throw(Sch.SchedulingException("JuMPScheduler: no compatible processor for task $k"))
-        end
-        for (w, proc) in enumerate(all_procs)
-            if proc in compatible
-                proc_compatible[k, w] = true
-                task_times[k, w] = _eft_runtime_ns(spec, proc)
-            else
-                task_times[k, w] = Float64(GREEDY_DEFAULT_RUNTIME_NS)
-            end
-        end
-    end
+    incompatible = _eft_fill_task_times!(task_times, proc_compatible, dag_spec, all_procs; require_compatible=true)
+    incompatible == 0 || throw(Sch.SchedulingException("JuMPScheduler: no compatible processor for task $incompatible"))
 
     edge_list = [(src(e), dst(e)) for e in edges(dag_spec.g)]
     γ = Dict{Tuple{Int, Int}, Matrix{Float64}}()

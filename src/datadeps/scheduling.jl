@@ -323,8 +323,6 @@ function _schedule_cache_replay!(schedule::Dict{DTask,Processor},
 end
 
 
-
-
 """
     datadeps_plan_informed(scheduler, dag_spec) -> Bool
 
@@ -847,27 +845,43 @@ function _propagate_aot_time_util_from_cache!(dag_spec::DAGSpec, cache::EFTCostC
     return
 end
 
+# Single-candidate rows retain the original spec-based lookup without adding
+# an escaping Signature box. Multi-candidate rows amortize one prepared
+# Signature across their compatible processors.
+function _eft_fill_task_times!(task_times, proc_compatible, dag_spec::DAGSpec,
+                               all_procs::Vector{Processor}; require_compatible::Bool=false)
+    @inbounds for k in 1:nv(dag_spec.g)
+        spec = dag_spec.id_to_spec[k]
+        task_scope = @something(spec.options.compute_scope, spec.options.scope, DefaultScope())
+        compatible_count = 0
+        for (w, proc) in enumerate(all_procs)
+            compatible = proc_in_scope(proc, task_scope)
+            proc_compatible[k, w] = compatible
+            compatible_count += compatible
+        end
+        require_compatible && compatible_count == 0 && return k
+        if compatible_count <= 1
+            for (w, proc) in enumerate(all_procs)
+                task_times[k, w] = proc_compatible[k, w] ? _eft_runtime_ns(spec, proc) : Float64(GREEDY_DEFAULT_RUNTIME_NS)
+            end
+        else
+            sig = _eft_task_signature(spec)
+            for (w, proc) in enumerate(all_procs)
+                task_times[k, w] = proc_compatible[k, w] ? _eft_runtime_ns(sig, proc) : Float64(GREEDY_DEFAULT_RUNTIME_NS)
+            end
+        end
+    end
+    return 0
+end
+
 function _build_eft_cost_cache(snap::MT.MetricsSnapshot, dag_spec::DAGSpec,
                                 all_procs::Vector{Processor})
     n_tasks = nv(dag_spec.g)
     n_procs = length(all_procs)
 
-    task_times = zeros(Float64, n_tasks, n_procs)
-    proc_compatible = falses(n_tasks, n_procs)
-
-    @inbounds for k in 1:n_tasks
-        spec = dag_spec.id_to_spec[k]
-        task_scope = @something(spec.options.compute_scope, spec.options.scope, DefaultScope())
-        for (w, proc) in enumerate(all_procs)
-            if proc_in_scope(proc, task_scope)
-                proc_compatible[k, w] = true
-                task_times[k, w] = _eft_runtime_ns(spec, proc)
-            else
-                # Placeholder — never consulted because compatibility guard skips it.
-                task_times[k, w] = Float64(GREEDY_DEFAULT_RUNTIME_NS)
-            end
-        end
-    end
+    task_times = Matrix{Float64}(undef, n_tasks, n_procs)
+    proc_compatible = Matrix{Bool}(undef, n_tasks, n_procs)
+    _eft_fill_task_times!(task_times, proc_compatible, dag_spec, all_procs)
 
     proc_spaces = MemorySpace[only(memory_spaces(p)) for p in all_procs]
     proc_to_idx = Dict{Processor, Int}(p => i for (i, p) in enumerate(all_procs))
@@ -1674,10 +1688,14 @@ end
 # `GREEDY_DEFAULT_RUNTIME_NS`, flattening the cost model.
 _eft_unwrap_arg(arg) = with_value(arg, first(unwrap_inout(value(arg))))
 
-function _eft_runtime_ns(spec, proc::Processor)
+@inline function _eft_task_signature(spec)
     f = _eft_unwrap_arg(spec.fargs[1])
     tail = map(_eft_unwrap_arg, _eft_tail_args(spec.fargs))
-    sig = Sch.signature(f, tail)
+    return Sch.signature(f, tail)
+end
+_eft_runtime_ns(spec, proc::Processor) = _eft_runtime_ns(_eft_task_signature(spec), proc)
+
+@inline function _eft_runtime_ns(sig::Signature, proc::Processor)
     worker_id = root_worker_id(proc)
     # From the running per-signature summary (see `CostSummary`), not the
     # per-task cache: that cache keeps only the most recent tasks, so for a

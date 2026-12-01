@@ -2936,3 +2936,38 @@ end
         @test all(tile->Dagger.root_worker_id(tile)==Dagger.myid(),tiles)
     end
 end
+
+struct SignaturePreparationFixture end
+(::SignaturePreparationFixture)(x)=x
+function _signature_row_fixture(spec)
+    dag=Dagger.DAGSpec();Dagger.add_vertex!(dag.g);dag.id_to_spec[1]=spec
+    return dag
+end
+@testset "Prepared runtime signatures preserve values and candidate scopes" begin
+    p1=Dagger.ThreadProc(1,1);p2=Dagger.ThreadProc(1,2);procs=Dagger.Processor[p1,p2]
+    array=zeros(4);chunk=Dagger.tochunk(array)
+    for arg in (1,Dagger.InOut(array),Dagger.In(chunk))
+        spec=Dagger.DTaskSpec(Dagger.Argument[Dagger.Argument(1,SignaturePreparationFixture()),Dagger.Argument(2,arg)],Dagger.Options())
+        raw=first(Dagger.unwrap_inout(arg))
+        expected=Dagger.Sch.signature(Dagger.Argument(1,SignaturePreparationFixture()),Dagger.Argument[Dagger.Argument(2,raw)])
+        actual=Dagger._eft_task_signature(spec)
+        @test actual.sig==expected.sig && actual.hash==expected.hash
+        for _ in 1:2
+            Dagger.summarize_task_metrics!(Dagger.global_cost_summary(),expected.hash,p1,1;kernel_ns=UInt64(200))
+        end
+        for _ in 1:2
+            Dagger.summarize_task_metrics!(Dagger.global_cost_summary(),expected.hash,p2,1;kernel_ns=UInt64(400))
+        end
+        times=zeros(1,2);compatible=falses(1,2)
+        @test Dagger._eft_fill_task_times!(times,compatible,_signature_row_fixture(spec),procs)==0
+        @test times==[200.0 400.0]
+        @test compatible==trues(1,2)
+        @test Dagger._eft_runtime_ns(spec,p1)==Dagger._eft_runtime_ns(actual,p1)==200.0
+    end
+    spec=Dagger.DTaskSpec(Dagger.Argument[Dagger.Argument(1,SignaturePreparationFixture()),Dagger.Argument(2,1)],Dagger.Options(;scope=Dagger.ExactScope(p1)))
+    times=zeros(1,2);compatible=falses(1,2);dag=_signature_row_fixture(spec)
+    @test Dagger._eft_fill_task_times!(times,compatible,dag,procs)==0
+    @test compatible==Bool[true false]
+    @test times[1,2]==Float64(Dagger.GREEDY_DEFAULT_RUNTIME_NS)
+    @test Dagger._eft_fill_task_times!(zeros(1,0),falses(1,0),dag,Dagger.Processor[];require_compatible=true)==1
+end
