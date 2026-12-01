@@ -47,6 +47,7 @@ include(joinpath(@__DIR__, "..", "array", "sparse_defs.jl"))
 
 Dagger.accelerate!(:mpi)
 Dagger.check_uniformity!(true)
+include("alias_ordering.jl")
 const comm = MPI.COMM_WORLD
 const rank = MPI.Comm_rank(comm)
 const nranks = MPI.Comm_size(comm)
@@ -176,6 +177,8 @@ include("noaliasing_args.jl")
 @testset "Datadeps" begin
 
 include("threads.jl")
+include("streaming.jl")
+include("slot_window.jl")
 
 @testset "Uniform chunk creation" begin
     Random.seed!(1)
