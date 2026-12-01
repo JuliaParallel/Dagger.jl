@@ -275,3 +275,34 @@ within(120, "rank-local scopes across planners") do
         @test allequal(MPI.Allgather(Int(Dagger.eager_next_id()), comm))
     end
 end
+
+within(120, "already owned inputs in a rank-local graph") do
+    @testset "Datadeps shares storage across graph metadata views" begin
+        proc = proc_for_rank(rank)
+        space = space_for_rank(rank)
+        for hierarchical in (false, true)
+            A = ones(3)
+            c = Dagger.tochunk(A, proc, space)
+            value = Dagger.with_rank_local() do
+                result = nothing
+                Dagger.spawn_datadeps(; hierarchical) do
+                    result = Dagger.@spawn local_sum(In(c))
+                end
+                fetch(result)
+            end
+            @test value == 3.0
+            Dagger.with_rank_local() do
+                Dagger.spawn_datadeps(; hierarchical) do
+                    Dagger.@spawn local_plus!(InOut(c), 1.0)
+                    Dagger.@spawn local_scale!(InOut(A), 2.0)
+                    Dagger.@spawn local_plus!(InOut(view(c, 1:2)), 1.0)
+                end
+            end
+            @test A == [5.0, 5.0, 4.0]
+            @test Dagger.unwrap(c) === A
+            @test c.handle.comm == comm
+            @test c.handle.rank == rank
+        end
+        @test allequal(MPI.Allgather(Int(Dagger.eager_next_id()), comm))
+    end
+end

@@ -401,3 +401,14 @@ default_memory_space() = default_memory_space(current_acceleration())
 # Whether two logical owners share a physical node (for device IPC fast paths).
 # Defaults false; Distributed and MPI provide concrete methods.
 same_node(::Acceleration, ::Integer, ::Integer) = false
+
+"""
+    localize_datadeps_arg(accel, arg) -> arg
+
+Express an already owned Datadeps input in the active graph's coordinates.
+An acceleration may return a metadata view retaining the original storage;
+this hook must not transfer the payload or start a collective on another graph.
+The default is identity. MPI uses it for locally owned Chunk/ChunkView inputs
+from another communicator inside a rank-local graph, rejecting remote inputs.
+"""
+localize_datadeps_arg(::Acceleration, arg) = arg

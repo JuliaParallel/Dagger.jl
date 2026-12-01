@@ -1240,3 +1240,12 @@ this section verbatim). Each entry is one bullet starting with `- `.
      A user exception's showerror method can itself throw. Guard diagnostic
      rendering with a constant fallback so every failed producer still sends
      its status and every peer drains the same reports before throwing.
+
+112. **Localize planning handles before aliasing and slot selection.**
+     An owned WORLD Chunk is locally accessible inside COMM_SELF, but its
+     rank, processor and memory-space metadata still belong to WORLD. Fixing
+     only the aliasing broadcast root leaves copy/rewrap planning using a
+     WORLD rank as a SELF rank. Give Datadeps a graph-local metadata view
+     retaining the same DRef, with a fresh local ID, before either planner
+     inspects it. Preserve shared storage aliases with plain inputs and
+     ChunkViews, and leave user-owned storage alive at region end.
