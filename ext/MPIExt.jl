@@ -855,26 +855,108 @@ mutable struct OwnerElisionState
     @atomic error::Any
     requested_scope::Any
     pinned_scope::Any
+    ready::Int
+    ready_cond::Union{Threads.Condition,Nothing}
 end
-OwnerElisionState(tid, owner, err) = OwnerElisionState(tid, owner, err, nothing, nothing)
+OwnerElisionState(tid, owner, err) = OwnerElisionState(tid, owner, err, nothing, nothing, 0, nothing)
 struct OwnerFailure
     error::Any
 end
-const OWNER_ELISION_STATES = WeakKeyDict{OwnerElisionState,Nothing}()
+struct OwnerMoveReady end
+mutable struct OwnerEarlyState
+    error::Any
+    ready::Int
+end
+const OWNER_ELISION_STATES = Dict{UInt32,WeakRef}()
+const OWNER_ELISION_WAITING = Dict{UInt32,OwnerElisionState}()
+const OWNER_ELISION_DIRTY = Threads.Atomic{Bool}(false)
 const OWNER_ELISION_LOCK = ReentrantLock()
 const OWNER_ELISION_REGISTERED = Ref{UInt}(0)
-# A fast owner can fail before a lagging rank submits the same root task.
-# Retain only messages ahead of that rank's root-submission watermark.
-const OWNER_ELISION_EARLY = Dict{UInt32,Tuple{Int,Any}}()
+# A fast owner can notify a rank before its root submits the same task.
+const OWNER_ELISION_EARLY = Dict{UInt32,OwnerEarlyState}()
+owner_elision_released!(::OwnerElisionState) = (OWNER_ELISION_DIRTY[] = true; nothing)
 
+# Called with OWNER_ELISION_LOCK held. A shared finalizer marks dead weak
+# entries; prune once per GC rather than scanning live tasks per argument.
+function owner_elision_register!(state::OwnerElisionState)
+    if Threads.atomic_xchg!(OWNER_ELISION_DIRTY, false)
+        for (tid, ref) in OWNER_ELISION_STATES
+            ref.value === nothing && delete!(OWNER_ELISION_STATES, tid)
+        end
+    end
+    finalizer(owner_elision_released!, state)
+    OWNER_ELISION_STATES[state.tid] = WeakRef(state)
+    return state
+end
+function owner_elision_lookup(tid::UInt32)
+    ref = get(OWNER_ELISION_STATES, tid, nothing)
+    return ref === nothing ? nothing : ref.value::Union{OwnerElisionState,Nothing}
+end
 function owner_elision_deliver!(root::Int, tag::UInt32, err)
     @lock OWNER_ELISION_LOCK begin
-        for state in keys(OWNER_ELISION_STATES)
-            if state.tid == tag
-                @atomic state.error = err
-            end
+        state = owner_elision_lookup(tag)
+        if state !== nothing
+            @atomic state.error = err
+            state.ready_cond === nothing || notify(state.ready_cond)
         end
-        UInt(tag) > OWNER_ELISION_REGISTERED[] && (OWNER_ELISION_EARLY[tag] = (root, err))
+        if UInt(tag) > OWNER_ELISION_REGISTERED[]
+            early = get!(()->OwnerEarlyState(nothing, 0), OWNER_ELISION_EARLY, tag)
+            early.error = err
+        end
+    end
+    return
+end
+function owner_elision_ready!(tag::UInt32)
+    @lock OWNER_ELISION_LOCK begin
+        state = owner_elision_lookup(tag)
+        if state !== nothing
+            state.ready += 1
+            state.ready_cond === nothing || notify(state.ready_cond)
+        end
+        if UInt(tag) > OWNER_ELISION_REGISTERED[]
+            early = get!(()->OwnerEarlyState(nothing, 0), OWNER_ELISION_EARLY, tag)
+            early.ready += 1
+        end
+    end
+    note_mpi_progress!()
+    return
+end
+function owner_elision_wait_ready!(state::OwnerElisionState)
+    timer = DeadlockTimer()
+    @lock OWNER_ELISION_LOCK begin
+        try
+            while true
+                err = @atomic state.error
+                err === nothing || throw(err)
+                if state.ready > 0
+                    state.ready -= 1
+                    return
+                end
+                timer = mpi_deadlock_detect(timer, MPI.Comm_rank(MPI.COMM_WORLD), state.tid,
+                                            "owner-elision argument readiness", state.owner)
+                if state.ready_cond === nothing
+                    state.ready_cond = Threads.Condition(OWNER_ELISION_LOCK)
+                end
+                OWNER_ELISION_WAITING[state.tid] = state
+                wait(state.ready_cond)
+            end
+        finally
+            delete!(OWNER_ELISION_WAITING, state.tid)
+        end
+    end
+end
+
+# The relay receives readiness independently of task execution, so this tiny
+# control send can finish even if its source task has already failed. Data is
+# posted only after the destination reaches this argument; later sources then
+# observe poison while waiting, without abandoned rendezvous sends.
+function owner_elision_request_argument!(comm::MPI.Comm, source::Int, state::OwnerElisionState)
+    relay = bcast_state_for(comm)
+    buf = bcast_serialize((MPI.Comm_rank(comm), OwnerMoveReady()))
+    req = MPI.Isend(buf, relay.bcast_comm; dest=source, tag=state.tid)
+    with(POISON_REF => nothing, POISON_TASK => nothing) do
+        __wait_for_request(req, relay.bcast_comm, MPI.Comm_rank(comm), source, state.tid,
+                           "owner-elision argument readiness", "send")
     end
     return
 end
@@ -891,18 +973,8 @@ function Serialization.deserialize(s::Serialization.AbstractSerializer, ::Type{O
     tid = Serialization.deserialize(s)::UInt32
     owner = Serialization.deserialize(s)::Int
     state = @lock OWNER_ELISION_LOCK begin
-        found = nothing
-        for candidate in keys(OWNER_ELISION_STATES)
-            if candidate.tid == tid
-                found = candidate
-                break
-            end
-        end
-        if found === nothing
-            found = OwnerElisionState(tid, owner, nothing)
-            OWNER_ELISION_STATES[found] = nothing
-        end
-        found
+        found = owner_elision_lookup(tid)
+        found === nothing ? owner_elision_register!(OwnerElisionState(tid, owner, nothing)) : found
     end
     Serialization.deserialize_cycle(s, state)
     err = Serialization.deserialize(s)
@@ -986,7 +1058,14 @@ function schedule_argument_move(::MPIAcceleration, thunk_id::Integer, f::Functio
     end
     return nothing
 end
-
+function schedule_argument_move(accel::MPIAcceleration, thunk_id::Integer, f::Function, opts::Options, @nospecialize(value))
+    state = opts._owner_elision
+    if !(state isa OwnerElisionState) || !(value isa Chunk) || value isa Chunk{<:Union{Function,Type}}
+        return schedule_argument_move(accel, thunk_id, f)
+    end
+    with(f, DATADEPS_THUNK_ID => Int64(thunk_id), POISON_TASK => state)
+    return nothing
+end
 
 # MPI is the only backend that observes SCHED_MOVE inside moves (to suppress
 # tag creation); the default acceleration performs the move with no scope.
@@ -1465,6 +1544,11 @@ end
 function mpi_deadlock_detect(timer::DeadlockTimer, rank, tag, kind, srcdest)
     # A wait on a task's result ends in that task's error when its owner failed
     POISON_REF[] === nothing || mpi_check_poison()
+    task_state = POISON_TASK[]
+    if task_state !== nothing
+        err = @atomic task_state.error
+        err === nothing || throw(err)
+    end
     timer.detect || return timer
     progress = MPI_PROGRESS[]
     if progress != timer.last_progress
@@ -1622,6 +1706,11 @@ function bcast_heartbeat!(state::BcastState)
             cond === nothing || notify(cond)
         end
     end
+    @lock OWNER_ELISION_LOCK begin
+        for waiting in values(OWNER_ELISION_WAITING)
+            notify(waiting.ready_cond::Threads.Condition)
+        end
+    end
     return
 end
 
@@ -1744,6 +1833,10 @@ function bcast_relay_loop(state::BcastState, spin_iters::Int=BCAST_RELAY_SPIN_IT
             req = MPI.Imrecv!(MPI.Buffer(buf), msg)
             __wait_for_request(req, comm, rank, src, tag, "bcast_relay", "recv")
             root, value = Serialization.deserialize(IOBuffer(buf))
+            if value isa OwnerMoveReady
+                owner_elision_ready!(tag)
+                continue
+            end
             for child in bcast_tree_children(rank, Int(root), sz)
                 sreq = MPI.Isend(buf, comm; dest=child, tag=tag)
                 __wait_for_request(sreq, comm, rank, child, tag, "bcast_relay", "send")
@@ -1866,6 +1959,7 @@ end
 # `mpi_deadlock_detect`, which checks it.
 
 const POISON_REF = ScopedValue{Union{MPIRef,Nothing}}(nothing)
+const POISON_TASK = ScopedValue{Union{OwnerElisionState,Nothing}}(nothing)
 
 function mpi_check_poison()
     ref = POISON_REF[]::MPIRef
@@ -2545,6 +2639,14 @@ function move(src::MPIProcessor, dst::MPIProcessor, x::Chunk)
             # Source processor for egress uses the chunk's owning rank
             from = src.rank == x.handle.rank ? src :
                    MPIProcessor(src.innerProc, src.comm, x.handle.rank)
+            state = POISON_TASK[]
+            if state !== nothing
+                if local_rank == x.handle.rank
+                    owner_elision_wait_ready!(state)
+                elseif local_rank == dst.rank
+                    owner_elision_request_argument!(dst.comm, x.handle.rank, state)
+                end
+            end
             if local_rank == x.handle.rank
                 value = move(from, dst, poolget(x.handle; uniform=false))
                 send_yield(value, dst.comm, dst.rank, tag)
@@ -3182,6 +3284,11 @@ function Dagger.prepare_owner_elision!(accel::MPIAcceleration, spec, task)
     # ordinary status protocol; their interleaving cannot define a watermark.
     current_task() === Base.roottask && !Dagger.in_task() || return
     @lock OWNER_ELISION_LOCK begin
+        if Threads.atomic_xchg!(OWNER_ELISION_DIRTY, false)
+            for (tid, ref) in OWNER_ELISION_STATES
+                ref.value === nothing && delete!(OWNER_ELISION_STATES, tid)
+            end
+        end
         OWNER_ELISION_REGISTERED[] = task.uid
         eligible = Dagger.ELIDE_FOREIGN_TASKS[] && !CHECK_UNIFORMITY[] &&
                    spec.options.tag === nothing && 0 < task.uid < MPI.tag_ub() &&
@@ -3192,8 +3299,13 @@ function Dagger.prepare_owner_elision!(accel::MPIAcceleration, spec, task)
         end
         early = eligible ? pop!(OWNER_ELISION_EARLY, UInt32(task.uid), nothing) : nothing
         if eligible
-            state = OwnerElisionState(UInt32(task.uid), -1, early === nothing ? nothing : early[2])
-            OWNER_ELISION_STATES[state] = nothing
+            state = owner_elision_lookup(UInt32(task.uid))
+            state === nothing && (state = owner_elision_register!(OwnerElisionState(UInt32(task.uid), -1, nothing)))
+            if early !== nothing
+                early.error === nothing || (@atomic state.error = early.error)
+                # An existing deserialized state has already counted these.
+                state.ready = max(state.ready, early.ready)
+            end
             spec.options._owner_elision = state
             task.owner_elision = state
         end
@@ -3226,13 +3338,16 @@ function Dagger.Sch.task_failed!(::MPIAcceleration, thunk, value)
     opts = thunk.options
     mpi_failure_only(opts) || return
     proc = opts._owner_elision.pinned_scope.processor
-    MPI.Comm_rank(proc.comm) == proc.rank || return
+    # An argument's source rank can fail before the owner receives its data.
+    # Every participating rank must publish such a failure, so the owner's
+    # pending receive and spectators' result fetches can both terminate.
+    reporter = MPI.Comm_rank(proc.comm)
     ex = mpi_wire_exception(value isa Dagger.DTaskFailedException ? value.ex : value)
     state = opts._owner_elision::OwnerElisionState
     @atomic state.error = ex
     tag = state.tid
     Dagger.Sch.errormonitor_tracked("mpi_task_failed", Threads.@spawn begin
-        bcast_meta_yield(proc.comm, proc.rank, tag, OwnerFailure(ex))
+        bcast_meta_yield(proc.comm, reporter, tag, OwnerFailure(ex))
     end)
     return
 end

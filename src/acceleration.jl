@@ -136,6 +136,8 @@ cleanup_tasks_accel!(accel::Acceleration, tasks) =
     foreach(t -> cleanup_task_accel!(accel, t), tasks)
 
 schedule_argument_move(::Acceleration, ::Integer, f::Function) = Threads.@spawn f()
+schedule_argument_move(accel::Acceleration, id::Integer, f::Function, ::Options, value) =
+    schedule_argument_move(accel, id, f)
 
 # A proven placement may narrow the scheduler's effective scope without
 # rewriting the user options observed by custom compatibility predicates.

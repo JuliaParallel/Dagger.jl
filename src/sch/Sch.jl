@@ -2282,6 +2282,7 @@ struct MoveCtx{A<:Dagger.Acceleration,P<:Processor}
     to_proc::P
     thunk_id::Int
     f::Any
+    options::Options
 end
 
 """
@@ -2299,7 +2300,7 @@ function maybe_async_move!(arg, mctx::MoveCtx)
     end
     #=FIXME:REALLOC_TASKS=#
     return schedule_argument_move(mctx.accel, mctx.thunk_id,
-                                  () -> move_one_argument!(arg, mctx))
+                                  () -> move_one_argument!(arg, mctx), mctx.options, Dagger.value(arg))
 end
 
 function move_one_argument!(arg, mctx::MoveCtx)
@@ -2473,7 +2474,7 @@ Executes a single task specified by `task` on `to_proc`.
     # rank-uniform tags derived from the thunk ID; they must run sequentially
     # in argument order (FIFO tag matching), with the thunk's TID in scope
     accel = something(options.acceleration, current_acceleration())
-    mctx = MoveCtx(ctx, accel, to_proc, thunk_id, f)
+    mctx = MoveCtx(ctx, accel, to_proc, thunk_id, f, options)
     fetch_tasks = nothing
     for arg in _data
         t = maybe_async_move!(arg, mctx)

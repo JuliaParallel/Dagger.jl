@@ -1268,3 +1268,14 @@ this section verbatim). Each entry is one bullet starting with `- `.
      lagging rank's submission; retain only those early messages until ordered
      root registration reaches their task id. Generate that id after metadata
      hooks finish, so reentrant submission cannot skip a registration gap.
+
+113. **An MPI source may reach a later argument before its receiver.** Moves
+     are ordered within each rank, not across ranks: a spectator of argument 1
+     can already post argument 2's rendezvous send while the owner still waits
+     for argument 1. If argument 1 fails, the owner never receives argument 2;
+     MPI.Cancel does not guarantee that unmatched send will complete. Failure-only
+     owner elision therefore waits for receiver readiness before posting each
+     cross-rank argument. Route readiness through the independent metadata relay,
+     and make readiness waits poisonable, so no data request depends on a peer
+     that already abandoned the task. Preserve live request buffers until MPI
+     completes or cancels their transfer when an active wait throws.

@@ -22,10 +22,16 @@ Dagger.default_option(::Val{:proclist}, ::Type{typeof(elide_default_target)}) = 
 
 function elide_orphan_state()
     state = MPIExt.OwnerElisionState(UInt32(0), 0, nothing)
-    @lock MPIExt.OWNER_ELISION_LOCK MPIExt.OWNER_ELISION_STATES[state] = nothing
+    @lock MPIExt.OWNER_ELISION_LOCK MPIExt.owner_elision_register!(state)
     MPIExt.owner_elision_deliver!(0, UInt32(0), ErrorException("orphan elision failure"))
     return WeakRef(state)
 end
+struct ElideMoveFailure end
+Dagger.move(::MPIExt.MPIProcessor, ::MPIExt.MPIProcessor, ::ElideMoveFailure) =
+    (sleep(0.1); error("expected owner-elision source transfer failure"))
+elide_consume(::ElideMoveFailure) = 1
+elide_consume(::ElideMoveFailure, b::Vector{UInt8}) = length(b)
+elide_sum_bytes(a::Vector{UInt8}, b::Vector{UInt8}, c::Vector{UInt8}) = Int(sum(a) + sum(b) + sum(c))
 
 @testset "Owner elision" begin
     cpus = filter(p -> p.innerProc isa Dagger.ThreadProc, mpi_procs())
@@ -294,6 +300,35 @@ end
             @test fetch.(tasks) == (2, 3)
             @test all(t -> (t.stub !== nothing) == (rank != target), tasks)
             @test all(t -> t.owner == target, tasks)
+        end
+
+        @testset "source argument failure reaches the owner" begin
+            if nranks > 1
+                x = Dagger.tochunk(ElideMoveFailure(), proc_for_rank(0), space_for_rank(0))
+                bad = Dagger.@spawn scope=pinned(nranks-1) elide_consume(x)
+                @test_throws Exception fetch(bad)
+                @test_throws Exception fetch(bad)
+                Dagger.check_uniformity!(true)
+                @test fetch(Dagger.@spawn scope=pinned(nranks-1) elide_inc(8)) == 9
+                Dagger.check_uniformity!(false)
+            end
+            if nranks >= 3
+                # Rank 2 can reach the second argument while the owner still
+                # waits for the failing first one. Wait for receiver readiness
+                # before posting this rendezvous payload, so rank 2 can abort.
+                x = Dagger.tochunk(ElideMoveFailure(), proc_for_rank(0), space_for_rank(0))
+                big = Dagger.tochunk(zeros(UInt8, 8*1024*1024), proc_for_rank(2), space_for_rank(2))
+                bad = Dagger.@spawn scope=pinned(1) elide_consume(x, big)
+                @test_throws Exception fetch(bad)
+                @test_throws Exception fetch(bad)
+                # Repeated arguments from one source receive distinct permits.
+                a = Dagger.tochunk(ones(UInt8, 1024*1024), proc_for_rank(0), space_for_rank(0))
+                b = Dagger.tochunk(ones(UInt8, 1024*1024), proc_for_rank(2), space_for_rank(2))
+                @test fetch(Dagger.@spawn scope=pinned(1) elide_sum_bytes(a, b, b)) == 3*1024*1024
+                Dagger.check_uniformity!(true)
+                @test fetch(Dagger.@spawn scope=pinned(1) elide_inc(8)) == 9
+                Dagger.check_uniformity!(false)
+            end
         end
 
         @testset "scoped placement respects processor eligibility" begin
