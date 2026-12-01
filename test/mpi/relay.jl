@@ -43,8 +43,9 @@ relay_hog(seconds::Float64) = (t0 = time(); while time() - t0 < seconds; end; no
             relay_hog(1.5)
         end
         started = fetch(s)
-        # The hog still has well over a second to run when the task starts
-        rank == nranks - 1 || @test started - t0 < 1.0
+        # Compare on the destination: both timestamps use its local clock.
+        # The hog still has well over a second to run when the task starts.
+        rank == nranks - 1 && @test started - t0 < 1.0
         MPI.Barrier(comm)
     end
 end
