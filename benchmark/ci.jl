@@ -201,7 +201,7 @@ job_summary_rows = [(j, get(job_regression_counts, j, 0), get(job_improvement_co
 sort!(job_summary_rows; by = r -> (-r[2], -r[3], r[1]))
 
 function job_summary_table(io, rows)
-    println(io, "| Job | Regressions | Improvements | Within noise | Inconclusive time | Advisory allocations |")
+    println(io, "| Job | Regressions | Improvements | Within noise | Inconclusive metrics | Advisory allocations |")
     println(io, "|:---|---:|---:|---:|---:|---:|")
     for (job, nreg, nimp, nnoise, ninsufficient, nadvisory) in rows
         marker = nreg > 0 ? " ⚠️" : (nimp > 0 ? " ✅" : "")
@@ -281,9 +281,9 @@ open(joinpath(OUTPUT_DIR, "report.md"), "w") do io
     end
     println(io)
     if !isempty(insufficient)
-        println(io, "#### Inconclusive timing changes")
+        println(io, "#### Inconclusive metric changes")
         println(io)
-        println(io, "These changes had fewer than five timed samples in at least one revision, lacked a measured spread, or were not confirmed by the independent run; they are not counted as improvements or regressions.")
+        println(io, "Timing changes lacked five samples, a measured spread, or independent confirmation. Allocation changes listed here crossed opposite thresholds in the original and existing reversed-order comparisons. They are not counted as improvements or regressions.")
         println(io)
         for (name, metric, r) in insufficient
             println(io, "- `", name, "` (", metric, "): ", pct(r))
@@ -293,9 +293,13 @@ open(joinpath(OUTPUT_DIR, "report.md"), "w") do io
     if confirmation !== nothing
         println(io, "#### Independent confirmation (reversed revision order)")
         println(io)
-        println(io, "Timing regressions are counted only when both comparisons agree, with at least five samples per revision.")
+        println(io, "Timing regressions are counted only when both comparisons agree, with at least five samples per revision. Explicitly opposite allocation/memory classifications are inconclusive; missing or neutral repeat data leaves the original allocation gate unchanged.")
         println(io)
         println(io, create_table(confirmation; key="median", add_ratio_col=true))
+        println(io)
+        println(io, "Reversed-order allocations / memory:")
+        println(io)
+        println(io, create_table(confirmation; key="memory", add_ratio_col=true))
         println(io)
     end
     println(io, "#### Median time")
@@ -330,7 +334,7 @@ if !isempty(within_noise)
 end
 
 if !isempty(insufficient)
-    println("\n$(length(insufficient)) timing change(s) are inconclusive: fewer than five samples, missing spread, or no independent confirmation.")
+    println("\n$(length(insufficient)) metric change(s) are inconclusive: timing lacks samples/spread/confirmation, or allocation comparisons disagree.")
 end
 
 if !isempty(advisory_allocations)

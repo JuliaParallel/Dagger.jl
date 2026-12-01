@@ -1217,3 +1217,6 @@ this section verbatim). Each entry is one bullet starting with `- `.
     the protocol alone is not enough for them. Test with a remote reader
     *and* a remote writer, in both orders: in one process every slot is the
     argument itself, so none of this is visible.
+
+
+109. **Use contradictory confirmation evidence even when it did not trigger the repeat.** Allocation gates do not require another benchmark run, but a reversed-order run already triggered by timing can show the same allocation metric crossing the opposite threshold. Keep both raw measurements and classify that conflict as inconclusive instead of reporting the first result as a regression or an improvement. Missing or neutral repeat data must not silently disable the existing allocation gate.

@@ -114,18 +114,30 @@ function attach_sample_counts!(flat, raw, prefix="")
     return flat
 end
 
-# Only timing regressions require a second independent comparison. Allocation
-# metrics retain their existing gates; unconfirmed timing flags stay visible.
+# Only timing regressions trigger a second independent comparison. Allocation
+# gates still stand alone, but an already available repeat must not explicitly
+# contradict a claimed allocation regression or improvement. Missing/neutral
+# repeat allocation data leaves the original gate unchanged.
 function confirm_timing_regressions(first, second)
     confirmed = Set((name, metric) for (name, metric, _) in second.regressions if metric == "time")
-    regressions = filter(first.regressions) do (name, metric, _)
-        metric != "time" || (name, metric) in confirmed
-    end
+    reversed_regressions = Set((name, metric) for (name, metric, _) in second.regressions
+                               if metric in ("allocs", "memory"))
+    reversed_improvements = Set((name, metric) for (name, metric, _) in second.improvements
+                                if metric in ("allocs", "memory"))
     insufficient = copy(first.insufficient)
-    for entry in first.regressions
+    regressions = filter(first.regressions) do entry
         name, metric, _ = entry
-        metric == "time" && !((name, metric) in confirmed) && push!(insufficient, entry)
+        keep = metric == "time" ? (name, metric) in confirmed :
+                                  !((name, metric) in reversed_improvements)
+        keep || push!(insufficient, entry)
+        keep
+    end
+    improvements = filter(first.improvements) do entry
+        name, metric, _ = entry
+        keep = !((name, metric) in reversed_regressions)
+        keep || push!(insufficient, entry)
+        keep
     end
     sort!(insufficient; by=last, rev=true)
-    return (; first..., regressions, insufficient)
+    return (; first..., regressions, improvements, insufficient)
 end
