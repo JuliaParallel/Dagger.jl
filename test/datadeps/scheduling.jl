@@ -2579,3 +2579,14 @@ Dagger.proc_in_scope(::Dagger.ThreadProc,scope::AssignedScopeCounter)=(scope.cal
     end
 end
 
+@testset "Historical benchmark input ownership honors candidates" begin
+    sweep=HistoricalSweepMatchingRegression
+    proc=Dagger.ThreadProc(myid(),1);selected=Dagger.Processor[proc]
+    @test sweep._placement_procs(selected)==selected
+    for workload in (:cholesky,:matmul,:lu,:random_dag)
+        inputs=sweep.build_inputs(workload,2,2;placement_procs=selected)
+        tiles=workload===:cholesky ? vec(inputs.M) : workload===:matmul ? vcat(vec(inputs.A),vec(inputs.B),vec(inputs.C)) : workload===:lu ? vec(inputs.A) : vcat(inputs.tiles,[inputs.initial_A,inputs.initial_B])
+        @test all(tile->Dagger.root_worker_id(tile)==myid(),tiles)
+        @test all(tile->Dagger.processor(tile)==proc,tiles)
+    end
+end

@@ -2,7 +2,6 @@ using LinearAlgebra
 using Random
 using Dagger
 using Dagger: In, Out, InOut
-using Distributed: remotecall_fetch
 
 # Signatures relaxed from `Matrix{<:Matrix}` to `AbstractMatrix` so tile
 # elements may be plain `Matrix` (single-process test paths) OR
@@ -53,13 +52,14 @@ function tiled_matmul!(C::AbstractMatrix, A::AbstractMatrix, B::AbstractMatrix)
 end
 
 """
-    _placement_procs() -> Vector{Dagger.Processor}
+    _placement_procs(candidates=nothing) -> Vector{Dagger.Processor}
 
 Interleaved list of CPU processors across which tiles are distributed
 by `make_spd_tiles` / `make_matmul_tiles` / `make_random_dag_tiles`.
 Uses `Dagger.all_processors()` (which enumerates every worker's procs
 including any registered GPU procs when CUDAExt/ROCExt are loaded)
-then **filters to CPU procs only** for tile ownership.
+when candidates are omitted. Explicit candidates restrict ownership to the
+selected regime. Both paths **filter to CPU procs only** for tile ownership.
 
 Consecutive indices in the returned vector round-robin across worker
 pids: `[pid₁_t₁, pid₂_t₁, …, pidₙ_t₁, pid₁_t₂, pid₂_t₂, …]`. That
@@ -110,8 +110,8 @@ tile-locality gains as an additional scheduling axis. For now,
 task-placement heterogeneity alone is sufficient for the paper's
 central claim.
 """
-function _placement_procs()
-    procs = collect(Dagger.all_processors())
+function _placement_procs(candidates=nothing)
+    procs = candidates === nothing ? collect(Dagger.all_processors()) : collect(candidates)
     cpu_procs = filter(_is_cpu_proc, procs)
     isempty(cpu_procs) &&
         error("_placement_procs: no CPU procs available; tile distribution requires at least one ThreadProc or OSProc")
@@ -192,7 +192,8 @@ function _distribute_tile(tile::AbstractMatrix, target_proc::Dagger.Processor)
         "_distribute_tile: tile ownership on non-CPU procs is unsupported " *
         "(see `_placement_procs` docstring). Got: $target_proc")
     target_pid = Dagger.root_worker_id(target_proc)
-    return remotecall_fetch(target_pid) do
+    target_pid == Dagger.myid() && return Dagger.tochunk(tile, target_proc)
+    return Dagger.remotecall_fetch(target_pid) do
         # No explicit scope: chunk lives on `target_proc` but scheduler
         # is free to route tasks touching this tile anywhere (including
         # onto GPU procs, in which case Dagger's
@@ -266,24 +267,24 @@ every pivot dominant over its row, so `generic_lufact!(.., NoPivot())` is
 stable without row interchanges -- the same conditioning trick
 `make_spd_tiles` uses.
 """
-function make_lu_tiles(sz::Int, nb::Int)
+function make_lu_tiles(sz::Int, nb::Int; placement_procs=nothing)
     @assert sz % nb == 0
     nt = sz ÷ nb
     A = rand(sz, sz)
     A[diagind(A)] .+= sz
-    procs = _placement_procs()
+    procs = _placement_procs(placement_procs)
     return [_distribute_tile(copy(A[(i-1)*nb+1:i*nb, (j-1)*nb+1:j*nb]),
                              _tile_proc(procs, nt, i, j))
             for i in 1:nt, j in 1:nt]
 end
 
-function make_spd_tiles(sz::Int, nb::Int)
+function make_spd_tiles(sz::Int, nb::Int; placement_procs=nothing)
     @assert sz % nb == 0
     nt = sz ÷ nb
     A = rand(sz, sz)
     A = A * A'
     A[diagind(A)] .+= sz
-    procs = _placement_procs()
+    procs = _placement_procs(placement_procs)
     # Copy each tile before shipping so the closure carries an
     # independent Matrix (not a view into `A`), avoiding accidental
     # aliasing with `A`'s buffer that would confuse datadeps' aliasing
@@ -293,10 +294,10 @@ function make_spd_tiles(sz::Int, nb::Int)
             for i in 1:nt, j in 1:nt]
 end
 
-function make_matmul_tiles(sz::Int, nb::Int)
+function make_matmul_tiles(sz::Int, nb::Int; placement_procs=nothing)
     @assert sz % nb == 0
     nt = sz ÷ nb
-    procs = _placement_procs()
+    procs = _placement_procs(placement_procs)
     A = [_distribute_tile(rand(nb, nb), _tile_proc(procs, nt, i, j))
          for i in 1:nt, j in 1:nt]
     B = [_distribute_tile(rand(nb, nb), _tile_proc(procs, nt, i, j))
@@ -360,7 +361,7 @@ Returns a NamedTuple with fields:
 - `level_of`: layer assignment per task (for reporting / analysis)
 """
 function make_random_dag_tiles(n_tasks::Int, n_levels::Int, edge_probability::Real, nb::Int;
-                               seed::Int=42)
+                               seed::Int=42, placement_procs=nothing)
     n_tasks >= 1        || throw(ArgumentError("n_tasks must be ≥ 1"))
     n_levels >= 1       || throw(ArgumentError("n_levels must be ≥ 1"))
     n_levels <= n_tasks || throw(ArgumentError("n_levels ($n_levels) must be ≤ n_tasks ($n_tasks)"))
@@ -391,7 +392,7 @@ function make_random_dag_tiles(n_tasks::Int, n_levels::Int, edge_probability::Re
         end
     end
 
-    procs = _placement_procs()
+    procs = _placement_procs(placement_procs)
     tiles = [_distribute_tile(zeros(nb, nb), procs[mod1(t, length(procs))])
              for t in 1:n_tasks]
 

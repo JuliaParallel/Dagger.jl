@@ -80,18 +80,18 @@ function reset_scheduler!(inner::Dagger.DataDepsScheduler)
     return
 end
 
-function build_inputs(workload::Symbol, nt::Int, bs::Int)
+function build_inputs(workload::Symbol, nt::Int, bs::Int; placement_procs=nothing)
     sz = nt * bs
     if workload === :cholesky
-        M = make_spd_tiles(sz, bs)
+        M = make_spd_tiles(sz, bs; placement_procs)
         return (; M, dense_reference = _assemble_dense(M))
     elseif workload === :matmul
-        A, B, C = make_matmul_tiles(sz, bs)
+        A, B, C = make_matmul_tiles(sz, bs; placement_procs)
         return (; A, B, C,
                   dense_A = _assemble_dense(A),
                   dense_B = _assemble_dense(B))
     elseif workload === :lu
-        A = make_lu_tiles(sz, bs)
+        A = make_lu_tiles(sz, bs; placement_procs)
         return (; A, dense_reference = _assemble_dense(A))
     elseif workload === :random_dag
         # For random_dag, `nt` is reinterpreted as `n_tasks` (total DAG
@@ -105,7 +105,7 @@ function build_inputs(workload::Symbol, nt::Int, bs::Int)
         # the 2-parent cap, matching typical HEFT benchmark densities.
         n_tasks = nt
         n_levels = max(2, round(Int, sqrt(nt)))
-        s = make_random_dag_tiles(n_tasks, n_levels, 0.3, bs; seed=42)
+        s = make_random_dag_tiles(n_tasks, n_levels, 0.3, bs; seed=42, placement_procs)
         return (; tiles = s.tiles,
                   parents = s.parents,
                   initial_A = s.initial_A,
