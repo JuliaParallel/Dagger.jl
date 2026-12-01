@@ -87,6 +87,44 @@ end
     end)
 end
 
+priority_default_target(x; ignored=nothing) = Dagger.get_tls().task_spec.options.priority
+Dagger.@option :priority priority_default_target(Integer) = 9
+Dagger.default_option(::Val{:priority}, ::Type{typeof(priority_default_target)},
+                      ::Type{T}) where {T<:AbstractFloat} = -4
+
+@testset "Priority signature defaults" begin
+    integer = Dagger.Signature(Any[typeof(priority_default_target), Int])
+    keyword = Dagger.Signature(Any[typeof(Core.kwcall), @NamedTuple{ignored::String},
+                                  typeof(priority_default_target), Int])
+    floating = Dagger.Signature(Any[typeof(priority_default_target), Float64])
+    for _ in 1:3, (sig, expected) in ((integer, 9), (keyword, 9), (floating, -4))
+        @test Dagger.populate_defaults!(Dagger.Options(), sig).priority === expected
+        @test Dagger.populate_defaults!(Dagger.Options(; priority=7), sig).priority === 7
+        memo = Dagger.memo_for(Dagger.SIGNATURE_DEFAULT_MEMO[], sig)
+        @test length(memo.vals) == 25 && memo.vals[25] === expected
+    end
+    # Defaults belong to each call's signature, including after an Options reset.
+    pooled = Dagger.take_options!(; priority=7)
+    Dagger.recycle_options!(pooled)
+    @test pooled.priority === nothing
+    reused = Dagger.take_options!()
+    try
+        @test reused.priority === nothing
+        @test Dagger.populate_defaults!(reused, integer).priority === 9
+    finally
+        Dagger.recycle_options!(reused)
+    end
+    sc = Dagger.scope(worker=1)
+    @test fetch(Dagger.@spawn scope=sc priority_default_target(1)) === 9
+    @test fetch(Dagger.@spawn scope=sc priority_default_target(1; ignored="kw")) === 9
+    @test fetch(Dagger.@spawn scope=sc priority_default_target(1.0)) === -4
+    @test fetch(Dagger.@spawn scope=sc priority=7 priority_default_target(1)) === 7
+    @test fetch(Dagger.@spawn scope=sc priority_default_target("none")) === nothing
+    @test Dagger.with_options(; priority=-2) do
+        fetch(Dagger.@spawn scope=sc priority_default_target(1)) === -2
+    end
+end
+
 @testset "Scope propagation" begin
     first_wid = first(workers())
     last_wid = last(workers())

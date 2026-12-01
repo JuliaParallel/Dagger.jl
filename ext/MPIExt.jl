@@ -2571,19 +2571,22 @@ function mpi_gated_execute!(gate::RankGate, proc, f, args...; kwargs...)
     spec = Dagger.get_tls().task_spec
     opts = spec === nothing ? nothing : spec.options
     slot = GateSlot(gate, opts === nothing ? 0 : something(opts.priority, 0), false)
+    id = mpi_gate_task_id()
     gate_acquire!(gate, slot.priority)
     slot.held = true
-    id = mpi_gate_task_id()
-    lock(GATE_SLOTS) do slots
-        slots[id] = slot
-    end
     try
+        lock(GATE_SLOTS) do slots
+            slots[id] = slot
+        end
         return execute!(proc, f, args...; kwargs...)
     finally
-        lock(GATE_SLOTS) do slots
-            delete!(slots, id)
+        try
+            lock(GATE_SLOTS) do slots
+                delete!(slots, id)
+            end
+        finally
+            slot.held && gate_release!(gate)
         end
-        slot.held && gate_release!(gate)
     end
 end
 
@@ -2596,8 +2599,13 @@ function Dagger.task_blocked(::MPIAcceleration, f)
         get(slots, id, nothing)
     end
     (slot === nothing || !slot.held) && return f()
-    slot.held = false
-    gate_release!(slot.gate)
+    @lock slot.gate.lock begin
+        # Waiting for the lock can be interrupted: retain ownership until the
+        # counter changes, so the executor's outer cleanup can still release it.
+        slot.gate.running -= 1
+        slot.held = false
+        gate_grant!(slot.gate)
+    end
     try
         return f()
     finally

@@ -1249,3 +1249,41 @@ this section verbatim). Each entry is one bullet starting with `- `.
     allocation-free behavior; a deque added complexity without a benefit.
     This is different from a full best-candidate scan and arbitrary interior
     deletion, which did make the rank-gate drain quadratic.
+
+113. **Guard a resource before publishing its owner.** A task can be cancelled
+    while waiting for the registry lock after it has acquired a gate slot.
+    Starting the `try/finally` only after registration leaks that capacity and
+    blocks every later task at a one-slot gate. Compute the owner key before
+    acquisition, include registration in the resource guard, and put release
+    in a nested `finally` so a registry-cleanup exception cannot skip it. Test
+    cancellation through the public task API with registration deliberately
+    contended, then require a later ordinary task to complete.
+
+114. **Add public option defaults to both the fill list and its memo.** A new
+    `Options` field is automatically copied, pooled, and accepted by `@spawn`,
+    but `populate_defaults!` has an explicit list and `SignatureDefaultMemo`
+    has a matching capacity. Omitting either silently ignores a user's
+    `@option`/`default_option` method or writes outside the memo's storage.
+    Extend both together and exercise real tasks, keyword signatures, memo
+    hits, explicit overrides, and a recycled Options object.
+
+115. **A slot's ownership flag and capacity count must commit under one lock.**
+    Clearing `held` before acquiring the gate lock lets forced cancellation
+    interrupt the release while the outer cleanup already believes no slot
+    remains. Acquire the lock first, change the count and ownership together,
+    then grant waiters. Moving the flag after an entire release is also too
+    late if granting a waiter can block: cleanup could release capacity twice.
+
+116. **Forced-cancellation readiness does not mean executor cleanup is done.**
+    The owner's `DTask` can become ready before its executor releases a gate
+    slot or broadcasts the failure to peer ranks. A test that fetches that
+    future and immediately enters a blocking `MPI.Barrier` can pin the thread
+    still needed by cleanup and status delivery. Synchronize such phases with
+    `MPI.Ibarrier` and bounded cooperative polling, then check the resources.
+    `ThreadProc` can also hand the body to another Task: executor cleanup
+    alone does not prove that body caught its interruption. For deterministic
+    cancellation windows, use a test CPU processor that runs the body inline
+    through the public scheduler and assert the body/executor Task identity.
+    Observe ownership before cancellation while the release lock is held,
+    then unlock before waiting for executor cleanup: detached delivery may
+    need that lock in order to unwind.
