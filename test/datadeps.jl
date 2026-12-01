@@ -528,3 +528,5 @@ end
         end
     end
 end
+
+include("datadeps_deferrals.jl")

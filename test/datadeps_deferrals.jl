@@ -1,0 +1,77 @@
+# Observe real queue dispatch, so launch_wait retains bulk submission when
+# every input is ready and can make progress when an input is unfinished.
+mutable struct DeferralQueueObserver <: Dagger.AbstractTaskQueue
+    upper::Dagger.AbstractTaskQueue
+    singles::Int
+    bulks::Int
+end
+function Dagger.enqueue!(queue::DeferralQueueObserver, pair::Pair{Dagger.DTaskSpec,Dagger.DTask})
+    queue.singles += 1
+    return Dagger.enqueue!(queue.upper, pair)
+end
+function Dagger.enqueue!(queue::DeferralQueueObserver, pairs::Vector{Pair{Dagger.DTaskSpec,Dagger.DTask}})
+    queue.bulks += 1
+    return Dagger.enqueue!(queue.upper, pairs)
+end
+
+function deferral_test_fetch(task; seconds=30)
+    timedwait(() -> istaskdone(task), seconds; pollint=0.01) === :ok ||
+        error("Datadeps deferral did not finish within $seconds seconds")
+    return fetch(task)
+end
+
+@testset "Datadeps deferral progress and ordering" begin
+    ready = Dagger.@spawn identity(1)
+    @test deferral_test_fetch(ready) == 1
+
+    @testset "ready arguments retain bulk dispatch and the body result" begin
+        for value in (1, ready)
+            observer = DeferralQueueObserver(Dagger.DefaultTaskQueue(), 0, 0)
+            result = Dagger.with_options(; task_queue=observer) do
+                Dagger.spawn_datadeps(; launch_wait=true) do
+                    Dagger.@spawn identity(In(value))
+                    :body_result
+                end
+            end
+            @test result === :body_result
+            @test observer.bulks > 0
+        end
+    end
+
+    @testset "an in-region producer can launch before its consumer is planned" begin
+        observer = DeferralQueueObserver(Dagger.DefaultTaskQueue(), 0, 0)
+        consumer = Ref{Any}(nothing)
+        caller = Threads.@spawn Dagger.with_options(; task_queue=observer) do
+            Dagger.spawn_datadeps(; launch_wait=true) do
+                producer = Dagger.@spawn identity(1)
+                consumer[] = Dagger.@spawn identity(In(producer))
+                :body_result
+            end
+        end
+        @test deferral_test_fetch(caller) === :body_result
+        @test deferral_test_fetch(consumer[]) == 1
+        @test observer.bulks == 0
+        @test observer.singles >= 2
+    end
+
+    @testset "an unfinished producer's failure is observable" begin
+        gate = Base.Event()
+        started = Threads.Atomic{Bool}(false)
+        producer = Dagger.@spawn (() -> (started[] = true; wait(gate); error("deferred producer failure")))()
+        @test timedwait(() -> started[], 20) === :ok
+        caller = Threads.@spawn try
+            Dagger.spawn_datadeps(; launch_wait=true) do
+                Dagger.@spawn identity(In(producer))
+            end
+            nothing
+        catch err
+            err
+        end
+        try
+            @test timedwait(() -> istaskdone(caller), 0.5) === :timed_out
+        finally
+            notify(gate)
+        end
+        @test deferral_test_fetch(caller) isa Dagger.DTaskFailedException
+    end
+end

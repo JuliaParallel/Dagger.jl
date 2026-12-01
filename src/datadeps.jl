@@ -270,6 +270,19 @@ function fetch_ready(arg::DTask)
     @assert istaskdone(arg) "Task is not yet ready"
     return fetch(arg; raw=true)
 end
+# Inspect annotation values without allocating dependency descriptions.
+datadeps_arg_value(arg) = arg
+datadeps_arg_value(arg::Union{In,Out,InOut,Deps}) = arg.x
+
+function has_pending_datadeps_args(queue::DataDepsTaskQueue)
+    for (spec, _) in queue.seen_tasks
+        for (_, arg) in spec.args
+            value = datadeps_arg_value(arg)
+            value isa DTask && !istaskdone(value) && return true
+        end
+    end
+    return false
+end
 "Checks if a `DTask` is waiting on unfinished tasks, and must be deferred."
 function must_defer!(state::DataDepsState, spec::DTaskSpec, task::DTask)
     upstreams = Set{DTask}()
@@ -1090,6 +1103,11 @@ At the end of executing `f`, `spawn_datadeps` will wait for all launched tasks
 to complete, rethrowing the first error, if any. The result of `f` will be
 returned from `spawn_datadeps`.
 
+With `launch_wait=true`, bulk submission is used when every `DTask` argument
+is ready. Regions with unfinished task arguments submit progressively, so
+their producers can finish while planning waits. An enclosing explicit
+`spawn_bulk` must not buffer producers that the region needs to finish.
+
 The keyword argument `traversal` controls the order that tasks are launched by
 the scheduler, and may be set to `:bfs` or `:dfs` for Breadth-First Scheduling
 or Depth-First Scheduling, respectively. All traversal orders respect the
@@ -1108,17 +1126,15 @@ function spawn_datadeps(f::Base.Callable; static::Bool=true,
     wait_all(; check_errors=true) do
         scheduler = something(scheduler, DATADEPS_SCHEDULER[], :roundrobin)::Symbol
         launch_wait = something(launch_wait, DATADEPS_LAUNCH_WAIT[], false)::Bool
-        if launch_wait
-            result = spawn_bulk() do
-                queue = DataDepsTaskQueue(;
-                                          traversal, scheduler, aliasing)
-                with_options(f; task_queue=queue)
+        queue = DataDepsTaskQueue(; traversal, scheduler, aliasing)
+        result = with_options(f; task_queue=queue)
+        # Deferral can wait for producers launched earlier in this region.
+        # Buffering them in our own bulk queue would prevent that completion.
+        if launch_wait && !has_pending_datadeps_args(queue)
+            spawn_bulk() do
                 distribute_tasks!(queue)
             end
         else
-            queue = DataDepsTaskQueue(;
-                                      traversal, scheduler, aliasing)
-            result = with_options(f; task_queue=queue)
             distribute_tasks!(queue)
         end
         return result
