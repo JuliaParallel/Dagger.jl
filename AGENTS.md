@@ -1319,3 +1319,6 @@ this section verbatim). Each entry is one bullet starting with `- `.
     direct-placement test does not exercise the stealing dispatch. Do not give
     the offloaded task pooled Dagger TLS: cancellation can recycle that metadata
     while Python is still finishing. Copy only the logging flag and scalar ID.
+
+
+117. **A docstring link needs a rendered binding, including its own links.** Documenter cannot resolve a function `@ref` merely because that function has a source docstring. Include its binding in an API `@docs` block, and follow the referenced docstring's links too: documenting `skip_tasks!` requires both `elide_foreign_tasks!` and its linked `elide_task!` hook. A source-only name check is not a complete documentation build.
