@@ -1217,3 +1217,20 @@ this section verbatim). Each entry is one bullet starting with `- `.
     the protocol alone is not enough for them. Test with a remote reader
     *and* a remote writer, in both orders: in one process every slot is the
     argument itself, so none of this is visible.
+
+109. **A task handle returned as a value must not become a dependency.**
+    `spawn(identity, result)` resolves a returned `DTask` or `Chunk` instead of
+    preserving that handle as the new task's value. When adapting another
+    asynchronous API's result, spawn `Returns(result)` with no arguments.
+    Test a failed returned task too: conversion must return its handle without
+    fetching it or inheriting its failure.
+
+110. **Size a returned task as a handle, without walking its cached result.**
+    MemPool's fallback `approx_size` follows `Base.summarysize`, which can
+    traverse the entire cached exception/task graph of a completed failed
+    `DTask` (measured at 141 MB and 7–10 seconds for one handle). That cache is
+    local state: `DFuture` explicitly omits it during serialization, and the
+    backing task/result has its own ownership and accounting. Account for
+    the fixed DTask handle representation instead; never clear a user's
+    future cache to make sizing cheap. Test ordinary `Returns(handle)` as
+    well as adapters, with pending, successful and failed local/remote owners.
