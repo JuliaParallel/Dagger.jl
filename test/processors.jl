@@ -91,3 +91,32 @@ end
         @test collect(delayed(mythunk)(1)) === ThreadProc
     end
 end
+
+@everywhere begin
+    struct CachedMoveProc <: Dagger.Processor
+        owner::Int
+    end
+    struct CachedMovedValue
+        value::Int
+    end
+    Dagger.get_parent(proc::CachedMoveProc) = Dagger.OSProc(proc.owner)
+    Dagger.iscompatible_func(::CachedMoveProc, opts, f) = true
+    Dagger.iscompatible_arg(::CachedMoveProc, opts, x) = true
+    Dagger.move(::Dagger.OSProc, ::CachedMoveProc, value::Int) = CachedMovedValue(value)
+    Dagger.execute!(::CachedMoveProc, f, args...) = f(args...)
+    cached_move_kernel(value::CachedMovedValue) = value.value + 1
+end
+
+@testset "Prefetched host inputs still move to the execution processor" begin
+    Dagger.add_callback!(proc -> CachedMoveProc(proc.pid))
+    task = Dagger.delayed(cached_move_kernel; single=1, proctypes=[CachedMoveProc])(41)
+    Dagger.Sch.CACHED_INPUTS[task.id] = Dict{Int,Any}(1 => 41)
+    try
+        @test Dagger.collect(Dagger.Context([1]), task) == 42
+        @test !haskey(Dagger.Sch.CACHED_INPUTS, task.id)
+    finally
+        delete!(Dagger.Sch.CACHED_INPUTS, task.id)
+        pop!(Dagger.PROCESSOR_CALLBACKS)
+        empty!(Dagger.OSPROC_CACHE)
+    end
+end

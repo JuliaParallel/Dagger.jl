@@ -601,7 +601,7 @@ end
                 @dbg timespan_start(ctx, :move, (thunk_id, id), (f, id))
                 x = if haskey(CACHED_INPUTS, thunk_id) &&
                        haskey(CACHED_INPUTS[thunk_id], abs(id))
-                    CACHED_INPUTS[thunk_id][abs(id)]
+                    move(to_proc, CACHED_INPUTS[thunk_id][abs(id)])
                 else
                     move(to_proc, x)
                 end
