@@ -3335,10 +3335,13 @@ function mpi_failure_only(opts::Options, proc::Union{Nothing,MPIProcessor})
 end
 
 function Dagger.prepare_owner_elision!(accel::MPIAcceleration, spec, task)
-    accel.comm == MPI.COMM_WORLD || return
     # Root submissions are rank-uniform and ordered. Other producers use the
     # ordinary status protocol; their interleaving cannot define a watermark.
     current_task() === Base.roottask && !Dagger.in_task() || return
+    if accel.comm != MPI.COMM_WORLD
+        Dagger.ELIDE_FOREIGN_TASKS[] && elide_no(E_NOT_APPLICABLE)
+        return
+    end
     @lock OWNER_ELISION_LOCK begin
         if Threads.atomic_xchg!(OWNER_ELISION_DIRTY, false)
             for (tid, ref) in OWNER_ELISION_STATES
@@ -3346,12 +3349,33 @@ function Dagger.prepare_owner_elision!(accel::MPIAcceleration, spec, task)
             end
         end
         OWNER_ELISION_REGISTERED[] = task.uid
-        eligible = Dagger.ELIDE_FOREIGN_TASKS[] && !CHECK_UNIFORMITY[] &&
-                   spec.options.tag === nothing && 0 < task.uid < MPI.tag_ub() &&
-                   mpi_elision_host_type(task.metadata.return_type)
+        eligible = Dagger.ELIDE_FOREIGN_TASKS[]
         if eligible
-            queue = Dagger.get_options(:task_queue, Dagger.DefaultTaskQueue())
-            eligible = queue isa Union{Dagger.DefaultTaskQueue,Dagger.LazyTaskQueue}
+            if CHECK_UNIFORMITY[] || !(0 < task.uid < MPI.tag_ub())
+                elide_no(E_NOT_APPLICABLE)
+                eligible = false
+            elseif spec.options.tag !== nothing
+                elide_no(E_NOT_FAILURE_ONLY)
+                eligible = false
+            elseif !mpi_elision_host_type(task.metadata.return_type)
+                # A scoped owner still owns the task when its type requires
+                # ordinary metadata exchange. No speculative placement needed.
+                proc = mpi_scope_processor(spec.options)
+                if proc !== nothing && proc.rank == MPI.Comm_rank(accel.comm)
+                    elide_no(E_OWN_TASK)
+                elseif !isconcretetype(task.metadata.return_type) || task.metadata.return_type === Union{}
+                    elide_no(E_RETURN_TYPE_NOT_CONCRETE)
+                else
+                    elide_no(E_NOT_APPLICABLE)
+                end
+                eligible = false
+            else
+                queue = Dagger.get_options(:task_queue, Dagger.DefaultTaskQueue())
+                if !(queue isa Union{Dagger.DefaultTaskQueue,Dagger.LazyTaskQueue})
+                    elide_no(E_NOT_APPLICABLE)
+                    eligible = false
+                end
+            end
         end
         early = eligible ? pop!(OWNER_ELISION_EARLY, UInt32(task.uid), nothing) : nothing
         if eligible
@@ -3446,58 +3470,59 @@ end
 function mpi_preplace!(accel::MPIAcceleration, spec, task)
     opts = spec.options
     state = Dagger.Sch.EAGER_STATE[]
-    state === nothing && return false
+    state === nothing && return elide_no(E_NO_OWNER_KNOWN)
     # Match the scheduler's option defaults before proving eligibility. Defaults
     # may restrict processors even when the caller supplied only a rank scope.
     Dagger.options_merge!(opts, state.sch_options)
     fargs = spec.fargs
     for arg in fargs
-        Dagger.ispositional(arg) || return false
+        Dagger.ispositional(arg) || return elide_no(E_ARGUMENT_NOT_POSITIONAL)
     end
     sig = Dagger.Signature(Any[chunktype(Dagger.value(arg)) for arg in fargs])
     Base.invokelatest(Dagger.populate_defaults!, opts, sig)
+    opts.restore === nothing || return elide_no(E_SYNCDEPS_OR_RESTORE)
     opts.exec_scope === nothing && opts.result_scope === nothing && opts.proclist === nothing &&
-        (opts.single === nothing || opts.single == 0) && opts.restore === nothing &&
-        opts.tag === nothing || return false
-    opts.checkpoint === nothing || return false
-    opts.get_result === true && return false
-    opts.meta === true && return false
-    (opts.syncdeps === nothing || isempty(opts.syncdeps)) || return false
+        (opts.single === nothing || opts.single == 0) &&
+        opts.tag === nothing || return elide_no(E_NO_OWNER_KNOWN)
+    opts.checkpoint === nothing || return elide_no(E_NOT_APPLICABLE)
+    opts.get_result === true && return elide_no(E_NOT_APPLICABLE)
+    opts.meta === true && return elide_no(E_NOT_APPLICABLE)
+    (opts.syncdeps === nothing || isempty(opts.syncdeps)) || return elide_no(E_SYNCDEPS_OR_RESTORE)
     scope = if opts.compute_scope === nothing
         opts.scope
     elseif opts.scope === nothing || opts.scope === opts.compute_scope || opts.scope == opts.compute_scope
         opts.compute_scope
     else
-        return false
+        return elide_no(E_SCOPE_CONFLICT)
     end
     scope === nothing && (scope = Dagger.DefaultScope())
     f = Dagger.value(fargs[1])
-    (f isa Function || f isa Type) || return false
+    (f isa Function || f isa Type) || return elide_no(E_FUNCTION_NOT_PLAIN)
     pref = nothing
     for i in 2:length(fargs)
         arg = fargs[i]
-        Dagger.ispositional(arg) || return false
+        Dagger.ispositional(arg) || return elide_no(E_ARGUMENT_NOT_POSITIONAL)
         owner = mpi_arg_owner(Dagger.value(arg))
         owner === nothing && continue
-        owner < 0 && return false
+        owner < 0 && return elide_no(E_NO_OWNER_KNOWN)
         pref === nothing && (pref = owner)
     end
     for i in 2:length(fargs)
         val = Dagger.value(fargs[i])
         val isa Chunk || continue
         scope = Dagger.constrain(scope, val.scope)
-        scope isa Dagger.InvalidScope && return false
+        scope isa Dagger.InvalidScope && return elide_no(E_SCOPE_CONFLICT)
     end
     ctx = Dagger.Sch.eager_context()
     procs = Dagger.@reusable_vector :mpi_elision_procs Processor OSProc() 32
     for candidate in Dagger.Sch.procs_to_use(ctx, state.sch_options)
         haskey(state.worker_chans, root_worker_id(candidate)) && push!(procs, candidate)
     end
-    isempty(procs) && return false
+    isempty(procs) && return elide_no(E_NO_OWNER_KNOWN)
     # The scheduler's own rule (`schedule_one!`): the compatible processors, re-ordered under uniform
     # execution by the canonical key with the owner of the first MPI argument in front, then rotated by the id
     candidates = Dagger.Sch.compatible_processors_ordered(accel, scope, procs)
-    isempty(candidates) && return false
+    isempty(candidates) && return elide_no(E_NO_OWNER_KNOWN)
     # Only the first candidate is needed. Select the same preferred rank/ring
     # offset as place_processors_uniform!, without copying or rotating the cache.
     lo, hi = 1, length(candidates)
@@ -3508,16 +3533,16 @@ function mpi_preplace!(accel::MPIAcceleration, spec, task)
         end
     end
     proc = candidates[lo + mod(Int(task.uid) - 1, hi - lo + 1)]
-    proc isa MPIProcessor || return false
-    proc.innerProc isa ThreadProc || return false
+    proc isa MPIProcessor || return elide_no(E_NOT_APPLICABLE)
+    proc.innerProc isa ThreadProc || return elide_no(E_NOT_APPLICABLE)
     # What `can_use_proc` would check of the processor the scheduler picks first
-    Dagger.proc_in_scope(proc, scope) || return false
-    Base.invokelatest(Dagger.iscompatible_func, proc, opts, typeof(f)) || return false
+    Dagger.proc_in_scope(proc, scope) || return elide_no(E_SCOPE_CONFLICT)
+    Base.invokelatest(Dagger.iscompatible_func, proc, opts, typeof(f)) || return elide_no(E_NO_OWNER_KNOWN)
     for i in 2:length(fargs)
-        Base.invokelatest(Dagger.iscompatible_arg, proc, opts, chunktype(Dagger.value(fargs[i]))) || return false
+        Base.invokelatest(Dagger.iscompatible_arg, proc, opts, chunktype(Dagger.value(fargs[i]))) || return elide_no(E_NO_OWNER_KNOWN)
         # The scheduler also constrains the task's scope by that of every chunk argument
         val = Dagger.value(fargs[i])
-        val isa Chunk && !Dagger.proc_in_scope(proc, val.scope) && return false
+        val isa Chunk && !Dagger.proc_in_scope(proc, val.scope) && return elide_no(E_SCOPE_CONFLICT)
     end
     pinned = Dagger.ExactScope(proc)
     opts._owner_elision.requested_scope = scope
@@ -3544,8 +3569,8 @@ function mpi_chunk_scopes_fit(opts::Options, fargs)
 end
 
 # Why a task was or was not elided on this rank (read with `Dagger.elision_stats()`), counted where the
-# decision is made. One atomic increment per task; only tasks that reach `elide_task!` are counted, which is
-# every task while the elision switch is on.
+# decision is made: root preparation, preplacement or final launch. One atomic
+# increment per root submission created while elision is enabled.
 const E_ELIDED, E_OWN_TASK, E_NO_OWNER_KNOWN, E_NOT_FAILURE_ONLY, E_SYNCDEPS_OR_RESTORE,
       E_RETURN_TYPE_NOT_CONCRETE, E_FUNCTION_NOT_PLAIN, E_ARGUMENT_NOT_POSITIONAL,
       E_ARGUMENT_PARTICIPATES, E_SCOPE_CONFLICT, E_NOT_APPLICABLE = 1:11
@@ -3593,7 +3618,7 @@ function mpi_elide_task!(accel::MPIAcceleration, spec, task)
     # Use the scheduler's registered candidate set and compatibility predicates
     # for every scope, then pin the proven decision. A union's syntactic members
     # alone do not account for disabled/custom/incompatible processors.
-    mpi_preplace!(accel, spec, task) || return elide_no(E_NO_OWNER_KNOWN)
+    mpi_preplace!(accel, spec, task) || return false
     proc = opts._owner_elision.pinned_scope.processor
     proc === nothing && return false
     proc.innerProc isa ThreadProc || return false
