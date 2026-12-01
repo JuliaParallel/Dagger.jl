@@ -421,6 +421,10 @@ function build_program(pairs::Vector{DTaskPair})
     task_indices = IdDict{DTask,Int}()
 
     for pair in pairs
+        syncdeps = pair.spec.options.syncdeps
+        if syncdeps !== nothing && !isempty(syncdeps)
+            throw(RegionUnsupported("full mode cannot preserve explicit synchronization dependencies"))
+        end
         f = nothing
         args = Any[]
         kwargs = Pair{Symbol,Any}[]

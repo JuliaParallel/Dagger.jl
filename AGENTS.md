@@ -17,3 +17,10 @@
    values can already be disjoint copies. Use Datadeps' alias precision so
    disjoint strided views remain compilable, and let unsupported regions fall
    back (or fail before mutation when must_opt is required).
+
+4. Capturing task arguments does not capture synchronization-only dependencies.
+   Full-region tracing follows submission order but does not wait for external
+   syncdeps or inherit their failures. Reject nonempty explicit syncdeps before
+   tracing and use ordinary Datadeps fallback; an empty set is still eligible.
+   Regression controls need fresh sets because ordinary submission normalizes
+   a syncdeps set in place.
