@@ -16,7 +16,9 @@ Dagger.compatible_processors(scope::CachedRankLocalScope, ::Vector{<:Dagger.Proc
     # An extension may own and reuse its processor set. Excluding MPI wrappers
     # must leave that source set available for later uniform placement.
     local_proc = Dagger.ThreadProc(1, Threads.threadpoolsize(:interactive) + 1)
-    mpi_proc = first(Dagger.compatible_processors())
+    # The unfiltered context also contains ordinary CPUs; its Set iteration
+    # order must not decide whether this fixture actually includes a wrapper.
+    mpi_proc = MPIExt.MPIProcessor(local_proc, comm, rank)
     cached = CachedRankLocalScope(Set{Dagger.Processor}([local_proc, mpi_proc]))
     filtered = Dagger.compatible_processors(local_accel, cached, Dagger.Processor[])
     @test filtered == Set{Dagger.Processor}([local_proc])
