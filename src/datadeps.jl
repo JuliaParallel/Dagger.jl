@@ -135,7 +135,7 @@ struct DataDepsNonAliasingState
                    args_owner, args_readers)
     end
 end
-struct DeferralState
+mutable struct DeferralState
     # The set of not yet fulfilled tasks upstream/downstream of a given task
     waiting_upstream::Dict{DTask,Set{DTask}}
     waiting_downstream::Dict{DTask,Set{DTask}}
@@ -152,6 +152,10 @@ struct DeferralState
     # The Julia tasks waiting on Futures to trigger
     tasks::IdDict{DTask,Task}
 
+    # Only one task can block the planning prefix. Resume its argument walk
+    # here, then reset when that task can be planned.
+    next_arg_idx::Int
+
     function DeferralState()
         waiting_upstream = Dict{DTask,Set{DTask}}()
         waiting_downstream = Dict{DTask,Set{DTask}}()
@@ -160,7 +164,7 @@ struct DeferralState
         ready_snapshot = DTask[]
         tasks = IdDict{DTask,Task}()
         return new(waiting_upstream, waiting_downstream,
-                   cond, ready, ready_snapshot, tasks)
+                   cond, ready, ready_snapshot, tasks, 1)
     end
 end
 mutable struct DataDepsState{State<:Union{DataDepsAliasingState,DataDepsNonAliasingState}}
@@ -291,32 +295,37 @@ function has_pending_datadeps_args(queue::DataDepsTaskQueue)
 end
 
 "Propagates completed argument failures before the first unfinished input."
-function check_ready_datadeps_prefix(spec::DTaskSpec)
-    for (_, arg) in spec.args
+function check_ready_datadeps_prefix(spec::DTaskSpec, first_idx::Int, pending_idx::Int)
+    for idx in first_idx:(pending_idx - 1)
+        _, arg = spec.args[idx]
         value = datadeps_arg_value(arg)
         value isa DTask || continue
-        istaskdone(value) || return
         fetch_ready(value)
     end
     return
 end
 "Checks if a `DTask` is waiting on unfinished tasks, and must be deferred."
 function must_defer!(state::DataDepsState, spec::DTaskSpec, task::DTask)
+    dstate = state.deferral_state
+    first_idx = dstate === nothing ? 1 : dstate.next_arg_idx
     upstreams = nothing
-    for (_, arg) in spec.args
+    for idx in first_idx:length(spec.args)
+        _, arg = spec.args[idx]
         value = datadeps_arg_value(arg)
         if value isa DTask && !istaskdone(value)
             # Preserve ordered argument resolution: an earlier failure must
             # not wait for an unrelated later input, and a later failure must
             # not bypass an unfinished earlier input. Reinspect after one wakes.
-            check_ready_datadeps_prefix(spec)
+            check_ready_datadeps_prefix(spec, first_idx, idx)
             upstreams = Set{DTask}()
             push!(upstreams, value)
+            dstate = get_deferral_state!(state)
+            dstate.next_arg_idx = idx
             break
         end
     end
     if upstreams !== nothing
-        dstate = get_deferral_state!(state)
+        dstate = dstate::DeferralState
         dstate.waiting_upstream[task] = upstreams
         for upstream in upstreams
             push!(get!(Set{DTask}, dstate.waiting_downstream, upstream), task)
@@ -325,6 +334,7 @@ function must_defer!(state::DataDepsState, spec::DTaskSpec, task::DTask)
         @dagdebug nothing :spawn_datadeps "Deferring task UID $(task.uid) ($(length(upstreams)) upstreams)"
         return true
     else
+        dstate === nothing || (dstate.next_arg_idx = 1)
         @dagdebug nothing :spawn_datadeps "Not deferring task UID $(task.uid)"
         return false
     end

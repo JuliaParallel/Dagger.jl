@@ -121,6 +121,34 @@ end
             @test deferral_test_fetch(caller) isa Dagger.DTaskFailedException
         end
 
+        @testset "wide input waits resume and the following task starts at its first argument" begin
+            gates = [Base.Event() for _ in 1:9]
+            started = [Base.Event() for _ in gates]
+            inputs = [Dagger.@spawn deferral_test_gated_value(gate, event, false)
+                      for (gate, event) in zip(gates, started)]
+            foreach(wait, started)
+            consumer, following = Ref{Dagger.DTask}(), Ref{Dagger.DTask}()
+            caller = Threads.@spawn Dagger.spawn_datadeps(; launch_wait=true) do
+                consumer[] = Dagger.spawn(tuple, In.(inputs[1:8])...)
+                following[] = Dagger.@spawn identity(In(inputs[9]))
+                :wide_result
+            end
+            try
+                @test timedwait(() -> istaskdone(caller), 0.5) === :timed_out
+                for i in 1:8
+                    notify(gates[i])
+                    @test deferral_test_fetch(inputs[i]) == 1
+                    i < 8 && @test timedwait(() -> istaskdone(caller), 0.1) === :timed_out
+                end
+                @test timedwait(() -> istaskdone(caller), 0.5) === :timed_out
+            finally
+                foreach(notify, gates)
+            end
+            @test deferral_test_fetch(caller) === :wide_result
+            @test deferral_test_fetch(consumer[]) == ntuple(_ -> 1, 8)
+            @test deferral_test_fetch(following[]) == 1
+        end
+
         @testset "argument failures preserve resolution order" begin
             failed = Dagger.@spawn error("already failed argument")
             @test_throws Dagger.DTaskFailedException deferral_test_fetch(failed)

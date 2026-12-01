@@ -42,3 +42,9 @@
    argument and reinspect on wakeup. A later failed argument must likewise not
    bypass an unfinished earlier one. Keep this extra inspection off the ordinary
    all-ready path.
+
+8. Preserve an argument cursor as well as the task cursor when planning pauses.
+   Rescanning every completed argument after each input wakes is quadratic for
+   wide calls whose inputs finish sequentially. Only one task blocks the planning
+   prefix, so its lazy deferral state can hold one index. Check newly completed
+   arguments in order, and reset that index before moving to the next task.
