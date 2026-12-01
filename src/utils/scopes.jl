@@ -5,17 +5,19 @@
 
 Returns the currently set compute scope, first checking the `compute_scope`
 option, then checking the `scope` option, and finally defaulting to
-`DefaultScope()`.
+`DefaultScope()`. The scope is localized to the active acceleration before
+processor selection, including Datadeps and DArray planning.
 """
 function get_compute_scope()
     opts = get_options()
-    if hasproperty(opts, :compute_scope)
-        return opts.compute_scope
+    scope = if hasproperty(opts, :compute_scope)
+        opts.compute_scope
     elseif hasproperty(opts, :scope)
-        return opts.scope
+        opts.scope
     else
-        return DefaultScope()
+        DefaultScope()
     end
+    return localize_scope(current_acceleration(), scope)
 end
 
 """

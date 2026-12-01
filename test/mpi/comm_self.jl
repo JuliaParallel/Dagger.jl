@@ -244,3 +244,34 @@ include("handoff.jl")
 within(120, "rank-local handoff failures") do
     test_mpi_handoff(Dagger.per_rank, MPI.COMM_WORLD)
 end
+
+within(120, "rank-local scopes across planners") do
+    @testset "own WORLD scopes localize before planner selection" begin
+        own_scope = Dagger.scope(mpi_rank=rank)
+        for hierarchical in (false, true), ambient in (false, true)
+            A = Dagger.with_rank_local() do
+                A = ones(3)
+                if ambient
+                    Dagger.with_options(; scope=own_scope) do
+                        Dagger.spawn_datadeps(; hierarchical) do
+                            Dagger.@spawn local_plus!(InOut(A), 1.0)
+                        end
+                    end
+                else
+                    Dagger.spawn_datadeps(; hierarchical) do
+                        Dagger.@spawn scope=own_scope local_plus!(InOut(A), 1.0)
+                    end
+                end
+                A
+            end
+            @test A == fill(2.0, 3)
+        end
+        result = Dagger.with_rank_local() do
+            Dagger.with_options(; scope=own_scope) do
+                collect(Dagger.ones(Dagger.Blocks(2), 4))
+            end
+        end
+        @test result == ones(4)
+        @test allequal(MPI.Allgather(Int(Dagger.eager_next_id()), comm))
+    end
+end
