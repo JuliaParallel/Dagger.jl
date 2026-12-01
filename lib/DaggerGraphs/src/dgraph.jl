@@ -106,7 +106,7 @@ DGraph{T}(n::S; kwargs...) where {T<:Integer,S<:Integer} =
     DGraph{T}(T(n); kwargs...)
 function DGraph{T}(n::T; freeze::Bool=false, chunksize=nothing, kwargs...) where {T<:Integer}
     if chunksize === nothing
-        chunksize = n ÷ Dagger.num_processors()
+        chunksize = T(max(1, n ÷ Dagger.num_processors()))
     end
     g = DGraph{T}(; chunksize, kwargs...)
     add_vertices!(g, n)
@@ -115,7 +115,7 @@ function DGraph{T}(n::T; freeze::Bool=false, chunksize=nothing, kwargs...) where
 end
 function DGraph{T}(sg::AbstractGraph{U}; directed::Bool=is_directed(sg), freeze::Bool=false, chunksize=nothing, weights::Bool=true, kwargs...) where {T<:Integer, U<:Integer}
     if chunksize === nothing
-        chunksize = nv(sg) ÷ Dagger.num_processors()
+        chunksize = T(max(1, nv(sg) ÷ Dagger.num_processors()))
     end
     g = DGraph{T}(T(nv(sg)); directed, chunksize, kwargs...)
     add_edges!(g, edges(sg))
@@ -727,7 +727,7 @@ function Graphs.add_vertices!(g::DGraph, n::Integer)
     check_not_frozen(g)
     return with_state(g, add_vertices!, n)
 end
-function Graphs.add_vertices!(g::DGraphState, n::Integer)
+function Graphs.add_vertices!(g::DGraphState{T}, n::Integer) where T
     check_not_frozen(g)
 
     n_rem = n
@@ -743,7 +743,7 @@ function Graphs.add_vertices!(g::DGraphState, n::Integer)
             part = last(g.parts)
             exec_fast(add_vertices!, part, to_add)
             span = g.parts_nv[end]
-            g.parts_nv[end] = UnitRange{Int}(span.start, span.stop+1)
+            g.parts_nv[end] = UnitRange{T}(span.start, span.stop+to_add)
         end
         n_rem -= to_add
     end
@@ -882,10 +882,10 @@ end
 function Graphs.add_edge!(g::DGraphState{T,D}, src::Integer, dst::Integer) where {T,D}
     check_not_frozen(g)
 
-    src_part_idx = T(findfirst(span->src in span, g.parts_nv))
+    src_part_idx = findfirst(span->src in span, g.parts_nv)
     @assert src_part_idx !== nothing "Source vertex $src does not exist"
 
-    dst_part_idx = T(findfirst(span->dst in span, g.parts_nv))
+    dst_part_idx = findfirst(span->dst in span, g.parts_nv)
     @assert dst_part_idx !== nothing "Destination vertex $dst does not exist"
 
     if src_part_idx == dst_part_idx

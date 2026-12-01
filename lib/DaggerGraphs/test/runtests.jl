@@ -344,3 +344,28 @@ Interfaces.@implements AbstractGraphInterface DGraph test_graphs
         end
     end
 end
+
+@testset "Partition query and input boundaries" begin
+    for T in (Int,Int32)
+        for n in (T(0),T(1))
+            g = DGraph{T}(n)
+            @test nv(g) == n
+        end
+        g = DGraph{T}(T(2);chunksize=T(2))
+        @test DaggerGraphs.partition_for(g,1) == 1
+        @test DaggerGraphs.partition_for(g,1,2) == (1,1)
+        @test_throws BoundsError DaggerGraphs.partition_for(g,3)
+        @test_throws AssertionError add_edge!(g,0,1)
+        @test_throws AssertionError add_edge!(g,1,3)
+    end
+end
+
+@testset "Batched vertices extend a partial partition" begin
+    for T in (Int,Int32)
+        g = DGraph{T}(T(1);chunksize=T(4))
+        add_vertices!(g,3)
+        @test nv(g) == T(4)
+        @test collect(vertices(g)) == T[1,2,3,4]
+        @test DaggerGraphs.partition_for(g,4) == 1
+    end
+end
