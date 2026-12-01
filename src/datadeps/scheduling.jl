@@ -7,20 +7,22 @@ Base.similar(s::DataDepsScheduler) = typeof(s)()
 
 mutable struct RoundRobinScheduler <: DataDepsScheduler
     proc_idx::Int
-    RoundRobinScheduler() = new(1)
+    driver_procs::Union{Nothing,AbstractVector{<:Processor}}
+    driver_uniform::Bool
+    avoid_driver::Bool
+    RoundRobinScheduler() = new(1, nothing, false, false)
 end
 Base.similar(::RoundRobinScheduler) = RoundRobinScheduler()
 """
     is_driver_thread_proc(proc::Processor) -> Bool
 
-Whether `proc` is the thread that plans (and submits from) a Datadeps region.
-Under uniform (MPI) execution every task is pinned to the processor the
-scheduler chose, round-robin over the canonical processor list, which starts
-with thread 1 of rank 0: the thread that is busy planning. A task pinned there
-cannot start until planning yields it, and the first one is the critical path of
-most graphs (a Cholesky's first `potrf`). `RoundRobinScheduler` therefore skips
-such processors for tasks that name no processor of their own. Processors
-default to `false`; MPIExt marks thread 1 of each rank.
+Whether `proc` is reserved for the usual driver thread during uniform
+Datadeps planning. Unscoped round-robin work prefers enabled processors that
+are unmarked when any exist; an explicit scope keeps its requested processors.
+MPIExt marks CPU thread 1 of each rank and delegates other processor kinds to
+their inner hook. The main task normally plans on thread 1. With an interactive
+pool that thread may be absent from Dagger's CPU list, so all listed CPU
+threads remain eligible. Planning on another thread keeps this fixed policy.
 """
 is_driver_thread_proc(::Processor) = false
 
@@ -36,6 +38,28 @@ task before the tasks ahead of it are planned (in order), which is what lets
 """
 datadeps_schedule_is_stateless(::DataDepsScheduler) = false
 datadeps_schedule_is_stateless(::RoundRobinScheduler) = true
+
+# Processor vectors are region snapshots. Recompute for a new snapshot or
+# execution mode, including a scheduler explicitly reused across regions.
+function roundrobin_avoid_driver!(sched::RoundRobinScheduler, all_procs)
+    uniform = uniform_execution()
+    if sched.driver_procs !== all_procs || sched.driver_uniform != uniform
+        sched.driver_procs = all_procs
+        sched.driver_uniform = uniform
+        avoid = false
+        if uniform
+            for proc in all_procs
+                if default_enabled(proc) && !is_driver_thread_proc(proc)
+                    avoid = true
+                    break
+                end
+            end
+        end
+        sched.avoid_driver = avoid
+    end
+    return sched.avoid_driver
+end
+
 function datadeps_schedule_task(sched::RoundRobinScheduler, state::DataDepsState, all_procs, all_scope, task_scope, spec::DTaskSpec, task::DTask)
     proc_idx = sched.proc_idx
     our_proc = all_procs[proc_idx]
@@ -52,7 +76,7 @@ function datadeps_schedule_task(sched::RoundRobinScheduler, state::DataDepsState
         # `is_driver_thread_proc`), unless the list holds nothing else (one thread per
         # rank), where skipping would funnel every task to one rank. A task with a
         # scope of its own keeps whatever it names.
-        avoid = uniform_execution() && any(!is_driver_thread_proc, all_procs)
+        avoid = roundrobin_avoid_driver!(sched, all_procs)
         skipped = 0
         while !default_enabled(our_proc) || (avoid && skipped < length(all_procs) - 1 && is_driver_thread_proc(our_proc))
             proc_idx = mod1(proc_idx + 1, length(all_procs))

@@ -16,6 +16,10 @@ struct DataDepsTaskQueue{Scheduler<:DataDepsScheduler} <: AbstractTaskQueue
         task_to_id = Dict{DTask,Int}()
         return new{typeof(scheduler)}(upper_queue, seen_tasks, g, task_to_id, scheduler)
     end
+    # The async wrapper changes submission only; the caller retains ownership
+    # of the existing task vector and graph for the duration of planning.
+    DataDepsTaskQueue(upper_queue, queue::DataDepsTaskQueue{Scheduler}) where {Scheduler} =
+        new{Scheduler}(upper_queue, queue.seen_tasks, queue.g, queue.task_to_id, queue.scheduler)
 end
 
 function enqueue!(queue::DataDepsTaskQueue, pair::DTaskPair)
@@ -147,8 +151,7 @@ function distribute_tasks!(queue::DataDepsTaskQueue)
         (length(queue.seen_tasks) >= DATADEPS_FLAT_ASYNC_MIN && Threads.nthreads() > 1))
         Threads.atomic_add!(DATADEPS_FLAT_ASYNC_REGIONS, 1)
         aeq = AsyncEnqueueQueue(queue.upper_queue, ReentrantLock())
-        aqueue = DataDepsTaskQueue(aeq; scheduler=queue.scheduler)
-        append!(aqueue.seen_tasks, queue.seen_tasks)
+        aqueue = DataDepsTaskQueue(aeq, queue)
         try
             # N.B. Copy and free tasks are spawned through the *scoped* task queue; routing them through
             # the async queue as well keeps them behind the compute tasks whose thunks they depend on
@@ -247,7 +250,7 @@ function _distribute_tasks_flat!(queue::DataDepsTaskQueue, aeq)
             enqueue_remainder_copy_from!(state, origin_space, arg_w, remainder, origin_scope, write_num)
         elseif remainder isa FullCopy
             origin_scope = UnionScope(map(ExactScope, collect(processors(origin_space)))...)
-            enqueue_copy_from!(state, origin_space, arg_w, origin_scope, write_num)
+            enqueue_copy_from!(state, origin_space, arg_w, remainder, origin_scope, write_num)
         else
             @assert remainder isa NoAliasing "Expected NoAliasing, got $(typeof(remainder))"
             @dagdebug nothing :spawn_datadeps "Skipped copy-from (up-to-date): $origin_space"
@@ -300,6 +303,9 @@ function _distribute_tasks_flat!(queue::DataDepsTaskQueue, aeq)
             free_syncdeps = Set{ThunkSyncdep}()
             buf_ainfo = stored_value_ainfo(obj_cache, remote_space, ainfo)
             gather_free_syncdeps!(state, remote_space, buf_ainfo, remote_arg, write_num, chunk_to_ainfos, free_syncdeps)
+            # Dependency tracking orders nothing on an identity-less copy, so
+            # wait for every task that used its slot instead.
+            ainfo isa CopyKey && push_copy_users_syncdeps!(state, ainfo, free_syncdeps)
             # `tag` keeps the free task rank-uniform under MPI/uniform execution.
             Dagger.@spawn scope=free_scope syncdeps=free_syncdeps tag=datadeps_task_tag() Dagger.unsafe_free!(remote_arg)
         end
@@ -444,7 +450,7 @@ function distribute_task!(queue::DataDepsTaskQueue, state::DataDepsState, all_pr
             if remainder isa MultiRemainderAliasing
                 enqueue_remainder_copy_to!(state, our_space, arg_w, remainder, value(f), idx, our_scope, task, write_num)
             elseif remainder isa FullCopy
-                enqueue_copy_to!(state, our_space, arg_w, value(f), idx, our_scope, task, write_num)
+                enqueue_copy_to!(state, our_space, arg_w, remainder, value(f), idx, our_scope, task, write_num)
             else
                 @assert remainder isa NoAliasing "Expected NoAliasing, got $(typeof(remainder))"
                 @dagdebug tid :spawn_datadeps "($(repr(value(f))))[$(idx-1)][$dep_mod] Skipped copy-to (up-to-date): $our_space"
@@ -519,9 +525,11 @@ function distribute_task!(queue::DataDepsTaskQueue, state::DataDepsState, all_pr
     # Reclaim the syncdeps set when the (synchronous) submission above has
     # already consumed it — see `syncdeps_consumed` for the guard rationale.
     # Under deferred submission (launch_wait / batched hierarchical enqueue)
-    # the guard fails and the set stays with the spec.
+    # the set stays with the spec. Never inspect or recycle it after handing it
+    # to an async queue: the submitter can consume the last entry while the
+    # planner is testing it, and may still hold the set when it is reused.
     let sd = new_spec.options.syncdeps
-        if sd !== nothing && syncdeps_consumed(sd)
+        if !(queue.upper_queue isa AsyncEnqueueQueue) && sd !== nothing && syncdeps_consumed(sd)
             new_spec.options.syncdeps = nothing
             return_syncdeps_set!(sd)
         end
