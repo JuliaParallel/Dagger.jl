@@ -212,12 +212,12 @@ function warm_config!(wl, nt, bs, rprocs)
     gpu = filter(!_is_cpu_proc, rprocs)
     if !isempty(gpu)
         try
-            scoped_run!(wl, build_inputs(wl, nt, bs), Dagger.RoundRobinScheduler(), regime_scope(gpu))
+            scoped_run!(wl, build_inputs(wl, nt, bs; placement_procs=rprocs), Dagger.RoundRobinScheduler(), regime_scope(gpu))
         catch e
             @warn "GPU warmup failed (continuing on CPU cost data)" wl nt exception=e
         end
     end
-    scoped_run!(wl, build_inputs(wl, nt, bs), Dagger.RoundRobinScheduler(), regime_scope(rprocs))
+    scoped_run!(wl, build_inputs(wl, nt, bs; placement_procs=rprocs), Dagger.RoundRobinScheduler(), regime_scope(rprocs))
     return
 end
 
@@ -239,9 +239,9 @@ Dagger.datadeps_uses_aot(s::DagCap) = Dagger.datadeps_uses_aot(s.inner)
 Dagger.datadeps_plan_informed(s::DagCap, dag_spec) = Dagger.datadeps_plan_informed(s.inner, dag_spec)
 Dagger.datadeps_schedule_cache(s::DagCap) = Dagger.datadeps_schedule_cache(s.inner)
 Base.similar(s::DagCap) = DagCap(similar(s.inner), s.grab)
-function capture_dag(wl, nt, bs, scope)
+function capture_dag(wl, nt, bs, scope; placement_procs)
     cap = DagCap(Dagger.GreedyScheduler(), Ref{Any}(nothing))
-    scoped_run!(wl, build_inputs(wl, nt, bs), cap, scope)
+    scoped_run!(wl, build_inputs(wl, nt, bs; placement_procs), cap, scope)
     empty!(Dagger.datadeps_schedule_cache(cap))
     grabbed = cap.grab[]
     grabbed === nothing && return (nothing, nothing, 0)
@@ -250,8 +250,8 @@ function capture_dag(wl, nt, bs, scope)
 end
 
 # ---- 6. One measured cell ---------------------------------------------------
-function run_cell(regime, n_nodes, wl, nt, bs, name, seed, ntk, scope)
-    inputs = build_inputs(wl, nt, bs)
+function run_cell(regime, n_nodes, wl, nt, bs, name, seed, ntk, scope; placement_procs)
+    inputs = build_inputs(wl, nt, bs; placement_procs)
     sched  = make_scheduler(name, seed)
     # Fresh schedule per (scheduler, seed): otherwise a structurally-equivalent
     # prior cell's cached schedule would be reused, collapsing the 7-seed spread.
@@ -316,7 +316,7 @@ function optgap_pass!(io, optimal_configs, topo, log)
     for ((regime, n_nodes, wl, nt, bs), milp_obj) in optimal_configs
         rprocs = regime_procs(topo, n_nodes)
         scope  = regime_scope(rprocs)
-        dag, procs, k = capture_dag(wl, nt, bs, scope)
+        dag, procs, k = capture_dag(wl, nt, bs, scope; placement_procs=rprocs)
         (dag === nothing || k == 0) && continue
         snap  = MT.snapshot(MT.global_metrics_cache())
         cache = _build_eft_cost_cache(snap, dag, procs)
@@ -354,10 +354,10 @@ function cache_demo!(io, topo, log)
             # per-type cache, so call 2 sees call 1's entry.
             empty!(Dagger.datadeps_schedule_cache(Dagger.GreedyScheduler()))
             t1 = TimedScheduler(Dagger.GreedyScheduler())
-            scoped_run!(wl, build_inputs(wl, nt, bs), t1, scope)
+            scoped_run!(wl, build_inputs(wl, nt, bs; placement_procs=rprocs), t1, scope)
             aot1 = t1.last_aot_ns[] / 1e6
             t2 = TimedScheduler(Dagger.GreedyScheduler())
-            scoped_run!(wl, build_inputs(wl, nt, bs), t2, scope)
+            scoped_run!(wl, build_inputs(wl, nt, bs; placement_procs=rprocs), t2, scope)
             aot2 = t2.last_aot_ns[] / 1e6
             println(io, join((rtag, wl, nt, bs, "GreedyScheduler", seed,
                               round(aot1, digits=3), round(aot2, digits=3)), ","))
@@ -408,9 +408,9 @@ function run_smoke()
     wl, nt, bs = :cholesky, 2, 4096
     try
         warm_config!(wl, nt, bs, rprocs)
-        _, _, k = capture_dag(wl, nt, bs, scope)
+        _, _, k = capture_dag(wl, nt, bs, scope; placement_procs=rprocs)
         for name in ("RoundRobinScheduler", "GreedyScheduler")
-            r = run_cell("smoke", 1, wl, nt, bs, name, 1, k, scope)
+            r = run_cell("smoke", 1, wl, nt, bs, name, 1, k, scope; placement_procs=rprocs)
             gate = RESID_GATE[wl]
             status = r.failed ? "FAILED" : (r.residual > gate ? "RESID>gate" : "ok")
             @printf("  %-22s wall=%.1fms aot=%.1fms resid=%.2e -> %s\n",
@@ -477,11 +477,11 @@ function main()
             if bs == 0
                 log("  $wl nt=$nt: no bs fit -- config skipped"); continue
             end
-            _, _, ntk = capture_dag(wl, nt, bs, scope)
+            _, _, ntk = capture_dag(wl, nt, bs, scope; placement_procs=rprocs)
             log(@sprintf("  [config] %s nt=%d bs=%d n_tasks=%d", wl, nt, bs, ntk))
             optimal_objs = Float64[]
             for seed in SEEDS, name in SCHED_NAMES     # seed-major, scheduler-inner
-                r = run_cell(rtag, nnodes, wl, nt, bs, name, seed, ntk, scope)
+                r = run_cell(rtag, nnodes, wl, nt, bs, name, seed, ntk, scope; placement_procs=rprocs)
                 println(io, main_row(r)); push!(all_rows, r)
                 r.failed && (fail_count += 1)
                 gate = RESID_GATE[wl]

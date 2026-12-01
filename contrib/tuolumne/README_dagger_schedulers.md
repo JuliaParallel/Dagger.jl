@@ -42,6 +42,9 @@ with `--smoke` before a long run.
   scopes M1/M2/M4 to the first 1/2/4 nodes. Start Julia with one Dagger worker
   per node (each with all local CPU threads + the node's APU GPU visible), added
   through Dagger's DistributedNext so Dagger can see them.
+- Input tiles are owned only by CPU processors on the selected regime hosts;
+  compute may also use those hosts' GPUs. Verification references are assembled
+  outside the measured interval.
 - If fewer than4 worker hosts are connected, regimes that do not fit are skipped
   and logged. A partition selecting only an unavailable regime fails before
   creating CSV output. Failed hostname queries are errors, not evidence of nodes.

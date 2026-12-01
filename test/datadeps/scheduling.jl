@@ -2920,3 +2920,16 @@ end
     @test Dagger._encode_aot_schedule!(encoded,schedule,capture.tasks,vcat(procs,procs))==Int32[1,0,5]
     @test Dagger._encode_aot_schedule!(encoded,schedule,capture.tasks,procs[1:4])==Int32[1,0,0]
 end
+
+@testset "Benchmark fixture ownership uses explicit candidates" begin
+    target=Dagger.ThreadProc(Dagger.myid(),1)
+    candidates=Dagger.Processor[target]
+    for workload in (:cholesky,:matmul,:lu,:random_dag)
+        inputs=BenchmarkSweepRegression.build_inputs(workload,2,2;placement_procs=candidates)
+        tiles=workload===:cholesky ? vec(inputs.M) :
+              workload===:matmul ? vcat(vec(inputs.A),vec(inputs.B),vec(inputs.C)) :
+              workload===:lu ? vec(inputs.A) : vcat(inputs.tiles,[inputs.initial_A,inputs.initial_B])
+        @test all(tile->Dagger.processor(tile)==target,tiles)
+        @test all(tile->Dagger.root_worker_id(tile)==Dagger.myid(),tiles)
+    end
+end
