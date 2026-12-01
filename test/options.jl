@@ -1,5 +1,9 @@
 @everywhere begin
     check_option(option, value, default) = Dagger.get_options(option, default) == value
+    option_reactant_default_target(x; ignored=nothing) = Dagger.get_tls().task_spec.options.reactant
+    Dagger.@option :reactant option_reactant_default_target(Integer) = Dagger.ReactantFull(; must_opt=true, must_load=true)
+    option_reactant_required_target(x::Integer) = x
+    Dagger.@option :reactant option_reactant_required_target(Integer) = Dagger.ReactantInner(; must_load=true)
     function inc_by_myid(x)
         m = Dagger.@spawn myid()
         fetch(Dagger.@spawn x + m)
@@ -20,6 +24,33 @@
     end
     Dagger.move(from::Union{OSProc,Dagger.ThreadProc}, to::Dagger.ThreadProc, sf::SpecialFunc) =
         (to.owner == 1 && to.tid == 1) ? SpecialFunc(1) : sf
+end
+
+@testset "Reactant signature defaults reach task options" begin
+    default = Dagger.ReactantFull(; must_opt=true, must_load=true)
+    explicit = Dagger.ReactantFull()
+    integer = Dagger.Signature(Any[typeof(option_reactant_default_target), Int])
+    floating = Dagger.Signature(Any[typeof(option_reactant_default_target), Float64])
+    keyword = Dagger.Signature(Any[typeof(Core.kwcall), @NamedTuple{ignored::String},
+                                 typeof(option_reactant_default_target), Int])
+    for _ in 1:3
+        @test Dagger.populate_defaults!(Dagger.Options(), integer).reactant == default
+        @test Dagger.populate_defaults!(Dagger.Options(), floating).reactant === nothing
+        @test Dagger.populate_defaults!(Dagger.Options(), keyword).reactant == default
+    end
+    @test Dagger.populate_defaults!(Dagger.Options(; reactant=explicit), integer).reactant == explicit
+    @test fetch(Dagger.@spawn option_reactant_default_target(1)) == default
+    @test fetch(Dagger.@spawn option_reactant_default_target(1; ignored="keyword")) == default
+    @test fetch(Dagger.@spawn reactant=explicit option_reactant_default_target(1)) == explicit
+    if !Dagger.reactant_available()
+        err = try
+            fetch(Dagger.@spawn option_reactant_required_target(1))
+            nothing
+        catch ex
+            Dagger.Sch.unwrap_nested_exception(ex)
+        end
+        @test err isa Dagger.ReactantUnavailableError
+    end
 end
 
 option_default_target(x; ignored=nothing) = x
