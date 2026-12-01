@@ -787,3 +787,17 @@ end
         @test lookup_value(snap_backup,Main,:backup,TimeMetric(),3)===nothing
     end
 end
+
+@testset "Primary snapshots through a directory alias" begin
+ mktempdir() do dir
+  primary=joinpath(dir,"primary.dat");alias=joinpath(dir,"alias");symlink(dir,alias)
+  cache=MetricsCache();journal=attach_journal!(cache,primary)
+  with_metrics(()->1,MetricsSpec(TimeMetric()),Main,:alias,1,SyncInto(cache))
+  MetricsTracker.write_metric_value!(cache,Main,:alias,1,TimeMetric(),UInt64(999))
+  save_metrics!(cache,joinpath(alias,"primary.dat"))
+  @test (@atomic journal.write_count)==0
+  detach_journal!(cache)
+  restored=MetricsCache();load_metrics!(restored,primary)
+  @test lookup_value(snapshot(restored),Main,:alias,TimeMetric(),1)===UInt64(999)
+ end
+end

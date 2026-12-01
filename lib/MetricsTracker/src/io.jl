@@ -235,7 +235,8 @@ cache write lock through snapshot creation and journal reset so concurrent
 commits remain in either the base or the following journal. The caller must own
 the output path; no coordination with other processes is provided. Saving to a
 different path creates a backup snapshot and leaves the attached primary journal
-intact. Only a snapshot of the attached journal path resets that journal.
+intact. Only a snapshot of the attached journal path resets that journal, including when
+a directory symlink names the same base file.
 """
 function save_metrics!(cache::MetricsCache, path::String)
     # Snapshot and journal reset form one transaction with cache commits.
@@ -244,7 +245,8 @@ function save_metrics!(cache::MetricsCache, path::String)
         base_path = path * ".base"
         write_base_snapshot(base_path, snap.contexts)
         journal = get_journal(cache)
-        if journal !== nothing && abspath(journal.path) == abspath(path)
+        if journal !== nothing && isfile(journal.path * ".base") &&
+           realpath(journal.path * ".base") == realpath(base_path)
             lock(journal.write_lock) do
                 s = @atomic journal.stream
                 if s !== nothing
