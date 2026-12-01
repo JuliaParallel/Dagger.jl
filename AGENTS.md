@@ -1217,3 +1217,9 @@ this section verbatim). Each entry is one bullet starting with `- `.
     the protocol alone is not enough for them. Test with a remote reader
     *and* a remote writer, in both orders: in one process every slot is the
     argument itself, so none of this is visible.
+
+109. **Dynamic child submissions need real eager IDs.** `_add_thunk!` must
+    obtain each child's ID from `eager_next_id()`: eager submission uses
+    `Int(payload.uid)` directly as the scheduler's thunk ID. The obsolete
+    zero sentinel therefore makes every dynamic child collide at ID zero,
+    corrupting lookup and dependency tracking when thunks are pooled.
