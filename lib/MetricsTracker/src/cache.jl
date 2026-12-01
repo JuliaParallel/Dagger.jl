@@ -3,6 +3,7 @@ mutable struct MetricsSnapshot
     const generation::UInt64
     # When this snapshot was built, for `snapshot_stale` (see below).
     const built_ns::UInt64
+    const key_indexes_lock::ReentrantLock
     @atomic key_indexes::Union{Dict{Tuple{ContextKey, AbstractMetric, Any}, Any}, Nothing}
     # Derived data a consumer computes from this snapshot (see
     # `snapshot_memo!`): shared by every task that reads the snapshot, and
@@ -11,7 +12,7 @@ mutable struct MetricsSnapshot
 end
 
 MetricsSnapshot(contexts::Dict{ContextKey, AbstractContextStorage}, generation::UInt64) =
-    MetricsSnapshot(contexts, generation, time_ns(), nothing, nothing)
+    MetricsSnapshot(contexts, generation, time_ns(), ReentrantLock(), nothing, nothing)
 
 """
     snapshot_memo!(make, snap::MetricsSnapshot)
@@ -223,7 +224,9 @@ function reset_pending!(cache::MetricsCache)
                 _reset_storage!(s)
             end
         end
-        @atomic cache.generation = UInt64(0)
+        # Keep generations monotonic: a retained active snapshot may otherwise
+        # match the generation after the next writes and expose old values.
+        @atomic cache.generation += UInt64(1)
         return
     end
     return cache

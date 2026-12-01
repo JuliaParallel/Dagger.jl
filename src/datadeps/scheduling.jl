@@ -1221,7 +1221,7 @@ the greedy seed exactly on every iteration (preserved tasks stay at their
 original procs, destroyed tasks are re-derived identically), so IG could never
 improve on Greedy — its neighborhood was a single point. Randomized
 reconstruction is the stochastic-construction step of Ruiz & Stützle (2007);
-`alpha=0` recovers the deterministic behavior.
+`alpha=0` samples uniformly among equal-best candidates.
 
 Uses the same K-slot peek/claim helpers as `greedy_assign_task!`, so capacity
 accounting is identical; only the choice among near-best procs differs.
@@ -1389,8 +1389,8 @@ const IG_DEFAULT_DESTROY_COUNT = 4
 const IG_DEFAULT_TEMPERATURE = 0.5
 # Restricted-candidate-list width for IG's stochastic reconstruction: a
 # destroyed task is placed uniformly at random among processors whose EFT is
-# within `(1+IG_DEFAULT_ALPHA)` of the best. `alpha=0` collapses to
-# deterministic greedy. NOTE: Ruiz & Stützle's construction is deterministic
+# within `(1+IG_DEFAULT_ALPHA)` of the best. `alpha=0` samples among
+# equal-best candidates. NOTE: Ruiz & Stützle's construction is deterministic
 # NEH best-insertion; the sequence-position neighborhood of the flowshop makes
 # that construction non-trivial. Task->processor assignment has no such
 # neighborhood (a re-derived task returns to the same proc under pinned
@@ -1430,8 +1430,9 @@ improves on the best-so-far. The inner scheduler is consulted only to build
 the seed schedule; per-iteration reinsertion always uses the greedy primitive
 so the iteration cost is `O(K · W)`.
 
-The acceptance rule is strict-improvement (hill-climbing); probabilistic
-acceptance of worsening neighbors is left to `SimulatedAnnealingScheduler`.
+The best-so-far result only improves. The current search incumbent may accept
+worsening neighbors with a constant-temperature probability, allowing the
+search to leave a local optimum without worsening the returned result.
 
 Fields:
 - `inner::S`            — initial-solution provider (default `GreedyScheduler`).
@@ -1801,9 +1802,8 @@ const SA_TF_FLOOR = 1e-12
 const SA_ECP_BIAS_PROB = 0.5
 # See `IG_DEFAULT_TIME_LIMIT_SEC`. When SA wraps an IG seed inside
 # `datadeps_schedule_dag_aot!(::SimulatedAnnealingScheduler, ...)`, both the
-# seed and the SA refinement share the same clock but are governed by their
-# own `time_limit_sec` fields, so setting both to 60 s does NOT double the
-# effective budget of the SA pipeline. See the docstring for details.
+# seed and the SA refinement have separate clocks governed by their own
+# `time_limit_sec` fields. Their worst-case budgets add, as documented below.
 const SA_DEFAULT_TIME_LIMIT_SEC = Inf
 
 """

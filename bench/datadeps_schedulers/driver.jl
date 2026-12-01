@@ -602,6 +602,7 @@ function run_sweep(; workloads = (:cholesky, :matmul),
         output_io === nothing || close(output_io)
         correctness_io === nothing || close(correctness_io)
     end
+    isempty(results) && error("No benchmark trial completed; inspect the warmup and trial failures")
     return (; results, correctness)
 end
 

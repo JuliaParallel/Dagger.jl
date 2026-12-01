@@ -675,3 +675,38 @@ end
 end
 
 end
+
+@testset "Reused cache snapshots keep their generation" begin
+    cache=MetricsCache()
+    MetricsTracker.write_metric_value!(cache, Main, :reuse, 1, TimeMetric(), UInt64(11))
+    old=snapshot(cache)
+    MetricsTracker.reset_pending!(cache)
+    MetricsTracker.write_metric_value!(cache, Main, :reuse, 2, TimeMetric(), UInt64(22))
+    fresh=snapshot(cache)
+    @test lookup_value(fresh, Main, :reuse, TimeMetric(), 1) === nothing
+    @test lookup_value(fresh, Main, :reuse, TimeMetric(), 2) === UInt64(22)
+    @test lookup_value(old, Main, :reuse, TimeMetric(), 1) === UInt64(11)
+    MetricsTracker.reset_pending!(cache)
+    @test isempty(MetricsTracker.metric_storage(snapshot(cache), Main, :reuse, TimeMetric()))
+end
+
+@testset "Concurrent snapshot index publication" begin
+    for _ in 1:5
+        cache=MetricsCache()
+        for k in 1:200
+            MetricsTracker.write_metric_value!(cache, Main, :index, k, TimeMetric(), UInt64(k))
+        end
+        snap=snapshot(cache)
+        tasks=map(1:2) do lane
+            Threads.@spawn begin
+                for k in lane:2:2000
+                    result=MetricsTracker.index_keys_by_value(snap, Main, :index, TimeMetric(), UInt64(k))
+                    result == (k<=200 ? [k] : Int[]) || error("wrong keys for $k")
+                end
+            end
+        end
+        foreach(fetch,tasks)
+        @test length(@atomic snap.key_indexes) == 2000
+        @test all(k->MetricsTracker.index_keys_by_value(snap,Main,:index,TimeMetric(),UInt64(k)) == [k],1:200)
+    end
+end

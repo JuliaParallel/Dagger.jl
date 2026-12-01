@@ -53,7 +53,7 @@ You run it **once**. There are no re-runs — validate with `--smoke` first.
 
 **a) Smoke test (~30–60 s) — validate the stack before committing the full run:**
 ```bash
-julia bench/datadeps_schedulers/tuolumne_oneshot.jl --smoke
+julia contrib/tuolumne/tuolumne_oneshot.jl --smoke
 ```
 It prints the detected topology (nodes / procs / APU GPUs), runs one cholesky
 nt=2 cell with RR and Greedy end-to-end, and ends with a single line:
@@ -67,7 +67,7 @@ matmul cells. The partitioned launcher splits the grid into six independent
 Flux jobs, one per (regime × workload), so any single walltime kill loses only
 that partition and every other partition keeps going:
 ```bash
-bash bench/datadeps_schedulers/tuolumne_partition_run.sh
+bash contrib/tuolumne/tuolumne_partition_run.sh
 ```
 Monitor with `flux jobs -a`. Each job allocates 4 nodes and 24 h and calls
 `tuolumne_oneshot.jl` with `TUOLUMNE_REGIME_FILTER` + `TUOLUMNE_WORKLOAD_FILTER`
@@ -79,12 +79,12 @@ same-schema CSVs across partitions.
 Overrides via env vars (all optional):
 ```bash
 NODES=4 TIME_LIMIT=24h FLUX_QUEUE=pbatch \
-    bash bench/datadeps_schedulers/tuolumne_partition_run.sh
+    bash contrib/tuolumne/tuolumne_partition_run.sh
 ```
 
 **b-alt) Full grid — single session (fallback, if you have a big walltime slot):**
 ```bash
-julia bench/datadeps_schedulers/tuolumne_oneshot.jl
+julia contrib/tuolumne/tuolumne_oneshot.jl
 ```
 This is what the previous run tried. Progress prints per config/cell so you can
 see forward motion. Partial CSVs are flushed every 5 minutes, so a wall-time
