@@ -1260,3 +1260,13 @@ this section verbatim). Each entry is one bullet starting with `- `.
     safe wrappers around the default queue here. Lowered tasks also bypass
     WaitAll's accelerator counter cleanup, so reclaim those counters after
     all physical work and result publication finish.
+
+115. **Size a returned task as a handle, without walking its cached result.**
+    MemPool's fallback `approx_size` follows `Base.summarysize`, which can
+    traverse the entire cached exception/task graph of a completed failed
+    `DTask` (measured at 141 MB and 7–10 seconds for one handle). That cache is
+    local state: `DFuture` explicitly omits it during serialization, and the
+    backing task/result has its own ownership and accounting. Account for
+    the fixed DTask handle representation instead; never clear a user's
+    future cache to make sizing cheap. Test ordinary `Returns(handle)` as
+    well as adapters, with pending, successful and failed local/remote owners.
