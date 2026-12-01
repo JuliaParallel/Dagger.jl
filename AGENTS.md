@@ -1224,3 +1224,12 @@ this section verbatim). Each entry is one bullet starting with `- `.
     priorities in descending order after the occupancy key. Check strict
     ordering and actual sorting around both integer extremes and any former
     clipping boundary; ordinary small priorities do not reveal the collapse.
+
+110. **A rank gate's highest-priority waiter is its best eligible waiter.**
+    Positive priorities share the full cap; all other priorities share the
+    cap minus reserve. If the heap head cannot enter, neither can a lower
+    priority entry. Store waiters in one priority heap ordered by descending
+    original priority and ascending arrival sequence, and index by their
+    Event for cancellation. Repeated full-vector scans and shifts turn a
+    backlog drain quadratic. Profile large drains and retained storage: the
+    heap adds a linear index but needs no per-grant allocation.

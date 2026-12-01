@@ -99,6 +99,27 @@ end
     @test g.running == 0 && isempty(g.waiters)
 end
 
+@testset "Rank gate: full-range priorities and FIFO ties" begin
+    g = MPIExt.RankGate(1, 0)
+    MPIExt.gate_acquire!(g, 0)
+    priorities = [typemin(Int), 2^30, typemax(Int), 2^30 + 1, typemin(Int), 0, typemax(Int)]
+    order = Int[]
+    lk = ReentrantLock()
+    tasks = Task[]
+    for (i, priority) in enumerate(priorities)
+        push!(tasks, Threads.@spawn begin
+            MPIExt.gate_acquire!(g, priority)
+            @lock lk push!(order, i)
+            MPIExt.gate_release!(g)
+        end)
+        @test rg_waiting(g, i)
+    end
+    MPIExt.gate_release!(g)
+    @test timedwait(() -> all(istaskdone, tasks), 10.0) == :ok
+    @test order == [3, 7, 4, 2, 6, 1, 5]
+    @test g.running == 0 && isempty(g.waiters)
+end
+
 @testset "Rank gate" begin
     nthr = Threads.nthreads(:default)
     if nranks > 1 && nthr >= 3

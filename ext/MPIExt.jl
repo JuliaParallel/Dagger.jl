@@ -47,6 +47,7 @@ else
 end
 
 import TaskLocalValues: TaskLocalValue
+import DataStructures: PriorityQueue
 
 import Random
 import Serialization
@@ -2474,16 +2475,25 @@ end
 # for urgent tasks (`priority > 0`), and waiting tasks are granted slots by priority, then arrival. It wraps only the
 # call of the task's function (arguments are already moved, the result is not yet broadcast), so a task holds a slot
 # only while it computes. Opt-in: `Dagger.mpi_rank_gate!(true)`.
+# Compare priorities without negation so the full Int range is ordered.
+# Equal priorities retain FIFO order even when heap layout changes.
+struct RankGateKey
+    priority::Int
+    seq::UInt64
+end
+Base.isless(a::RankGateKey, b::RankGateKey) =
+    a.priority > b.priority || (a.priority == b.priority && a.seq < b.seq)
+
 mutable struct RankGate
     const lock::ReentrantLock
     const cap::Int
     const reserve::Int
     running::Int
     seq::UInt64
-    const waiters::Vector{Tuple{Int,UInt64,Base.Event}}      # (priority, arrival, wake-up)
+    const waiters::PriorityQueue{Base.Event,RankGateKey,Base.Order.ForwardOrdering}
 end
 RankGate(cap::Int, reserve::Int) = RankGate(ReentrantLock(), max(1, cap), clamp(reserve, 0, max(0, cap - 1)), 0, UInt64(0),
-                                           Tuple{Int,UInt64,Base.Event}[])
+                                           PriorityQueue{Base.Event,RankGateKey}())
 const MPI_RANK_GATE = Ref{Union{Nothing,RankGate}}(nothing)
 function Dagger.mpi_rank_gate!(on::Bool=true; cap::Int=Threads.nthreads(:default), reserve::Int=1)
     MPI_RANK_GATE[] = on ? RankGate(cap, reserve) : nothing
@@ -2498,7 +2508,7 @@ function gate_acquire!(g::RankGate, priority::Int)
             g.running += 1
         else
             ev = Base.Event()
-            push!(g.waiters, (priority, g.seq += 1, ev))
+            g.waiters[ev] = RankGateKey(priority, g.seq += 1)
             # a slot may be free for this task even though others wait (they may be ordinary tasks blocked by the reserve)
             gate_grant!(g)
         end
@@ -2510,11 +2520,10 @@ function gate_acquire!(g::RankGate, priority::Int)
         # Interrupted (a cancelled task) while waiting: leave the queue, or give back the slot that was
         # granted in the meantime. Otherwise the slot is lost for good.
         @lock g.lock begin
-            i = findfirst(w -> w[3] === ev, g.waiters)
-            if i === nothing
-                g.running -= 1
+            if haskey(g.waiters, ev)
+                delete!(g.waiters, ev)
             else
-                deleteat!(g.waiters, i)
+                g.running -= 1
             end
             gate_grant!(g)
         end
@@ -2525,17 +2534,11 @@ end
 # Grant free slots to the best waiters (highest priority, then earliest); the lock is held
 function gate_grant!(g::RankGate)
     while !isempty(g.waiters)
-        best = 0
-        for i in eachindex(g.waiters)
-            pr, sq, _ = g.waiters[i]
-            g.running < gate_limit(g, pr) || continue
-            if best == 0 || pr > g.waiters[best][1] || (pr == g.waiters[best][1] && sq < g.waiters[best][2])
-                best = i
-            end
-        end
-        best == 0 && return
-        _, _, ev = g.waiters[best]
-        deleteat!(g.waiters, best)
+        _, key = first(g.waiters)
+        # A blocked highest-priority head means no later entry is eligible:
+        # positive priorities share cap; all others share cap - reserve.
+        g.running < gate_limit(g, key.priority) || return
+        ev, _ = popfirst!(g.waiters)
         g.running += 1
         notify(ev)
     end
