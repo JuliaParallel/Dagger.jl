@@ -1217,3 +1217,12 @@ this section verbatim). Each entry is one bullet starting with `- `.
     the protocol alone is not enough for them. Test with a remote reader
     *and* a remote writer, in both orders: in one process every slot is the
     argument itself, so none of this is visible.
+
+109. **A custom index needs the GPU-array intersection method as well.**
+    `view(::AbstractArray{T,N}, ::Blocks{N})` is ambiguous with GPUArrays'
+    `view(::AbstractGPUArray, indices...)`: one method specializes the index,
+    the other specializes the array. A CUDA-only tie-break leaves every other
+    vendor exposed. Use the shared `AbstractGPUArray{T,N}` plus `Blocks{N}`
+    signature and forward to the same tiled-view implementation. Test a real
+    device array with partial edge blocks; host arrays cannot expose this
+    dispatch intersection.
