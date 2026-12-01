@@ -11,10 +11,22 @@ function check_spmd_init()
         throw(ConcurrencyViolationError("SPMD region has not been configured\nPlease use spmd() to start a region"))
     end
 end
+"""
+    spmd_rank()
+
+Return this task's one-based rank inside an active `spmd` region. Throw
+`ConcurrencyViolationError` outside a region, including after it has returned.
+"""
 function spmd_rank()
     check_spmd_init()
     return SPMD_RANK[]
 end
+"""
+    spmd_size()
+
+Return the number of ranks in this active `spmd` region. Throw
+`ConcurrencyViolationError` outside a region.
+"""
 function spmd_size()
     check_spmd_init()
     return SPMD_SIZE[]
@@ -24,6 +36,25 @@ function spmd_scope()
     return SPMD_SCOPE[]
 end
 
+"""
+    spmd(f, nranks, data...; scope, parallelize=nothing)
+
+Launch `nranks` tasks running `f`, with ranks `1:nranks`, and return their
+`Vector{DTask}`. Fetch the returned tasks to await their results or errors.
+Each ordinary data argument must have one entry per rank; `Ref(value)` passes
+the same value to every rank. Writable arrays should be distinct per rank.
+
+The default selects compatible processors from `scope`. `parallelize=:workers`
+selects the first CPU thread on each worker; `:threads` selects CPU threads on
+worker 1. Both strategies respect `scope`; enough processors must be available.
+CPU arrays and threads are tested; GPU and multi-node behavior are experimental.
+
+Every rank must execute matching exchanges/reductions in the same order. The
+current protocol has no tags and does not support overlapping collectives or
+independent point-to-point protocols on the same channels. Each rank's outgoing
+channels close when its body exits, even on failure; rank-local context is
+restored afterwards. All ranks must finish communicating before returning.
+"""
 function spmd(f, nranks::Integer, data...;
               scope::AbstractScope=get_options(:scope, DefaultScope()),
               parallelize::Union{Symbol,Nothing}=nothing)
@@ -104,6 +135,13 @@ end
 
 # Collectives
 
+"""
+    spmd_exchange(value)
+
+Exchange one value per rank and return a vector of `Chunk` references indexed
+by rank. Fetch each reference to obtain its value. All ranks must supply the
+same value type and call collectives in matching order before any rank exits.
+"""
 function spmd_exchange(value::T) where T
     V = Vector{Chunk{T}}(undef, spmd_size())
     spmd_exchange!(value, V)
@@ -113,6 +151,14 @@ end
 # allocation with one data memory space. Exchange that descriptor by reference.
 spmd_exchange_space(value) = memory_space(value)
 spmd_exchange_space(::DArray) = CPURAMMemorySpace(myid())
+"""
+    spmd_exchange!(value, V)
+
+Store the exchanged chunk references in `V`, a `Vector{Chunk{typeof(value)}}`
+with `spmd_size()` entries, and return it. This overwrites `V`, not `value`.
+The same collective ordering and value-type restrictions as `spmd_exchange`
+apply.
+"""
 function spmd_exchange!(value::T, V::Vector{Chunk{T}}) where T
     rank = spmd_rank()
     space = spmd_exchange_space(value)
@@ -142,10 +188,31 @@ end
 
 spmd_barrier() = spmd_exchange(0)
 
+"""
+    spmd_reduce(op, value::AbstractArray; num_splits=1, split_dim=ndims(value))
+
+Return a reduced copy of this rank's local array, leaving `value` unchanged.
+Every rank contributes an array of the same size and element type and receives
+the reduction. `op` must be associative and commutative; floating-point rounding
+may still vary. Ranks must call matching collectives in the same order. The
+current implementation is tested for local CPU vectors and matrices.
+"""
 function spmd_reduce(op, value::AbstractArray; kwargs...)
-    spmd_reduce!(op, value; kwargs...)
-    return value
+    result = copy(value)
+    spmd_reduce!(op, result; kwargs...)
+    return result
 end
+"""
+    spmd_reduce!(op, value::AbstractArray; num_splits=1, split_dim=ndims(value))
+
+Reduce all ranks' local arrays into each rank's `value` and return `nothing`.
+This mutates the rank's received array; ordinary Dagger ownership and transfer
+rules still apply to data outside the rank task. Inputs must have identical
+sizes and element types, and `op` must be associative and commutative. All ranks
+must use matching collective order and split options. `num_splits` partitions
+the selected dimension of the local tile; CPU vectors/matrices are tested and
+GPU execution is not verified.
+"""
 function spmd_reduce!(op, value::AbstractArray; kwargs...)
     Dvalue = view(value, Blocks(size(value)...))
     Dvalues = map(fetch, spmd_exchange(Dvalue))
