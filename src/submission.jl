@@ -134,7 +134,11 @@ eager_submit_internal!(ctx, state, task, tid, payload::Tuple{<:AnyPayload}) =
 
     syncdeps_vec = @reusable_vector :eager_submit_interal!_syncdeps_vec ThunkSyncdep ThunkSyncdep() 32
     if options.syncdeps !== nothing
-        append!(syncdeps_vec, options.syncdeps)
+        for dep in options.syncdeps
+            (dep.id === nothing && dep.thunk === nothing) && continue
+            push!(syncdeps_vec, dep)
+        end
+        isempty(syncdeps_vec) && empty!(options.syncdeps)
     end
 
     # Lookup DTask/ThunkID -> Thunk
@@ -397,7 +401,10 @@ function eager_process_elem_submission_to_local!(arg::Argument)
     @assert !(v isa Thunk) "Cannot use `Thunk`s in `@spawn`/`spawn`"
     if v isa DTask
         task = v
-        if istaskstarted(task)
+        if task.stub isa TileStub
+            # Lowered region results have no scheduler thunk to reference.
+            arg.value = fetch(task; raw=true)
+        elseif istaskstarted(task)
             #=FIXME:UNIQUE=#
             arg.value = Sch.ThunkID(Int(task.uid), task.thunk_ref)
         end
@@ -407,7 +414,9 @@ function eager_process_elem_submission_to_local(arg::TypedArgument{T}) where T
     @assert !(T <: Thunk) "Cannot use `Thunk`s in `@spawn`/`spawn`"
     if T <: DTask
         task = value(arg)::DTask
-        if istaskstarted(task)
+        if task.stub isa TileStub
+            return TypedArgument(arg.pos, fetch(task; raw=true))
+        elseif istaskstarted(task)
             #=FIXME:UNIQUE=#
             tid = Sch.ThunkID(Int(task.uid), task.thunk_ref)
             # Preserve the argument position by re-wrapping in a TypedArgument;

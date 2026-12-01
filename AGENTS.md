@@ -1217,3 +1217,65 @@ this section verbatim). Each entry is one bullet starting with `- `.
     the protocol alone is not enough for them. Test with a remote reader
     *and* a remote writer, in both orders: in one process every slot is the
     argument itself, so none of this is visible.
+
+109. **A cache hit that skips an MPI collective must not depend on wrapper GC.**
+    Keying a communicator cache by its raw MPI handle is insufficient if the
+    entry still holds only a weak reference to the original Julia wrapper.
+    Equivalent wrappers can keep the MPI communicator live while the cached
+    wrapper disappears on one rank; that rank duplicates while its peers skip
+    the collective. Retain the source wrapper until explicit communicator or
+    acceleration teardown, and keep request contexts alive through completion.
+
+110. **A task handle returned as a value must not become a dependency.**
+    `spawn(identity, result)` resolves a returned `DTask` or `Chunk` instead of
+    preserving that handle as the new task's value. When adapting another
+    asynchronous API's result, spawn `Returns(result)` with no arguments.
+    Test a failed returned task too: conversion must return its handle without
+    fetching it or inheriting its failure.
+
+111. **Distinct tile descriptors do not prove disjoint storage.** A `Chunk` and
+    its original dense `Array`, or two separately created Chunks, can refer to
+    the same bytes. An identity-keyed tile graph then misses a write/read edge
+    that ordinary Datadeps alias analysis preserves. Check owned dense storage
+    spans and agree fallback across ranks before using that graph; never let a
+    rank-local alias observation split a collective execution decision.
+
+112. **Collective tag sequences belong to their matching context.** A global
+    counter advances on only the ranks participating in a subgroup operation.
+    The next parent-communicator operation then chooses different tags on its
+    ranks and hangs. Number operations on each transport communicator itself,
+    and keep concurrent tile spaces on distinct matching contexts.
+
+113. **An internal resource drain must still finalize every recorded task.**
+    Transfer-tag reuse can require a synchronization while a region is still
+    submitting its recorded tasks. Throwing a kernel error there skips final
+    restore and leaves later DTask futures unfilled. Retain the drained error,
+    finish the physical transfers and result/failure publication, and throw
+    only after every recorded task has a completed future.
+
+114. **Bypassing enqueue also bypasses its policies and cleanup.** An inner
+    region can have an enclosing sequential, lazy or custom task queue. A
+    backend that executes the region directly must preserve those callbacks
+    or retain ordinary planning; passive `WaitAllQueue` wrappers are the only
+    safe wrappers around the default queue here. Lowered tasks also bypass
+    WaitAll's accelerator counter cleanup, so reclaim those counters after
+    all physical work and result publication finish.
+
+115. **Size a returned task as a handle, without walking its cached result.**
+    MemPool's fallback `approx_size` follows `Base.summarysize`, which can
+    traverse the entire cached exception/task graph of a completed failed
+    `DTask` (measured at 141 MB and 7–10 seconds for one handle). That cache is
+    local state: `DFuture` explicitly omits it during serialization, and the
+    backing task/result has its own ownership and accounting. Account for
+    the fixed DTask handle representation instead; never clear a user's
+    future cache to make sizing cheap. Test ordinary `Returns(handle)` as
+    well as adapters, with pending, successful and failed local/remote owners.
+
+116. **A region recorded inside a deferred region cannot wait for its tasks.**
+    Directly nesting `spawn_datadeps` records the inner region's ordinary tasks
+    into the outer queue, then raises `ConcurrencyViolationError` when its
+    `wait_all` tries to fetch those unlaunched tasks. The owner-computes queue
+    guard must retain that baseline limitation: bypassing the outer queue can
+    execute an inner write before earlier outer writes. Test this conservative
+    fallback separately from a region executed inside an already-launched
+    ordinary Dagger task, which can safely submit its nested work.
