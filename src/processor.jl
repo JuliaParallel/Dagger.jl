@@ -1,5 +1,7 @@
 export OSProc, Context, addprocs!, rmprocs!
 
+import Base: @invokelatest
+
 """
     Processor
 
@@ -7,21 +9,39 @@ An abstract type representing a processing device and associated memory, where
 data can be stored and operated on. Subtypes should be immutable, and
 instances should compare equal if they represent the same logical processing
 device/memory. Subtype instances should be serializable between different
-nodes. Subtype instances may contain a pointer to a "parent" `Processor` to
-make it easy to transfer data to/from other types of `Processor` at runtime.
+nodes. Subtype instances may contain a "parent" `Processor` to make it easy to
+transfer data to/from other types of `Processor` at runtime.
 """
 abstract type Processor end
 
-const PROCESSOR_CALLBACKS = []
+const PROCESSOR_CALLBACKS = Dict{Symbol,Any}()
+const OSPROC_PROCESSOR_CACHE = LockedObject(Dict{Int,Set{Processor}}())
+
+add_processor_callback!(func, name::String) =
+    add_processor_callback!(func, Symbol(name))
+function add_processor_callback!(func, name::Symbol)
+    Dagger.PROCESSOR_CALLBACKS[name] = func
+    @safe_lock1 OSPROC_PROCESSOR_CACHE cache delete!(cache, myid())
+    @safe_lock1 CPU_SPACE_PROCESSORS_CACHE cache delete!(cache, myid())
+    Sch.invalidate_compat_procs_cache!()
+end
+delete_processor_callback!(name::String) =
+    delete_processor_callback!(Symbol(name))
+function delete_processor_callback!(name::Symbol)
+    delete!(Dagger.PROCESSOR_CALLBACKS, name)
+    @safe_lock1 OSPROC_PROCESSOR_CACHE cache delete!(cache, myid())
+    @safe_lock1 CPU_SPACE_PROCESSORS_CACHE cache delete!(cache, myid())
+    Sch.invalidate_compat_procs_cache!()
+end
 
 """
-    execute!(proc::Processor, f, args...) -> Any
+    execute!(proc::Processor, f, args...; kwargs...) -> Any
 
-Executes the function `f` with arguments `args` on processor `proc`. This
-function can be overloaded by `Processor` subtypes to allow executing function
-calls differently than normal Julia.
+Executes the function `f` with arguments `args` and keyword arguments `kwargs`
+on processor `proc`. This function can be overloaded by `Processor` subtypes to
+allow executing function calls differently than normal Julia.
 """
-execute!
+function execute! end
 
 """
     iscompatible(proc::Processor, opts, f, Targs...) -> Bool
@@ -42,18 +62,21 @@ iscompatible_arg(proc::Processor, opts, x) = false
 """
     default_enabled(proc::Processor) -> Bool
 
-Returns whether processor `proc` is enabled by default (opt-out). `Processor` subtypes can override this function to make themselves opt-in (default returns `false`).
+Returns whether processor `proc` is enabled by default. The default value is
+`false`, which is an opt-out of the processor from execution when not
+specifically requested by the user, and `true` implies opt-in, which causes the
+processor to always participate in execution when possible.
 """
 default_enabled(proc::Processor) = false
 
 """
-    get_processors(proc::Processor) -> Vector{T} where T<:Processor
+    get_processors(proc::Processor) -> Set{<:Processor}
 
-Returns the full list of processors contained in `proc`, if any. `Processor`
-subtypes should overload this function if they can contain sub-processors. The
-default method will return a `Vector` containing `proc` itself.
+Returns the set of processors contained in `proc`, if any. `Processor` subtypes
+should overload this function if they can contain sub-processors. The default
+method will return a `Set` containing `proc` itself.
 """
-get_processors(proc::Processor) = Processor[proc]
+get_processors(proc::Processor) = Set{Processor}([proc])
 
 """
     get_parent(proc::Processor) -> Processor
@@ -63,6 +86,8 @@ Returns the parent processor for `proc`. The ultimate parent processor is an
 direct parent.
 """
 get_parent
+
+root_worker_id(proc::Processor) = get_parent(proc).pid
 
 """
     move(from_proc::Processor, to_proc::Processor, x)
@@ -76,237 +101,67 @@ data movement should provide implementations where `x::Chunk`.
 move(from_proc::Processor, to_proc::Processor, x) = x
 
 """
-    capacity(proc::Processor=OSProc()) -> Int
-
-Returns the total processing capacity of `proc`.
-"""
-capacity(proc=OSProc()) = length(get_processors(proc))
-
-"""
     OSProc <: Processor
 
-Julia CPU (OS) process, identified by Distributed pid. Executes thunks when
-threads or other "children" processors are not available, and/or the user has
-not opted to use those processors.
+Julia CPU (OS) process, identified by Distributed pid. The logical parent of
+all processors on a given node, but otherwise does not participate in
+computations.
 """
 struct OSProc <: Processor
     pid::Int
-    attrs::Dict{Symbol,Any}
-    children::Vector{Processor}
-    queue::Vector{Processor}
+    function OSProc(pid::Int=myid())
+        if !(@safe_lock1 OSPROC_PROCESSOR_CACHE cache haskey(cache, pid))
+            procs = remotecall_fetch(get_processor_hierarchy, pid)
+            @safe_lock1 OSPROC_PROCESSOR_CACHE cache begin
+                cache[pid] = procs
+            end
+        end
+        return new(pid)
+    end
 end
-const OSPROC_CACHE = Dict{Int,OSProc}()
-OSProc(pid::Int=myid()) = get!(OSPROC_CACHE, pid) do
-    remotecall_fetch(get_osproc, pid, pid)
+get_parent(proc::OSProc) = proc
+function get_processors(proc::OSProc)
+    @safe_lock1 OSPROC_PROCESSOR_CACHE cache begin
+        if !haskey(cache, proc.pid)
+            cache[proc.pid] = remotecall_fetch(get_processor_hierarchy, proc.pid)
+        end
+        cache[proc.pid]
+    end
 end
-function get_osproc(pid::Int)
-    proc = OSProc(pid, Dict{Symbol,Any}(), Processor[], Processor[])
-    for cb in PROCESSOR_CALLBACKS
+children(proc::OSProc) = get_processors(proc)
+function get_processor_hierarchy()
+    children = Set{Processor}()
+    for name in keys(PROCESSOR_CALLBACKS)
+        cb = PROCESSOR_CALLBACKS[name]
         try
-            child = Base.invokelatest(cb, proc)
-            child !== nothing && push!(proc.children, child)
+            child = Base.invokelatest(cb)
+            if (child isa Tuple) || (child isa Vector)
+                append!(children, child)
+            elseif child !== nothing
+                push!(children, child)
+            end
         catch err
-            @error "Error in processor callback" exception=(err,catch_backtrace())
+            @error "Error in processor callback: $name" exception=(err,catch_backtrace())
         end
     end
-    proc
-end
-function add_callback!(func)
-    push!(Dagger.PROCESSOR_CALLBACKS, func)
-    empty!(OSPROC_CACHE)
+    children
 end
 Base.:(==)(proc1::OSProc, proc2::OSProc) = proc1.pid == proc2.pid
 iscompatible(proc::OSProc, opts, f, args...) =
-    any(child->iscompatible(child, opts, f, args...), proc.children)
+    any(child->iscompatible(child, opts, f, args...), children(proc))
 iscompatible_func(proc::OSProc, opts, f) =
-    any(child->iscompatible_func(child, opts, f), proc.children)
+    any(child->iscompatible_func(child, opts, f), children(proc))
 iscompatible_arg(proc::OSProc, opts, args...) =
     any(child->
         all(arg->iscompatible_arg(child, opts, arg), args),
-    proc.children)
-get_processors(proc::OSProc) =
-    vcat((get_processors(child) for child in proc.children)...,)
-function choose_processor(options, f, Targs)
-    osproc = OSProc()
-    if isempty(osproc.queue)
-        for child in osproc.children
-            grandchildren = get_processors(child)
-            append!(osproc.queue, grandchildren)
-        end
-    end
-    @assert !isempty(osproc.queue)
-    for i in 1:length(osproc.queue)
-        proc = popfirst!(osproc.queue)
-        push!(osproc.queue, proc)
-        if !iscompatible(proc, options, f, Targs...)
-            continue
-        end
-        if default_enabled(proc) && isempty(options.proctypes)
-            return proc
-        elseif any(p->proc isa p, options.proctypes)
-            return proc
-        end
-    end
-    throw(ProcessorSelectionException(options.proctypes, osproc.queue, f, Targs))
-end
-struct ProcessorSelectionException <: Exception
-    proctypes::Vector{Type}
-    procsavail::Vector{Processor}
-    f
-    args
-end
-function Base.show(io::IO, pex::ProcessorSelectionException)
-    println(io, "(Worker $(myid())) Exhausted all available processor types!")
-    println(io, "  Proctypes: $(pex.proctypes)")
-    println(io, "  Procs Available: $(pex.procsavail)")
-    println(io, "  Function: $(pex.f)")
-    print(io, "  Arguments: $(pex.args)")
-end
+    children(proc))
 
-execute!(proc::OSProc, f, args...) = f(args...)
-default_enabled(proc::OSProc) = true
+"Returns a very brief `String` representation of `proc`."
+short_name(proc::Processor) = string(proc)
+short_name(p::OSProc) = "W: $(p.pid)"
 
-"""
-    ThreadProc <: Processor
+"Returns true if the processor is on the local worker (for MPI/ordering)."
+is_local_processor(proc::Processor) = (root_worker_id(proc) == myid())
 
-Julia CPU (OS) thread, identified by Julia thread ID.
-"""
-struct ThreadProc <: Processor
-    owner::Int
-    tid::Int
-end
-iscompatible(proc::ThreadProc, opts, f, args...) = true
-iscompatible_func(proc::ThreadProc, opts, f) = true
-iscompatible_arg(proc::ThreadProc, opts, x) = true
-@static if VERSION >= v"1.3.0-DEV.573"
-    function execute!(proc::ThreadProc, f, args...)
-        sch_handle = task_local_storage(:sch_handle)
-        task = Threads.@spawn begin
-            task_local_storage(:processor, proc)
-            task_local_storage(:sch_handle, sch_handle)
-            f(args...)
-        end
-        try
-            fetch(task)
-        catch err
-            @static if VERSION >= v"1.1"
-                stk = Base.catch_stack(task)
-                err, frames = stk[1]
-                rethrow(CapturedException(err, frames))
-            else
-                rethrow(task.result)
-            end
-        end
-    end
-else
-    # TODO: Use Threads.@threads?
-    function execute!(proc::ThreadProc, f, args...)
-        sch_handle = task_local_storage(:sch_handle)
-        task = @async begin
-            task_local_storage(:processor, proc)
-            task_local_storage(:sch_handle, sch_handle)
-            f(args...)
-        end
-        try
-            fetch(task)
-        catch err
-            @static if VERSION >= v"1.1"
-                stk = Base.catch_stack(task)
-                err, frames = stk[1]
-                rethrow(CapturedException(err, frames))
-            else
-                rethrow(task.result)
-            end
-        end
-    end
-end
-get_parent(proc::ThreadProc) = OSProc(proc.owner)
-default_enabled(proc::ThreadProc) = true
-
-# TODO: ThreadGroupProc?
-
-"A context represents a set of processors to use for an operation."
-mutable struct Context
-    procs::Vector{Processor}
-    proc_lock::ReentrantLock
-    log_sink::Any
-    log_file::Union{String,Nothing}
-    profile::Bool
-    options
-end
-
-"""
-    Context(;nthreads=Threads.nthreads()) -> Context
-    Context(xs::Vector{OSProc}) -> Context
-    Context(xs::Vector{Int}) -> Context
-
-Create a Context, by default adding each available worker once from
-every available thread. Use the `nthreads` keyword to use a different
-number of threads.
-
-It is also possible to create a Context from a vector of [`OSProc`](@ref),
-or equivalently the underlying process ids can also be passed directly
-as a `Vector{Int}`.
-
-Special fields include:
-- 'log_sink': A log sink object to use, if any.
-- `log_file::Union{String,Nothing}`: Path to logfile. If specified, at
-scheduler termination logs will be collected, combined with input thunks, and
-written out in DOT format to this location.
-- `profile::Bool`: Whether or not to perform profiling with Profile stdlib.
-"""
-Context(procs::Vector{P}=Processor[OSProc(w) for w in workers()];
-        proc_lock=ReentrantLock(), log_sink=NoOpLog(), log_file=nothing,
-        profile=false, options=nothing) where {P<:Processor} =
-    Context(procs, proc_lock, log_sink, log_file, profile, options)
-Context(xs::Vector{Int}) = Context(map(OSProc, xs))
-procs(ctx::Context) = lock(ctx) do
-    copy(ctx.procs)
-end
-
-"""
-    write_event(ctx::Context, event::Event)
-
-Write a log event
-"""
-function write_event(ctx::Context, event::Event)
-    write_event(ctx.log_sink, event)
-end
-
-"""
-    lock(f, ctx::Context)
-
-Acquire `ctx.proc_lock`, execute `f` with the lock held, and release the lock when `f` returns.
-"""
-Base.lock(f, ctx::Context) = lock(f, ctx.proc_lock)
-
-"""
-    addprocs!(ctx::Context, xs)
-
-Add new workers `xs` to `ctx`.
-
-Workers will typically be assigned new tasks in the next scheduling iteration if scheduling is ongoing.
-
-Workers can be either `Processor`s or the underlying process IDs as `Integer`s.
-"""
-addprocs!(ctx::Context, xs::AbstractVector{<:Integer}) = addprocs!(ctx, map(OSProc, xs))
-addprocs!(ctx::Context, xs::AbstractVector{<:Processor}) = lock(ctx) do
-    append!(ctx.procs, xs)
-end
-
-"""
-    rmprocs!(ctx::Context, xs)
-
-Remove the specified workers `xs` from `ctx`.
-
-Workers will typically finish all their assigned tasks if scheduling is ongoing but will not be assigned new tasks after removal.
-
-Workers can be either `Processor`s or the underlying process IDs as `Integer`s.
-"""
-rmprocs!(ctx::Context, xs::AbstractVector{<:Integer}) = rmprocs!(ctx, map(OSProc, xs))
-rmprocs!(ctx::Context, xs::AbstractVector{<:Processor}) = lock(ctx) do
-    filter!(p -> p ∉ xs, ctx.procs)
-end
-
-"Gets the current processor executing the current thunk."
-thunk_processor() = task_local_storage(:processor)::Processor
+"Ordering key for task firing (used by MPI to avoid deadlock)."
+fire_order_key(proc::Processor) = (root_worker_id(proc), 0)

@@ -1,70 +1,73 @@
-using Dagger
+using Dagger, TimespanLogging, DaggerWebDash, GraphViz, Plots, DataFrames
+const GraphVizExt = something(Base.get_extension(Dagger, :GraphVizExt))
+const PlotsExt = something(Base.get_extension(Dagger, :PlotsExt))
 using Documenter
-using Literate
-using Test
+import Documenter.Remotes: GitHub
 
-const EXAMPLE_DIR = joinpath(@__DIR__, "src", "examples")
-
-function link_example(content)
-    edit_url = match(r"EditURL = \"(.+?)\"", content)[1]
-    footer = match(r"^(---\n\n\*This page was generated using)"m, content)[1]
-    content = replace(
-        content, footer => "[View this file on Github]($(edit_url)).\n\n" * footer
-    )
-    return content
-end
-
-function literate_examples()
-    for file in readdir(EXAMPLE_DIR)
-        if !endswith(file, ".jl")
-            continue
-        end
-        filename = joinpath(EXAMPLE_DIR, file)
-        # # `include` the file to test it before `#src` lines are removed. It is
-        # # in a testset to isolate local variables between files.
-        # @testset "$(file)" begin
-        #     include(filename)
-        # end
-        Literate.markdown(
-            filename,
-            EXAMPLE_DIR;
-            documenter = true,
-            postprocess = link_example,
-            execute=false,
-        )
-    end
-    return nothing
-end
-
+include("literate.jl")
 literate_examples()
 
 makedocs(;
-    modules = [Dagger],
+    modules = [Dagger, TimespanLogging, DaggerWebDash, GraphVizExt, PlotsExt],
     authors = "JuliaParallel and contributors",
-    repo = "https://github.com/JuliaParallel/Dagger.jl/blob/{commit}{path}#L{line}",
+    repo = GitHub("JuliaParallel", "Dagger.jl"),
     sitename = "Dagger.jl",
     format = Documenter.HTML(;
         prettyurls = get(ENV, "CI", "false") == "true",
         canonical = "https://JuliaParallel.github.io/Dagger.jl",
-        assets = String[],
+        assets = String["assets/favicon.ico"],
     ),
     pages = [
         "Home" => "index.md",
+        "Use Cases" => [
+            "Parallel Nested Loops" => "use-cases/parallel-nested-loops.md",
+        ],
+        "Task Spawning" => "task-spawning.md",
+        "Task Affinity" => "task-affinity.md",
+        "Data Management" => "data-management.md",
+        "Distributed Arrays" => "darray.md",
+        "Sparse Arrays" => "sparse-arrays.md",
+        "Iterative Solvers" => "iterative-solving.md",
+        "Streaming Tasks" => "streaming.md",
+        "Scopes" => "scopes.md",
         "Processors" => "processors.md",
-        "Scheduler Internals" => "scheduler-internals.md",
-        "Logging and Graphing" => "logging.md",
+        "Task Queues" => "task-queues.md",
+        "Datadeps" => [
+            "Basics" => "datadeps.md",
+            "Stencils" => "stencils.md",
+        ],
+        "GPUs" => "gpu.md",
+        "MPI" => "mpi.md",
+        "Option Propagation" => "propagation.md",
+        "Logging and Visualization" => [
+            "Logging: Basics" => "logging.md",
+            "Logging: Visualization" => "logging-visualization.md",
+            "Logging: Advanced" => "logging-advanced.md",
+        ],
+        "External Languages" => [
+            "Python" => "external-languages/python.md",
+        ],
+        "Checkpointing" => "checkpointing.md",
+        "Benchmarking" => "benchmarking.md",
         "Dynamic Scheduler Control" => "dynamic.md",
-        "Examples" => map(
-            file -> joinpath("examples", file),
-            filter(
-                file -> endswith(file, ".md"),
-                sort(readdir(EXAMPLE_DIR)),
-            )
-        ),
-    ]
+        "Scheduler Internals" => "scheduler-internals.md",
+        "Examples" => example_pages(),
+        "Dagger API" => [
+            "Types" => "api-dagger/types.md",
+            "Functions and Macros" => "api-dagger/functions.md",
+        ],
+        "TimespanLogging API" => [
+            "Types" => "api-timespanlogging/types.md",
+            "Functions and Macros" => "api-timespanlogging/functions.md",
+        ],
+        "DaggerWebDash API" => [
+            "Types" => "api-daggerwebdash/types.md",
+            "Functions and Macros" => "api-daggerwebdash/functions.md",
+        ],
+    ],
+    warnonly=[:missing_docs]
 )
 
 deploydocs(;
     repo="github.com/JuliaParallel/Dagger.jl",
 )
-

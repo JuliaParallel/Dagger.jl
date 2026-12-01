@@ -2,9 +2,10 @@
     handle_fault(...)
 
 An internal function to handle a worker dying or being killed by the OS.
-Attempts to determine which `Thunk`s require rescheduling based on a
-"deadlist", and then corrects the scheduler's internal `ComputeState` struct
-to recover from the fault.
+Attempts to determine which `Thunk`s were running on (or had their results
+cached on) the dead worker, and stores them in a "deadlist". It uses this
+deadlist to correct the scheduler's internal `ComputeState` struct to recover
+from the fault.
 
 Note: The logic for this functionality is not currently perfectly robust to
 all failure modes, and is only really intended as a last-ditch attempt to
@@ -13,113 +14,61 @@ of DAGs, it *may* cause a `KeyError` or other failures in the scheduler due to
 the complexity of getting the internal state back to a consistent and proper
 state.
 """
-function handle_fault(ctx, state, thunk, oldproc)
-    # Find thunks whose results were cached on the dead worker and place them
-    # on what's called a "deadlist". This structure will direct the recovery
-    # of the scheduler's state.
-    deadlist = Thunk[thunk]
-    # This thunk is guaranteed to not have valid cached data anymore
-    thunk.cache = false
-    thunk.cache_ref = nothing
-    for t in keys(state.cache)
-        v = state.cache[t]
-        if v isa Chunk && v.handle isa DRef && v.handle.owner == oldproc.pid
+function handle_fault(ctx, state, deadproc, ready_out::Vector{Thunk})
+    @assert !isempty(procs(ctx)) "No workers left for fault handling!"
+
+    deadlist = Thunk[]
+
+    # Evict cache entries that were stored on the worker
+    lock(state.thunk_dict) do d
+        for t in values(d)
+            t = unwrap_weak_checked(t)
+            has_result(state, t) || continue
+            v = load_result(state, t)
+            if v isa Chunk && v.handle isa DRef && v.handle.owner == deadproc.pid
+                push!(deadlist, t)
+                clear_result!(state, t)
+                t.cancel_pending = false
+            end
+        end
+    end
+    # Remove thunks that were running on the worker
+    running_deadlist = Thunk[]
+    lock(state.thunk_dict) do d
+        for (_, wt) in d
+            t = unwrap_weak(wt)
+            t === nothing && continue
+            ron = t.running_on
+            ron === nothing && continue
+            ron.pid == deadproc.pid || continue
             push!(deadlist, t)
-            # Any inputs to dead cached thunks must be rescheduled
-            function bfs!(deadlist, t)
-                for input in t.inputs
-                    istask(input) || continue
-                    !(input in deadlist) && push!(deadlist, input)
-                    bfs!(deadlist, input)
-                end
-            end
-            bfs!(deadlist, t)
+            push!(running_deadlist, t)
+            t.running_on = nothing
+            @atomic t.running = false
         end
     end
-    # TODO: Find *all* thunks who were actively running on the dead worker
-
-    # Empty cache of dead thunks
-    for ct in keys(state.cache)
-        if ct in deadlist
-            delete!(state.cache, ct)
-        end
+    # Clear thunk.cache_ref
+    for t in deadlist
+        t.cache_ref = nothing
     end
 
-    function fix_waitdicts!(state, deadlist, t::Thunk; isleaf=false)
-        waiting, waiting_data = state.waiting, state.waiting_data
-        if !(t in keys(waiting))
-            waiting[t] = Set{Thunk}()
-        end
-        if !isleaf
-            # If we aren't a leaf thunk, then we may still need to recover
-            # further into the DAG
-            for input in t.inputs
-                istask(input) || continue
-                @assert haskey(waiting, t) "Error: $t not in state.waiting"
-                push!(waiting[t], input)
-                push!(waiting_data[input], t)
-                isleaf = !(input in deadlist)
-                fix_waitdicts!(state, deadlist, input; isleaf=isleaf)
-            end
-        end
-        if isempty(waiting[t])
-            delete!(waiting, t)
-        end
+    # Tasks that were in processor
+    # queues on the dead worker had their results lost with the worker.
+    # reschedule_syncdeps! will re-wire their edges and re-schedule them.
+
+    # Reschedule inputs from deadlist. reschedule_syncdeps! collects any newly-
+    # ready thunks into `ready_out`, incrementing `running_count` for each one
+    # as it's found (see the comments in `reschedule_syncdeps!`); the caller
+    # (scheduler_run) schedules them outside state.lock.
+    seen = Set{Thunk}()
+    for t in deadlist
+        reschedule_syncdeps!(state, t, ready_out, seen)
     end
 
-    # Add state.waiting deps back to state.waiting
-    for ot in keys(state.waiting)
-        fix_waitdicts!(state, deadlist, ot)
-    end
-
-    fix_waitdicts!(state, deadlist, thunk)
-
-    # Remove thunks from state.ready that have inputs on the deadlist
-    for idx in length(state.ready):-1:1
-        rt = state.ready[idx]
-        if any((input in deadlist) for input in rt.inputs)
-            deleteat!(state.ready, idx)
-        end
-    end
-
-    # Remove dead thunks from state.running, and add state.running
-    # deps back to state.waiting
-    wasrunning = copy(state.running)
-    empty!(state.running)
-    while !isempty(wasrunning)
-        temp = pop!(wasrunning)
-        if temp isa Thunk
-            if !(temp in deadlist)
-                push!(state.running, temp)
-            end
-            fix_waitdicts!(state, deadlist, temp)
-        elseif temp isa Vector
-            newtemp = []
-            for t in temp
-                fix_waitdicts!(state, deadlist, t)
-                if !(t in deadlist)
-                    push!(newtemp, t)
-                end
-            end
-            isempty(newtemp) || push!(state.running, newtemp)
-        else
-            throw("Unexpected type in recovery: $temp")
-        end
-    end
-
-    # Reschedule inputs from deadlist
-    ps = procs(ctx)
-    @assert !isempty(ps) "No workers left for fault handling!"
-    newproc = rand(ps)
-
-    while length(deadlist) > 0
-        dt = popfirst!(deadlist)
-        if any((input in deadlist) for input in dt.inputs)
-            # We need to schedule our input thunks first
-            push!(deadlist, dt)
-            continue
-        end
-        fire_task!(ctx, dt, newproc, state)
-        break
-    end
+    # Release the "running" slots for the tasks that were actually in-flight
+    # on the dead worker only *after* any replacement work above has already
+    # been counted, so `running_count` never has a window where it looks like
+    # 0 while replacement work is about to be scheduled.
+    isempty(running_deadlist) ||
+        Threads.atomic_sub!(state.running_count, length(running_deadlist))
 end

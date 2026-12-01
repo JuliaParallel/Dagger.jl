@@ -2,8 +2,6 @@ import Base: convert, +, *, /, -, isless
 
 ###### Filesize algebra ######
 
-export B, kB, MB, GB, TB
-
 struct Bytes
     val::Float64
 end
@@ -109,17 +107,6 @@ function treereduce(f, xs)
     f(treereduce(f, xs[1:m]), treereduce(f, xs[m+1:end]))
 end
 
-const  ENABLE_DEBUG = true # Will remove code under @dbg
-
-"""
-Run a block of code only if DEBUG is true
-"""
-macro dbg(expr)
-    if ENABLE_DEBUG
-        esc(expr)
-    end
-end
-
 if !isdefined(Base, :reduced_indices)
     function reduced_dims(x, dim)
         Base.reduced_dims(size(x), dim)
@@ -142,7 +129,18 @@ function treereducedim(op, xs::Array, dim::Int)
 end
 
 function treereducedim(op, xs::Array, dim::Tuple)
-    reduce((prev, d) -> treereducedim(op, prev, d), dim, init=xs)
+    # NOTE: Deliberately a plain loop, not `reduce((prev, d) -> treereducedim(op,
+    # prev, d), dim; init=xs)`. That formulation routes through Base's generic
+    # `reduce`/`mapfoldl`/`afoldl` machinery with a *recursive* closure operating
+    # on `Any`-typed arrays, which is prone to catastrophic type-inference blowup
+    # (minutes-long or effectively unbounded compile times, observed e.g. for
+    # `sum(::DArray)`) since the compiler's constant-propagation tries to unroll
+    # through the self-recursion. A plain loop is behaviorally identical but
+    # trivial to infer.
+    for d in dim
+        xs = treereducedim(op, xs, d)
+    end
+    return xs
 end
 
 function allslices(xs, n)

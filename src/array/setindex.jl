@@ -1,4 +1,3 @@
-
 export setindex
 
 struct SetIndex{T,N} <: ArrayOp{T,N}
@@ -12,7 +11,7 @@ function setindex(x::ArrayOp, val, idxs...)
 end
 
 function stage(ctx::Context, sidx::SetIndex)
-    inp = cached_stage(ctx, sidx.input)
+    inp = stage(ctx, sidx.input)
 
     dmn = domain(inp)
     idxs = [if isa(sidx.idx[i], Colon)
@@ -28,19 +27,19 @@ function stage(ctx::Context, sidx::SetIndex)
 
     groups = map(group_indices, subdmns.cumlength, indexes(d))
     sz = map(length, groups)
-    pieces = Array{Union{Chunk, Thunk}}(undef, sz)
+    pieces = Array{Any}(undef, sz)
     for i = CartesianIndices(sz)
         idx_and_dmn = map(getindex, groups, i.I)
         idx = map(x->x[1], idx_and_dmn)
         local_dmn = ArrayDomain(map(x->x[2], idx_and_dmn))
         s = subdmns[idx...]
         part_to_set = sidx.val
-        ps[idx...] = Thunk(ps[idx...]) do p
+        ps[idx...] = Dagger.spawn(ps[idx...]) do p
             q = copy(p)
             q[indexes(project(s, local_dmn))...] .= part_to_set
             q
         end
     end
-    inp.chunks = ps
-    inp
+
+    return DArray(eltype(inp), d, subdmns, ps, inp.partitioning)
 end

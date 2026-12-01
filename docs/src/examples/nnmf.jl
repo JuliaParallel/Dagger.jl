@@ -3,19 +3,18 @@
 # ## Setting up the cluster
 
 using Distributed
-addprocs(4, exeflags=["--project=$(Base.active_project())"])
+addprocs(2; exeflags=`--project=$(dirname(Base.active_project())) --threads=2`)
 
 # ## Loading Dagger
 
 @everywhere using Dagger
-import Dagger: Computation, reduceblock
 
-# ## Hierachical parallelism
+# ## Hierarchical parallelism
 # 
 # Each Julia worker is modeled as a `OSProc` which can have multiple `ThreadProc`
 # assigned to it. Let's walk all workers and discover how many `ThreadProc`s there are.
 
-p = sum(length(Dagger.get_processors(OSProc(id))) for id in workers())
+p = sum(length(Dagger.get_processors(Dagger.OSProc(id))) for id in workers())
 
 # ## NNMF
 
@@ -30,17 +29,20 @@ end
 
 # ## Sample data
 
-ncol = 2000
-nrow = 10000
+ncol = 96
+nrow = 128
 nfeatures = 12
 
-# Eagerly allocating 
+# Allocate bounded example data and wait for every fixture.
 
-X = compute(rand(Blocks(nrow, ncol÷p), nrow, ncol))
-W = compute(rand(Blocks(nrow, ncol÷p), nrow, nfeatures))
-H = compute(rand(Blocks(nrow, ncol÷p), nfeatures, ncol))
+X = rand(Blocks(32, ncol÷p), nrow, ncol)
+W = rand(Blocks(32, nfeatures), nrow, nfeatures)
+H = rand(Blocks(nfeatures, ncol÷p), nfeatures, ncol)
+wait(X)
+wait(W)
+wait(H)
 
 # ## Run a NMF step
 
 err, W, H = nnmf(X, W, H)
-compute(err)
+collect(err)

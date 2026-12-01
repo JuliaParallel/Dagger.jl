@@ -1,69 +1,30 @@
-export stage, cached_stage, compute, debug_compute, free!, cleanup
+export compute, debug_compute
 
 ###### Scheduler #######
 
-compute(x; options=nothing) = compute(Context(), x; options=options)
-compute(ctx, c::Chunk; options=nothing) = c
+compute(x; options::Union{SchedulerOptions,Nothing}=nothing) =
+    compute(global_context(), x; options)
+compute(ctx, c::Chunk; options::Union{SchedulerOptions,Nothing}=nothing) = c
 
-collect(ctx::Context, t::Thunk; options=nothing) =
-    collect(ctx, compute(ctx, t; options=options); options=options)
-collect(d::Union{Chunk,Thunk}; options=nothing) =
-    collect(Context(), d; options=options)
+collect(ctx::Context, t::Thunk; options::Union{SchedulerOptions,Nothing}=nothing) =
+    collect(ctx, compute(ctx, t; options); options)
+collect(d::Union{Chunk,Thunk}; options::Union{SchedulerOptions,Nothing}=nothing) =
+    collect(global_context(), d; options)
 
 abstract type Computation end
 
-compute(ctx, c::Computation; options=nothing) =
-    compute(ctx, stage(ctx, c); options=options)
-collect(c::Computation; options=nothing) =
-    collect(Context(), c; options=options)
-
 """
-    compute(ctx::Context, d::Thunk; options=nothing) -> Chunk
+    compute(ctx::Context, d::Thunk; options::Union{SchedulerOptions,Nothing}=nothing) -> Chunk
 
 Compute a Thunk - creates the DAG, assigns ranks to nodes for tie breaking and
 runs the scheduler with the specified options. Returns a Chunk which references
 the result.
 """
-function compute(ctx::Context, d::Thunk; options=nothing)
-    scheduler = get!(PLUGINS, :scheduler) do
-        get_type(PLUGIN_CONFIGS[:scheduler])
+function compute(ctx::Context, d::Thunk; options::Union{SchedulerOptions,Nothing}=nothing)
+    if options === nothing
+        options = SchedulerOptions()
     end
-    res = scheduler.compute_dag(ctx, d; options=options)
-    if ctx.log_file !== nothing
-        if ctx.log_sink !== LocalEventLog
-            logs = get_logs!(ctx.log_sink)
-            open(ctx.log_file, "w") do io
-                Dagger.show_plan(io, logs, d)
-            end
-        else
-            @warn "Context log_sink not set to LocalEventLog, skipping"
-        end
-    end
-    res
-end
-
-function debug_compute(ctx::Context, args...; profile=false, options=nothing)
-    @time res = compute(ctx, args...; options=options)
-    get_logs!(ctx.log_sink), res
-end
-
-function debug_compute(arg; profile=false, options=nothing)
-    ctx = Context()
-    dbgctx = Context(procs(ctx), LocalEventLog(), profile)
-    debug_compute(dbgctx, arg; options=options)
-end
-
-Base.@deprecate gather(ctx, x) collect(ctx, x)
-Base.@deprecate gather(x) collect(x)
-
-cleanup() = cleanup(Context())
-function cleanup(ctx::Context)
-    if :scheduler in keys(PLUGINS)
-        scheduler = PLUGINS[:scheduler]
-        (scheduler).cleanup(ctx)
-        delete!(PLUGINS, :scheduler)
-    end
-    nothing
+    return Sch.compute_dag(ctx, d, options)
 end
 
 function get_type(s::String)
@@ -82,7 +43,7 @@ end
 ##### Dag utilities #####
 
 """
-    dependents(node::Thunk, deps=Dict{Thunk, Set{Thunk}}()) -> Dict{Thunk, Set{Thunk}}
+    dependents(node::Thunk) -> Dict{Union{Thunk,Chunk}, Set{Thunk}}
 
 Find the set of direct dependents for each task.
 """
@@ -97,17 +58,20 @@ function dependents(node::Thunk)
         if !haskey(deps, next)
             deps[next] = Set{Thunk}()
         end
-        for inp in inputs(next)
-            if inp isa Thunk
-                s::Set{Thunk} = get!(()->Set{Thunk}(), deps, inp)
-                push!(s, next)
-                !(inp in visited) && push!(to_visit, inp)
+        for inp in syncdeps_iterator(next)
+            s = get!(()->Set{Thunk}(), deps, inp)
+            push!(s, next)
+            if !(inp in visited)
+                push!(to_visit, inp)
             end
         end
         push!(visited, next)
     end
-    deps
+    return deps
 end
+syncdeps_iterator(thunk::Thunk) =
+    Iterators.map(syncdep->unwrap_weak_checked(something(syncdep.thunk))::Thunk,
+                  thunk.options.syncdeps)
 
 """
     noffspring(dpents::Dict{Thunk, Set{Thunk}}) -> Dict{Thunk, Int}
@@ -136,7 +100,7 @@ function noffspring(dpents::Dict{Thunk, Set{Thunk}})
         has_all || continue
         noff[next] = off
     end
-    noff
+    return noff
 end
 
 """
@@ -163,8 +127,18 @@ function order(node::Thunk, ndeps)
         haskey(output, next) && continue
         s += 1
         output[next] = s
-        parents = collect(Iterators.filter(istask, inputs(next)))
-        sort!(parents, by=k->get(ndeps,k,0))
+        parents = collect(syncdeps_iterator(next))
+        if !isempty(parents)
+            # If parents is empty, sort! should be a no-op, but raises an ambiguity error
+            # when InlineStrings.jl is loaded (at least, version 1.1.0), because InlineStrings
+            # defines a method defalg(::AbstractArray{<:Union{Missing, String1, String15, String3, String7}})
+            # while Base defines a method defalg(v::AbstractArray{<:Union{Missing, Number}}). When parents is
+            # empty it is a Vector{Union{}}. Since Union{} is a subtype of all Union{...}s, any package
+            # that defines a function defalg(::AbstractArray{<:Union{...anything can go here...}}) will cause
+            # ambiguity. By not calling sort! when parents is empty, we avoid calling sort! with a Vector{Union{}}
+            # and always call with a more specific type that is not a subtype of other packages' types.
+            sort!(parents, by=k->get(ndeps,k,0))
+        end
         append!(to_visit, parents)
     end
     output

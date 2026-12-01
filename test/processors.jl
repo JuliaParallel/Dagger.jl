@@ -1,6 +1,5 @@
-using Distributed
-import Dagger: Context, Processor, OSProc, ThreadProc, get_parent, get_processors
-import Dagger.Sch: ThunkOptions
+using .Distributed
+import Dagger: Context, Options, Processor, OSProc, ThreadProc, get_parent, get_processors
 
 @everywhere begin
 
@@ -19,11 +18,11 @@ end
         @test op isa OSProc
         @test op.pid == 1
     end
-    @testset "Function/argument compatability" begin
+    @testset "Function/argument compatibility" begin
         unknown_func = () -> nothing
         tp = ThreadProc(1, 1)
         op = get_parent(tp)
-        opts = ThunkOptions()
+        opts = Options()
         us = UnknownStruct()
         for proc in (op, tp)
             @test Dagger.iscompatible_func(proc, opts, unknown_func)
@@ -32,13 +31,25 @@ end
         end
     end
     @testset "Opt-in/Opt-out" begin
-        @test Dagger.default_enabled(OSProc()) == true
         @test Dagger.default_enabled(ThreadProc(1,1)) == true
         @test Dagger.default_enabled(OptOutProc()) == false
     end
     @testset "Processor exhaustion" begin
-        opts = ThunkOptions(proctypes=[OptOutProc])
-        @test_throws CapturedException collect(delayed(sum; options=opts)([1,2,3]))
+        opts = Options(proclist=[OptOutProc])
+        @test_throws_unwrap (Dagger.DTaskFailedException, Dagger.Sch.SchedulingException) reason<"No processors available, try widening scope" collect(delayed(sum; options=opts)([1,2,3]))
+        opts = Options(proclist=(proc)->false)
+        @test_throws_unwrap (Dagger.DTaskFailedException, Dagger.Sch.SchedulingException) reason<"No processors available, try widening scope" collect(delayed(sum; options=opts)([1,2,3]))
+        # The message names the task and how many candidates were left
+        opts = Options(proclist=(proc)->false)
+        msg = try
+            collect(delayed(sum; options=opts)([1,2,3])); ""
+        catch err
+            sprint(showerror, Dagger.Sch.unwrap_nested_exception(err))
+        end
+        @test occursin("candidate processor(s) after scope", msg)
+        @test occursin("sum", msg)
+        opts = Options(proclist=nothing)
+        @test collect(delayed(sum; options=opts)([1,2,3])) == 6
     end
     @testset "Roundtrip move()" begin
         ctx = Context()
@@ -50,16 +61,16 @@ end
     end
     @testset "Add callback in same world" begin
         function addcb()
-            @everywhere Dagger.add_callback!(cb)
-            cb = eval(Dagger, :(proc->PathProc(myid())))
-            opts = ThunkOptions(proctypes=[PathProc])
-            collect(delayed(identity; options=opts)(1.0))
-            @everywhere pop!(Dagger.PROCESSOR_CALLBACKS)
+            cb = @eval ()->FakeProc(myid())
+            @everywhere Dagger.add_processor_callback!($cb, :fakeproc)
+            @test any(x->x isa FakeProc, Dagger.children(OSProc()))
+            @everywhere Dagger.delete_processor_callback!(:fakeproc)
         end
+        addcb()
     end
 
     @testset "Modify workers in Context" begin
-        ps = addprocs(4, exeflags="--project")
+        ps = addprocs(4, exeflags=`--project=$(Base.active_project())`)
         @everywhere ps using Dagger
 
         ctx = Context(ps[1:2])
@@ -86,8 +97,17 @@ end
 
     @testset "Processor TLS accessor" begin
         @everywhere function mythunk(x)
-            typeof(Dagger.thunk_processor())
+            typeof(Dagger.task_processor())
         end
         @test collect(delayed(mythunk)(1)) === ThreadProc
+    end
+
+    @testset "all_processors" begin
+        all_procs = Dagger.all_processors()
+        for w in procs()
+            w_procs = Dagger.get_processors(OSProc(w))
+            @test all(proc->proc in all_procs, w_procs)
+        end
+        @test Dagger.num_processors(;all=true) == length(all_procs)
     end
 end
