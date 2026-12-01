@@ -556,3 +556,15 @@ end
         previous===nothing ? delete!(state.signature_time_cost,sig) : (state.signature_time_cost[sig]=previous)
     end
 end
+
+@testset "Scheduler-thread handoff follows the runtime cost" begin
+    scheduler_proc=Dagger.ThreadProc(myid(),Threads.threadid())
+    other=Dagger.ThreadProc(myid(),Threads.threadid()+1) # ordering-only metadata
+    for (runtime,expected_first) in ((1_000.0,scheduler_proc),(1_000_000.0,scheduler_proc),(100_000_000.0,other))
+        candidates=Dagger.Processor[scheduler_proc,other]
+        costs=Dict{Dagger.Processor,Float64}(scheduler_proc=>runtime,other=>runtime+1_000_000)
+        Dagger.Sch.deprioritize_scheduler_thread!(candidates,costs)
+        @test first(candidates)==expected_first
+        @test length(candidates)==2
+    end
+end

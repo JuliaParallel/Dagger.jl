@@ -515,6 +515,23 @@ function estimate_task_costs(state, procs, task, inputs; sig=nothing)
     return procs, costs
 end
 
+# Keep the scheduler thread available while longer tasks run elsewhere; short
+# tasks stay in cost order because handing them off can exceed their runtime.
+function deprioritize_scheduler_thread!(procs, costs)
+    if length(procs) > 1
+        scheduler_proc = Dagger.ThreadProc(myid(), Threads.threadid())
+        idx = findfirst(proc -> proc == scheduler_proc, procs)
+        if idx !== nothing && costs[scheduler_proc] > 1_000_000
+            # Reorder the existing boxed member instead of replacing it.
+            # This preserves processor extensions and avoids a fresh box.
+            existing_proc = procs[idx]
+            deleteat!(procs, idx)
+            push!(procs, existing_proc)
+        end
+    end
+    return procs
+end
+
 """
     walk_data(f, x)
 

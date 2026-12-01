@@ -760,17 +760,7 @@ function schedule!(ctx, state, procs=procs_to_use(ctx))
         local_procs, costs = estimate_task_costs(state, local_procs, task, inputs; sig)
         scheduled = false
 
-        # Move our corresponding ThreadProc to be the last considered,
-        # if the task is expected to run for longer than the time it takes to
-        # schedule it onto another worker (estimated at 1ms).
-        if length(local_procs) > 1
-            sch_threadproc = Dagger.ThreadProc(myid(), Threads.threadid())
-            sch_thread_idx = findfirst(proc->proc==sch_threadproc, local_procs)
-            if sch_thread_idx !== nothing && costs[sch_threadproc] > 1_000_000 # 1ms
-                deleteat!(local_procs, sch_thread_idx)
-                push!(local_procs, sch_threadproc)
-            end
-        end
+        deprioritize_scheduler_thread!(local_procs, costs)
 
         for proc in local_procs
             gproc = get_parent(proc)
