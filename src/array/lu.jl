@@ -150,7 +150,7 @@ function geru!(α::T, x::AbstractVector{T}, y::AbstractVector{T}, A::AbstractMat
 end
 
 function _lu_inv_diag_el(A::AbstractMatrix{T}, p::Int) where T
-    pivot = if A isa GPUArraysCore.AbstractGPUArray
+    pivot = if A isa GPUArraysCore.AnyGPUArray
         Array(@view A[p:p, p:p])[1]
     else
         A[p, p]

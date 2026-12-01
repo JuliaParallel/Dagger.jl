@@ -229,13 +229,13 @@ function is_cross_hermitian(A1, A2)
     B = A2'
     Tf = float(real(promote_type(eltype(A1), eltype(B))))
     rtol = sqrt(eps(Tf))
-    return _frobenius_norm(A1 - B) <= rtol * max(_frobenius_norm(A1), _frobenius_norm(B))
+    return _frobenius_norm(A1 - B) <= rtol * max(_frobenius_norm(A1), _frobenius_norm(A2))
 end
 function is_cross_symmetric(A1, A2)
     B = LinearAlgebra.transpose(A2)
     Tf = float(real(promote_type(eltype(A1), eltype(B))))
     rtol = sqrt(eps(Tf))
-    return _frobenius_norm(A1 - B) <= rtol * max(_frobenius_norm(A1), _frobenius_norm(B))
+    return _frobenius_norm(A1 - B) <= rtol * max(_frobenius_norm(A1), _frobenius_norm(A2))
 end
 _issymmetric_chunk(A) = issymmetric(A)
 _ishermitian_chunk(A) = ishermitian(A)
