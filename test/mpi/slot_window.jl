@@ -81,7 +81,7 @@ end
         scope = Dagger.ExactScope(proc)
         arg = Dagger.tochunk(ones(4), proc_for_rank(0), space_for_rank(0))
         # This task is metadata for placement only; it is never submitted.
-        task = Dagger.DTask(UInt(0x828c0001), Dagger.ThunkFuture(), Dagger.DTaskMetadata(Nothing))
+        task = Dagger.DTask(Dagger.eager_next_id(), Dagger.ThunkFuture(), Dagger.DTaskMetadata(Nothing))
         spec = Dagger.DTaskSpec((Dagger.TypedArgument(1, identity),), Dagger.Options(; scope))
         pair = Dagger.DTaskPair(spec, task)
         queues = [Dagger.DataDepsTaskQueue(Dagger.DefaultTaskQueue(); scheduler=Dagger.RoundRobinScheduler())]
