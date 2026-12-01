@@ -386,6 +386,10 @@ end
 Attach the AOT-computed per-task runtime to `spec.options.time_util` so
 `Sch.has_capacity` bypasses its metrics-snapshot scan. Keyed by
 `typeof(proc)`; value in seconds. No-op on non-finite / non-positive input.
+
+An existing entry for `typeof(proc)` is an explicit hint and takes priority.
+Supplied option dictionaries remain caller-owned: adding a missing processor
+type copies the map instead of modifying the caller or sibling tasks.
 """
 function _propagate_aot_time_util!(spec::DTaskSpec, proc::Processor, task_time_ns::Real)
     task_time_ns > 0 || return
