@@ -118,3 +118,25 @@ mktempdir() do dir
 end
 
 end
+
+@testset "Rule without input files" begin
+    mktempdir() do dir
+        calls=Ref(0)
+        output=joinpath(dir,"constant.txt")
+        action=(inputs,outputs)->begin
+            calls[]+=1
+            write(only(outputs),"constant")
+        end
+        rule=Dagger.Rule(action,String[],output)
+        @test Dagger.needs_update(rule)
+        @test rule() == [output]
+        @test calls[]==1
+        @test !Dagger.needs_update(rule)
+        @test rule() == [output]
+        @test calls[]==1
+        forced=Dagger.Rule(action,String[],output;forcerun=true)
+        @test Dagger.needs_update(forced)
+        forced()
+        @test calls[]==2
+    end
+end

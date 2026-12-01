@@ -723,7 +723,9 @@ end
 
 A rule runs when an output is missing, an input is newer than an output, or
 `forcerun=true`. Missing inputs throw even for a forced rule. Calling a rule
-returns its declared output paths whether it ran or skipped its action.
+returns its declared output paths whether it ran or skipped its action. With
+`String[]` inputs, existing output files are up to date; missing outputs or
+`forcerun=true` still request execution.
 
 ```@docs
 Dagger.Rule

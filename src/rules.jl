@@ -67,6 +67,7 @@ end
 Check whether a rule's declared output files need rebuilding. Every input must
 exist, even for a forced rule. Missing outputs and forced rules return `true`;
 otherwise compare the latest input timestamp with the earliest output timestamp.
+With no inputs, existing output files are considered up to date.
 """
 function needs_update(task::Rule)
     
@@ -78,7 +79,7 @@ function needs_update(task::Rule)
     any(!isfile, task.outputs) && return true
 
     # Get the latest modification time of inputs
-    input_mtime = maximum(mtime.(task.inputs))
+    input_mtime = maximum(mtime.(task.inputs); init=-Inf)
     # Get the earliest modification time of outputs
     output_mtime = minimum(mtime.(task.outputs))
     # Run if any input is newer than any output
