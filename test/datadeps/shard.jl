@@ -22,3 +22,18 @@
     @test fetch(parent_piece) == fill(3.0, 4)
     @test fetch(exact_piece) == ones(4)
 end
+
+@testset "Shard ordering on a remote piece" begin
+    if length(Dagger.procs()) > 1
+        worker = first(Dagger.workers())
+        owner = Dagger.OSProc(worker)
+        proc = first(filter(p -> p isa Dagger.ThreadProc, Dagger.get_processors(owner)))
+        state = Dagger.shard(() -> zeros(4); workers=[worker])
+        result = Dagger.spawn_datadeps(;scheduler=:roundrobin) do
+            Dagger.@spawn scope=Dagger.ExactScope(proc) fill!(InOut(state), 5.0)
+            Dagger.@spawn scope=Dagger.ExactScope(proc) sum(In(state))
+        end
+        @test fetch(result) == 20.0
+        @test fetch(state.chunks[owner]) == fill(5.0,4)
+    end
+end
