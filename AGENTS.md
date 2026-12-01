@@ -1264,3 +1264,12 @@ this section verbatim). Each entry is one bullet starting with `- `.
     already-dense host inputs, and collect other host wrappers before the
     upload. Exercise actual host vector and matrix right-hand sides: an
     already-device-backed RHS does not cover this transfer path.
+
+114. **HERK uses real coefficients even for complex matrices.** Some AMDGPU
+    wrappers require complex alpha/beta despite their own rocBLAS bindings
+    accepting real pointers. Converting to Complex is not a valid ABI repair: a
+    Ref of Complex cannot be passed as a pointer to the real coefficient type.
+    Keep the standard real-coefficient contract, prefer a compatible native
+    wrapper, and otherwise use the checked binding with real Refs. Validate
+    both triangles and transpose modes, untouched entries, diagonal reality,
+    and an actual complex tiled factorization update on the device.

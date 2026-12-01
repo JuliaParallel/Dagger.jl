@@ -1,3 +1,19 @@
+function test_herk_coefficients()
+    @testset "HERK real coefficients $T $uplo $trans" for T in (ComplexF32, ComplexF64), uplo in ('U', 'L'), trans in ('N', 'C')
+        R = real(T)
+        A = reshape(T.(1:12), 3, 4) / R(10) .+ T(im) / R(7)
+        n = size(A, trans == 'N' ? 1 : 2)
+        C = reshape(T.(1:n*n), n, n) / R(5) .+ T(im) / R(3)
+        expected = copy(C)
+        alpha, beta = R(0.75), R(-0.25)
+        BLAS.herk!(uplo, trans, alpha, A, beta, expected)
+        actual = fetch(Dagger.@spawn BLAS.herk!(uplo, trans, alpha, A, beta, C))
+        # Compare the whole result: the unselected triangle must stay intact,
+        # and the selected diagonal's imaginary part is cleared by HERK.
+        @test Array(actual) ≈ expected
+    end
+end
+
 function test_cholesky(AT)
     @testset "$T" for T in (Float32, Float64, ComplexF32, ComplexF64)
         D = rand(Blocks(4, 4), T, 32, 32)
@@ -72,6 +88,7 @@ for (kind, AT, scope) in ALL_SCOPES
     kind in (:oneAPI, :Metal, :OpenCL) && continue
     @testset "$kind" begin
         Dagger.with_options(;scope) do
+            test_herk_coefficients()
             test_cholesky(AT)
         end
     end
