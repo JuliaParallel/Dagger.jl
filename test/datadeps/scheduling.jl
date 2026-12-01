@@ -2980,3 +2980,72 @@ end
     @test times[1,2]==Float64(Dagger.GREEDY_DEFAULT_RUNTIME_NS)
     @test Dagger._eft_fill_task_times!(zeros(1,0),falses(1,0),dag,Dagger.Processor[];require_compatible=true)==1
 end
+
+@testset "AOT runtime hints preserve explicit and shared options" begin
+    proc=Dagger.ThreadProc(1,1);T=typeof(proc)
+    provided=Dict{Type,Any}(T=>0.5)
+    spec=Dagger.DTaskSpec(Dagger.Argument[],Dagger.Options(;time_util=provided))
+    Dagger._propagate_aot_time_util!(spec,proc,1e6)
+    @test spec.options.time_util[T]===0.5
+    @test provided[T]===0.5
+    @test spec.options.time_util===provided
+    shared=Dict{Type,Any}(Dagger.OSProc=>0.25)
+    spec1=Dagger.DTaskSpec(Dagger.Argument[],Dagger.Options(;time_util=shared))
+    spec2=Dagger.DTaskSpec(Dagger.Argument[],Dagger.Options(;time_util=shared))
+    Dagger._propagate_aot_time_util!(spec1,proc,1e6)
+    @test !haskey(shared,T)
+    @test spec2.options.time_util===shared
+    @test spec1.options.time_util!==shared
+    @test spec1.options.time_util[T]===0.001
+    @test spec1.options.time_util[Dagger.OSProc]===0.25
+    empty_shared=Dict{Type,Any}()
+    spec=Dagger.DTaskSpec(Dagger.Argument[],Dagger.Options(;time_util=empty_shared))
+    Dagger._propagate_aot_time_util!(spec,proc,2e6)
+    @test isempty(empty_shared)
+    @test spec.options.time_util[T]===0.002
+    spec=Dagger.DTaskSpec(Dagger.Argument[],Dagger.Options())
+    Dagger._propagate_aot_time_util!(spec,proc,3e6)
+    @test spec.options.time_util[T]===0.003
+    for invalid in (0.0,-1.0,NaN,Inf)
+        spec=Dagger.DTaskSpec(Dagger.Argument[],Dagger.Options())
+        Dagger._propagate_aot_time_util!(spec,proc,invalid)
+        @test spec.options.time_util===nothing
+    end
+end
+
+mutable struct ReplaySlotCapacityFixture <: Dagger.Processor
+    slots::Int
+end
+Dagger.proc_concurrency(proc::ReplaySlotCapacityFixture)=proc.slots
+@testset "Replay slots retain storage and refresh custom capacity" begin
+    state=Dagger.ScheduleState();proc=ReplaySlotCapacityFixture(2)
+    slots=state.proc_slots[proc]=[4.0,8.0]
+    for capacity in (2,4,1,0,-1)
+        proc.slots=capacity
+        Dagger._reset_replay_slots!(state)
+        @test state.proc_slots[proc]===slots
+        @test length(slots)==max(1,capacity)
+        @test all(iszero,slots)
+    end
+end
+
+@testset "Schedule replay reuses processor slot vectors" begin
+    procs=Dagger.Processor[Dagger.ThreadProc(1,1),Dagger.ThreadProc(1,2)]
+    dag=Dagger.DAGSpec()
+    for id in 1:4
+        Dagger.add_vertex!(dag.g)
+        dag.id_to_spec[id]=Dagger.DTaskSpec(Dagger.Argument[Dagger.Argument(1,identity),Dagger.Argument(2,Val(:slot_reuse))],Dagger.Options())
+        dag.id_to_task[id]=Dagger.DTask(UInt(id),Dagger.ThunkFuture(),Dagger.DTaskMetadata(Any))
+    end
+    snap=Dagger.MT.snapshot(Dagger.MT.global_metrics_cache())
+    cache=Dagger._build_eft_cost_cache(snap,dag,procs)
+    state=Dagger.ScheduleState()
+    for id in 1:4;state.task_proc[id]=procs[mod1(id,2)];end
+    destroyed=Set{Int}()
+    Dagger._replay_schedule!(state,snap,dag,procs,destroyed,cache)
+    finish=copy(state.task_finish_ns)
+    slots=copy(state.proc_slots)
+    Dagger._replay_schedule!(state,snap,dag,procs,destroyed,cache)
+    @test state.task_finish_ns==finish
+    for proc in procs;@test state.proc_slots[proc]===slots[proc];end
+end
