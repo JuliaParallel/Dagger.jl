@@ -153,26 +153,34 @@ differently.
 Whatever Reactant bakes into a compiled executable - constants, and the closure
 that the resulting program carries - must be *identical* for a cached executable
 to be valid, so those values participate in the key by value. Reactant arrays are
-passed in at call time, so only their type and size matter; the size does matter,
-because an executable is compiled for fixed shapes.
+passed in at call time, so their type, size and repeated-input identity pattern
+matter. Executables have fixed shapes and can deduplicate or donate buffers
+according to which arguments were identical during compilation.
 
 A mutable value is summarized as [`Uncacheable`](@ref), since whatever was baked
 into the program could since have been written to. That is what makes a task
 function which captures a `DArray` - as the stages of a `DArray` broadcast do -
 compile afresh on every call.
 """
-cache_key(x::Reactant.AbstractConcreteArray) = (typeof(x), size(x))
-cache_key(x::Reactant.AbstractConcreteNumber) = typeof(x)
-cache_key(x::Union{Number,Char,Symbol,AbstractString,Type,Nothing,Missing}) = x
-cache_key(x::Tuple) = map(cache_key, x)
-cache_key(x::NamedTuple) = (typeof(x), map(cache_key, values(x)))
-function cache_key(x::T) where T
+cache_key(x) = cache_key(x, nothing)
+cache_key(x::Reactant.AbstractConcreteArray, ::Nothing) = (typeof(x), size(x))
+function cache_key(x::Reactant.AbstractConcreteArray, ids::IdDict{Any,Int})
+    id = get!(ids, x) do
+        length(ids) + 1
+    end
+    return (typeof(x), size(x), id)
+end
+cache_key(x::Reactant.AbstractConcreteNumber, ids) = typeof(x)
+cache_key(x::Union{Number,Char,Symbol,AbstractString,Type,Nothing,Missing}, ids) = x
+cache_key(x::Tuple, ids) = map(value -> cache_key(value, ids), x)
+cache_key(x::NamedTuple, ids) = (typeof(x), map(value -> cache_key(value, ids), values(x)))
+function cache_key(x::T, ids) where T
     # `Array` and friends land here too, and are `Uncacheable` for being mutable:
     # what Reactant baked into the program is their contents
     (isstructtype(T) && !ismutabletype(T)) || return Uncacheable()
     nfields = fieldcount(T)
     nfields == 0 && return T
-    return (T, ntuple(idx -> isdefined(x, idx) ? cache_key(getfield(x, idx)) : Uncacheable(),
+    return (T, ntuple(idx -> isdefined(x, idx) ? cache_key(getfield(x, idx), ids) : Uncacheable(),
                       nfields))
 end
 
@@ -275,7 +283,9 @@ function (rc::ReactantCall)(args...; kwargs...)
     adaptor = ToReactant(writebacks)
     rargs = to_reactant(args, adaptor)
     rkwargs = to_reactant((; kwargs...), adaptor)
-    key = (cache_key(rc.f), cache_key(rargs), cache_key(rkwargs))
+    # Identity labels are assigned by first occurrence, preserving reuse across
+    # fresh buffers while distinguishing f(A, A) from f(B, C).
+    key = cache_key((rc.f, rargs, rkwargs), IdDict{Any,Int}())
     # Tracing failures are recoverable: the arguments Reactant was given are
     # copies, so nothing the task was passed has been touched yet
     program, failure = try
