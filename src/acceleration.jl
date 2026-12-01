@@ -443,7 +443,7 @@ involved. For large arrays combine them inside tasks first. Without MPI it is `x
 """
 function allreduce(op, x; init=_NoInit(), kwargs...)
     vals = allgather(x; kwargs...)
-    return init isa _NoInit ? reduce(op, vals) : reduce(op, vals; init)
+    return init isa _NoInit ? foldl(op, vals) : foldl(op, vals; init)
 end
 
 """
@@ -456,5 +456,5 @@ rank order and returns the result; the others return `nothing`. It is called `re
 function reduce_to(op, x; init=_NoInit(), kwargs...)
     vals = gather(x; kwargs...)
     vals === nothing && return nothing
-    return init isa _NoInit ? reduce(op, vals) : reduce(op, vals; init)
+    return init isa _NoInit ? foldl(op, vals) : foldl(op, vals; init)
 end

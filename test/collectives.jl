@@ -37,3 +37,22 @@
     # from inside a task
     @test fetch(Dagger.@spawn(Dagger.allgather(5))) == Any[5]
 end
+
+# Supply a large rank-ordered gather without launching a thousand MPI ranks.
+struct RankOrderCollectiveAcceleration <: Dagger.Acceleration end
+Dagger.initialize_acceleration!(::RankOrderCollectiveAcceleration) = nothing
+Dagger.allgather(::RankOrderCollectiveAcceleration, values; kwargs...) = values
+Dagger.gather(::RankOrderCollectiveAcceleration, values; kwargs...) = values
+@testset "Collective reductions preserve a left fold at large rank counts" begin
+    saved = Dagger.current_acceleration()
+    try
+        Dagger.accelerate!(RankOrderCollectiveAcceleration())
+        values = Any[1e16; ones(1025); -1e16]
+        @test Dagger.allreduce(+, values) === foldl(+, values)
+        @test Dagger.reduce_to(+, values) === foldl(+, values)
+        @test Dagger.allreduce(+, values; init=1.0) === foldl(+, values; init=1.0)
+        @test Dagger.reduce_to(+, values; init=1.0) === foldl(+, values; init=1.0)
+    finally
+        Dagger.accelerate!(saved)
+    end
+end
