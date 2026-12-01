@@ -3602,11 +3602,18 @@ function Dagger.skip_tasks!(accel::MPIAcceleration, n::Integer)
     Dagger.ELIDE_FOREIGN_TASKS[] || throw(ArgumentError("`Dagger.skip_tasks!` needs foreign-task elision: call `Dagger.elide_foreign_tasks!(true)` first"))
     CHECK_UNIFORMITY[] && throw(ArgumentError("`Dagger.skip_tasks!` cannot skip collective uniformity checks; disable them first"))
     accel.comm == MPI.COMM_WORLD || throw(ArgumentError("`Dagger.skip_tasks!` is only supported for the world communicator"))
-    # The first real submission of a process starts the eager scheduler, which takes a task id of its own
-    # (see `eager_launch!`). A rank that skips before it ever submits must take that id too, or its counter
-    # is one behind the ranks that did.
-    Dagger.Sch.EAGER_STATE[] === nothing && myid() == 1 && Dagger.Sch.init_eager()
-    Threads.atomic_add!(Dagger.ID_COUNTER, n)
+    current_task() === Base.roottask && !Dagger.in_task() ||
+        throw(ConcurrencyViolationError("`Dagger.skip_tasks!` requires ordered root submissions"))
+    # Validate before initialization too: the eager scheduler consumes one id.
+    # Normalize only after bounding n, so every Integer width is accepted and
+    # an oversized BigInt cannot overflow either conversion or the counter.
+    initialize = Dagger.Sch.EAGER_STATE[] === nothing
+    counter = Dagger.ID_COUNTER[]
+    remaining = MPI.tag_ub() - counter - Int(initialize)
+    counter > 0 && n <= remaining || throw(ArgumentError("skipped task ids exceed the MPI tag range"))
+    count = Int(n)
+    initialize && Dagger.Sch.init_eager()
+    Threads.atomic_add!(Dagger.ID_COUNTER, count)
     return nothing
 end
 

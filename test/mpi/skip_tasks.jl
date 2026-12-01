@@ -44,6 +44,25 @@ record_skip(k) = (lock(() -> push!(SKIP_SEEN, k), SKIP_LOCK); k)
             mine = [Int(t.uid) for t in ts]
             @test mine[2:end] == collect(mine[2]:mine[2] + N - 2)
         end
+        @testset "integer inputs and rejected calls preserve the counter" begin
+            for n in (Int8(1), UInt(1), BigInt(1))
+                before = Dagger.ID_COUNTER[]
+                Dagger.skip_tasks!(n)
+                @test Dagger.ID_COUNTER[] == before + 1
+            end
+            before = Dagger.ID_COUNTER[]
+            @test_throws ArgumentError Dagger.skip_tasks!(big(typemax(Int)) + 1)
+            @test Dagger.ID_COUNTER[] == before
+            accel = Dagger.current_acceleration()
+            rejected = Threads.@spawn try
+                Dagger.skip_tasks!(accel, 1)
+                false
+            catch err
+                err isa ConcurrencyViolationError
+            end
+            @test fetch(rejected)
+            @test Dagger.ID_COUNTER[] == before
+        end
         # several at once, none, and a negative count
         Dagger.skip_tasks!(0)
         @test_throws ArgumentError Dagger.skip_tasks!(-1)
