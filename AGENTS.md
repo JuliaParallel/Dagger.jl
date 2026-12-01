@@ -1225,3 +1225,9 @@ this section verbatim). Each entry is one bullet starting with `- `.
    passed. Explicit `@finch` contraction and accumulation loops avoid that
    executor and work on both Finch 1 and 2. Keep both majors in CI with two
    threads per process; single-thread tests conceal the race.
+
+110. **Optional dependency setup must permit an empty remaining batch.** A
+   backend installed separately with a pinned `PackageSpec` may be the only
+   requested backend. `Pkg.add(String[])` throws before any tests run; skip
+   that call when the remaining optional package list is empty. Exercise the
+   actual setup block as well as the backend kernels when changing its batch.

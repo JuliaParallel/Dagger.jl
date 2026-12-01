@@ -228,7 +228,7 @@ if USE_GPU || USE_FINCH || "extlang/python" in to_test
     if "extlang/python" in to_test
         append!(optional_packages, ["CondaPkg", "PythonCall"])
     end
-    Pkg.add(optional_packages)
+    isempty(optional_packages) || Pkg.add(optional_packages)
 end
 
 # Select the transport before loading Dagger, MemPool, or TimespanLogging:
