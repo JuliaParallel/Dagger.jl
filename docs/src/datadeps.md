@@ -170,6 +170,8 @@ end
 Planning pauses at the first task with an unfinished task argument, then resumes
 in the chosen task order after that argument finishes. Later tasks do not pass
 the paused task, since the unfinished result's memory and aliases are unknown.
+Arguments resolve in order: an earlier failure is reported without waiting for
+unrelated later inputs, while a later failure waits for earlier inputs to finish.
 With `launch_wait=true`, such regions submit tasks progressively so their
 producers can run; regions whose task arguments are already ready retain bulk
 submission. An explicitly enclosing `spawn_bulk` must not buffer producers that

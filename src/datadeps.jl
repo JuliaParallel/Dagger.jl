@@ -289,14 +289,30 @@ function has_pending_datadeps_args(queue::DataDepsTaskQueue)
     end
     return false
 end
+
+"Propagates completed argument failures before the first unfinished input."
+function check_ready_datadeps_prefix(spec::DTaskSpec)
+    for (_, arg) in spec.args
+        value = datadeps_arg_value(arg)
+        value isa DTask || continue
+        istaskdone(value) || return
+        fetch_ready(value)
+    end
+    return
+end
 "Checks if a `DTask` is waiting on unfinished tasks, and must be deferred."
 function must_defer!(state::DataDepsState, spec::DTaskSpec, task::DTask)
     upstreams = nothing
     for (_, arg) in spec.args
         value = datadeps_arg_value(arg)
         if value isa DTask && !istaskdone(value)
-            upstreams === nothing && (upstreams = Set{DTask}())
+            # Preserve ordered argument resolution: an earlier failure must
+            # not wait for an unrelated later input, and a later failure must
+            # not bypass an unfinished earlier input. Reinspect after one wakes.
+            check_ready_datadeps_prefix(spec)
+            upstreams = Set{DTask}()
             push!(upstreams, value)
+            break
         end
     end
     if upstreams !== nothing

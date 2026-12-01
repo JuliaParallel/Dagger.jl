@@ -23,6 +23,25 @@ function deferral_test_fetch(task; seconds=30)
     return fetch(task)
 end
 
+function deferral_test_gated_value(gate, started, should_fail)
+    notify(started)
+    Dagger.Sch.thunk_yield() do
+        wait(gate)
+    end
+    should_fail && error("ordered deferred producer failure")
+    return 1
+end
+
+function deferral_test_error_region(first, second)
+    return Threads.@spawn try
+        Dagger.spawn_datadeps(; launch_wait=false) do
+            Dagger.@spawn tuple(In(first), In(second))
+        end
+    catch err
+        err
+    end
+end
+
 @testset "Datadeps deferral progress and ordering" begin
     # Events and mutable observations below belong to the calling process.
     Dagger.with_options(; scope=Dagger.scope(worker=myid())) do
@@ -100,6 +119,47 @@ end
                 notify(gate)
             end
             @test deferral_test_fetch(caller) isa Dagger.DTaskFailedException
+        end
+
+        @testset "argument failures preserve resolution order" begin
+            failed = Dagger.@spawn error("already failed argument")
+            @test_throws Dagger.DTaskFailedException deferral_test_fetch(failed)
+            for initially_failed in (true, false)
+                first_gate, first_started = Base.Event(), Base.Event()
+                second_gate, second_started = Base.Event(), Base.Event()
+                first = initially_failed ? failed :
+                    Dagger.@spawn deferral_test_gated_value(first_gate, first_started, true)
+                second = Dagger.@spawn deferral_test_gated_value(second_gate, second_started, false)
+                initially_failed || wait(first_started)
+                wait(second_started)
+                caller = deferral_test_error_region(first, second)
+                try
+                    if !initially_failed
+                        @test timedwait(() -> istaskdone(caller), 0.5) === :timed_out
+                        notify(first_gate)
+                        @test_throws Dagger.DTaskFailedException deferral_test_fetch(first)
+                    end
+                    # The unrelated second input remains gated until after
+                    # the earlier argument's failure has been reported.
+                    @test deferral_test_fetch(caller) isa Dagger.DTaskFailedException
+                finally
+                    notify(first_gate)
+                    notify(second_gate)
+                    deferral_test_fetch(second)
+                end
+            end
+
+            first_gate, first_started = Base.Event(), Base.Event()
+            first = Dagger.@spawn deferral_test_gated_value(first_gate, first_started, false)
+            wait(first_started)
+            caller = deferral_test_error_region(first, failed)
+            try
+                @test timedwait(() -> istaskdone(caller), 0.5) === :timed_out
+            finally
+                notify(first_gate)
+            end
+            @test deferral_test_fetch(caller) isa Dagger.DTaskFailedException
+            @test deferral_test_fetch(first) == 1
         end
 
         @testset "nested planning releases its processor while waiting" begin

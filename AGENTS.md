@@ -34,3 +34,11 @@
    keep publishing to the locked Set. Clear scratch after processing so it does
    not retain completed tasks. Over 10000 warmed waves, copying allocated
    40000 objects / 3840000 bytes; the reused vector allocated nothing.
+
+7. Deferred argument resolution must keep its original error order. Waiting
+   for every unfinished input can hide an earlier argument's failure behind an
+   unrelated later input that never completes. Before pausing, check completed
+   arguments before the first unfinished one, then watch only that unfinished
+   argument and reinspect on wakeup. A later failed argument must likewise not
+   bypass an unfinished earlier one. Keep this extra inspection off the ordinary
+   all-ready path.
