@@ -103,3 +103,22 @@ end
         end
     end
 end
+
+@testset "Adaptive precision matrix construction" begin
+    for T in (Float32,Float64), wrap in (identity,LowerTriangular,UpperTriangular)
+        A = Matrix{T}(I,4,4) .+ T(0.01)
+        DA = Dagger.distribute(A,Dagger.Blocks(2,2))
+        tol = wrap === UpperTriangular ? 0.01 : T(0.01)
+        MP = Dagger.adapt_precision(wrap(DA),tol)
+        @test size(MP) == size(DA.chunks)
+        @test all(MP[i,j] === (wrap === identity && i == j ? T : Float16)
+                  for i in 1:2, j in 1:2
+                  if wrap === identity || (wrap === LowerTriangular ? i>=j : i<=j))
+        if wrap !== identity
+            factor,info = Dagger.MixedPrecisionChol!(DA,wrap,MP)
+            @test info == 0
+            F = wrap(collect(factor))
+            @test (wrap === LowerTriangular ? F*F' : F'*F) ≈ A rtol=0.01
+        end
+    end
+end

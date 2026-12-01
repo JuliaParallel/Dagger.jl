@@ -78,7 +78,7 @@ end
     BLAS.herk!(uplo, trans, alpha, A, beta, C)
     return C
 end
-function MixedPrecisionChol!(A::DMatrix{T}, ::Type{LowerTriangular}, MP::Matrix{DataType}) where T
+function MixedPrecisionChol!(A::DMatrix{T}, ::Type{LowerTriangular}, MP::AbstractMatrix{DataType}) where T
     LinearAlgebra.checksquare(A)
 
     zone = one(T)
@@ -122,7 +122,7 @@ function MixedPrecisionChol!(A::DMatrix{T}, ::Type{LowerTriangular}, MP::Matrix{
     return LowerTriangular(A), info[1]
 end
 
-function MixedPrecisionChol!(A::DArray{T,2}, ::Type{UpperTriangular}, MP::Matrix{DataType}) where T
+function MixedPrecisionChol!(A::DArray{T,2}, ::Type{UpperTriangular}, MP::AbstractMatrix{DataType}) where T
     LinearAlgebra.checksquare(A)
 
     zone = one(T)
