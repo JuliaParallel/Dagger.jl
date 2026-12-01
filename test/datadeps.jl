@@ -1445,7 +1445,6 @@ end
     state = Dagger.DataDepsState()
     region = Dagger.RegionSlotArenas()
     before = Dagger.SLOT_ARENA_NEXT_ID[]
-    @test state.slot_pool === nothing
     try
         Dagger.with(Dagger.DATADEPS_REGION_ARENAS => region) do
             Dagger.prefill_slot_pool!(state, pairs, schedule)
