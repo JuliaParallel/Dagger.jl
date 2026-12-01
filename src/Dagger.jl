@@ -72,7 +72,7 @@ function serve_gantt end
 _combine_gantt_images(::Any, ::Any, ::Any, ::Any) = ("", "")
 
 # For interoperation of gantt-luxor and profilesvg:
-_prof_to_svg(::Any, ::Any, ::Any; kwargs...) = nothing
+_prof_to_svg(::Any, ::Any, ::Any, ::Any; kwargs...) = nothing
 
 @static if !isdefined(Base, :get_extension)
     using Requires
