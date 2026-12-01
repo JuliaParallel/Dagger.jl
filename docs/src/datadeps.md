@@ -214,8 +214,9 @@ A field dependency covers different memory depending on the field:
 - A field referring to another memory-bearing object (an array, say) also
   covers that object. Writing *into* it (e.g. `X.v .= 0`) is tracked while its
   backing storage remains fixed; replacing or resizing that storage is not.
-- A field of an immutable struct cannot be written. An isbits one describes no
-  memory, so it may only be read (`In`).
+- A field of an immutable struct cannot be rebound. Writes into a memory-bearing
+  field value remain supported. An isbits field describes no memory, so it may
+  only be read (`In`).
 
 ## In-place data movement rules
 
