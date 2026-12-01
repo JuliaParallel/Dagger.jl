@@ -162,6 +162,9 @@ LinearAlgebra._zeros(::Type{T}, B::DVecOrMat, F::LinearAlgebra.Factorization) wh
     LinearAlgebra._zeros(T, B, size(F, 2))
 
 Base.view(A::AbstractArray{T,N}, p::Blocks{N}) where {T,N} = _view(A, p)
+# GPUArrays supplies a broad view(A::AbstractGPUArray, indices...) method.
+# Specify both the GPU array and Blocks axes to disambiguate tiled views.
+Base.view(A::GPUArraysCore.AbstractGPUArray{T,N}, p::Blocks{N}) where {T,N} = _view(A, p)
 function _view(A::AbstractArray{T,N}, p::Blocks{N}) where {T,N}
     d = ArrayDomain(Base.index_shape(A))
     dc = partition(p, d)

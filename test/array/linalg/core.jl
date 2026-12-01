@@ -1,4 +1,11 @@
 function test_linalg_core(AT)
+    @testset "Tiled views preserve partial edge blocks" begin
+        reference = reshape(Float32.(1:15), 3, 5)
+        tiled = view(AT(reference), Blocks(2, 3))
+        @test size(tiled) == size(reference)
+        @test size(tiled.chunks) == (2, 2)
+        @test collect(tiled) == reference
+    end
     @testset "isapprox" begin
         A = AT(rand(16, 16))
 

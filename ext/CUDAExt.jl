@@ -149,8 +149,6 @@ Dagger.allocate_array_func(::CuArrayDeviceProc, ::Dagger.AllocateUndef{S}) where
 # Indexing
 Base.getindex(arr::CuArray, d::Dagger.ArrayDomain) = arr[Dagger.indexes(d)...]
 
-# Views
-Base.view(A::CuArray{T,N}, p::Dagger.Blocks{N}) where {T,N} = Dagger._view(A, p)
 # Uninitialized Datadeps slots: without these, a slot in another GPU's memory
 # was created by copying the whole array there (staged through the host when
 # the devices have no peer access), only for Datadeps' copy-to phase to
