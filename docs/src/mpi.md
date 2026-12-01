@@ -366,16 +366,25 @@ and tags stay equal on every rank). It is off by default, and every rank must se
 it to the same value at the same point of the program; changing it waits for the
 tasks already submitted.
 
-A task is only elided when its scope names a single rank, its return type is
-concrete, it has no explicit tag, and this rank owns none of its arguments.
-Tasks inside Datadeps regions and inside other tasks are never elided, and
-neither are tasks of another communicator or while `check_uniformity!(true)` is
-on.
+A CPU task is eligible when its result type proves host storage, its owner is
+known at submission, it has no explicit tag, and this rank owns none of its
+arguments. A rank scope supplies the owner; an unscoped task can use deterministic
+placement at submission. Placement uses the scheduler's registered processors,
+option defaults, and function/argument compatibility checks. GPU processors and
+custom result types retain the normal metadata exchange. A rank-wide CPU scope
+still permits execution on a free thread of that rank.
+
+Elision applies to root-task submissions through the ordinary queue and
+`spawn_bulk`. Tasks inside Datadeps regions and inside other tasks are never
+elided, and neither are tasks of another communicator or tasks submitted while
+`check_uniformity!(true)` is on.
 
 The consequence to be aware of: the owner of an elided task reports only
 failures. A rank that never fetches the task or consumes its result does not wait
 for it and does not notice that it finished or failed; a rank that does consume
 it sees the owner's error.
+The task and its result handles retain that failure for repeated fetches, including
+after elision is disabled. Failure state is released when its last handle dies.
 
 ## Collecting and fetching results
 

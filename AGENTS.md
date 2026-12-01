@@ -1258,3 +1258,13 @@ this section verbatim). Each entry is one bullet starting with `- `.
     Specializing a function on a large scope tuple also incurs its full tuple
     ABI cost: a three-member fingerprint prototype took 18 s to compile at 1024
     members and its lookup scaled with tuple size despite zero allocations.
+
+112. **An elided result's failure protocol belongs to its handles.** A live
+     optimization flag cannot decide whether an existing MPI result checks for
+     poison: disabling elision after submission otherwise strands nonowners and
+     desynchronizes later generic fetch tags. Capture the protocol at root
+     submission, retain its failure state through the DTask and every result
+     MPIRef, and keep relay registration weak. Failure delivery may precede a
+     lagging rank's submission; retain only those early messages until ordered
+     root registration reaches their task id. Generate that id after metadata
+     hooks finish, so reentrant submission cannot skip a registration gap.

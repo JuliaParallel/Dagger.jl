@@ -9,6 +9,19 @@ elide_blocksum(x::Matrix{Float64}) = sum(x)
 elide_slow_throws(x::Int) = (sleep(0.5); x > 0 ? error("elide_slow_throws") : x)
 elide_rank() = MPI.Comm_rank(MPI.COMM_WORLD)
 elide_where() = (MPI.Comm_rank(MPI.COMM_WORLD), Threads.threadid())   # concrete, cannot be proven not to throw
+elide_filtered_where() = (MPI.Comm_rank(MPI.COMM_WORLD), Threads.threadid())
+Dagger.iscompatible_func(p::MPIExt.MPIProcessor{Dagger.ThreadProc}, ::Dagger.Options, ::Type{typeof(elide_filtered_where)}) =
+    p.innerProc.tid == last(Dagger.default_pool_tids())
+elide_default_target() = 42
+elide_allow_last(p) = p.innerProc isa Dagger.ThreadProc && p.innerProc.tid == last(Dagger.default_pool_tids())
+Dagger.default_option(::Val{:proclist}, ::Type{typeof(elide_default_target)}) = elide_allow_last
+
+function elide_orphan_state()
+    state = MPIExt.OwnerElisionState(UInt32(0), 0, nothing)
+    @lock MPIExt.OWNER_ELISION_LOCK MPIExt.OWNER_ELISION_STATES[state] = nothing
+    MPIExt.owner_elision_deliver!(0, UInt32(0), ErrorException("orphan elision failure"))
+    return WeakRef(state)
+end
 
 @testset "Owner elision" begin
     cpus = filter(p -> p.innerProc isa Dagger.ThreadProc, mpi_procs())
@@ -253,9 +266,83 @@ elide_where() = (MPI.Comm_rank(MPI.COMM_WORLD), Threads.threadid())   # concrete
             bad = Dagger.@spawn scope=pinned(0) elide_slow_throws(1)
             Dagger.elide_foreign_tasks!(false)
             @test isready(bad)                  # the owner's task was waited for
+            @test_throws Exception fetch(bad)   # old handles work while the switch stays off
+            @test_throws Exception fetch(bad)   # failure is retained for repeated fetches
+            Dagger.check_uniformity!(true)
+            @test fetch(Dagger.@spawn scope=pinned(0) elide_inc(1)) == 2
+            Dagger.check_uniformity!(false)
             Dagger.elide_foreign_tasks!(true)
-            @test_throws Exception fetch(bad)   # and every rank still sees the failure
             @test_throws Exception fetch(Dagger.@spawn scope=pinned(0) Dagger.elide_foreign_tasks!(false))
+        end
+
+        @testset "scoped placement respects processor eligibility" begin
+            target = nranks - 1
+            tasks = [Dagger.@spawn(scope=Dagger.scope(mpi_rank=target), elide_filtered_where()) for _ in 1:8]
+            @test all(w -> first(w) == target, fetch.(tasks))
+            stamped = [(p.rank, p.innerProc.tid) for p in (fetch(t; raw=true).processor for t in tasks)]
+            @test all(==((target, last(Dagger.default_pool_tids()))), stamped)
+            @test allequal(MPI.Allgather(hash(stamped), comm))
+            # A default proclist is applied by the scheduler even when the
+            # caller did not supply it explicitly. Such tasks use full planning.
+            t = Dagger.@spawn scope=Dagger.scope(mpi_rank=target) elide_default_target()
+            @test t.stub === nothing
+            @test t.owner < 0
+            @test fetch(t) == 42
+        end
+
+        @testset "failure lifetime follows handles" begin
+            target = nranks - 1
+            # Earlier failures have warmed the error path. Let the owner submit
+            # first, so its failure arrives before peers register this task.
+            if rank != target
+                deadline = time() + 10
+                while (@lock MPIExt.OWNER_ELISION_LOCK isempty(MPIExt.OWNER_ELISION_EARLY)) && time() < deadline
+                    sleep(0.001)
+                end
+                @test (@lock MPIExt.OWNER_ELISION_LOCK !isempty(MPIExt.OWNER_ELISION_EARLY))
+            end
+            bad = Dagger.@spawn scope=pinned(target) elide_throws(1)
+            @test_throws Exception fetch(bad)
+            @test_throws Exception fetch(bad)
+            state = bad.owner_elision
+            @test state isa MPIExt.OwnerElisionState
+            @test (@atomic state.error) !== nothing
+            # Serialization must reconnect a ref to the live local state rather
+            # than create a snapshot which misses a later failure notification.
+            io = IOBuffer()
+            MPIExt.Serialization.serialize(io, state)
+            seekstart(io)
+            @test MPIExt.Serialization.deserialize(io) === state
+            # A raw failed fetch consumes no generic fetch id on either rank.
+            raw = try
+                fetch(bad; raw=true)
+            catch
+                nothing
+            end
+            @test (raw === nothing) == (rank == target)
+            bad = nothing
+            GC.gc()
+            if rank != target
+                @test raw.handle.owner_elision === state
+                @test_throws Exception MPIExt.mpi_poisonable(raw.handle) do
+                    MPIExt.mpi_check_poison()
+                end
+                @test_throws Exception MPIExt.mpi_poisonable(raw.handle) do
+                    MPIExt.mpi_check_poison()
+                end
+            end
+            @test fetch(Dagger.@spawn scope=pinned(target) elide_inc(2)) == 3
+            # Typed failures are not retained in the relay's ordinary FIFO.
+            relay = MPIExt.bcast_state_for(comm)
+            @test (@lock relay.cond !haskey(relay.slots, (target, state.tid)))
+            @test (@lock MPIExt.OWNER_ELISION_LOCK isempty(MPIExt.OWNER_ELISION_EARLY))
+            orphan = elide_orphan_state()
+            for _ in 1:10
+                GC.gc()
+                orphan.value === nothing && break
+                sleep(0.01)
+            end
+            @test orphan.value === nothing
         end
 
         @testset "later SPMD work is unaffected" begin

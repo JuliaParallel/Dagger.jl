@@ -542,16 +542,26 @@ arg_chunktypes(fargs::Vector) =
     ntuple(i->chunktype(value(fargs[i+1])), length(fargs)-1)
 
 function eager_spawn(spec::DTaskSpec)
+    # A reused/copied Options must not inherit another task's failure lifetime.
+    spec.options._owner_elision = nothing
     # Generate new unlaunched DTask
-    uid = eager_next_id()
     future = ThunkFuture()
     metadata = DTaskMetadata(spec)
+    # Metadata may invoke user hooks. Finish it before taking the id, so a
+    # reentrant root submission cannot advance an acceleration's registration
+    # watermark past a task whose state has not been published yet.
+    uid = eager_next_id()
     # Propagate inferred return type to options
     if isconcretetype(metadata.return_type)
         spec.options.return_type = metadata.return_type
     end
-    return DTask(uid, future, metadata)
+    task = DTask(uid, future, metadata)
+    accel = spec.options.acceleration
+    accel === nothing || prepare_owner_elision!(accel, spec, task)
+    return task
 end
+
+prepare_owner_elision!(::Acceleration, spec, task) = nothing
 
 chunktype(t::DTask) = t.metadata.return_type
 
@@ -565,10 +575,10 @@ Switch owner elision on or off for this process (off by default); see
 changed at run time. Under SPMD every rank must call it with the same value at the
 same point of the program.
 
-Whether a task reports only failures is decided when it runs, so a change of the flag
-first waits until the tasks already submitted have finished (a task submitted under
-the old value that ran under the new one would leave the other ranks waiting for a
-status that never comes). It therefore must not be called from inside a task.
+The result protocol is captured when the task is submitted. Changing the flag
+waits until previously submitted tasks finish, and must not be called from
+inside a task. Existing task and result handles continue to report failures
+after the flag is changed.
 """
 function elide_foreign_tasks!(on::Bool=true)
     if ELIDE_FOREIGN_TASKS[] != on
@@ -603,19 +613,22 @@ elide_task!(::Acceleration, spec, task) = false
 # made the call sites ~90 % of this function's samples. One dispatch here, onto the
 # concrete spec type, leaves everything below statically typed.
 eager_launch!(pair::DTaskPair) = _eager_launch!(pair.spec, pair.task)
-function _eager_launch!(spec::DTaskSpec, task::DTask)
-
+function _try_owner_elision!(spec::DTaskSpec, task::DTask)
     # Tasks this process only has to account for (never run or source data for)
     # skip the thunk entirely
-    if ELIDE_FOREIGN_TASKS[] && !Dagger.in_task()
+    if task.owner_elision !== nothing && !Dagger.in_task()
         # The first real submission starts the eager scheduler, which takes a task
         # id of its own. Elision must not change which process consumes which
         # ids (they feed the uniform MPI tags), so start it here, at the same
         # point in the id sequence, whether or not this task is elided.
         Sch.EAGER_STATE[] === nothing && myid() == 1 && Sch.init_eager()
         accel = spec.options.acceleration
-        accel !== nothing && elide_task!(accel, spec, task) && return
+        accel !== nothing && elide_task!(accel, spec, task) && return true
     end
+    return false
+end
+function _eager_launch!(spec::DTaskSpec, task::DTask)
+    _try_owner_elision!(spec, task) && return
 
     # Assign a name, if specified
     eager_assign_name!(spec, task)
