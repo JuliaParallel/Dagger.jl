@@ -7,6 +7,11 @@ optimality-gap pass and a schedule-cache demonstration.
 
 You run it **once**. There are no re-runs — validate with `--smoke` first.
 
+The harness exits with an error after preserving its diagnostic outputs if no
+measured cells complete, or any measured cell fails verification, reports a
+nonfinite residual, or exceeds its residual gate. The paper-grid command uses
+the same success requirements.
+
 ---
 
 ## 1. Prerequisites (do these on a login node, with network)

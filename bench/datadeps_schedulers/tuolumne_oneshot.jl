@@ -254,11 +254,18 @@ function run_cell(regime, n_nodes, wl, nt, bs, name, seed, ntk, scope)
     end
     wall_ms = (time_ns() - t0) / 1e6
     aot_ms  = timed.last_aot_ns[] / 1e6
-    resid = try last(verify_workload(wl, inputs)) catch; NaN end
+    verification_failed = false
+    resid = try
+        last(verify_workload(wl, inputs))
+    catch e
+        verification_failed = true
+        @warn "CELL VERIFICATION EXCEPTION" regime wl nt bs name seed exception=(e, catch_backtrace())
+        NaN
+    end
     mstat, mobj = name == "JuMPScheduler" ? read_milp_info() : ("", NaN)
     return (; regime, n_nodes, workload=wl, nt, bs, scheduler=name, seed,
             wall_ms, aot_ms, residual=resid, n_tasks=ntk,
-            milp_status=mstat, milp_obj=mobj, failed=false)
+            milp_status=mstat, milp_obj=mobj, failed=verification_failed || !isfinite(resid))
 end
 
 # ---- 7. CSV plumbing --------------------------------------------------------
@@ -396,10 +403,10 @@ function run_smoke()
         for name in ("RoundRobinScheduler", "GreedyScheduler")
             r = run_cell("smoke", 1, wl, nt, bs, name, 1, k, scope)
             gate = RESID_GATE[wl]
-            status = r.failed ? "FAILED" : (r.residual > gate ? "RESID>gate" : "ok")
+            status = r.failed ? "FAILED" : (!isfinite(r.residual) || r.residual > gate ? "RESIDUAL GATE" : "ok")
             @printf("  %-22s wall=%.1fms aot=%.1fms resid=%.2e -> %s\n",
                     name, r.wall_ms, r.aot_ms, r.residual, status)
-            (r.failed || r.residual > gate) && (println("SMOKE: FAIL"); return false)
+            (r.failed || !isfinite(r.residual) || r.residual > gate) && (println("SMOKE: FAIL"); return false)
         end
     catch e
         println("SMOKE: FAIL (exception)"); showerror(stdout, e, catch_backtrace()); println()
@@ -467,7 +474,7 @@ function main()
                 println(io, main_row(r)); push!(all_rows, r)
                 r.failed && (fail_count += 1)
                 gate = RESID_GATE[wl]
-                if !r.failed && isfinite(r.residual) && r.residual > gate
+                if !r.failed && (!isfinite(r.residual) || r.residual > gate)
                     log(@sprintf("    *** RESIDUAL GATE %s %s nt=%d seed=%d resid=%.2e", rtag, name, nt, seed, r.residual))
                     fail_count += 1
                 end
@@ -482,6 +489,13 @@ function main()
         end
         close(io)
         log(@sprintf("REGIME %s done in %.1f min", uppercase(rtag), (time()-rstart)/60))
+    end
+
+    if isempty(all_rows)
+        close(optgap_io)
+        log("FATAL: no measured cells were produced by the selected configurations")
+        write_summary(summary, sha, started, 1)
+        error("Tuolumne benchmark produced no measured cells")
     end
 
     # Cache demo runs only if this partition includes cholesky (the demo config)
@@ -503,6 +517,8 @@ function main()
     write_summary(summary, sha, started, fail_count)
     log(@sprintf("ALL DONE. %d cells, %d flagged/failed. Elapsed %.1f min.",
                  length(all_rows), fail_count, (now()-started).value/60000))
+    fail_count == 0 || error("Tuolumne benchmark finished with $fail_count failed or invalid cells")
+    return nothing
 end
 
 # ---- 12. Aggregates ---------------------------------------------------------
