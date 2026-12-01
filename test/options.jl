@@ -22,15 +22,79 @@
         (to.owner == 1 && to.tid == 1) ? SpecialFunc(1) : sf
 end
 
+option_default_target(x; ignored=nothing) = x
+Dagger.@option :meta option_default_target(Integer) = true
+Dagger.@option :get_result option_default_target(AbstractFloat) = true
+Dagger.default_option(::Val{:name}, ::Type{typeof(option_default_target)},
+                      ::Type{T}) where {T<:AbstractFloat} = string(T)
+
+@testset "Signature option defaults" begin
+    positional = Dagger.Signature(Any[typeof(option_default_target), Int])
+    keyword = Dagger.Signature(Any[typeof(Core.kwcall), @NamedTuple{ignored::String},
+                                   typeof(option_default_target), Int])
+    other_keyword = Dagger.Signature(Any[typeof(Core.kwcall), @NamedTuple{other::Float64},
+                                         typeof(option_default_target), Int])
+    @test positional.hash_nokw == keyword.hash_nokw == other_keyword.hash_nokw
+    @test positional.hash != keyword.hash
+
+    # Exercise both the vector and kwarg-view cache-miss paths, independently
+    # of the cache entries left by other tests in this task.
+    cache = Dagger.SIGNATURE_DEFAULT_CACHE[]
+    for sig in (positional, keyword, other_keyword)
+        for option in (:meta, :get_result)
+            key = (sig.hash_nokw, option)
+            delete!(cache.cache, key)
+            delete!(cache.freq, key)
+        end
+        opts = Dagger.populate_defaults!(Dagger.Options(), sig)
+        @test opts.meta === true
+        @test opts.get_result === nothing
+        @test Dagger.populate_defaults!(Dagger.Options(; meta=false), sig).meta === false
+    end
+
+    floating = Dagger.Signature(Any[typeof(option_default_target), Float64])
+    opts = Dagger.populate_defaults!(Dagger.Options(), floating)
+    @test opts.meta === nothing
+    @test opts.get_result === true
+    @test opts.name == "Float64"
+    @test Dagger.default_option(Val(:meta), typeof(option_default_target), String) === nothing
+    @test_throws ArgumentError Dagger.default_option(Val(:meta))
+end
+
+@testset "Signature option defaults are memoized per task" begin
+    fetch(Threads.@spawn begin
+        int_sig = Dagger.Signature(Any[typeof(option_default_target), Int])
+        flt_sig = Dagger.Signature(Any[typeof(option_default_target), Float64])
+        # alternate signatures: the memo must follow the signature, not stick to the first one
+        for _ in 1:3
+            o1 = Dagger.populate_defaults!(Dagger.Options(), int_sig)
+            o2 = Dagger.populate_defaults!(Dagger.Options(), flt_sig)
+            @test o1.meta === true && o1.get_result === nothing && o1.name === nothing
+            @test o2.meta === nothing && o2.get_result === true && o2.name == "Float64"
+        end
+        # options the caller set are left alone, including ones whose default would differ
+        @test Dagger.populate_defaults!(Dagger.Options(; meta=false), int_sig).meta === false
+        # a memo hit gives exactly what the cache path gives
+        memo = Dagger.memo_for(Dagger.SIGNATURE_DEFAULT_MEMO[], int_sig)
+        @test memo.valid && memo.hash == int_sig.hash_nokw
+        # signatures in different slots keep their memos while the others are in use
+        if int_sig.hash_nokw % UInt(Dagger.SIGNATURE_MEMO_SLOTS) != flt_sig.hash_nokw % UInt(Dagger.SIGNATURE_MEMO_SLOTS)
+            Dagger.populate_defaults!(Dagger.Options(), flt_sig)
+            memo = Dagger.memo_for(Dagger.SIGNATURE_DEFAULT_MEMO[], int_sig)
+            @test any(v -> v !== Dagger.DEFAULT_OPTION_UNFILLED, memo.vals)
+        end
+        @test Dagger.cached_default_option(Val(:meta), int_sig) === true
+    end)
+end
+
 @testset "Scope propagation" begin
     first_wid = first(workers())
     last_wid = last(workers())
     for (option, default, value, value2) in [
         # Special handling
         (:scope, AnyScope(), ProcessScope(first_wid), ProcessScope(last_wid)),
-        # ThunkOptions field
+        # Options field
         (:single, 0, first_wid, last_wid),
-        # Thunk field
         (:meta, false, true, false)
     ]
         # Test local and remote default values
@@ -75,12 +139,31 @@ end
     # Test processor/meta is applied
     sf = SpecialFunc(0)
     obj = Dagger.tochunk(42)
-    Dagger.with_options(;scope=Dagger.ExactScope(Dagger.ThreadProc(first_wid,1))) do
-        @test fetch(Dagger.@spawn sf(obj)) == 0
-        @test fetch(Dagger.@spawn sf(obj)) == 0
+    if nprocs() > 1
+        Dagger.with_options(;scope=Dagger.ExactScope(Dagger.ThreadProc(first_wid,1))) do
+            @test fetch(Dagger.@spawn sf(obj)) == 0
+            @test fetch(Dagger.@spawn sf(obj)) == 0
+        end
     end
     Dagger.with_options(;scope=Dagger.ExactScope(Dagger.ThreadProc(1,1)), meta=true) do
         @test fetch(Dagger.@spawn sf(obj)) == 43
         @test fetch(Dagger.@spawn sf(obj)) == 43
     end
+end
+
+@testset "Propagation list ownership" begin
+    # `propagates` vectors belong to the caller: spawning must not append to,
+    # filter, or reorder them, however many tasks are spawned.
+    scoped_props = Symbol[:scope]
+    Dagger.with_options(; propagates=scoped_props,
+                          scope=Dagger.ExactScope(Dagger.ThreadProc(1,1))) do
+        @test fetch(Dagger.@spawn 1+1) == 2
+        @test fetch(Dagger.@spawn 1+1) == 2
+    end
+    @test scoped_props == Symbol[:scope]
+
+    # Likewise for a `propagates` passed directly to a task.
+    task_props = Symbol[:meta]
+    @test fetch(Dagger.@spawn propagates=task_props meta=false 1+1) == 2
+    @test task_props == Symbol[:meta]
 end

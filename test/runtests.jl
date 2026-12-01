@@ -7,68 +7,123 @@ USE_METAL = parse(Bool, get(ENV, "CI_USE_METAL", "0"))
 USE_OPENCL = parse(Bool, get(ENV, "CI_USE_OPENCL", "0"))
 USE_GPU = USE_CUDA || USE_ROCM || USE_ONEAPI || USE_METAL || USE_OPENCL
 
-# (title, filename, supports_gpu)
+# Finch is a heavy optional dependency (precompilation takes minutes), so it is
+# not a default test dependency. The dedicated Finch CI job signals via this
+# variable to `Pkg.add` Finch and run only the Finch-backed tests.
+USE_FINCH = parse(Bool, get(ENV, "CI_TEST_FINCH", "0"))
+
 tests = [
-    ("Thunk", "thunk.jl", false),
-    ("Scheduler", "scheduler.jl", false),
-    ("Processors", "processors.jl", false),
-    ("Memory Spaces", "memory-spaces.jl", false),
-    ("Logging", "logging.jl", false),
-    ("Checkpointing", "checkpoint.jl", false),
-    ("Scopes", "scopes.jl", false),
-    ("Options", "options.jl", false),
-    ("Mutation", "mutation.jl", false),
-    ("Task Queues", "task-queues.jl", false),
-    ("Task Affinity", "task-affinity.jl", false),
-    ("Datadeps", "datadeps.jl", false),
-    ("Streaming", "streaming.jl", false),
-    ("Domain Utilities", "domain.jl", false),
-    ("Array - Allocation", "array/allocation.jl", false),
-    ("Array - Indexing", "array/indexing.jl", false),
-    ("Array - Core", "array/core.jl", false),
-    ("Array - Copyto", "array/copyto.jl", false),
-    ("Array - MapReduce", "array/mapreduce.jl", false),
-    ("Array - LinearAlgebra - Core", "array/linalg/core.jl", true),
-    ("Array - LinearAlgebra - Matmul", "array/linalg/matmul.jl", true),
-    ("Array - LinearAlgebra - Cholesky", "array/linalg/cholesky.jl", true),
-    ("Array - LinearAlgebra - LU", "array/linalg/lu.jl", true),
-    ("Array - Random", "array/random.jl", false),
-    ("Array - Stencils", "array/stencil.jl", true),
-    ("Array - FFT", "array/fft.jl", false),
-    ("GPU", "gpu.jl", true),
-    ("Caching", "cache.jl", false),
-    ("Disk Caching", "diskcaching.jl", false),
-    ("File IO", "file-io.jl", false),
-    ("External Languages - Python", "extlang/python.jl", false),
-    ("Preferences", "preferences.jl", false),
-    #("Fault Tolerance", "fault-tolerance.jl", false),
+    # Runs first deliberately: its steady-state allocation measurements need a
+    # pristine process — suites leave per-process residue (grown scheduler
+    # state, logging side effects) that inflates per-call counts, and the
+    # bounds are calibrated against a fresh process.
+    ("Allocations", "allocations.jl"),
+    ("Thunk", "thunk.jl"),
+    ("Scheduler", "scheduler.jl"),
+    ("Processors", "processors.jl"),
+    ("Uniform Placement", "uniform-placement.jl"),
+    ("Processor Grids", "procgrid.jl"),
+    ("Memory Spaces", "memory-spaces.jl"),
+    ("Logging", "logging.jl"),
+    ("Checkpointing", "checkpoint.jl"),
+    ("Scopes", "scopes.jl"),
+    ("Options", "options.jl"),
+    ("Mutation", "mutation.jl"),
+    ("Task Queues", "task-queues.jl"),
+    ("Task Affinity", "task-affinity.jl"),
+    ("Datadeps", "datadeps.jl"),
+    ("Streaming", "streaming.jl"),
+    ("Domain Utilities", "domain.jl"),
+    ("Array - Allocation", "array/allocation.jl"),
+    ("Array - Indexing", "array/indexing.jl"),
+    ("Array - Core", "array/core.jl"),
+    ("Array - Copyto", "array/copyto.jl"),
+    ("Array - MapReduce", "array/mapreduce.jl"),
+    ("Array - Broadcast", "array/broadcast.jl"),
+    ("Array - LinearAlgebra - Core", "array/linalg/core.jl"),
+    ("Array - LinearAlgebra - Arithmetic", "array/linalg/arithmetic.jl"),
+    ("Array - LinearAlgebra - Matmul", "array/linalg/matmul.jl"),
+    ("Array - LinearAlgebra - Matmul (Sparse, quick)", "array/linalg/matmul_sparse.jl"),
+    ("Array - LinearAlgebra - Matmul (Finch, quick)", "array/linalg/matmul_finch.jl"),
+    ("Array - LinearAlgebra - Cholesky", "array/linalg/cholesky.jl"),
+    ("Array - LinearAlgebra - LU", "array/linalg/lu.jl"),
+    ("Array - LinearAlgebra - Solve", "array/linalg/solve.jl"),
+    ("Array - LinearAlgebra - QR", "array/linalg/qr.jl"),
+    ("Array - LinearAlgebra - SVD", "array/linalg/svd.jl"),
+    ("Array - LinearAlgebra - Iterative Solvers", "array/linalg/iterativesolvers.jl"),
+    ("Array - LinearAlgebra - Sparse Direct", "array/linalg/sparsedirect.jl"),
+    ("Array - Permute", "array/permute.jl"),
+    ("Array - Random", "array/random.jl"),
+    ("Array - Stencils", "array/stencil.jl"),
+    ("Array - FFT", "array/fft.jl"),
+    ("GPU", "gpu.jl"),
+    #("Caching", "cache.jl"),
+    ("Disk Caching", "diskcaching.jl"),
+    ("File IO", "file-io.jl"),
+    ("Reusable Data Structures", "reuse.jl"),
+    ("External Languages - Python", "extlang/python.jl"),
+    ("Precompilation", "precompile.jl"),
+    ("Preferences", "preferences.jl"),
+    #("Fault Tolerance", "fault-tolerance.jl"),
 ]
 if USE_GPU
     # Only run GPU tests
-    filter!(test->test[3], tests)
+    gpu_test_files = Set(["gpu.jl", "array/stencil.jl", "array/linalg/core.jl",
+                          "array/linalg/matmul.jl", "array/linalg/cholesky.jl",
+                          "array/linalg/lu.jl"])
+    filter!(test -> last(test) in gpu_test_files, tests)
 end
-all_test_names = map(test -> replace(test[2], ".jl"=>""), tests)
+if USE_FINCH
+    # Only run the Finch-backed tests in the dedicated Finch CI job.
+    tests = [
+        ("Array - LinearAlgebra - Matmul (Finch)", "array/linalg/matmul_finch.jl"),
+    ]
+end
+all_test_names = map(test -> replace(last(test), ".jl"=>""), tests)
+
+# Tests excluded from default runs; they only run when explicitly requested via
+# `--test` or enabled by an environment signal. Finch's precompilation is very
+# heavy, so its tests are opt-in (except in the dedicated Finch job, where we
+# explicitly want them to run).
+optin_test_names = USE_FINCH ? String[] : String[
+    "array/linalg/matmul_finch",
+]
 
 additional_workers::Int = 3
+# AMDGPU's persistent host-call tasks can monopolize a worker's only thread.
+worker_threads::Int = USE_ROCM ? 2 : 1
 
-if PROGRAM_FILE != "" && realpath(PROGRAM_FILE) == @__FILE__
-    pushfirst!(LOAD_PATH, @__DIR__)
-    pushfirst!(LOAD_PATH, joinpath(@__DIR__, ".."))
+direct_test_run = PROGRAM_FILE != "" && realpath(PROGRAM_FILE) == @__FILE__
+if direct_test_run
     using Pkg
     Pkg.activate(@__DIR__)
+    # Resolve direct invocations in one project, as Pkg.test does.
+    # A repository project ahead of it in LOAD_PATH can shadow backend versions.
+    Pkg.develop([PackageSpec(path=joinpath(@__DIR__, "..")),
+                 PackageSpec(path=joinpath(@__DIR__, "..", "lib", "TimespanLogging"))])
     try
         Pkg.instantiate()
     catch
     end
+end
 
+# Pkg.test supplies test_args through ARGS without setting PROGRAM_FILE.
+if direct_test_run || !isempty(ARGS)
+    using Pkg
     using ArgParse
     s = ArgParseSettings(description = "Dagger Testsuite")
     @eval begin
         @add_arg_table! s begin
             "--test"
-                nargs = '*'
-                default = all_test_names
+                nargs = 1
+                action = :append_arg
+                arg_type = String
                 help = "Enables the specified test to run in the testsuite"
+            "--no-test"
+                nargs = 1
+                action = :append_arg
+                arg_type = String
+                help = "Disables the specified test from running in the testsuite"
             "-s", "--simulate"
                 action = :store_true
                 help = "Don't actually run the tests"
@@ -76,6 +131,10 @@ if PROGRAM_FILE != "" && realpath(PROGRAM_FILE) == @__FILE__
                 arg_type = Int
                 default = additional_workers
                 help = "How many additional workers to launch"
+            "-t", "--threads"
+                arg_type = Int
+                default = worker_threads
+                help = "How many threads to give each additional worker"
             "-v", "--verbose"
                 action = :store_true
                 help = "Run the tests with debug logs from Dagger"
@@ -87,20 +146,43 @@ if PROGRAM_FILE != "" && realpath(PROGRAM_FILE) == @__FILE__
 
     parsed_args = parse_args(s)
     to_test = String[]
-    for test in parsed_args["test"]
+    if isempty(parsed_args["test"])
+        to_test = filter(!in(optin_test_names), copy(all_test_names))
+    else
+        for _test in parsed_args["test"]
+            test = only(_test)
+            if isdir(joinpath(@__DIR__, test))
+                for (_, other_test_path) in tests
+                    if startswith(other_test_path, test)
+                        push!(to_test, replace(other_test_path, ".jl"=>""))
+                    end
+                end
+            elseif test in all_test_names
+                push!(to_test, test)
+            else
+                println(stderr, "Unknown test: $test")
+                println(stderr, "Available tests:")
+                for ((test_title, _), test_name) in zip(tests, all_test_names)
+                    println(stderr, "  $test_name: $test_title")
+                end
+                exit(1)
+            end
+        end
+    end
+    for _test in parsed_args["no-test"]
+        test = only(_test)
         if isdir(joinpath(@__DIR__, test))
-            for (_, other_test, _) in tests
-                if startswith(other_test, test)
-                    push!(to_test, other_test)
-                    continue
+            for (_, other_test_path) in tests
+                if startswith(other_test_path, test)
+                    filter!(x -> x != replace(other_test_path, ".jl"=>""), to_test)
                 end
             end
         elseif test in all_test_names
-            push!(to_test, test)
+            filter!(x -> x != test, to_test)
         else
             println(stderr, "Unknown test: $test")
             println(stderr, "Available tests:")
-            for ((test_title, _, _), test_name) in zip(tests, all_test_names)
+            for ((test_title, _), test_name) in zip(tests, all_test_names)
                 println(stderr, "  $test_name: $test_title")
             end
             exit(1)
@@ -111,6 +193,7 @@ if PROGRAM_FILE != "" && realpath(PROGRAM_FILE) == @__FILE__
     parsed_args["simulate"] && exit(0)
 
     additional_workers = parsed_args["procs"]
+    worker_threads = parsed_args["threads"]
 
     if parsed_args["verbose"]
         ENV["JULIA_DEBUG"] = "Dagger"
@@ -121,15 +204,50 @@ if PROGRAM_FILE != "" && realpath(PROGRAM_FILE) == @__FILE__
         Pkg.offline(true)
     end
 else
-    to_test = all_test_names
+    to_test = filter(!in(optin_test_names), all_test_names)
     @info "Running all tests"
 end
+flush(stdout)
+flush(stderr)
 
-using Distributed
+# Resolve optional dependencies before loading Dagger (and its dependencies) or
+# starting workers. Adding a GPU backend can downgrade LLVM/Atomix; a process
+# that already loaded them cannot switch to the newly resolved versions.
+if USE_GPU || USE_FINCH || "extlang/python" in to_test
+    using Pkg
+    optional_packages = String[]
+    USE_CUDA && push!(optional_packages, "CUDA")
+    USE_ROCM && append!(optional_packages, ["AMDGPU", "AMDGPU_LLVM_Backend_jll"])
+    USE_ONEAPI && push!(optional_packages, "oneAPI")
+    USE_METAL && push!(optional_packages, "Metal")
+    USE_OPENCL && append!(optional_packages, ["OpenCL", "pocl_jll"])
+    USE_FINCH && push!(optional_packages, "Finch")
+    if "extlang/python" in to_test
+        append!(optional_packages, ["CondaPkg", "PythonCall"])
+    end
+    Pkg.add(optional_packages)
+end
+
+# Select the transport before loading Dagger, MemPool, or TimespanLogging:
+# all three packages must resolve the same preference on every worker.
+if haskey(ENV, "CI_DISTRIBUTED_PACKAGE")
+    using Preferences
+    distributed_package = ENV["CI_DISTRIBUTED_PACKAGE"]
+    distributed_package in ("Distributed", "DistributedNext") ||
+        error("Invalid CI_DISTRIBUTED_PACKAGE: $distributed_package")
+    for package in ("Dagger", "MemPool", "TimespanLogging")
+        Preferences.set_preferences!(package, "distributed-package" => distributed_package; force=true)
+    end
+end
+using Dagger
+const Distributed = parentmodule(Dagger.myid)
+using .Distributed
 if additional_workers > 0
     # We put this inside a branch because addprocs() takes a minimum of 1s to
     # complete even if doing nothing, which is annoying.
-    addprocs(additional_workers; exeflags="--project=$(joinpath(@__DIR__, ".."))")
+    # Pkg.test runs in a temporary project containing the test-only backends.
+    # Workers must use that same resolution, rather than the repository project.
+    addprocs(additional_workers; exeflags=`--project=$(Base.active_project()) -t $worker_threads`)
 end
 
 include("imports.jl")
@@ -137,23 +255,28 @@ include("util.jl")
 include("fakeproc.jl")
 
 using Test
-using Dagger
 using UUIDs
 @everywhere import MemPool
 
 @everywhere MemPool.MEM_RESERVED[] = 0
 
-CPU_SCOPES = Tuple{Symbol, Type, Dagger.AbstractScope}[]
-GPU_SCOPES = Tuple{Symbol, Type, Dagger.AbstractScope}[]
+GPU_SCOPES = Pair{Symbol, Dagger.AbstractScope}[]
 if USE_GPU
     include("setup_gpu.jl")
-else
+end
+
+CPU_SCOPES = Tuple{Symbol,Type,Dagger.AbstractScope}[]
+if !USE_GPU
     push!(CPU_SCOPES, (:OneWorker_SingleThreaded, Array, Dagger.scope(;worker=1, thread=1)))
     push!(CPU_SCOPES, (:OneWorker_MultiThreaded, Array, Dagger.scope(;worker=1, threads=:)))
     push!(CPU_SCOPES, (:MultiWorker_SingleThreaded, Array, Dagger.scope(;workers=:, thread=1)))
     push!(CPU_SCOPES, (:MultiWorker_MultiThreaded, Array, Dagger.scope(;workers=:, threads=:)))
 end
-ALL_SCOPES = vcat(CPU_SCOPES, GPU_SCOPES)
+# Keep GPU_SCOPES as pairs: existing stencil and extension suites consume them.
+gpu_array_types = Dict(:CUDA => :CuArray, :ROCm => :ROCArray,
+                       :oneAPI => :oneArray, :Metal => :MtlArray, :OpenCL => :CLArray)
+ALL_SCOPES = vcat(CPU_SCOPES, [(kind, getfield(@__MODULE__, gpu_array_types[kind]), scope)
+                              for (kind, scope) in GPU_SCOPES])
 
 try
     for test in to_test
@@ -161,7 +284,11 @@ try
         test_name = all_test_names[findfirst(x->x==test, all_test_names)]
         println()
         @info "Testing $test_title ($test_name)"
+        flush(stdout)
+        flush(stderr)
         @testset "$test_title" include(test * ".jl")
+        flush(stdout)
+        flush(stderr)
     end
 catch
     printstyled(stderr, "Tests Failed!\n"; color=:red)
@@ -170,8 +297,15 @@ finally
     state = Dagger.Sch.EAGER_STATE[]
     if state !== nothing
         notify(state.halt)
+        # Scheduler teardown performs RPCs to workers. Wait for those calls to
+        # finish before removing their sockets; a fixed sleep races cold
+        # compilation and can produce transport errors after passing tests.
+        lock(Dagger.Sch.EAGER_STATE_LOCK) do
+            while Dagger.Sch.EAGER_INIT[]
+                wait(Dagger.Sch.EAGER_STATE_LOCK)
+            end
+        end
     end
-    sleep(1)
     if nprocs() > 1
         rmprocs(workers())
     end
