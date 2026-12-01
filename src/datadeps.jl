@@ -136,9 +136,6 @@ struct DataDepsNonAliasingState
     end
 end
 struct DeferralState
-    # The map of DTask to DTaskSpec
-    task_to_spec::Dict{DTask,DTaskSpec}
-
     # The set of not yet fulfilled tasks upstream/downstream of a given task
     waiting_upstream::Dict{DTask,Set{DTask}}
     waiting_downstream::Dict{DTask,Set{DTask}}
@@ -153,14 +150,12 @@ struct DeferralState
     tasks::IdDict{DTask,Task}
 
     function DeferralState()
-        task_to_spec = Dict{DTask,DTaskSpec}()
         waiting_upstream = Dict{DTask,Set{DTask}}()
         waiting_downstream = Dict{DTask,Set{DTask}}()
         cond = Threads.Condition()
         ready = Set{DTask}()
         tasks = IdDict{DTask,Task}()
-        return new(task_to_spec,
-                   waiting_upstream, waiting_downstream,
+        return new(waiting_upstream, waiting_downstream,
                    cond, ready, tasks)
     end
 end
@@ -294,7 +289,6 @@ function must_defer!(state::DataDepsState, spec::DTaskSpec, task::DTask)
     end
     if !isempty(upstreams)
         dstate = state.deferral_state
-        dstate.task_to_spec[task] = spec
         dstate.waiting_upstream[task] = upstreams
         for upstream in upstreams
             push!(get!(Set{DTask}, dstate.waiting_downstream, upstream), task)
@@ -342,12 +336,11 @@ end
 "Waits for deferred tasks to become unblocked."
 function wait_deferrals!(state::DataDepsState)
     dstate = state.deferral_state
-    specs_tasks = Vector{Pair{DTaskSpec,DTask}}()
 
     @label wait
 
     if isempty(dstate.waiting_upstream)
-        return specs_tasks
+        return
     end
 
     # Wait for upstreams to become ready
@@ -360,7 +353,9 @@ function wait_deferrals!(state::DataDepsState)
         return ready
     end
 
-    # Find deferred downstreams that are now ready
+    # The controller retains the original task vector and resume index.
+    # We only need to report that its blocked task can be planned again.
+    unblocked = false
     for upstream in ready
         @assert istaskdone(upstream)
         downstreams = dstate.waiting_downstream[upstream]
@@ -371,21 +366,14 @@ function wait_deferrals!(state::DataDepsState)
             if isempty(dstate.waiting_upstream[downstream])
                 @dagdebug nothing :spawn_datadeps "Undeferring task UID $(downstream.uid)"
                 delete!(dstate.waiting_upstream, downstream)
-                push!(specs_tasks, dstate.task_to_spec[downstream] => downstream)
-                delete!(dstate.task_to_spec, downstream)
+                unblocked = true
             end
         end
         delete!(dstate.tasks, upstream)
     end
 
-    if isempty(specs_tasks)
-        @goto wait
-    end
-
-    # Sort tasks by sequential ordering
-    sort!(specs_tasks, by=task->task[2].uid)
-
-    return specs_tasks
+    unblocked || @goto wait
+    return
 end
 
 # Aliasing state setup
@@ -681,21 +669,30 @@ function distribute_tasks!(queue::DataDepsTaskQueue)
     proc_idx = 1
     pressures = Dict{Processor,Int}()
     specs_tasks = queue.seen_tasks[task_order]
-    while !isempty(specs_tasks)
-        write_num, proc_idx = distribute_tasks_launch!(queue, state, sstate, all_procs, exec_spaces, specs_tasks, write_num, proc_idx, pressures)
-        specs_tasks = wait_deferrals!(state)
+    next_task = 1
+    while next_task <= length(specs_tasks)
+        write_num, proc_idx, next_task = distribute_tasks_launch!(queue, state, sstate, all_procs, exec_spaces, specs_tasks, write_num, proc_idx, pressures, next_task)
+        if next_task <= length(specs_tasks)
+            wait_deferrals!(state)
+        end
     end
     distribute_tasks_copy_back!(queue, state, sstate, all_procs, exec_spaces, specs_tasks, write_num, proc_idx, pressures)
 end
-function distribute_tasks_launch!(queue::DataDepsTaskQueue, state::DataDepsState, sstate::DataDepsSchedulerState, all_procs, exec_spaces, specs_tasks, write_num, proc_idx, pressures)
+function distribute_tasks_launch!(queue::DataDepsTaskQueue, state::DataDepsState, sstate::DataDepsSchedulerState, all_procs, exec_spaces, specs_tasks, write_num, proc_idx, pressures, start_idx::Int=1)
     astate = state.alias_state
 
     upper_queue = get_options(:task_queue)
 
-    for (spec, task) in specs_tasks
+    for idx in start_idx:length(specs_tasks)
+        spec, task = specs_tasks[idx]
         # Check if this task must be deferred
         if must_defer!(state, spec, task)
-            continue
+            # Preserve submission ordering while this task's aliasing is
+            # unknown. Launching later tasks now could make them its writers
+            # and reverse their eventual effects when this task resumes.
+            # Resume this same vector at this index once the inputs finish;
+            # repeatedly copying the remaining suffix would be quadratic.
+            return write_num, proc_idx, idx
         end
 
         # Populate all task dependencies
@@ -976,7 +973,7 @@ function distribute_tasks_launch!(queue::DataDepsTaskQueue, state::DataDepsState
         proc_idx = mod1(proc_idx + 1, length(all_procs))
     end
 
-    return write_num, proc_idx
+    return write_num, proc_idx, length(specs_tasks) + 1
 end
 function distribute_tasks_copy_back!(queue::DataDepsTaskQueue, state::DataDepsState, sstate::DataDepsSchedulerState, all_procs, exec_spaces, specs_tasks, write_num, proc_idx, pressures)
     astate = state.alias_state
@@ -1107,6 +1104,9 @@ With `launch_wait=true`, bulk submission is used when every `DTask` argument
 is ready. Regions with unfinished task arguments submit progressively, so
 their producers can finish while planning waits. An enclosing explicit
 `spawn_bulk` must not buffer producers that the region needs to finish.
+
+Later tasks remain unplanned while an earlier task has unfinished inputs,
+preserving dependency order without guessing the unfinished values' aliasing.
 
 The keyword argument `traversal` controls the order that tasks are launched by
 the scheduler, and may be set to `:bfs` or `:dfs` for Breadth-First Scheduling

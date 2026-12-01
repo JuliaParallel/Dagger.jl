@@ -54,6 +54,28 @@ end
         @test observer.singles >= 2
     end
 
+    @testset "a deferred write stays before the following write" begin
+        for launch_wait in (false, true)
+            gate = Base.Event()
+            started = Threads.Atomic{Bool}(false)
+            producer = Dagger.@spawn (() -> (started[] = true; wait(gate); 1))()
+            @test timedwait(() -> started[], 20) === :ok
+            X = [0]
+            caller = Threads.@spawn Dagger.spawn_datadeps(; launch_wait) do
+                Dagger.@spawn setindex!(InOut(X), producer, 1)
+                Dagger.@spawn fill!(InOut(X), 2)
+                :body_result
+            end
+            try
+                @test timedwait(() -> istaskdone(caller), 0.5) === :timed_out
+            finally
+                notify(gate)
+            end
+            @test deferral_test_fetch(caller) === :body_result
+            @test X == [2]
+        end
+    end
+
     @testset "an unfinished producer's failure is observable" begin
         gate = Base.Event()
         started = Threads.Atomic{Bool}(false)
