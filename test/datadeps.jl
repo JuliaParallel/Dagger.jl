@@ -1258,6 +1258,7 @@ end
 
 include("noaliasing_defs.jl")
 @testset "Bounded escaped-storage inspection" test_noaliasing_retention_budget()
+@testset "Pending handles retain escaped storage" test_noaliasing_pending_handles()
 
 # The same bodies run under MPI from test/mpi/noaliasing_args.jl.
 @testset "NoAliasing Arguments" begin

@@ -213,3 +213,56 @@ function test_noaliasing_retention_budget()
     @test Dagger.retains_unkeyed_storage(Vector{Any}(undef, 1000), payload)
     @test Dagger.retains_unkeyed_storage(noalias_retention_dag(22), noalias_retention_dag(22))
 end
+
+@everywhere begin
+    mutable struct NoAliasOpaqueHolder
+        key::UInt
+    end
+    const NOALIAS_OPAQUE_ROOTS = Dict{UInt,Any}()
+end
+
+@everywhere function noalias_pending_return(payload, started, gate)
+    notify(started)
+    Dagger.Sch.thunk_yield() do
+        wait(gate)
+    end
+    return payload
+end
+
+function test_noaliasing_pending_handles()
+    # This local graph uses the Distributed backend on every MPI rank too:
+    # asynchronous handles are inspected without collective fetches or waits.
+    Dagger.with_options(; acceleration=Dagger.DistributedAcceleration()) do
+        payload = Dagger.alloc_libc_array(NoAliasTile, 8)
+        fill!(payload, NoAliasTile(1.0, 1))
+        started = Base.Event()
+        gate = Base.Event()
+        child = Dagger.@spawn scope=Dagger.scope(worker=1) noalias_pending_return(payload, started, gate)
+        holder = NoAliasOpaqueHolder(UInt(0))
+        holder.key = objectid(holder)
+        NOALIAS_OPAQUE_ROOTS[holder.key] = payload
+        try
+            wait(started)
+            @test !istaskdone(child)
+            @test Dagger.retains_unkeyed_storage(child, payload)
+            @test Dagger.retains_unkeyed_storage((child,), payload)
+            @test Dagger.retains_unkeyed_storage((holder,), payload)
+            @test NOALIAS_OPAQUE_ROOTS[holder.key] === payload
+            ref = Dagger.MemPool.poolset(payload)
+            @test Dagger.retains_unkeyed_storage((ref,), payload)
+            future = Dagger.ThunkFuture()
+            @test Dagger.retains_unkeyed_storage(future, payload)
+            @test Dagger.retains_unkeyed_storage(future.future, payload)
+            @static if isdefined(Dagger.MemPool, :DFuture) && isdefined(Dagger.MemPool, :DEvent)
+                @test Dagger.retains_unkeyed_storage(future.future.event, payload)
+            end
+            put!(future, payload)
+            @test fetch(future; move_value=false) === payload
+        finally
+            delete!(NOALIAS_OPAQUE_ROOTS, holder.key)
+            notify(gate)
+            @test fetch(child) === payload
+            Dagger.unsafe_free!(payload)
+        end
+    end
+end

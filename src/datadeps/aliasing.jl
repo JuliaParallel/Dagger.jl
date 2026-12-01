@@ -1650,6 +1650,14 @@ end
 
 const UNKEYED_RETENTION_BUDGET = 256
 
+# These handles can own values or pending work through storage that field
+# reflection cannot follow. Inspecting or waiting for them is not cleanup work.
+opaque_retention_owner(x) =
+    x isa Union{DTask,Thunk,ThunkFuture,DFuture,DRef,FileRef,Future,RemoteChannel,Task,Channel}
+@static if isdefined(MemPool, :DEvent)
+    opaque_retention_owner(::MemPool.DEvent) = true
+end
+
 function free_unkeyed_copy!(copy::Chunk, results...)
     payload = unwrap(copy)
     budget = UNKEYED_RETENTION_BUDGET
@@ -1681,8 +1689,9 @@ function unkeyed_retention_budget(result, payload, depth::Int, budget::Int)::Int
     end
     (budget <= 0 || depth >= 128) && return -1
     budget -= 1
+    opaque_retention_owner(result) && return -1
     if result isa Chunk
-        is_local(current_acceleration(), processor(result)) || return budget
+        is_local(current_acceleration(), processor(result)) || return -1
         return unkeyed_retention_budget(unwrap(result), payload, depth + 1, budget)
     elseif result isa AbstractArray
         if payload isa AbstractArray && Base.mightalias(result, payload)
@@ -1706,6 +1715,12 @@ function unkeyed_retention_budget(result, payload, depth::Int, budget::Int)::Int
         end
     elseif !(isbits(result) || result isa Union{String,Symbol,Type,Module})
         T = typeof(result)
+        if ismutabletype(T)
+            mod = parentmodule(T)
+            # A foreign mutable value can own Julia storage through native or
+            # pool tables even when its visible fields contain only IDs.
+            (mod === Core || mod === Base) || return -1
+        end
         isstructtype(T) || return budget
         for i in 1:fieldcount(T)
             child = isdefined(result, i) ? getfield(result, i) : nothing

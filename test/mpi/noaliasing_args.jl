@@ -4,6 +4,7 @@
 
 include(joinpath(@__DIR__, "..", "noaliasing_defs.jl"))
 @testset "Bounded escaped-storage inspection" test_noaliasing_retention_budget()
+@testset "Pending handles retain escaped storage" test_noaliasing_pending_handles()
 
 @testset "NoAliasing Arguments" begin
     # Two values per rank, so that distinct values meet in one memory space.

@@ -1314,3 +1314,13 @@ this section verbatim). Each entry is one bullet starting with `- `.
      Even `===` can recursively compare non-bits immutable aggregates: avoid
      that comparison for matching immutable payload/result types and retain
      conservatively instead.
+
+117. **An owning handle's fields do not reveal all the storage it retains.**
+     A pending `DTask` can keep an argument alive in its running work and return
+     it later, while its `DFuture`/`DRef` fields expose only pool identifiers.
+     Reflecting those fields claimed that the input did not escape, and a
+     Datadeps cleanup could free it while the child still used it. Treat known
+     work/future/pool/channel handles, foreign mutable values and nonlocal
+     chunks conservatively; do not block on pending work or load remote
+     storage merely to decide a free. Native and third-party objects can root
+     Julia storage through private tables without any visible field reference.
