@@ -1217,3 +1217,33 @@ this section verbatim). Each entry is one bullet starting with `- `.
     the protocol alone is not enough for them. Test with a remote reader
     *and* a remote writer, in both orders: in one process every slot is the
     argument itself, so none of this is visible.
+
+109. **Plain mutable task arguments are private after remote serialization.**
+    Several tasks sent to one Distributed worker each receive their own copy
+    of an ordinary atomic counter or results vector. A self-scheduling loop
+    then repeats every index and loses reduction partials. Create shared state
+    once in a producer on the target worker and pass that task to every
+    consumer, so they resolve one chunk. Test remote scopes as well as local
+    shared-memory execution.
+
+110. **Clamp oversized loop chunks before advancing an atomic counter.**
+    With two iterations and `chunk=typemax(Int)`, exhausted workers wrapped
+    the shared counter negative and ran indices twice (six iterations in
+    total). A chunk larger than the whole loop is equivalent to the loop
+    length. Clamp it before converting to Int; this also handles a positive
+    BigInt chunk without a needless conversion error.
+
+111. **A blocking loop must join sibling workers before rethrowing a failure.**
+    A comprehension of `fetch` calls stops at its first exception. Other
+    workers can then keep touching the caller's data after the blocking API
+    has returned. Preserve the fast success path, but wait for every worker
+    on the failure path before rethrowing the original exception. A gated
+    sibling makes the premature return deterministic in a regression test.
+
+112. **Invalidate derived scopes with the processor list they summarize.**
+     A cached local UnionScope keeps omitting a restored processor even after
+     the MPI child cache refreshes unless the scope is invalidated too. Use
+     the child-cache lock for scope lookup, construction, publication and
+     invalidation: separate locks allow an old build to repopulate after a
+     refresh. Test callback removal/restoration with an explicit child refresh
+     so the regression isolates the derived cache's lifecycle.
