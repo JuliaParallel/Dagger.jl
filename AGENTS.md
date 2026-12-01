@@ -1301,3 +1301,18 @@ this section verbatim). Each entry is one bullet starting with `- `.
     the scheduler's function/argument types. Otherwise a logically compatible
     selected processor can execute on an incompatible physical thread. Test
     restrictive hooks while their sole eligible thread is busy.
+
+116. **Stolen Python work still needs Python's GIL.** The CPU work stealer's
+    broad compatibility predicate can select a Python callable even though
+    direct placement prefers `PythonProcessor`. Registering only default-pool
+    CPU threads exposes this when the GIL belongs to interactive thread 1.
+    Delegate typed `ThreadProc`/`Py` execution to the GIL-safe Python executor,
+    retaining CPU profiling and exception handling. Use a private result per
+    offloaded call: PythonCall's shared reply channel can mix concurrent or
+    cancelled callers, and its error printer runs on the receiving thread
+    without the GIL. Remember the interpreter's actual initialization thread
+    rather than assuming thread 1. A one-shot task there can return the original
+    captured exception as a value, without formatting it there. A successful
+    direct-placement test does not exercise the stealing dispatch. Do not give
+    the offloaded task pooled Dagger TLS: cancellation can recycle that metadata
+    while Python is still finishing. Copy only the logging flag and scalar ID.
