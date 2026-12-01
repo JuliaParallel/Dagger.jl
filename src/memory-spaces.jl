@@ -372,7 +372,13 @@ function raw_header_type_known(::Type{T}) where {T}
         trusted = try
             serializer = which(Serialization.serialize, Tuple{Serialization.Serializer{IOBuffer}, T})
             deserializer = which(Serialization.deserialize, Tuple{Serialization.Serializer{IOBuffer}, Type{T}})
-            serializer.module === Serialization && deserializer.module === Serialization
+            # Module ownership alone is insufficient: packages can define
+            # their codecs with @eval Serialization. Standard codec methods
+            # must also come from the generic codec's stdlib source file.
+            serialize_source = which(Serialization.serialize, Tuple{Serialization.AbstractSerializer, Any}).file
+            deserialize_source = which(Serialization.deserialize, Tuple{Serialization.AbstractSerializer, DataType}).file
+            serializer.module === Serialization && serializer.file === serialize_source &&
+                deserializer.module === Serialization && deserializer.file === deserialize_source
         catch
             false
         end

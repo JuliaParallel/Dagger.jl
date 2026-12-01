@@ -31,6 +31,24 @@ struct LateRawHeader
     key::Int
 end
 
+struct RegistryModuleRawHeader
+    key::Int
+end
+# Defining an extension inside Serialization is valid too; module ownership
+# does not make these methods part of the supported standard codec set.
+@eval Serialization begin
+    function serialize(s::AbstractSerializer, h::Main.RegistryModuleRawHeader)
+        serialize_type(s, Main.RegistryModuleRawHeader)
+        serialize(s, Main.RAW_HEADER_REGISTRY[h.key])
+    end
+    function deserialize(s::AbstractSerializer, ::Type{Main.RegistryModuleRawHeader})
+        a = deserialize(s)
+        key = length(Main.RAW_HEADER_REGISTRY) + 2000
+        Main.RAW_HEADER_REGISTRY[key] = a
+        return Main.RegistryModuleRawHeader(key)
+    end
+end
+
 @testset "Custom header codecs retain one serialization stream" begin
     @test isbitstype(RegistryRawHeader{Int})
     @test isbitstype(NestedBitsRawHeader)
@@ -53,6 +71,11 @@ end
     @test Dagger.inplace_mpi_parts(nested) === nothing
     result = local_roundtrip(nested)
     @test result.a === RAW_HEADER_REGISTRY[result.header.header.key]
+
+    module_header = RegistryRawRoot(a, RegistryModuleRawHeader(1))
+    @test Dagger.inplace_mpi_parts(module_header) === nothing
+    result = local_roundtrip(module_header)
+    @test result.a === RAW_HEADER_REGISTRY[result.header.key]
 
     # The initial reflection answer must not survive a later codec definition.
     late = RegistryRawRoot(a, LateRawHeader(1))
