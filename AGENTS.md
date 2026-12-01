@@ -1217,3 +1217,6 @@ this section verbatim). Each entry is one bullet starting with `- `.
     the protocol alone is not enough for them. Test with a remote reader
     *and* a remote writer, in both orders: in one process every slot is the
     argument itself, so none of this is visible.
+
+
+109. **MPI batch indices must follow the task walk, not a Dict's iteration.** `batch_ainfos` broadcasts answers by vector index. Chunk and argument hashes may include process-local type hashes, so collecting `values(unique_arg_ws)` can put different owners at the same index on different ranks. A two-rank copy followed by `collect` reproduced reciprocal missing-alias answers on master. Reconstruct first-seen argument order from the already ordered task metadata, using reusable membership scratch only for deduplication. Mixed element types and several dependency modifiers for the same chunk must share that ordering too.
