@@ -101,9 +101,21 @@ function build_procgrid(assignment::AssignmentType{N}, sizeA::NTuple{N,Int},
             error("Unsupported assignment symbol: $assignment, use :arbitrary, :blockrow, :blockcol, :cyclicrow or :cycliccol")
         end
     elseif assignment isa AbstractArray{<:Int, N}
-        missingprocs = filter(p -> p ∉ procs(), assignment)
+        available_workers = procs()
+        missingprocs = filter(p -> p ∉ available_workers, assignment)
         isempty(missingprocs) || error("Specified workers are not available: $missingprocs")
-        return DenseProcGrid([ThreadProc(proc, 1) for proc in assignment])
+        if length(assignment) <= 1
+            return DenseProcGrid([first_thread_proc(pid) for pid in assignment])
+        end
+        # Match the grid's element type so repeated entries reuse the same box.
+        first_procs = Dict{Int,Processor}()
+        grid = Array{Processor,N}(undef, size(assignment))
+        for (index, pid) in enumerate(assignment)
+            grid[index] = get!(first_procs, pid) do
+                first_thread_proc(pid)
+            end
+        end
+        return DenseProcGrid{N}(grid)
     elseif assignment isa AbstractArray{<:Processor, N}
         missingprocs = filter(p -> p ∉ availprocs, assignment)
         isempty(missingprocs) || error("Specified processors are not available: $missingprocs")
@@ -121,6 +133,7 @@ function emit_chunk_tasks!(domainchunks, procgrid, eltype::Type{T}, spawn_chunk:
             scope = procgrid === nothing ? default_scope : procgrid_scope(procgrid, I)
             i = LinearIndices(domainchunks)[I]
             tasks[i] = spawn_chunk(scope, I, i)
+            note_chunk_placement!(current_acceleration(), tasks[i], scope)
         end
     end
     # Under SPMD/MPI (uniform execution) the chunk-placement tasks must run
