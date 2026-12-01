@@ -24,90 +24,93 @@ function deferral_test_fetch(task; seconds=30)
 end
 
 @testset "Datadeps deferral progress and ordering" begin
-    ready = Dagger.@spawn identity(1)
-    @test deferral_test_fetch(ready) == 1
+    # Events and mutable observations below belong to the calling process.
+    Dagger.with_options(; scope=Dagger.scope(worker=myid())) do
+        ready = Dagger.@spawn identity(1)
+        @test deferral_test_fetch(ready) == 1
 
-    @testset "ready arguments retain bulk dispatch and the body result" begin
-        for value in (1, ready)
+        @testset "ready arguments retain bulk dispatch and the body result" begin
+            for value in (1, ready)
+                observer = DeferralQueueObserver(Dagger.DefaultTaskQueue(), 0, 0)
+                result = Dagger.with_options(; task_queue=observer) do
+                    Dagger.spawn_datadeps(; launch_wait=true) do
+                        Dagger.@spawn identity(In(value))
+                        :body_result
+                    end
+                end
+                @test result === :body_result
+                @test observer.bulks > 0
+            end
+        end
+
+        @testset "an in-region producer can launch before its consumer is planned" begin
             observer = DeferralQueueObserver(Dagger.DefaultTaskQueue(), 0, 0)
-            result = Dagger.with_options(; task_queue=observer) do
+            consumer = Ref{Any}(nothing)
+            caller = Threads.@spawn Dagger.with_options(; task_queue=observer) do
                 Dagger.spawn_datadeps(; launch_wait=true) do
-                    Dagger.@spawn identity(In(value))
+                    producer = Dagger.@spawn identity(1)
+                    consumer[] = Dagger.@spawn identity(In(producer))
                     :body_result
                 end
             end
-            @test result === :body_result
-            @test observer.bulks > 0
+            @test deferral_test_fetch(caller) === :body_result
+            @test deferral_test_fetch(consumer[]) == 1
+            @test observer.bulks == 0
+            @test observer.singles >= 2
         end
-    end
 
-    @testset "an in-region producer can launch before its consumer is planned" begin
-        observer = DeferralQueueObserver(Dagger.DefaultTaskQueue(), 0, 0)
-        consumer = Ref{Any}(nothing)
-        caller = Threads.@spawn Dagger.with_options(; task_queue=observer) do
-            Dagger.spawn_datadeps(; launch_wait=true) do
-                producer = Dagger.@spawn identity(1)
-                consumer[] = Dagger.@spawn identity(In(producer))
-                :body_result
+        @testset "a deferred write stays before the following write" begin
+            for launch_wait in (false, true)
+                gate = Base.Event()
+                started = Threads.Atomic{Bool}(false)
+                producer = Dagger.@spawn (() -> (started[] = true; wait(gate); 1))()
+                @test timedwait(() -> started[], 20) === :ok
+                X = [0]
+                caller = Threads.@spawn Dagger.spawn_datadeps(; launch_wait) do
+                    Dagger.@spawn setindex!(InOut(X), producer, 1)
+                    Dagger.@spawn fill!(InOut(X), 2)
+                    :body_result
+                end
+                try
+                    @test timedwait(() -> istaskdone(caller), 0.5) === :timed_out
+                finally
+                    notify(gate)
+                end
+                @test deferral_test_fetch(caller) === :body_result
+                @test X == [2]
             end
         end
-        @test deferral_test_fetch(caller) === :body_result
-        @test deferral_test_fetch(consumer[]) == 1
-        @test observer.bulks == 0
-        @test observer.singles >= 2
-    end
 
-    @testset "a deferred write stays before the following write" begin
-        for launch_wait in (false, true)
+        @testset "an unfinished producer's failure is observable" begin
             gate = Base.Event()
             started = Threads.Atomic{Bool}(false)
-            producer = Dagger.@spawn (() -> (started[] = true; wait(gate); 1))()
+            producer = Dagger.@spawn (() -> (started[] = true; wait(gate); error("deferred producer failure")))()
             @test timedwait(() -> started[], 20) === :ok
-            X = [0]
-            caller = Threads.@spawn Dagger.spawn_datadeps(; launch_wait) do
-                Dagger.@spawn setindex!(InOut(X), producer, 1)
-                Dagger.@spawn fill!(InOut(X), 2)
-                :body_result
+            caller = Threads.@spawn try
+                Dagger.spawn_datadeps(; launch_wait=true) do
+                    Dagger.@spawn identity(In(producer))
+                end
+                nothing
+            catch err
+                err
             end
             try
                 @test timedwait(() -> istaskdone(caller), 0.5) === :timed_out
             finally
                 notify(gate)
             end
-            @test deferral_test_fetch(caller) === :body_result
-            @test X == [2]
+            @test deferral_test_fetch(caller) isa Dagger.DTaskFailedException
         end
-    end
 
-    @testset "an unfinished producer's failure is observable" begin
-        gate = Base.Event()
-        started = Threads.Atomic{Bool}(false)
-        producer = Dagger.@spawn (() -> (started[] = true; wait(gate); error("deferred producer failure")))()
-        @test timedwait(() -> started[], 20) === :ok
-        caller = Threads.@spawn try
-            Dagger.spawn_datadeps(; launch_wait=true) do
+        @testset "nested planning releases its processor while waiting" begin
+            scope = Dagger.ExactScope(Dagger.ThreadProc(1, 1))
+            caller = Dagger.@spawn scope=scope (() -> Dagger.spawn_datadeps(; launch_wait=true) do
+                producer = Dagger.@spawn identity(1)
                 Dagger.@spawn identity(In(producer))
-            end
-            nothing
-        catch err
-            err
+                :nested_result
+            end)()
+            @test deferral_test_fetch(caller) === :nested_result
         end
-        try
-            @test timedwait(() -> istaskdone(caller), 0.5) === :timed_out
-        finally
-            notify(gate)
-        end
-        @test deferral_test_fetch(caller) isa Dagger.DTaskFailedException
-    end
-
-    @testset "nested planning releases its processor while waiting" begin
-        scope = Dagger.ExactScope(Dagger.ThreadProc(1, 1))
-        caller = Dagger.@spawn scope=scope (() -> Dagger.spawn_datadeps(; launch_wait=true) do
-            producer = Dagger.@spawn identity(1)
-            Dagger.@spawn identity(In(producer))
-            :nested_result
-        end)()
-        @test deferral_test_fetch(caller) === :nested_result
     end
 end
 
