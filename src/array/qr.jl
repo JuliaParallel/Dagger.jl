@@ -79,7 +79,7 @@ function pormqr!(side::Char, trans::Char, A::Dagger.DArray{T, 2}, Tm::LowerTrape
             if side == 'R'
                 if trans == 'T' || trans == 'C'
                     for k in minMT:-1:1
-                        for n in Cmt:-1:k+1, m in 1:Cmt
+                        for n in Cnt:-1:k+1, m in 1:Cmt
                             Dagger.@spawn coreblas_tsmqr!(side, trans, InOut(Cc[m, k]), InOut(Cc[m, n]), In(Ac[n, k]), In(Tc[n, k]))
                         end
                         for m in 1:Cmt
@@ -92,7 +92,7 @@ function pormqr!(side::Char, trans::Char, A::Dagger.DArray{T, 2}, Tm::LowerTrape
                         for m in 1:Cmt
                             Dagger.@spawn coreblas_ormqr!(side, trans, In(Ac[k, k]), In(Tc[k, k]), InOut(Cc[m, k]))
                         end
-                        for n in k+1:Cmt, m in 1:Cmt
+                        for n in k+1:Cnt, m in 1:Cmt
                             Dagger.@spawn coreblas_tsmqr!(side, trans, InOut(Cc[m, k]), InOut(Cc[m, n]), In(Ac[n, k]), In(Tc[n, k]))
                         end
                     end

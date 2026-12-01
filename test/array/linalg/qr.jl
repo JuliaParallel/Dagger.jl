@@ -11,6 +11,21 @@
     end
 end
 
+@testset "Right-side Q application to rectangular tile grids" begin
+    for T in (Float64, ComplexF64)
+        original = rand(T, 8, 8)
+        factors = qr!(distribute(original, Blocks(4, 4)))
+        reference = collect(factors.Q)
+        for rows in (4, 12), trans in ('N', T <: Complex ? 'C' : 'T')
+            input = rand(T, rows, 8)
+            destination = distribute(input, Blocks(4, 4))
+            @test pormqr!('R', trans, factors.factors, factors.T, destination) === destination
+            expected = input * (trans == 'N' ? reference : reference')
+            @test collect(destination) ≈ expected
+        end
+    end
+end
+
  @testset "Tile QR:  $T" for T in (Float32, Float64, ComplexF32, ComplexF64)
      ## Square matrices
      A = rand(T, 128, 128)
