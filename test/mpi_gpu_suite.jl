@@ -213,7 +213,14 @@ if get(cfg, :subarray_depmod, false)
         view(ref, 3:6, 3:6) .*= 2
         upper_double!(ref)
         if rank == 0
-            @test A ≈ ref
+            matches = A ≈ ref
+            if !matches
+                # Test's matrix display omits the central view. Keep the
+                # bounded 8x8 mismatch values visible when this path fails.
+                indices = findall(I -> !isapprox(A[I], ref[I]), CartesianIndices(A))
+                @error "GPU view/dep-mod dataflow mismatch" backend=cfg.name r1 r2 indices actual=A[indices] expected=ref[indices] max_error=maximum(abs.(A .- ref))
+            end
+            @test matches
         end
     end
 
