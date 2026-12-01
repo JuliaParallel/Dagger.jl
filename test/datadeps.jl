@@ -597,3 +597,5 @@ end
     @test b.calls == 3
     @test length(Dagger.DAG_SPECS) == before + 1
 end
+
+include("datadeps-cache-concurrency.jl")

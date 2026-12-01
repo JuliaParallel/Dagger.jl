@@ -205,6 +205,29 @@ end
 
 #const DAG_SPECS = Vector{DAGSpec}()
 const DAG_SPECS = Vector{Pair{DAGSpec, DAGSpecSchedule}}()
+const DAG_SPECS_LOCK = ReentrantLock()
+
+# Entries are append-only and fully initialized before publication. Read a
+# bounded prefix by index so no Vector iterator survives an unlocked interval.
+# Structural and processor comparisons are extensible, so run them unlocked.
+@inline function datadeps_cached_entry(index::Int)
+    return Base.@lock DAG_SPECS_LOCK DAG_SPECS[index]
+end
+@inline function datadeps_cached_schedule(dag_spec::DAGSpec, scheduler, all_procs)
+    count = Base.@lock DAG_SPECS_LOCK length(DAG_SPECS)
+    for index in 1:count
+        other_spec, spec_schedule = datadeps_cached_entry(index)
+        if spec_schedule.scheduler === scheduler &&
+           other_spec == dag_spec && datadeps_schedule_available(spec_schedule, all_procs)
+            return spec_schedule
+        end
+    end
+    return nothing
+end
+function cache_datadeps_schedule!(dag_spec::DAGSpec, schedule::DAGSpecSchedule)
+    Base.@lock DAG_SPECS_LOCK push!(DAG_SPECS, dag_spec => schedule)
+    return nothing
+end
 
 #const DAG_SCHEDULE_CACHE = Dict{DAGSpec, DAGSpecSchedule}()
 
@@ -733,19 +756,15 @@ function distribute_tasks!(queue::DataDepsTaskQueue)
 
     if DATADEPS_SCHEDULE_REUSABLE[]
         # Find any matching DAG specs and reuse their schedule
-        for (other_spec, spec_schedule) in DAG_SPECS
-            if spec_schedule.scheduler === queue.scheduler &&
-               other_spec == state.dag_spec && datadeps_schedule_available(spec_schedule, all_procs)
-                @dagdebug nothing :spawn_datadeps "Found matching DAG spec!"
-                #spec_schedule = DAG_SCHEDULE_CACHE[other_spec]
-                schedule = Dict{DTask, Processor}()
-                for (id, proc) in spec_schedule.id_to_proc
-                    uid = state.dag_spec.id_to_uid[id]
-                    task_idx = findfirst(spec_task -> spec_task[2].uid == uid, queue.seen_tasks)
-                    task = queue.seen_tasks[task_idx][2]
-                    schedule[task] = proc
-                end
-                break
+        spec_schedule = datadeps_cached_schedule(state.dag_spec, queue.scheduler, all_procs)
+        if spec_schedule !== nothing
+            @dagdebug nothing :spawn_datadeps "Found matching DAG spec!"
+            schedule = Dict{DTask, Processor}()
+            for (id, proc) in spec_schedule.id_to_proc
+                uid = state.dag_spec.id_to_uid[id]
+                task_idx = findfirst(spec_task -> spec_task[2].uid == uid, queue.seen_tasks)
+                task = queue.seen_tasks[task_idx][2]
+                schedule[task] = proc
             end
         end
     end
@@ -775,7 +794,7 @@ function distribute_tasks!(queue::DataDepsTaskQueue)
                 spec_schedule.id_to_proc[id] = proc
             end
             #DAG_SCHEDULE_CACHE[state.dag_spec] = spec_schedule
-            push!(DAG_SPECS, state.dag_spec => spec_schedule)
+            cache_datadeps_schedule!(state.dag_spec, spec_schedule)
         end
     end
 
