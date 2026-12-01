@@ -464,6 +464,12 @@ jobs:
         run: julia --project=test/mpi/env -e 'using Pkg; Pkg.develop([PackageSpec(path=pwd()), PackageSpec(path="lib/TimespanLogging")]); Pkg.instantiate()'
       - name: Run CPU MPI tests
         run: julia --project=test/mpi/env test/mpi/run.jl ${{ matrix.ranks }} 2 test/mpi/cpu.jl
+      - name: Test singleton precompile cleanup
+        if: matrix.version == '1' && matrix.ranks == 2
+        run: |
+          julia --code-coverage=user --project=test/mpi/env test/mpi/precompile_workload.jl normal
+          julia --code-coverage=user --project=test/mpi/env test/mpi/precompile_workload.jl chunk-failure
+          julia --code-coverage=user --project=test/mpi/env test/mpi/precompile_workload.jl init-failure
 
   mpi-opencl:
     # OpenCL runs against a CPU-backed ICD (no physical GPU required), unlike
