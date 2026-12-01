@@ -3597,6 +3597,7 @@ function Dagger.skip_tasks!(accel::MPIAcceleration, n::Integer)
     # Without elision the owner announces every task's result type to ALL ranks, which a rank that never planned the task
     # cannot receive; only failure-only (elided) tasks may be skipped.
     Dagger.ELIDE_FOREIGN_TASKS[] || throw(ArgumentError("`Dagger.skip_tasks!` needs foreign-task elision: call `Dagger.elide_foreign_tasks!(true)` first"))
+    CHECK_UNIFORMITY[] && throw(ArgumentError("`Dagger.skip_tasks!` cannot skip collective uniformity checks; disable them first"))
     accel.comm == MPI.COMM_WORLD || throw(ArgumentError("`Dagger.skip_tasks!` is only supported for the world communicator"))
     # The first real submission of a process starts the eager scheduler, which takes a task id of its own
     # (see `eager_launch!`). A rank that skips before it ever submits must take that id too, or its counter
