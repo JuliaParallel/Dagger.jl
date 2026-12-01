@@ -1228,3 +1228,12 @@ this section verbatim). Each entry is one bullet starting with `- `.
     and concentrate work on one rank. Check default eligibility alongside the
     reservation hook, and cache that region-snapshot result instead of scanning
     all ranks for every task.
+
+113. **An allocation probe must reproduce the planner's container types.**
+    `schedule_partitions_sequential!` stores scopes in `Vector{AbstractScope}`.
+    A seemingly stronger `Vector{ExactScope}` fixture instead unboxes each
+    immutable scope on indexing and boxes it again at the dynamic scheduler
+    call, inventing 64 bytes per task on Julia 1.13. The production-shaped
+    fixture measures zero for that step. Keep the actual abstract scope vector
+    in mechanism profiles, and trace allocations before adding a function
+    barrier: the attempted barrier doubled the fixture's boxing cost.
