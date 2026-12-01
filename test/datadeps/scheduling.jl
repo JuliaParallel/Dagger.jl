@@ -134,7 +134,7 @@ each call starts from a known state.
 function run_with_fresh_cache(f, scheduler::DataDepsScheduler = LayeredScheduler())
     cache = datadeps_schedule_cache(scheduler)
     empty!(cache)
-    Base.ScopedValues.with(Dagger.DATADEPS_HIERARCHICAL => false, DATADEPS_SCHEDULER => scheduler) do
+    Dagger.with(Dagger.DATADEPS_HIERARCHICAL => false, DATADEPS_SCHEDULER => scheduler) do
         Dagger.spawn_datadeps(f)
     end
     return cache
@@ -147,7 +147,7 @@ cache. Useful for asserting cache size after repeated runs.
 function run_n_times(f, n::Int; scheduler::DataDepsScheduler = LayeredScheduler())
     cache = datadeps_schedule_cache(scheduler)
     empty!(cache)
-    Base.ScopedValues.with(Dagger.DATADEPS_HIERARCHICAL => false, DATADEPS_SCHEDULER => scheduler) do
+    Dagger.with(Dagger.DATADEPS_HIERARCHICAL => false, DATADEPS_SCHEDULER => scheduler) do
         for _ in 1:n
             Dagger.spawn_datadeps(f)
         end
@@ -242,7 +242,7 @@ end
     @testset "Different array sizes → cache miss" begin
         cache = datadeps_schedule_cache(LayeredScheduler())
         empty!(cache)
-        Base.ScopedValues.with(Dagger.DATADEPS_HIERARCHICAL => false, DATADEPS_SCHEDULER => LayeredScheduler()) do
+        Dagger.with(Dagger.DATADEPS_HIERARCHICAL => false, DATADEPS_SCHEDULER => LayeredScheduler()) do
             for sz in (64, 128, 256)
                 A = rand(sz); B = rand(sz)
                 Dagger.spawn_datadeps() do
@@ -256,7 +256,7 @@ end
     @testset "Different element types → cache miss" begin
         cache = datadeps_schedule_cache(LayeredScheduler())
         empty!(cache)
-        Base.ScopedValues.with(Dagger.DATADEPS_HIERARCHICAL => false, DATADEPS_SCHEDULER => LayeredScheduler()) do
+        Dagger.with(Dagger.DATADEPS_HIERARCHICAL => false, DATADEPS_SCHEDULER => LayeredScheduler()) do
             for T in (Float64, Float32, Int)
                 A = T <: AbstractFloat ? rand(T, 64) : T.(rand(1:100, 64))
                 B = T <: AbstractFloat ? rand(T, 64) : T.(rand(1:100, 64))
@@ -271,7 +271,7 @@ end
     @testset "Different task counts → cache miss" begin
         cache = datadeps_schedule_cache(LayeredScheduler())
         empty!(cache)
-        Base.ScopedValues.with(Dagger.DATADEPS_HIERARCHICAL => false, DATADEPS_SCHEDULER => LayeredScheduler()) do
+        Dagger.with(Dagger.DATADEPS_HIERARCHICAL => false, DATADEPS_SCHEDULER => LayeredScheduler()) do
             for ntasks in (1, 2, 4)
                 A = rand(64); B = rand(64)
                 Dagger.spawn_datadeps() do
@@ -289,7 +289,7 @@ end
         empty!(cache)
         scopes = [Dagger.DefaultScope(),
                   Dagger.ExactScope(Dagger.ThreadProc(1, 1))]
-        Base.ScopedValues.with(Dagger.DATADEPS_HIERARCHICAL => false, DATADEPS_SCHEDULER => LayeredScheduler()) do
+        Dagger.with(Dagger.DATADEPS_HIERARCHICAL => false, DATADEPS_SCHEDULER => LayeredScheduler()) do
             for scp in scopes
                 A = rand(64); B = rand(64)
                 Dagger.spawn_datadeps() do
@@ -307,7 +307,7 @@ end
         end
         @test length(cache) == 1
         # Repeat with the other function
-        Base.ScopedValues.with(Dagger.DATADEPS_HIERARCHICAL => false, DATADEPS_SCHEDULER => LayeredScheduler()) do
+        Dagger.with(Dagger.DATADEPS_HIERARCHICAL => false, DATADEPS_SCHEDULER => LayeredScheduler()) do
             A = rand(64)
             Dagger.spawn_datadeps() do
                 Dagger.@spawn scale!(InOut(A), 2.0)
@@ -322,7 +322,7 @@ end
 @testset "Cache partitioning between schedulers" begin
     ls_cache = datadeps_schedule_cache(LayeredScheduler())
     empty!(ls_cache)
-    Base.ScopedValues.with(Dagger.DATADEPS_HIERARCHICAL => false, DATADEPS_SCHEDULER => LayeredScheduler()) do
+    Dagger.with(Dagger.DATADEPS_HIERARCHICAL => false, DATADEPS_SCHEDULER => LayeredScheduler()) do
         A = rand(64); B = rand(64)
         Dagger.spawn_datadeps() do
             Dagger.@spawn add!(InOut(A), In(B))
@@ -334,7 +334,7 @@ end
     # cache, and it must NOT see LayeredScheduler's entry.
     rr_cache = datadeps_schedule_cache(RoundRobinScheduler())
     @test rr_cache !== ls_cache
-    Base.ScopedValues.with(Dagger.DATADEPS_HIERARCHICAL => false, DATADEPS_SCHEDULER => RoundRobinScheduler()) do
+    Dagger.with(Dagger.DATADEPS_HIERARCHICAL => false, DATADEPS_SCHEDULER => RoundRobinScheduler()) do
         A = rand(64); B = rand(64)
         Dagger.spawn_datadeps() do
             Dagger.@spawn add!(InOut(A), In(B))
@@ -381,7 +381,7 @@ end
     @testset "Repeated runs, fresh allocations → 1 cache entry" begin
         cache = datadeps_schedule_cache(LayeredScheduler())
         empty!(cache)
-        Base.ScopedValues.with(Dagger.DATADEPS_HIERARCHICAL => false, DATADEPS_SCHEDULER => LayeredScheduler()) do
+        Dagger.with(Dagger.DATADEPS_HIERARCHICAL => false, DATADEPS_SCHEDULER => LayeredScheduler()) do
             for _ in 1:3
                 M = make_spd_blocks(64, 16)
                 Dagger.spawn_datadeps() do
@@ -400,7 +400,7 @@ end
     @testset "Different block-grid sizes → distinct cache entries" begin
         cache = datadeps_schedule_cache(LayeredScheduler())
         empty!(cache)
-        Base.ScopedValues.with(Dagger.DATADEPS_HIERARCHICAL => false, DATADEPS_SCHEDULER => LayeredScheduler()) do
+        Dagger.with(Dagger.DATADEPS_HIERARCHICAL => false, DATADEPS_SCHEDULER => LayeredScheduler()) do
             # 2x2 grid (sz=32, nb=16) vs 4x4 grid (sz=64, nb=16) → different task counts
             for (sz, nb) in ((32, 16), (64, 16))
                 M = make_spd_blocks(sz, nb)
@@ -415,7 +415,7 @@ end
     @testset "Same block-grid shape, different block size → distinct entries" begin
         cache = datadeps_schedule_cache(LayeredScheduler())
         empty!(cache)
-        Base.ScopedValues.with(Dagger.DATADEPS_HIERARCHICAL => false, DATADEPS_SCHEDULER => LayeredScheduler()) do
+        Dagger.with(Dagger.DATADEPS_HIERARCHICAL => false, DATADEPS_SCHEDULER => LayeredScheduler()) do
             # Both 2x2 grids; block size 16 vs 32 → same task count, different ContiguousAliasing length
             for (sz, nb) in ((32, 16), (64, 32))
                 M = make_spd_blocks(sz, nb)
@@ -448,7 +448,7 @@ end
     @testset "Repeated runs → 1 cache entry" begin
         cache = datadeps_schedule_cache(LayeredScheduler())
         empty!(cache)
-        Base.ScopedValues.with(Dagger.DATADEPS_HIERARCHICAL => false, DATADEPS_SCHEDULER => LayeredScheduler()) do
+        Dagger.with(Dagger.DATADEPS_HIERARCHICAL => false, DATADEPS_SCHEDULER => LayeredScheduler()) do
             for _ in 1:3
                 As = [rand(64) for _ in 1:8]
                 Dagger.spawn_datadeps() do
@@ -462,7 +462,7 @@ end
     @testset "Different reduction widths → distinct entries" begin
         cache = datadeps_schedule_cache(LayeredScheduler())
         empty!(cache)
-        Base.ScopedValues.with(Dagger.DATADEPS_HIERARCHICAL => false, DATADEPS_SCHEDULER => LayeredScheduler()) do
+        Dagger.with(Dagger.DATADEPS_HIERARCHICAL => false, DATADEPS_SCHEDULER => LayeredScheduler()) do
             for n in (4, 8, 16)
                 As = [rand(64) for _ in 1:n]
                 Dagger.spawn_datadeps() do
@@ -482,7 +482,7 @@ end
     # Build two DAGSpecs from equivalent-but-freshly-allocated workloads.
     cache = datadeps_schedule_cache(LS)
     empty!(cache)
-    Base.ScopedValues.with(Dagger.DATADEPS_HIERARCHICAL => false, DATADEPS_SCHEDULER => LS) do
+    Dagger.with(Dagger.DATADEPS_HIERARCHICAL => false, DATADEPS_SCHEDULER => LS) do
         for _ in 1:2
             A = rand(64); B = rand(64)
             Dagger.spawn_datadeps() do
@@ -497,7 +497,7 @@ end
 
     # Now build a structurally-different spec.
     empty!(cache)
-    Base.ScopedValues.with(Dagger.DATADEPS_HIERARCHICAL => false, DATADEPS_SCHEDULER => LS) do
+    Dagger.with(Dagger.DATADEPS_HIERARCHICAL => false, DATADEPS_SCHEDULER => LS) do
         A = rand(128); B = rand(128)  # different size
         Dagger.spawn_datadeps() do
             Dagger.@spawn add!(InOut(A), In(B))
@@ -530,7 +530,7 @@ Dagger.datadeps_schedule_task_jit!(::NoCacheScheduler, all_procs, all_scope, tas
         nc = NoCacheScheduler()
         cache = datadeps_schedule_cache(nc)
         empty!(cache)
-        Base.ScopedValues.with(Dagger.DATADEPS_HIERARCHICAL => false, DATADEPS_SCHEDULER => nc) do
+        Dagger.with(Dagger.DATADEPS_HIERARCHICAL => false, DATADEPS_SCHEDULER => nc) do
             for _ in 1:3
                 A = rand(64); B = rand(64)
                 Dagger.spawn_datadeps() do
@@ -564,7 +564,7 @@ Dagger.datadeps_schedule_task_jit!(::PtrStrictScheduler, all_procs, all_scope, t
 
     # Fresh allocations each run → pointer hash differs → all miss.
     empty!(cache)
-    Base.ScopedValues.with(Dagger.DATADEPS_HIERARCHICAL => false, DATADEPS_SCHEDULER => ps) do
+    Dagger.with(Dagger.DATADEPS_HIERARCHICAL => false, DATADEPS_SCHEDULER => ps) do
         for _ in 1:3
             A = rand(64); B = rand(64)
             Dagger.spawn_datadeps() do
@@ -577,7 +577,7 @@ Dagger.datadeps_schedule_task_jit!(::PtrStrictScheduler, all_procs, all_scope, t
     # Same allocation reused each run → pointer hash matches → cache hits.
     empty!(cache)
     A = rand(64); B = rand(64)
-    Base.ScopedValues.with(Dagger.DATADEPS_HIERARCHICAL => false, DATADEPS_SCHEDULER => ps) do
+    Dagger.with(Dagger.DATADEPS_HIERARCHICAL => false, DATADEPS_SCHEDULER => ps) do
         for _ in 1:3
             Dagger.spawn_datadeps() do
                 Dagger.@spawn add!(InOut(A), In(B))
@@ -607,7 +607,7 @@ end
         @test isempty(state.task_finish_ns)
         @test cost_of_schedule(state) == 0.0
 
-        Base.ScopedValues.with(DATADEPS_SCHEDULER => GreedyScheduler()) do
+        Dagger.with(DATADEPS_SCHEDULER => GreedyScheduler()) do
             cache = datadeps_schedule_cache(GreedyScheduler())
             empty!(cache)
             Dagger.spawn_datadeps() do
@@ -621,7 +621,7 @@ end
         B = rand(64)
         A_copy = copy(A)
         B_copy = copy(B)
-        Base.ScopedValues.with(DATADEPS_SCHEDULER => GreedyScheduler()) do
+        Dagger.with(DATADEPS_SCHEDULER => GreedyScheduler()) do
             Dagger.spawn_datadeps() do
                 Dagger.@spawn add!(InOut(A), In(B))
             end
@@ -634,7 +634,7 @@ end
         target_proc = Dagger.ThreadProc(1, 1)
 
         spec_pair = nothing
-        Base.ScopedValues.with(DATADEPS_SCHEDULER => GreedyScheduler()) do
+        Dagger.with(DATADEPS_SCHEDULER => GreedyScheduler()) do
             cache = datadeps_schedule_cache(GreedyScheduler())
             empty!(cache)
             Dagger.spawn_datadeps() do
@@ -665,7 +665,7 @@ end
         target_proc = Dagger.ThreadProc(1, 1)
 
         spec_pair = nothing
-        Base.ScopedValues.with(DATADEPS_SCHEDULER => GreedyScheduler()) do
+        Dagger.with(DATADEPS_SCHEDULER => GreedyScheduler()) do
             cache = datadeps_schedule_cache(GreedyScheduler())
             empty!(cache)
             Dagger.spawn_datadeps() do
@@ -687,7 +687,7 @@ end
     @testset "Schedule output is complete (every task assigned)" begin
         cache = datadeps_schedule_cache(GreedyScheduler())
         empty!(cache)
-        Base.ScopedValues.with(DATADEPS_SCHEDULER => GreedyScheduler()) do
+        Dagger.with(DATADEPS_SCHEDULER => GreedyScheduler()) do
             A = rand(64); B = rand(64)
             Dagger.spawn_datadeps() do
                 Dagger.@spawn scope=Dagger.ExactScope(Dagger.ThreadProc(1, 1)) add!(InOut(A), In(B))
@@ -705,7 +705,7 @@ end
     @testset "Schedule cache reuses across identical runs" begin
         cache = datadeps_schedule_cache(GreedyScheduler())
         empty!(cache)
-        Base.ScopedValues.with(DATADEPS_SCHEDULER => GreedyScheduler()) do
+        Dagger.with(DATADEPS_SCHEDULER => GreedyScheduler()) do
             for _ in 1:3
                 A = rand(64); B = rand(64)
                 Dagger.spawn_datadeps() do
@@ -719,7 +719,7 @@ end
     @testset "Schedule cache misses on different DAG shapes" begin
         cache = datadeps_schedule_cache(GreedyScheduler())
         empty!(cache)
-        Base.ScopedValues.with(DATADEPS_SCHEDULER => GreedyScheduler()) do
+        Dagger.with(DATADEPS_SCHEDULER => GreedyScheduler()) do
             for ntasks in (1, 2, 4)
                 A = rand(64); B = rand(64)
                 Dagger.spawn_datadeps() do
@@ -738,7 +738,7 @@ end
         empty!(gs_cache)
         empty!(ls_cache)
         @test gs_cache !== ls_cache
-        Base.ScopedValues.with(DATADEPS_SCHEDULER => GreedyScheduler()) do
+        Dagger.with(DATADEPS_SCHEDULER => GreedyScheduler()) do
             A = rand(64); B = rand(64)
             Dagger.spawn_datadeps() do
                 Dagger.@spawn scope=Dagger.ExactScope(Dagger.ThreadProc(1, 1)) add!(InOut(A), In(B))
@@ -808,7 +808,7 @@ end
     @testset "Validation flow: greedy_schedule! called outside spawn_datadeps" begin
         A = rand(64); B = rand(64)
         spec_pair = nothing
-        Base.ScopedValues.with(DATADEPS_SCHEDULER => GreedyScheduler()) do
+        Dagger.with(DATADEPS_SCHEDULER => GreedyScheduler()) do
             cache = datadeps_schedule_cache(GreedyScheduler())
             empty!(cache)
             Dagger.spawn_datadeps() do
@@ -836,7 +836,7 @@ end
     @testset "greedy_assign_task! one task at a time" begin
         A = rand(64); B = rand(64)
         spec_pair = nothing
-        Base.ScopedValues.with(DATADEPS_SCHEDULER => GreedyScheduler()) do
+        Dagger.with(DATADEPS_SCHEDULER => GreedyScheduler()) do
             cache = datadeps_schedule_cache(GreedyScheduler())
             empty!(cache)
             Dagger.spawn_datadeps() do
@@ -865,7 +865,7 @@ end
     @testset "greedy_schedule! with custom task_order" begin
         A = rand(64); B = rand(64)
         spec_pair = nothing
-        Base.ScopedValues.with(DATADEPS_SCHEDULER => GreedyScheduler()) do
+        Dagger.with(DATADEPS_SCHEDULER => GreedyScheduler()) do
             cache = datadeps_schedule_cache(GreedyScheduler())
             empty!(cache)
             Dagger.spawn_datadeps() do
@@ -911,7 +911,7 @@ end
     @testset "Validation: greedy_schedule! is deterministic given same metrics + DAG" begin
         A = rand(64); B = rand(64)
         spec_pair = nothing
-        Base.ScopedValues.with(DATADEPS_SCHEDULER => GreedyScheduler()) do
+        Dagger.with(DATADEPS_SCHEDULER => GreedyScheduler()) do
             cache = datadeps_schedule_cache(GreedyScheduler())
             empty!(cache)
             Dagger.spawn_datadeps() do
@@ -937,7 +937,7 @@ end
 # Returns (dag_spec, all_procs, snap) so tests can drive primitives directly.
 function _capture_dag(f)
     spec_pair = nothing
-    Base.ScopedValues.with(DATADEPS_SCHEDULER => GreedyScheduler()) do
+    Dagger.with(DATADEPS_SCHEDULER => GreedyScheduler()) do
         cache = datadeps_schedule_cache(GreedyScheduler())
         empty!(cache)
         f()
@@ -1257,7 +1257,7 @@ end
         cache = datadeps_schedule_cache(ig)
         empty!(cache)
 
-        Base.ScopedValues.with(DATADEPS_SCHEDULER => ig) do
+        Dagger.with(DATADEPS_SCHEDULER => ig) do
             Dagger.spawn_datadeps() do
                 for i in 1:nt, j in 1:nt, k in 1:nt
                     Dagger.@spawn LinearAlgebra.BLAS.gemm!('N', 'N', 1.0,
@@ -1600,7 +1600,7 @@ end
         cache = datadeps_schedule_cache(sa)
         empty!(cache)
 
-        Base.ScopedValues.with(DATADEPS_SCHEDULER => sa) do
+        Dagger.with(DATADEPS_SCHEDULER => sa) do
             Dagger.spawn_datadeps() do
                 for i in 1:nt, j in 1:nt, k in 1:nt
                     Dagger.@spawn LinearAlgebra.BLAS.gemm!('N', 'N', 1.0,
@@ -1650,7 +1650,7 @@ end
         cache = datadeps_schedule_cache(sa)
         empty!(cache)
 
-        Base.ScopedValues.with(DATADEPS_SCHEDULER => sa) do
+        Dagger.with(DATADEPS_SCHEDULER => sa) do
             Dagger.spawn_datadeps() do
                 Dagger.@spawn LinearAlgebra.LAPACK.potrf!('L', InOut(M[1, 1]))
                 Dagger.@spawn LinearAlgebra.BLAS.trsm!('R', 'L', 'T', 'N',
@@ -1842,7 +1842,7 @@ end
         sched = OptimizingScheduler(; rng=MersenneTwister(0))
         cache = datadeps_schedule_cache(sched); empty!(cache)
 
-        Base.ScopedValues.with(DATADEPS_SCHEDULER => sched) do
+        Dagger.with(DATADEPS_SCHEDULER => sched) do
             Dagger.spawn_datadeps() do
                 for i in 1:nt, j in 1:nt, k in 1:nt
                     Dagger.@spawn LinearAlgebra.BLAS.gemm!('N', 'N', 1.0,
@@ -1981,7 +1981,7 @@ end
             target_proc = Dagger.ThreadProc(1, 1)
             sched = Dagger.JuMPScheduler(HiGHS.Optimizer; time_limit_sec=10.0)
             cache = datadeps_schedule_cache(sched); empty!(cache)
-            Base.ScopedValues.with(DATADEPS_SCHEDULER => sched) do
+            Dagger.with(DATADEPS_SCHEDULER => sched) do
                 Dagger.spawn_datadeps() do
                     Dagger.@spawn scope=Dagger.ExactScope(target_proc) add!(InOut(A), In(B))
                 end
@@ -2002,7 +2002,7 @@ end
             sched = Dagger.JuMPScheduler(HiGHS.Optimizer; time_limit_sec=60.0)
             cache = datadeps_schedule_cache(sched); empty!(cache)
 
-            Base.ScopedValues.with(DATADEPS_SCHEDULER => sched) do
+            Dagger.with(DATADEPS_SCHEDULER => sched) do
                 Dagger.spawn_datadeps() do
                     for i in 1:nt, j in 1:nt, k in 1:nt
                         Dagger.@spawn LinearAlgebra.BLAS.gemm!('N', 'N', 1.0,
@@ -2034,7 +2034,7 @@ end
             sched = Dagger.JuMPScheduler(HiGHS.Optimizer; time_limit_sec=60.0)
             cache = datadeps_schedule_cache(sched); empty!(cache)
 
-            Base.ScopedValues.with(DATADEPS_SCHEDULER => sched) do
+            Dagger.with(DATADEPS_SCHEDULER => sched) do
                 Dagger.spawn_datadeps() do
                     mock_cholesky!(M)
                 end
@@ -2062,7 +2062,7 @@ end
             sched = Dagger.JuMPScheduler(HiGHS.Optimizer; time_limit_sec=30.0)
             cache = datadeps_schedule_cache(sched); empty!(cache)
 
-            Base.ScopedValues.with(DATADEPS_SCHEDULER => sched) do
+            Dagger.with(DATADEPS_SCHEDULER => sched) do
                 Dagger.spawn_datadeps() do
                     Dagger.@spawn LinearAlgebra.LAPACK.potrf!('L', InOut(M[1, 1]))
                     Dagger.@spawn LinearAlgebra.BLAS.trsm!('R', 'L', 'T', 'N',
@@ -2151,7 +2151,7 @@ end
             sched = Dagger.JuMPScheduler(HiGHS.Optimizer; time_limit_sec=30.0)
             cache = datadeps_schedule_cache(sched); empty!(cache)
 
-            Base.ScopedValues.with(DATADEPS_SCHEDULER => sched) do
+            Dagger.with(DATADEPS_SCHEDULER => sched) do
                 Dagger.spawn_datadeps() do
                     Dagger.@spawn add!(InOut(A1), In(B1))
                     Dagger.@spawn add!(InOut(A2), In(B2))
@@ -2174,7 +2174,7 @@ end
             A = rand(64); B = rand(64)
             sched = Dagger.JuMPScheduler(HiGHS.Optimizer; time_limit_sec=10.0)
             cache = datadeps_schedule_cache(sched); empty!(cache)
-            Base.ScopedValues.with(DATADEPS_SCHEDULER => sched) do
+            Dagger.with(DATADEPS_SCHEDULER => sched) do
                 Dagger.spawn_datadeps() do
                     Dagger.@spawn add!(InOut(A), In(B))
                 end
@@ -2281,7 +2281,7 @@ end
                                           milp_time_limit_sec=60.0)
             cache = datadeps_schedule_cache(sched); empty!(cache)
 
-            Base.ScopedValues.with(DATADEPS_SCHEDULER => sched) do
+            Dagger.with(DATADEPS_SCHEDULER => sched) do
                 Dagger.spawn_datadeps() do
                     for i in 1:nt, j in 1:nt, k in 1:nt
                         Dagger.@spawn LinearAlgebra.BLAS.gemm!('N', 'N', 1.0,
@@ -2317,7 +2317,7 @@ end
                                           milp_time_limit_sec=60.0)
             cache = datadeps_schedule_cache(sched); empty!(cache)
 
-            Base.ScopedValues.with(DATADEPS_SCHEDULER => sched) do
+            Dagger.with(DATADEPS_SCHEDULER => sched) do
                 Dagger.spawn_datadeps() do
                     mock_cholesky!(M)
                 end
@@ -2349,7 +2349,7 @@ end
                                           rng=MersenneTwister(7))
             cache = datadeps_schedule_cache(sched); empty!(cache)
 
-            Base.ScopedValues.with(DATADEPS_SCHEDULER => sched) do
+            Dagger.with(DATADEPS_SCHEDULER => sched) do
                 Dagger.spawn_datadeps() do
                     for i in 1:nt, j in 1:nt, k in 1:nt
                         Dagger.@spawn LinearAlgebra.BLAS.gemm!('N', 'N', 1.0,
