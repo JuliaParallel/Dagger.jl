@@ -20,4 +20,5 @@ Reactant.set_default_backend("cpu")
 
 include("benchmark_helpers.jl")
 include("inner.jl")
+include("keyword_arrays.jl")
 include("full.jl")
