@@ -672,6 +672,12 @@ it's missing an operation that you need, please file an issue!
 
 This list is not exhaustive, but documents operations which are known to work well with the `DArray`:
 
+Allocation with:
+- `undef`
+- `rand`/`randn`
+- `sprand`
+- `ones`/`zeros`
+
 From `Base`:
 - `getindex`/`setindex!`
 - Broadcasting
@@ -679,10 +685,14 @@ From `Base`:
 - `map`/`reduce`/`mapreduce`
 - `sum`/`prod`
 - `minimum`/`maximum`/`extrema`
+- `accumulate`/`cumsum`/`cumprod`
 - `map!`
 
 From `Random`:
 - `rand!`/`randn!`
+
+From `SparseArrays`:
+- `sprand`
 
 From `Statistics`:
 - `mean`
@@ -690,11 +700,17 @@ From `Statistics`:
 - `std`
 
 From `LinearAlgebra`:
+- `norm`
+- `diag`/`tr`
 - `transpose`/`adjoint` (Out-of-place transpose)
 - `*` (Out-of-place Matrix-(Matrix/Vector) multiply)
-- `mul!` (In-place Matrix-Matrix multiply)
+- `mul!` (In-place Matrix-Matrix and Matrix-Vector multiply)
 - `cholesky`/`cholesky!` (In-place/Out-of-place Cholesky factorization)
-- `lu`/`lu!` (In-place/Out-of-place LU factorization (`NoPivot` only))
+- `lu`/`lu!` (In-place/Out-of-place LU factorization (`NoPivot` and `RowMaximum`))
+- `qr`/`qr!` (In-place/Out-of-place tiled Compact-WY QR; keywords `ib` and `p` for inner block size and CAQR domains)
+- `\`/`ldiv!` (In-place/Out-of-place Linear solving with LU, Cholesky, QR, and SVD factorizations)
+- `inv` (Out-of-place matrix inversion, including via SVD)
+- `svd`/`svd!`/`svdvals!` (In-place/Out-of-place Singular Value Decomposition)
 
 From `AbstractFFTs`:
 - `fft`/`fft!`

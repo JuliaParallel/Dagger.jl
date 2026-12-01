@@ -1,11 +1,121 @@
 using Random
 using LinearAlgebra
+using SparseArrays
+using Krylov
 
 @everywhere begin
-    using Distributed, Dagger
+    using Dagger
     import Dagger: Kernel
     using KernelAbstractions
 end
+
+# Sparse test bodies are shared with the CPU and MPI suites; see the file
+# header for the acceleration/backend matrix they cover.
+include(joinpath(@__DIR__, "array", "sparse_defs.jl"))
+include(joinpath(@__DIR__, "array", "linalg", "matvec_defs.jl"))
+include(joinpath(@__DIR__, "gpu_distributed.jl"))
+
+@testset "Dense matvec ($name)" for (name, scope) in GPU_SCOPES
+    Dagger.with_options(; scope) do
+        test_dense_matvec(; gpu=true)
+    end
+end
+
+@everywhere begin
+    wrapper_gpu_add!(x) = (x .+= 1f0; nothing)
+    wrapper_gpu_copy!(dst, src) = (dst .= src; nothing)
+end
+@testset "Datadeps wrapper and parent with a GPU task ($name)" for (name, scope) in GPU_SCOPES
+    # `transpose(A)` shares `A`'s aliasing. Each argument must still get a
+    # slot of its own type, around one shared copy of `A`'s memory per space.
+    # Before, a host read of `transpose(A)` followed by a device write of `A`
+    # handed one argument the other's slot, and the copy into the device slot
+    # failed with scalar indexing.
+    host = Dagger.scope(worker=1, thread=1)
+    A0 = reshape(Float32.(1:16), 4, 4)
+    Dagger.with_options(; scope=Dagger.UnionScope(host, scope)) do
+        # Host reads the transpose, then the device writes the parent
+        A = copy(A0)
+        local r
+        Dagger.spawn_datadeps() do
+            r = Dagger.@spawn scope=host collect(In(transpose(A)))
+            Dagger.@spawn scope=scope wrapper_gpu_add!(InOut(A))
+        end
+        @test fetch(r) == transpose(A0)
+        @test A == A0 .+ 1f0
+
+        # Device writes the parent, then the host reads the transpose
+        A = copy(A0)
+        Dagger.spawn_datadeps() do
+            Dagger.@spawn scope=scope wrapper_gpu_add!(InOut(A))
+            r = Dagger.@spawn scope=host collect(In(transpose(A)))
+        end
+        @test fetch(r) == transpose(A0 .+ 1f0)
+        @test A == A0 .+ 1f0
+
+        # Device writes the parent, then the device reads the transpose
+        A = copy(A0)
+        B = zeros(Float32, 4, 4)
+        Dagger.spawn_datadeps() do
+            Dagger.@spawn scope=scope wrapper_gpu_add!(InOut(A))
+            Dagger.@spawn scope=scope wrapper_gpu_copy!(Out(B), In(transpose(A)))
+        end
+        @test B == transpose(A0 .+ 1f0)
+        @test A == A0 .+ 1f0
+
+        # Device writes through the transpose, then the host reads the parent
+        A = copy(A0)
+        Dagger.spawn_datadeps() do
+            Dagger.@spawn scope=scope wrapper_gpu_add!(InOut(transpose(A)))
+            r = Dagger.@spawn scope=host copy(In(A))
+        end
+        @test fetch(r) == A0 .+ 1f0
+        @test A == A0 .+ 1f0
+    end
+end
+
+@testset "DArray reductions ($name)" for (name, scope) in GPU_SCOPES
+    Dagger.with_options(; scope) do
+        DA = rand(Blocks(4, 4), Float32, 16, 16)
+        A = collect(DA)
+        @test sum(DA) ≈ sum(A)
+        @test sum(DA; init=0f0) ≈ sum(A)
+        @test prod(DA) ≈ prod(A)
+        @test mapreduce(abs2, +, DA) ≈ mapreduce(abs2, +, A)
+        @test maximum(DA) == maximum(A)
+        @test extrema(DA) == extrema(A)
+        @test collect(sum(DA; dims=1)) ≈ sum(A; dims=1)
+        @test collect(maximum(DA; dims=2)) == maximum(A; dims=2)
+        @test collect(extrema(DA; dims=1)) == extrema(A; dims=1)
+        @test mean(DA) ≈ mean(A)
+        @test var(DA) ≈ var(A)
+        @test collect(mean(DA; dims=1)) ≈ mean(A; dims=1)
+        @test collect(std(DA; dims=2)) ≈ std(A; dims=2)
+    end
+end
+
+@testset "DArray accumulate ($name)" for (name, scope) in GPU_SCOPES
+    Dagger.with_options(; scope) do
+        DA = rand(Blocks(4, 4), Float32, 16, 16)
+        A = collect(DA)
+        if name == :OpenCL
+            # OpenCL.jl has no `accumulate` for `CLArray`
+            @test_broken collect(cumsum(DA; dims=1)) ≈ cumsum(A; dims=1)
+            return
+        end
+        @test collect(cumsum(DA; dims=1)) ≈ cumsum(A; dims=1)
+        @test collect(cumprod(DA; dims=2)) ≈ cumprod(A; dims=2)
+        @test collect(accumulate(max, DA; dims=1)) == accumulate(max, A; dims=1)
+        @test collect(accumulate(+, DA; dims=2, init=1f0)) ≈ accumulate(+, A; dims=2, init=1f0)
+        # Metal has no Float64
+        if name != :Metal
+            @test collect(accumulate(+, DA; dims=1, init=0.0)) ≈ accumulate(+, A; dims=1, init=0.0)
+        end
+        DV = rand(Blocks(4), Float32, 16)
+        @test collect(cumsum(DV)) ≈ cumsum(collect(DV))
+    end
+end
+
 @everywhere begin
     function isongpu(X)
         return !(X isa Array)
@@ -32,6 +142,24 @@ end
     function addarray!(x)
         x .= x .+ 1.0f0
     end
+end
+
+@testset "Datadeps never frees a device argument ($name)" for (name, scope) in GPU_SCOPES
+    # Datadeps frees only slots it allocated itself. `transpose(X)` has `X`'s
+    # aliasing but defaults to the host memory space, so a host task reading it
+    # registers `X`'s memory there first. The device task's slot for `X` is then
+    # `X` itself, which used to be recorded as a copy, and freed at region end.
+    proc = only(Dagger.compatible_processors(scope))
+    host = Dagger.scope(worker=1, thread=1)
+    X = Dagger.move(Dagger.ThreadProc(1, 1), proc, ones(Float32, 4, 4))
+    Dagger.with_options(; scope=Dagger.UnionScope(host, scope)) do
+        Dagger.spawn_datadeps() do
+            Dagger.@spawn scope=host size(In(transpose(X)))
+            Dagger.@spawn scope=scope addarray!(InOut(X))
+        end
+    end
+    Dagger.gpu_synchronize(proc)
+    @test Dagger.with_context(()->Array(X), proc) == fill(2f0, 4, 4)
 end
 
 function generate_thunks()
@@ -65,8 +193,7 @@ end
     if !Dagger.gpu_can_compute(:CUDA)
         @warn "No CUDA devices available, skipping tests"
     else
-        cuproc = Base.get_extension(Dagger, :CUDAExt).CuArrayDeviceProc
-        @test Dagger.gpu_processor(:CUDA) === cuproc
+        @test Dagger.gpu_processor(:CUDA) === Dagger.CuArrayDeviceProc
         ndevices = length(collect(CUDA.devices()))
         gpu_configs = Any[1]
         if ndevices > 1
@@ -145,6 +272,71 @@ end
             end
         end
 
+        # Two GPUs of one process: copies between them take the peer-copy
+        # path on a separate copy stream, ordered only against the producers
+        # and prior users of the allocations involved. Each case below would
+        # read stale or overwritten data if one of those orderings were lost.
+        ndevices > 1 && @testset "Cross-GPU copies, one process ($(nameof(typeof(sched))))" for sched in
+                (Dagger.RoundRobinScheduler(), Dagger.GreedyScheduler())
+            g1 = Dagger.scope(worker=1, cuda_gpu=1)
+            g2 = Dagger.scope(worker=1, cuda_gpu=2)
+            local_scope = Dagger.scope(worker=1, cuda_gpus=[1, 2])
+            # A region plans over its ambient scope's processors
+            region(f) = Dagger.with_options(; scope=local_scope) do
+                Dagger.spawn_datadeps(f; scheduler=sched)
+            end
+            n = 1024
+
+            # Writes alternating between the GPUs: each pulls the other's write
+            A = zeros(Float32, n, n)
+            region() do
+                for i in 1:8
+                    Dagger.@spawn scope=(isodd(i) ? g1 : g2) addarray!(InOut(A))
+                end
+            end
+            @test all(==(8f0), A)
+
+            # A writer on one GPU racing readers of its previous value on the
+            # other: each reader must see exactly the preceding write, and the
+            # next write (and the next copy into the reader's replica) must
+            # wait for the read
+            A = zeros(Float32, n, n)
+            Bs = [zeros(Float32, n, n) for _ in 1:6]
+            region() do
+                for i in 1:6
+                    Dagger.@spawn scope=g1 addarray!(InOut(A))
+                    Dagger.@spawn scope=g2 copyto!(Out(Bs[i]), In(A))
+                end
+            end
+            @test all(i->all(==(Float32(i)), Bs[i]), 1:6)
+            @test all(==(6f0), A)
+
+            # Strided views: many short spans, packed on each side
+            A = zeros(Float32, n, n)
+            V = view(A, 1:(n ÷ 2), :)
+            region() do
+                for i in 1:4
+                    Dagger.@spawn scope=(isodd(i) ? g1 : g2) addarray!(InOut(V))
+                end
+            end
+            @test all(==(4f0), A[1:(n ÷ 2), :])
+            @test all(iszero, A[(n ÷ 2 + 1):end, :])
+
+            # Tiled GEMM across both GPUs, repeated on the same operands
+            DA = rand(Blocks(256, 256), Float32, 1024, 1024)
+            DB = rand(Blocks(256, 256), Float32, 1024, 1024)
+            DC = zeros(Blocks(256, 256), Float32, 1024, 1024)
+            ref = collect(DA) * collect(DB)
+            Dagger.with(Dagger.DATADEPS_SCHEDULER => sched) do
+                Dagger.with_options(; scope=local_scope) do
+                    for _ in 1:3
+                        mul!(DC, DA, DB)
+                        @test collect(DC) ≈ ref
+                    end
+                end
+            end
+        end
+
         @testset "Datadeps (GPU $gpu)" for gpu in gpu_configs
             local_scope = Dagger.scope(worker=1, cuda_gpus=(gpu == :all ? Colon() : [gpu]))
 
@@ -163,6 +355,20 @@ end
                 @test collect(DA * DB) ≈ collect(DA) * collect(DB)
             end
 
+            # Matrix addition / subtraction
+            Dagger.with_options(;scope=local_scope) do
+                @test collect(DA + DB) == collect(DA) + collect(DB)
+                @test collect(DA - DB) == collect(DA) - collect(DB)
+            end
+
+            # Vector addition / subtraction
+            Da = rand(Blocks(4), 8)
+            Db_vec = rand(Blocks(4), 8)
+            Dagger.with_options(;scope=local_scope) do
+                @test collect(Da + Db_vec) == collect(Da) + collect(Db_vec)
+                @test collect(Da - Db_vec) == collect(Da) - collect(Db_vec)
+            end
+
             # Out-of-place Cholesky
             A = rand(8, 8)
             A = A * A'
@@ -171,6 +377,61 @@ end
             Dagger.with_options(;scope=local_scope) do
                 @test collect(cholesky(DA).U) ≈ cholesky(collect(DA)).U
             end
+
+            # Out-of-place LU
+            A = rand(8, 8)
+            DA = DArray(A, Blocks(4, 4))
+            Dagger.with_options(;scope=local_scope) do
+                lu_DA = lu(DA, RowMaximum())
+                L_DA = collect(lu_DA.L)
+                U_DA = collect(lu_DA.U)
+                P_DA = collect(lu_DA.P)
+                @test P_DA * A ≈ L_DA * U_DA rtol=1e-5
+            end
+
+            # ldiv! with DVector RHS — LU
+            A = rand(8, 8)
+            b = rand(8)
+            b_ref = copy(b)
+            DA = DArray(A, Blocks(4, 4))
+            Db = DArray(b, Blocks(4))
+            lu_ref = lu(A, RowMaximum())
+            LinearAlgebra.ldiv!(lu_ref, b_ref)
+            Dagger.with_options(;scope=local_scope) do
+                lu_DA = lu(DA, RowMaximum())
+                LinearAlgebra.ldiv!(lu_DA, Db)
+            end
+            @test collect(Db) ≈ b_ref rtol=1e-5
+
+            # ldiv! with DVector RHS — Cholesky
+            A = rand(8, 8)
+            A = A * A'
+            A[diagind(A)] .+= size(A, 1)
+            b = rand(8)
+            b_ref = copy(b)
+            DA = DArray(A, Blocks(4, 4))
+            Db = DArray(b, Blocks(4))
+            chol_ref = cholesky(A)
+            LinearAlgebra.ldiv!(chol_ref, b_ref)
+            Dagger.with_options(;scope=local_scope) do
+                chol_DA = cholesky(DA)
+                LinearAlgebra.ldiv!(chol_DA, Db)
+            end
+            @test collect(Db) ≈ b_ref rtol=1e-5
+        end
+
+        @testset "Sparse DArray (GPU $gpu)" for gpu in single_gpu_configs
+            scope = Dagger.scope(worker=1, cuda_gpu=gpu)
+            CUDAExt = Base.get_extension(Dagger, :CUDAExt)
+            check_tile = chunk -> begin
+                v = Dagger.MemPool.poolget(chunk.handle)
+                return v isa Dagger.DSparseArray &&
+                       v.mat isa CUDA.CUSPARSE.CuSparseMatrixCSC &&
+                       chunk.space isa CUDAExt.CUDAVRAMMemorySpace
+            end
+            test_sparse_darray(; scope, check_tile)
+            test_sparse_solvers(; scope, check_tile)
+            test_sparse_bare_args(; scope, T=Float32)
         end
     end
 end
@@ -179,8 +440,7 @@ end
     if !Dagger.gpu_can_compute(:ROC)
         @warn "No ROCm devices available, skipping tests"
     else
-        rocproc = Base.get_extension(Dagger, :ROCExt).ROCArrayDeviceProc
-        @test Dagger.gpu_processor(:ROC) === rocproc
+        @test Dagger.gpu_processor(:ROC) === Dagger.ROCArrayDeviceProc
         ndevices = length(AMDGPU.devices())
         gpu_configs = Any[1]
         if ndevices > 1
@@ -214,8 +474,10 @@ end
 
             if gpu != :all
                 local A, B
+                # ROCArray(rand(...)) not AMDGPU.rand: rocRAND RNG finalizers can error at
+                # process exit ("handle not managed by cache") when context/cache order differs.
                 AMDGPU.device!(AMDGPU.devices()[gpu]) do
-                    A = AMDGPU.rand(128)
+                    A = ROCArray(rand(Float32, 128))
                     B = AMDGPU.zeros(128)
                 end
                 Dagger.with_options(;scope=local_scope) do
@@ -259,6 +521,65 @@ end
             end
         end
 
+        # Two GPUs of one process: see the CUDA testset of the same name
+        ndevices > 1 && @testset "Cross-GPU copies, one process ($(nameof(typeof(sched))))" for sched in
+                (Dagger.RoundRobinScheduler(), Dagger.GreedyScheduler())
+            g1 = Dagger.scope(worker=1, rocm_gpu=1)
+            g2 = Dagger.scope(worker=1, rocm_gpu=2)
+            local_scope = Dagger.scope(worker=1, rocm_gpus=[1, 2])
+            region(f) = Dagger.with_options(; scope=local_scope) do
+                Dagger.spawn_datadeps(f; scheduler=sched)
+            end
+            n = 1024
+
+            # Writes alternating between the GPUs: each pulls the other's write
+            A = zeros(Float32, n, n)
+            region() do
+                for i in 1:8
+                    Dagger.@spawn scope=(isodd(i) ? g1 : g2) addarray!(InOut(A))
+                end
+            end
+            @test all(==(8f0), A)
+
+            # A writer on one GPU racing readers of its previous value on the
+            # other
+            A = zeros(Float32, n, n)
+            Bs = [zeros(Float32, n, n) for _ in 1:6]
+            region() do
+                for i in 1:6
+                    Dagger.@spawn scope=g1 addarray!(InOut(A))
+                    Dagger.@spawn scope=g2 copyto!(Out(Bs[i]), In(A))
+                end
+            end
+            @test all(i->all(==(Float32(i)), Bs[i]), 1:6)
+            @test all(==(6f0), A)
+
+            # Strided views: many short spans, packed on each side
+            A = zeros(Float32, n, n)
+            V = view(A, 1:(n ÷ 2), :)
+            region() do
+                for i in 1:4
+                    Dagger.@spawn scope=(isodd(i) ? g1 : g2) addarray!(InOut(V))
+                end
+            end
+            @test all(==(4f0), A[1:(n ÷ 2), :])
+            @test all(iszero, A[(n ÷ 2 + 1):end, :])
+
+            # Tiled GEMM across both GPUs, repeated on the same operands
+            DA = rand(Blocks(256, 256), Float32, 1024, 1024)
+            DB = rand(Blocks(256, 256), Float32, 1024, 1024)
+            DC = zeros(Blocks(256, 256), Float32, 1024, 1024)
+            ref = collect(DA) * collect(DB)
+            Dagger.with(Dagger.DATADEPS_SCHEDULER => sched) do
+                Dagger.with_options(; scope=local_scope) do
+                    for _ in 1:3
+                        mul!(DC, DA, DB)
+                        @test collect(DC) ≈ ref
+                    end
+                end
+            end
+        end
+
         @testset "Datadeps (GPU $gpu)" for gpu in gpu_configs
             local_scope = Dagger.scope(worker=1, rocm_gpus=(gpu == :all ? Colon() : [gpu]))
 
@@ -277,6 +598,20 @@ end
                 @test collect(DA * DB) ≈ collect(DA) * collect(DB)
             end
 
+            # Matrix addition / subtraction
+            Dagger.with_options(;scope=local_scope) do
+                @test collect(DA + DB) == collect(DA) + collect(DB)
+                @test collect(DA - DB) == collect(DA) - collect(DB)
+            end
+
+            # Vector addition / subtraction
+            Da = rand(Blocks(4), 8)
+            Db_vec = rand(Blocks(4), 8)
+            Dagger.with_options(;scope=local_scope) do
+                @test collect(Da + Db_vec) == collect(Da) + collect(Db_vec)
+                @test collect(Da - Db_vec) == collect(Da) - collect(Db_vec)
+            end
+
             # Out-of-place Cholesky
             A = rand(8, 8)
             A = A * A'
@@ -285,6 +620,61 @@ end
             Dagger.with_options(;scope=local_scope) do
                 @test collect(cholesky(DA).U) ≈ cholesky(collect(DA)).U
             end
+
+            # Out-of-place LU
+            A = rand(8, 8)
+            DA = DArray(A, Blocks(4, 4))
+            Dagger.with_options(;scope=local_scope) do
+                lu_DA = lu(DA, RowMaximum())
+                L_DA = collect(lu_DA.L)
+                U_DA = collect(lu_DA.U)
+                P_DA = collect(lu_DA.P)
+                @test P_DA * A ≈ L_DA * U_DA rtol=1e-5
+            end
+
+            # ldiv! with DVector RHS — LU
+            A = rand(8, 8)
+            b = rand(8)
+            b_ref = copy(b)
+            DA = DArray(A, Blocks(4, 4))
+            Db = DArray(b, Blocks(4))
+            lu_ref = lu(A, RowMaximum())
+            LinearAlgebra.ldiv!(lu_ref, b_ref)
+            Dagger.with_options(;scope=local_scope) do
+                lu_DA = lu(DA, RowMaximum())
+                LinearAlgebra.ldiv!(lu_DA, Db)
+            end
+            @test collect(Db) ≈ b_ref rtol=1e-5
+
+            # ldiv! with DVector RHS — Cholesky
+            A = rand(8, 8)
+            A = A * A'
+            A[diagind(A)] .+= size(A, 1)
+            b = rand(8)
+            b_ref = copy(b)
+            DA = DArray(A, Blocks(4, 4))
+            Db = DArray(b, Blocks(4))
+            chol_ref = cholesky(A)
+            LinearAlgebra.ldiv!(chol_ref, b_ref)
+            Dagger.with_options(;scope=local_scope) do
+                chol_DA = cholesky(DA)
+                LinearAlgebra.ldiv!(chol_DA, Db)
+            end
+            @test collect(Db) ≈ b_ref rtol=1e-5
+        end
+
+        @testset "Sparse DArray (GPU $gpu)" for gpu in single_gpu_configs
+            scope = Dagger.scope(worker=1, rocm_gpu=gpu)
+            ROCExt = Base.get_extension(Dagger, :ROCExt)
+            check_tile = chunk -> begin
+                v = Dagger.MemPool.poolget(chunk.handle)
+                return v isa Dagger.DSparseArray &&
+                       v.mat isa AMDGPU.rocSPARSE.ROCSparseMatrixCSC &&
+                       chunk.space isa ROCExt.ROCVRAMMemorySpace
+            end
+            test_sparse_darray(; scope, check_tile)
+            test_sparse_solvers(; scope, check_tile)
+            test_sparse_bare_args(; scope, T=Float32)
         end
     end
 end
@@ -293,8 +683,7 @@ end
     if !Dagger.gpu_can_compute(:oneAPI)
         @warn "No oneAPI devices available, skipping tests"
     else
-        oneproc = Base.get_extension(Dagger, :IntelExt).oneArrayDeviceProc
-        @test Dagger.gpu_processor(:oneAPI) === oneproc
+        @test Dagger.gpu_processor(:oneAPI) === Dagger.oneArrayDeviceProc
         ndevices = length(oneAPI.devices())
         gpu_configs = Any[1]
         if ndevices > 1
@@ -375,7 +764,6 @@ end
             end
         end
 
-        #= FIXME: Requires more generic matmul, missing Cholesky methods
         @testset "Datadeps (GPU $gpu)" for gpu in gpu_configs
             local_scope = Dagger.scope(worker=1, intel_gpus=(gpu == :all ? Colon() : [gpu]))
 
@@ -394,6 +782,20 @@ end
                 @test collect(DA * DB) ≈ collect(DA) * collect(DB)
             end
 
+            # Matrix addition / subtraction
+            Dagger.with_options(;scope=local_scope) do
+                @test collect(DA + DB) == collect(DA) + collect(DB)
+                @test collect(DA - DB) == collect(DA) - collect(DB)
+            end
+
+            # Vector addition / subtraction
+            Da = rand(Blocks(4), Float32, 8)
+            Db_vec = rand(Blocks(4), Float32, 8)
+            Dagger.with_options(;scope=local_scope) do
+                @test collect(Da + Db_vec) == collect(Da) + collect(Db_vec)
+                @test collect(Da - Db_vec) == collect(Da) - collect(Db_vec)
+            end
+
             # Out-of-place Cholesky
             A = rand(Float32, 8, 8)
             A = A * A'
@@ -402,8 +804,62 @@ end
             Dagger.with_options(;scope=local_scope) do
                 @test collect(cholesky(DA).U) ≈ cholesky(collect(DA)).U
             end
+
+            # Out-of-place LU
+            A = rand(Float32, 8, 8)
+            DA = DArray(A, Blocks(4, 4))
+            Dagger.with_options(;scope=local_scope) do
+                lu_DA = lu(DA, RowMaximum())
+                L_DA = collect(lu_DA.L)
+                U_DA = collect(lu_DA.U)
+                P_DA = collect(lu_DA.P)
+                @test P_DA * A ≈ L_DA * U_DA rtol=1e-5
+            end
+
+            # ldiv! with DVector RHS — LU
+            A = rand(Float32, 8, 8)
+            b = rand(Float32, 8)
+            b_ref = copy(b)
+            DA = DArray(A, Blocks(4, 4))
+            Db = DArray(b, Blocks(4))
+            lu_ref = lu(A, RowMaximum())
+            LinearAlgebra.ldiv!(lu_ref, b_ref)
+            Dagger.with_options(;scope=local_scope) do
+                lu_DA = lu(DA, RowMaximum())
+                LinearAlgebra.ldiv!(lu_DA, Db)
+            end
+            @test collect(Db) ≈ b_ref rtol=1e-5
+
+            # ldiv! with DVector RHS — Cholesky
+            A = rand(Float32, 8, 8)
+            A = A * A'
+            A[diagind(A)] .+= size(A, 1)
+            b = rand(Float32, 8)
+            b_ref = copy(b)
+            DA = DArray(A, Blocks(4, 4))
+            Db = DArray(b, Blocks(4))
+            chol_ref = cholesky(A)
+            LinearAlgebra.ldiv!(chol_ref, b_ref)
+            Dagger.with_options(;scope=local_scope) do
+                chol_DA = cholesky(DA)
+                LinearAlgebra.ldiv!(chol_DA, Db)
+            end
+            @test collect(Db) ≈ b_ref rtol=1e-5
         end
-        =#
+
+        @testset "Sparse DArray (GPU $gpu)" for gpu in single_gpu_configs
+            scope = Dagger.scope(worker=1, intel_gpu=gpu)
+            IntelExt = Base.get_extension(Dagger, :IntelExt)
+            check_tile = chunk -> begin
+                v = Dagger.MemPool.poolget(chunk.handle)
+                return v isa Dagger.DSparseArray &&
+                       v.mat isa Dagger.DeviceSparseMatrixCSC &&
+                       chunk.space isa IntelExt.IntelVRAMMemorySpace
+            end
+            test_sparse_darray(; scope, check_tile)
+            test_sparse_solvers(; scope, check_tile)
+            test_sparse_bare_args(; scope, T=Float32)
+        end
     end
 end
 
@@ -411,8 +867,7 @@ end
     if !Dagger.gpu_can_compute(:Metal)
         @warn "No Metal devices available, skipping tests"
     else
-        mtlproc = Base.get_extension(Dagger, :MetalExt).MtlArrayDeviceProc
-        @test Dagger.gpu_processor(:Metal) === mtlproc
+        @test Dagger.gpu_processor(:Metal) === Dagger.MtlArrayDeviceProc
         b = generate_thunks()
         c = Dagger.with_options(;scope=Dagger.scope(metal_gpu=1)) do
             @test fetch(Dagger.@spawn isongpu(b))
@@ -549,6 +1004,20 @@ end
             @test_broken array[2, 1] == 4.0f0
             @test_broken array[2, 2] == 5.0f0
         end
+
+        @testset "Sparse DArray" begin
+            scope = Dagger.scope(worker=1, metal_gpu=1)
+            MetalExt = Base.get_extension(Dagger, :MetalExt)
+            check_tile = chunk -> begin
+                v = Dagger.MemPool.poolget(chunk.handle)
+                return v isa Dagger.DSparseArray &&
+                       v.mat isa Dagger.DeviceSparseMatrixCSC &&
+                       chunk.space isa MetalExt.MetalVRAMMemorySpace
+            end
+            test_sparse_darray(; scope, check_tile)
+            test_sparse_solvers(; scope, check_tile)
+            test_sparse_bare_args(; scope, T=Float32)
+        end
     end
 end
 
@@ -556,8 +1025,7 @@ end
     if !Dagger.gpu_can_compute(:OpenCL)
         @warn "No OpenCL devices available, skipping tests"
     else
-        clproc = Base.get_extension(Dagger, :OpenCLExt).CLArrayDeviceProc
-        @test Dagger.gpu_processor(:OpenCL) === clproc
+        @test Dagger.gpu_processor(:OpenCL) === Dagger.CLArrayDeviceProc
         ndevices = length(cl.devices(cl.default_platform()))
         gpu_configs = Any[1]
         if ndevices > 1
@@ -642,6 +1110,32 @@ end
                     end
                 end
             end
+        end
+
+        @testset "Datadeps" begin
+            local_scope = Dagger.scope(worker=1, cl_device=1)
+            A = rand(Float32, 8, 8)
+            ref = copy(A)
+            Dagger.with_options(;scope=local_scope) do
+                Dagger.spawn_datadeps() do
+                    Dagger.@spawn addarray!(Dagger.InOut(A))
+                end
+            end
+            @test A ≈ ref .+ 1
+        end
+
+        @testset "Sparse DArray (GPU $gpu)" for gpu in single_gpu_configs
+            scope = Dagger.scope(worker=1, cl_device=gpu)
+            OpenCLExt = Base.get_extension(Dagger, :OpenCLExt)
+            check_tile = chunk -> begin
+                v = Dagger.MemPool.poolget(chunk.handle)
+                return v isa Dagger.DSparseArray &&
+                       v.mat isa Dagger.DeviceSparseMatrixCSC &&
+                       chunk.space isa OpenCLExt.CLMemorySpace
+            end
+            test_sparse_darray(; scope, check_tile)
+            test_sparse_solvers(; scope, check_tile)
+            test_sparse_bare_args(; scope, T=Float32)
         end
     end
 end

@@ -123,8 +123,8 @@
         us_es1_multi_ch = Dagger.tochunk(nothing, OSProc(), UnionScope(es1, es1))
         @test fetch(Dagger.@spawn exact_scope_test(us_es1_multi_ch)) == es1.processor
 
-        # No inner scopes
-        @test UnionScope() isa UnionScope
+        # No inner scopes (disallowed)
+        @test_throws ArgumentError UnionScope()
 
         # Same inner scope
         @test fetch(Dagger.@spawn exact_scope_test(us_es1_ch, us_es1_ch)) == es1.processor
@@ -165,12 +165,17 @@
         @test Dagger.scope(:any) isa AnyScope
         @test Dagger.scope(:default) == DefaultScope()
         @test_throws ArgumentError Dagger.scope(:blah)
-        @test Dagger.scope(()) == UnionScope()
+        @test_throws ArgumentError Dagger.scope(())
 
         @test Dagger.scope(worker=wid1) ==
               Dagger.scope(workers=[wid1])
-        @test Dagger.scope(workers=[wid1,wid2]) == UnionScope([ProcessScope(wid1),
-                                                               ProcessScope(wid2)])
+        # N.B. `workers=` scopes are tainted to ThreadProcs; the old expected
+        # literal (plain ProcessScopes) only matched via a broken UnionScope ==
+        # that considered any equal-length UnionScopes equal
+        thread_taint = Set{Dagger.AbstractScopeTaint}([Dagger.ProcessorTypeTaint{Dagger.ThreadProc}()])
+        @test Dagger.scope(workers=[wid1,wid2]) ==
+              UnionScope([Dagger.TaintScope(ProcessScope(wid1), thread_taint),
+                          Dagger.TaintScope(ProcessScope(wid2), thread_taint)])
         @test_throws ArgumentError Dagger.scope(workers=[])
 
         @test Dagger.scope(thread=1) ==

@@ -32,7 +32,11 @@ end
         @test Base.promote_op(/, typeof(X), T) === DT
         y = T(2)
         Xd = X / y
-        @test typeof(Xd) === DT
+        # `DT` only names the first 4 of `DArray`'s 6 type params (T,N,B,F);
+        # the chunks/subdomains container params (C,D) are inferred from the
+        # concrete arrays underlying `Xd`, so `typeof(Xd)` is necessarily a
+        # more specific (subtype) type than the partially-applied `DT`.
+        @test typeof(Xd) <: DT
         @test collect(Xd) == collect(X) ./ y
     end
 end
@@ -116,15 +120,10 @@ end
 
 using MemPool
 
-@testset "affinity" begin
+@testset "datasize" begin
     x = Dagger.tochunk([1:10;])
-    aff = Dagger.affinity(x)
-    @test aff[1] == Dagger.OSProc(myid())
-    @test aff[2] == sizeof(Int)*10
+    @test Dagger.datasize(x) == sizeof(Int)*10
     @test Dagger.tochunk(x) === x
-    f = MemPool.FileRef("/tmp/d", aff[2])
-    aff = Dagger.affinity(f)
-    #@test length(aff) == 3
-    @test (aff[1]).pid in procs()
-    @test aff[2] == sizeof(Int)*10
+    f = MemPool.FileRef("/tmp/d", Dagger.datasize(x))
+    @test Dagger.datasize(f) == sizeof(Int)*10
 end
