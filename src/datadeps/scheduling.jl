@@ -533,12 +533,6 @@ function Base.empty!(s::ScheduleState)
     return s
 end
 
-"""
-    _slots_for(state, proc) -> Vector{Float64}
-
-Per-slot completion timestamps for `proc`, allocated on first use with one
-entry per concurrent execution unit. Entries start at `0.0` (idle).
-"""
 # Reset replay occupancy while retaining each processor's allocated vector.
 # A custom processor may change capacity between replays, so resize first.
 function _reset_replay_slots!(state::ScheduleState)
@@ -549,6 +543,12 @@ function _reset_replay_slots!(state::ScheduleState)
     return nothing
 end
 
+"""
+    _slots_for(state, proc) -> Vector{Float64}
+
+Per-slot completion timestamps for `proc`, allocated on first use with one
+entry per concurrent execution unit. Entries start at `0.0` (idle).
+"""
 function _slots_for(state::ScheduleState, proc::Processor)
     slots = get(state.proc_slots, proc, nothing)
     if slots === nothing
