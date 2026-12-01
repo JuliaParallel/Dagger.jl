@@ -78,6 +78,32 @@ end
     BLAS.herk!(uplo, trans, alpha, A, beta, C)
     return C
 end
+"""
+    MixedPrecisionChol!(A::DMatrix, LowerTriangular, MP)
+    MixedPrecisionChol!(A::DMatrix, UpperTriangular, MP)
+
+Factor the selected triangle of `A` in place, using `MP[i,j]` as the arithmetic
+precision for the update of tile `(i,j)`. `MP` is an `AbstractMatrix{DataType}`
+with the same dimensions as `A.chunks`; only the selected triangle is used, and
+a corresponding triangular wrapper is accepted. Real tiles use `Float16`,
+`Float32` or `Float64` entries; complex tiles require their complex equivalents.
+The input matrix and its tiles retain their original element/storage type.
+Diagonal factorizations use that original type. Half-precision BLAS updates
+compute through Float32/ComplexF32 because BLAS has no half-precision method.
+
+The implemented and tested layout is a square matrix of dense CPU tiles with
+matching row and column partition boundaries; the final edge tiles may be
+smaller. Mixed kernels materialize host `Matrix` workspaces and use CPU BLAS
+or generic matrix multiplication. Device-native mixed execution is not
+implemented, and GPU/distributed-device behavior is not verified.
+
+Return `(factor, info)`, where `factor` is the requested triangular wrapper
+around the mutated `A`. `info == 0` means all diagonal factorizations succeeded;
+a positive `info` is the failed diagonal tile's LAPACK pivot index. A failure
+can leave `A` partly modified. Other task errors are rethrown. Selected tile
+precision, including the `adapt_precision` norm heuristic, does not promise
+an end-to-end factorization error tolerance.
+"""
 function MixedPrecisionChol!(A::DMatrix{T}, ::Type{LowerTriangular}, MP::AbstractMatrix{DataType}) where T
     LinearAlgebra.checksquare(A)
 
