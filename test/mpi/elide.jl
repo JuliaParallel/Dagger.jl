@@ -33,6 +33,23 @@ elide_consume(::ElideMoveFailure) = 1
 elide_consume(::ElideMoveFailure, b::Vector{UInt8}) = length(b)
 elide_sum_bytes(a::Vector{UInt8}, b::Vector{UInt8}, c::Vector{UInt8}) = Int(sum(a) + sum(b) + sum(c))
 
+# Notify the real MPI peer at cancellation, without timing/JIT assumptions.
+# Completion and buffer ownership are still those of an actual rendezvous send.
+mutable struct ElideCleanupRequest <: MPI.AbstractRequest
+    request::MPI.Request
+    comm::MPI.Comm
+    signal_tag::UInt32
+    signalled::Bool
+end
+MPI.isnull(req::ElideCleanupRequest) = MPI.isnull(req.request)
+MPI.Test(req::ElideCleanupRequest) = MPI.Test(req.request)
+MPI.Test(req::ElideCleanupRequest, ::Type{MPI.Status}) = MPI.Test(req.request, MPI.Status)
+function MPI.Cancel!(req::ElideCleanupRequest)
+    req.signalled = true
+    MPI.send(true, req.comm; dest=1, tag=req.signal_tag)
+    MPI.Cancel!(req.request)
+end
+
 @testset "Owner elision" begin
     cpus = filter(p -> p.innerProc isa Dagger.ThreadProc, mpi_procs())
     pinned(r) = Dagger.ExactScope(last(filter(p -> p.rank == r, cpus)))
@@ -328,6 +345,51 @@ elide_sum_bytes(a::Vector{UInt8}, b::Vector{UInt8}, c::Vector{UInt8}) = Int(sum(
                 Dagger.check_uniformity!(true)
                 @test fetch(Dagger.@spawn scope=pinned(1) elide_inc(8)) == 9
                 Dagger.check_uniformity!(false)
+            end
+        end
+
+        @testset "active request retains its buffer through failure" begin
+            if nranks > 1
+                tag = UInt32(MPI.tag_ub() - 2048)
+                if rank == 0
+                    request = MPI.Isend(zeros(UInt8, 8*1024*1024), comm; dest=1, tag)
+                    req = ElideCleanupRequest(request, comm, tag + UInt32(1), false)
+                    @test !MPI.Test(request)
+                    poison = MPIExt.OwnerElisionState(tag, 0, ErrorException("expected active-request poison"))
+                    try
+                        @test_throws ErrorException MPIExt.with(MPIExt.POISON_TASK => poison) do
+                            MPIExt.__wait_for_request(req, comm, 0, 1, tag, "cleanup test", "send")
+                        end
+                        @test MPI.isnull(request)
+                        @test request.buffer === nothing
+                    finally
+                        # The pre-fix control also drains its native request,
+                        # after recording the failed lifetime assertions.
+                        if !req.signalled
+                            MPI.send(true, comm; dest=1, tag=tag+UInt32(1))
+                        end
+                        while !MPI.Test(request)
+                            sleep(0.001)
+                        end
+                        MPI.send(true, comm; dest=1, tag=tag+UInt32(2))
+                    end
+                elseif rank == 1
+                    MPI.recv(comm; source=0, tag=tag+UInt32(1))
+                    while true
+                        if MPI.Iprobe(comm; source=0, tag)
+                            MPI.Recv!(zeros(UInt8, 8*1024*1024), comm; source=0, tag)
+                        elseif MPI.Iprobe(comm; source=0, tag=tag+UInt32(2))
+                            MPI.recv(comm; source=0, tag=tag+UInt32(2))
+                            break
+                        else
+                            sleep(0.001)
+                        end
+                    end
+                end
+                barrier = MPI.Ibarrier(comm)
+                while !MPI.Test(barrier)
+                    sleep(0.001)
+                end
             end
         end
 

@@ -1477,19 +1477,34 @@ end
 
 function __wait_for_request(req, comm, my_rank, their_rank, tag, fn::String, kind::String)
     timer = DeadlockTimer()
-    while true
-        finish, status = MPI.Test(req, MPI.Status)
-        if finish
-            if MPI.Get_error(status) != MPI.SUCCESS
-                error("$fn failed with error $(MPI.Get_error(status))")
+    try
+        while true
+            finish, status = MPI.Test(req, MPI.Status)
+            if finish
+                if MPI.Get_error(status) != MPI.SUCCESS
+                    error("$fn failed with error $(MPI.Get_error(status))")
+                end
+                # Every completed request is this rank's proof of life for the
+                # waits running concurrently with it (see `MPI_PROGRESS`).
+                note_mpi_progress!()
+                return
             end
-            # Every completed request is this rank's proof of life for the
-            # waits running concurrently with it (see `MPI_PROGRESS`).
-            note_mpi_progress!()
-            return
+            timer = mpi_deadlock_detect(timer, my_rank, tag, kind, their_rank)
+            yield()
         end
-        timer = mpi_deadlock_detect(timer, my_rank, tag, kind, their_rank)
-        yield()
+    catch
+        # Request_free does not finish the transfer. Its finalizer releases the
+        # Julia buffer, so retain the request until MPI is done with that buffer.
+        # An unmatched send can be cancelled; Imrecv has already matched a
+        # message and must finish receiving it. Cleanup deliberately ignores
+        # poison and sleeps between polls to let peer tasks make progress.
+        if !MPI.isnull(req)
+            kind == "send" && MPI.Cancel!(req)
+            while !MPI.Test(req)
+                sleep(0.0001)
+            end
+        end
+        rethrow()
     end
 end
 
