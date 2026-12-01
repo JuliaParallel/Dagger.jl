@@ -86,3 +86,7 @@ Sch.exec!
 Sch.halt!
 Sch.get_dag_ids
 ```
+
+```@docs
+Dagger.datadeps_schedule_cache_budget!
+```

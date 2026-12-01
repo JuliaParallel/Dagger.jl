@@ -271,6 +271,34 @@ end
 # planned during precompilation is baked into the image.
 const DATADEPS_DAG_SPECS = Dict{Type, Vector{Pair{DAGSpec, DAGSpecSchedule}}}()
 const DATADEPS_DAG_SPECS_LOCK = ReentrantLock()
+const DATADEPS_SCHEDULE_CACHE_MAX_ENTRIES = Threads.Atomic{Int}(64)
+
+"""
+    datadeps_schedule_cache_budget!(entries::Integer) -> previous_budget
+
+Set the process-local maximum number of retained plans per scheduler cache.
+The default is 64. Plans are evicted in insertion order; a cache hit does not
+refresh its age. Zero disables retention. Negative budgets are rejected.
+
+Reducing the budget immediately trims Dagger's existing default caches. Custom
+cache vectors returned by `datadeps_schedule_cache` are bounded on their next
+store. This bounds the number of graph structures, not bytes: each retained
+plan still requires metadata proportional to that graph's tasks and arguments.
+Set the budget separately on each Distributed worker or MPI rank as needed.
+"""
+function datadeps_schedule_cache_budget!(entries::Integer)
+    entries >= 0 || throw(ArgumentError("schedule cache budget must be non-negative"))
+    limit = Int(entries)
+    return @lock DATADEPS_DAG_SPECS_LOCK begin
+        old = DATADEPS_SCHEDULE_CACHE_MAX_ENTRIES[]
+        DATADEPS_SCHEDULE_CACHE_MAX_ENTRIES[] = limit
+        for cache in values(DATADEPS_DAG_SPECS)
+            excess = length(cache) - limit
+            excess > 0 && deleteat!(cache, 1:excess)
+        end
+        old
+    end
+end
 
 """
     datadeps_schedule_cache(scheduler) -> Vector{Pair{DAGSpec, DAGSpecSchedule}}
@@ -281,8 +309,9 @@ per-scheduler-type cache shared by every task in the process, so a region's
 plan is computed once whichever task submits it. Dagger holds
 `DATADEPS_DAG_SPECS_LOCK` while it scans or appends to the returned vector.
 
-Override this to implement custom caching strategies (e.g., bounded LRU, no
-cache at all, task-local cache).
+The default retains at most 64 plans, evicting oldest insertions; configure
+this with [`datadeps_schedule_cache_budget!`](@ref). Override this hook to
+implement custom lookup/retention strategies (e.g., LRU or task-local caches).
 """
 function datadeps_schedule_cache(scheduler::DataDepsScheduler)
     return @lock DATADEPS_DAG_SPECS_LOCK get!(Vector{Pair{DAGSpec, DAGSpecSchedule}},
@@ -329,14 +358,27 @@ end
 function _schedule_cache_store!(schedule_cache, dag_spec::DAGSpec,
                                 spec_schedule::DAGSpecSchedule,
                                 stale::Union{DAGSpecSchedule, Nothing})
+    if DATADEPS_SCHEDULE_CACHE_MAX_ENTRIES[] == 0
+        @lock DATADEPS_DAG_SPECS_LOCK if DATADEPS_SCHEDULE_CACHE_MAX_ENTRIES[] == 0
+            empty!(schedule_cache)
+            return
+        end
+    end
     dag_spec = _schedule_cache_key(dag_spec)
     @lock DATADEPS_DAG_SPECS_LOCK begin
+        limit = DATADEPS_SCHEDULE_CACHE_MAX_ENTRIES[]
+        if limit == 0
+            empty!(schedule_cache)
+            return
+        end
         idx = stale === nothing ? nothing : findfirst(p -> p.second === stale, schedule_cache)
         if idx === nothing
             push!(schedule_cache, dag_spec => spec_schedule)
         else
             schedule_cache[idx] = dag_spec => spec_schedule
         end
+        excess = length(schedule_cache) - limit
+        excess > 0 && deleteat!(schedule_cache, 1:excess)
     end
     return
 end

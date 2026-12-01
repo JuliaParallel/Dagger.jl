@@ -2760,3 +2760,26 @@ using Logging: with_logger, NullLogger
         @test length(partial.results) == 1
     end
 end
+
+@testset "Bounded structural plan retention" begin
+    cache=Dagger.datadeps_schedule_cache(Dagger.GreedyScheduler())
+    empty!(cache); old=Dagger.datadeps_schedule_cache_budget!(2)
+    try
+        for n in 1:3
+            dag=Dagger.DAGSpec()
+            for _ in 1:n; Dagger.add_vertex!(dag.g); end
+            Dagger._schedule_cache_store!(cache,dag,Dagger.DAGSpecSchedule(),nothing)
+        end
+        @test length(cache)==2
+        @test Dagger.nv(first(cache).first.g)==2
+        Dagger.datadeps_schedule_cache_budget!(1)
+        @test length(cache)==1
+        @test Dagger.nv(first(cache).first.g)==3
+        Dagger.datadeps_schedule_cache_budget!(0)
+        Dagger._schedule_cache_store!(cache,Dagger.DAGSpec(),Dagger.DAGSpecSchedule(),nothing)
+        @test isempty(cache)
+        @test_throws ArgumentError Dagger.datadeps_schedule_cache_budget!(-1)
+    finally
+        empty!(cache);Dagger.datadeps_schedule_cache_budget!(old)
+    end
+end
