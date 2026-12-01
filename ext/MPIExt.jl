@@ -336,11 +336,91 @@ const MPIClusterProcChildren = Dict{MPI.Comm, Set{Processor}}()
 # processors the current scope admits (see `uniform_mpi_processors`), not just
 # on the communicator.
 const MPIUniformProcsCache = Dict{Tuple{MPI.Comm, Dagger.AbstractScope}, Vector{Processor}}()
+const MPIThreadScopesCache = Dict{Tuple{MPI.Comm,Int},Vector{Dagger.ExactScope}}()
+
+struct MPIExactScopeMembers
+    scopes::Tuple
+    members::Dict{Dagger.AbstractScope,Nothing}
+end
+mutable struct MPIExactScopeMembersCache
+    @atomic table::Dict{UInt,MPIExactScopeMembers}
+end
+const MPI_EXACT_SCOPE_MEMBERS = MPIExactScopeMembersCache(Dict{UInt,MPIExactScopeMembers}())
+const MPI_EXACT_SCOPE_MEMBERS_LOCK = ReentrantLock()
+
+# The constructor retains an immutable content hash; collisions are checked
+# with the original scope identity. Publish the bounded table whole for
+# lock-free reads, without changing UnionScope identity or indexing its Tuple.
+# Retain the Set's backing Dict: returning a Union{Nothing,Set} boxes its
+# immutable wrapper on the hot path, whereas the Dict is already a reference.
+mpi_exact_scope_key(scope::Dagger.UnionScope) = scope.membership_hash
+function Dagger.record_union_scope_members!(scope::Dagger.UnionScope, members::Set{Dagger.AbstractScope})
+    for inner in members
+        inner isa Dagger.ExactScope || return nothing
+    end
+    record_mpi_exact_scope_members!(scope, members)
+    return nothing
+end
+function record_mpi_exact_scope_members!(scope::Dagger.UnionScope, members::Set{Dagger.AbstractScope})
+    key = mpi_exact_scope_key(scope)
+    return lock(MPI_EXACT_SCOPE_MEMBERS_LOCK) do
+        old = @atomic MPI_EXACT_SCOPE_MEMBERS.table
+        hit = get(old, key, nothing)
+        backing = members.dict
+        if hit !== nothing && length(hit.members) == length(members)
+            same_members = true
+            for inner in members
+                if !haskey(hit.members, inner)
+                    same_members = false
+                    break
+                end
+            end
+            same_members && (backing = hit.members)
+        end
+        table = hit === nothing && length(old) >= 256 ? Dict{UInt,MPIExactScopeMembers}() : copy(old)
+        # Refresh the tuple reference for this constructor. Equivalent tuples
+        # share immutable identity, but comparing distinct large tuple objects
+        # recursively on every task would restore a rank-count-dependent cost.
+        table[key] = MPIExactScopeMembers(scope.scopes, backing)
+        @atomic MPI_EXACT_SCOPE_MEMBERS.table = table
+        return backing
+    end
+end
+@inline function mpi_exact_scope_members(scope::Dagger.UnionScope)
+    key = mpi_exact_scope_key(scope)
+    hit = get((@atomic MPI_EXACT_SCOPE_MEMBERS.table), key, nothing)
+    hit !== nothing && hit.scopes === scope.scopes && return hit.members
+    return mpi_exact_scope_members_slow(scope)
+end
+@noinline function mpi_exact_scope_members_slow(scope::Dagger.UnionScope)
+    for inner in scope.scopes
+        inner isa Dagger.ExactScope || return nothing
+    end
+    members = Set{Dagger.AbstractScope}(scope.scopes)
+    return record_mpi_exact_scope_members!(scope, members)
+end
 
 # Drop every cached uniform listing for `comm`, across all scopes.
 function invalidate_uniform_cache!(comm::MPI.Comm)
     for key in collect(keys(MPIUniformProcsCache))
         key[1] == comm && delete!(MPIUniformProcsCache, key)
+    end
+    for key in collect(keys(MPIThreadScopesCache))
+        key[1] == comm && delete!(MPIThreadScopesCache, key)
+    end
+    lock(MPI_EXACT_SCOPE_MEMBERS_LOCK) do
+        old = @atomic MPI_EXACT_SCOPE_MEMBERS.table
+        table = copy(old)
+        for (key, entry) in old
+            for inner in entry.scopes
+                proc = inner.processor
+                if proc isa MPIProcessor && proc.comm == comm
+                    delete!(table, key)
+                    break
+                end
+            end
+        end
+        @atomic MPI_EXACT_SCOPE_MEMBERS.table = table
     end
 end
 
@@ -767,13 +847,154 @@ to_tag(id::MPIRefID) = id.generic ? id.id : id.tid
 # tochunk sequence within a thunk), so the resulting MPIRefIDs are uniform.
 const _MPIREF_TID = LockedObject(Dict{Int,Int}())
 
+# Only handles and in-flight tasks own failure state. The relay's registry is
+# weak, so a failed task's exception dies with its last result/task handle.
+mutable struct OwnerElisionState
+    tid::UInt32
+    owner::Int
+    @atomic error::Any
+    requested_scope::Any
+    pinned_scope::Any
+    ready::Int
+    ready_cond::Union{Threads.Condition,Nothing}
+end
+OwnerElisionState(tid, owner, err) = OwnerElisionState(tid, owner, err, nothing, nothing, 0, nothing)
+struct OwnerFailure
+    error::Any
+end
+struct OwnerMoveReady end
+mutable struct OwnerEarlyState
+    error::Any
+    ready::Int
+end
+const OWNER_ELISION_STATES = Dict{UInt32,WeakRef}()
+const OWNER_ELISION_WAITING = Dict{UInt32,OwnerElisionState}()
+const OWNER_ELISION_DIRTY = Threads.Atomic{Bool}(false)
+const OWNER_ELISION_LOCK = ReentrantLock()
+const OWNER_ELISION_REGISTERED = Ref{UInt}(0)
+# A fast owner can notify a rank before its root submits the same task.
+const OWNER_ELISION_EARLY = Dict{UInt32,OwnerEarlyState}()
+owner_elision_released!(::OwnerElisionState) = (OWNER_ELISION_DIRTY[] = true; nothing)
+
+# Called with OWNER_ELISION_LOCK held. A shared finalizer marks dead weak
+# entries; prune once per GC rather than scanning live tasks per argument.
+function owner_elision_register!(state::OwnerElisionState)
+    if Threads.atomic_xchg!(OWNER_ELISION_DIRTY, false)
+        for (tid, ref) in OWNER_ELISION_STATES
+            ref.value === nothing && delete!(OWNER_ELISION_STATES, tid)
+        end
+    end
+    finalizer(owner_elision_released!, state)
+    OWNER_ELISION_STATES[state.tid] = WeakRef(state)
+    return state
+end
+function owner_elision_lookup(tid::UInt32)
+    ref = get(OWNER_ELISION_STATES, tid, nothing)
+    return ref === nothing ? nothing : ref.value::Union{OwnerElisionState,Nothing}
+end
+function owner_elision_deliver!(root::Int, tag::UInt32, err)
+    @lock OWNER_ELISION_LOCK begin
+        state = owner_elision_lookup(tag)
+        if state !== nothing
+            @atomic state.error = err
+            state.ready_cond === nothing || notify(state.ready_cond)
+        end
+        if UInt(tag) > OWNER_ELISION_REGISTERED[]
+            early = get!(()->OwnerEarlyState(nothing, 0), OWNER_ELISION_EARLY, tag)
+            early.error = err
+        end
+    end
+    return
+end
+function owner_elision_ready!(tag::UInt32)
+    @lock OWNER_ELISION_LOCK begin
+        state = owner_elision_lookup(tag)
+        if state !== nothing
+            state.ready += 1
+            state.ready_cond === nothing || notify(state.ready_cond)
+        end
+        if UInt(tag) > OWNER_ELISION_REGISTERED[]
+            early = get!(()->OwnerEarlyState(nothing, 0), OWNER_ELISION_EARLY, tag)
+            early.ready += 1
+        end
+    end
+    note_mpi_progress!()
+    return
+end
+function owner_elision_wait_ready!(state::OwnerElisionState)
+    timer = DeadlockTimer()
+    @lock OWNER_ELISION_LOCK begin
+        try
+            while true
+                err = @atomic state.error
+                err === nothing || throw(err)
+                if state.ready > 0
+                    state.ready -= 1
+                    return
+                end
+                timer = mpi_deadlock_detect(timer, MPI.Comm_rank(MPI.COMM_WORLD), state.tid,
+                                            "owner-elision argument readiness", state.owner)
+                if state.ready_cond === nothing
+                    state.ready_cond = Threads.Condition(OWNER_ELISION_LOCK)
+                end
+                OWNER_ELISION_WAITING[state.tid] = state
+                wait(state.ready_cond)
+            end
+        finally
+            delete!(OWNER_ELISION_WAITING, state.tid)
+        end
+    end
+end
+
+# The relay receives readiness independently of task execution, so this tiny
+# control send can finish even if its source task has already failed. Data is
+# posted only after the destination reaches this argument; later sources then
+# observe poison while waiting, without abandoned rendezvous sends.
+function owner_elision_request_argument!(comm::MPI.Comm, source::Int, state::OwnerElisionState)
+    relay = bcast_state_for(comm)
+    buf = bcast_serialize((MPI.Comm_rank(comm), OwnerMoveReady()))
+    req = MPI.Isend(buf, relay.bcast_comm; dest=source, tag=state.tid)
+    with(POISON_REF => nothing, POISON_TASK => nothing) do
+        __wait_for_request(req, relay.bcast_comm, MPI.Comm_rank(comm), source, state.tid,
+                           "owner-elision argument readiness", "send")
+    end
+    return
+end
+
+function Serialization.serialize(s::Serialization.AbstractSerializer, state::OwnerElisionState)
+    Serialization.serialize_cycle_header(s, state) && return
+    Serialization.serialize(s, state.tid)
+    Serialization.serialize(s, state.owner)
+    Serialization.serialize(s, @atomic(state.error))
+    Serialization.serialize(s, state.requested_scope)
+    Serialization.serialize(s, state.pinned_scope)
+end
+function Serialization.deserialize(s::Serialization.AbstractSerializer, ::Type{OwnerElisionState})
+    tid = Serialization.deserialize(s)::UInt32
+    owner = Serialization.deserialize(s)::Int
+    state = @lock OWNER_ELISION_LOCK begin
+        found = owner_elision_lookup(tid)
+        found === nothing ? owner_elision_register!(OwnerElisionState(tid, owner, nothing)) : found
+    end
+    Serialization.deserialize_cycle(s, state)
+    err = Serialization.deserialize(s)
+    err === nothing || (@atomic state.error = err)
+    scope = Serialization.deserialize(s)
+    state.requested_scope === nothing && (state.requested_scope = scope)
+    pinned = Serialization.deserialize(s)
+    state.pinned_scope === nothing && (state.pinned_scope = pinned)
+    return state
+end
+
 mutable struct MPIRef
     comm::MPI.Comm
     rank::Int
     size::Int
     innerRef::Union{DRef, Nothing}
     id::MPIRefID
+    owner_elision::Union{OwnerElisionState,Nothing}
 end
+MPIRef(comm, rank, size, innerRef, id) = MPIRef(comm, rank, size, innerRef, id, nothing)
 Base.hash(ref::MPIRef, h::UInt=UInt(0)) = hash(ref.rank, hash(ref.id, hash(MPIRef, h)))
 root_worker_id(ref::MPIRef) = myid()
 
@@ -837,6 +1058,14 @@ function schedule_argument_move(::MPIAcceleration, thunk_id::Integer, f::Functio
     end
     return nothing
 end
+function schedule_argument_move(accel::MPIAcceleration, thunk_id::Integer, f::Function, opts::Options, @nospecialize(value))
+    state = opts._owner_elision
+    if !(state isa OwnerElisionState) || !(value isa Chunk) || value isa Chunk{<:Union{Function,Type}}
+        return schedule_argument_move(accel, thunk_id, f)
+    end
+    with(f, DATADEPS_THUNK_ID => Int64(thunk_id), POISON_TASK => state)
+    return nothing
+end
 
 # MPI is the only backend that observes SCHED_MOVE inside moves (to suppress
 # tag creation); the default acceleration performs the move with no scope.
@@ -869,16 +1098,16 @@ function take_ref_id!()
 end
 
 #TODO: partitioned scheduling with comm bifurcation
-function tochunk_pset(x, space::MPIMemorySpace; device=nothing, force_nonlocal=false, kwargs...)
+function tochunk_pset(x, space::MPIMemorySpace; device=nothing, force_nonlocal=false, _owner_elision=nothing, kwargs...)
     @assert space.comm == MPI.COMM_WORLD "$(space.comm) != $(MPI.COMM_WORLD)"
     local_rank = MPI.Comm_rank(space.comm)
     Mid = take_ref_id!()
     if local_rank != space.rank || force_nonlocal
-        return MPIRef(space.comm, space.rank, 0, nothing, Mid)
+        return MPIRef(space.comm, space.rank, 0, nothing, Mid, _owner_elision)
     else
         # type= is for Chunk metadata only; MemPool.poolset does not accept it
         pset_kw = (; (k => v for (k, v) in pairs(kwargs) if k !== :type)...)
-        return MPIRef(space.comm, space.rank, sizeof(x), poolset(x; device, pset_kw...), Mid)
+        return MPIRef(space.comm, space.rank, sizeof(x), poolset(x; device, pset_kw...), Mid, _owner_elision)
     end
 end
 
@@ -988,6 +1217,17 @@ function Dagger.inplace_mpi_alloc(::Type{T}, shape::Tuple) where {T<:DenseArray}
 end
 Dagger.inplace_mpi_build(::Type{<:DenseArray}, (A,), ::Tuple) = A
 
+# Host buffers for a Datadeps slot received into CPU memory. Datadeps frees its
+# slot copies eagerly at region end, which only releases memory that is
+# Libc-backed (see `libc_backed`), so a dense isbits payload is received
+# straight into Libc memory: making it freeable afterwards would cost a second,
+# GC-managed buffer of the same size plus a copy. Anything else is allocated as
+# usual. Not the default allocator: an ordinary received value (a task result,
+# a fetch) is never freed eagerly, and malloc'd memory exerts no GC pressure.
+mpi_slot_alloc(::Type{T}, shape::Dims) where {T<:DenseArray} =
+    isbitstype(eltype(T)) ? (Dagger.alloc_libc_array(eltype(T), shape),) : inplace_mpi_alloc(T, shape)
+mpi_slot_alloc(::Type{T}, header) where {T} = inplace_mpi_alloc(T, header)
+
 function supports_inplace_mpi(value)
     if value isa DenseArray && isbitstype(eltype(value))
         return true
@@ -1070,7 +1310,9 @@ function recv_yield!(buffer, comm, src, tag)
     end
 end
 
-function recv_yield(comm, src, tag)
+# `alloc(T, header)` supplies the buffers a raw-bytes (`InplaceInfo`) payload is
+# received into; see `mpi_slot_alloc` for why a caller would pick another one.
+function recv_yield(comm, src, tag, alloc=inplace_mpi_alloc)
     rank = MPI.Comm_rank(comm)
     #Core.println("[rank $(MPI.Comm_rank(comm))][tag $tag] Starting recv from [$src]")
 
@@ -1079,7 +1321,7 @@ function recv_yield(comm, src, tag)
     try
         value = recv_yield_serialized(comm, rank, src, tag)
         if value isa InplaceInfo
-            return recv_yield_inplace(value, comm, rank, src, tag)
+            return recv_yield_inplace(value, comm, rank, src, tag, alloc)
         end
         return value
     finally
@@ -1131,9 +1373,9 @@ function _recv_yield_inplace_raw!(array, comm, my_rank, their_rank, tag)
     end
 end
 
-function recv_yield_inplace(_value::InplaceInfo, comm, my_rank, their_rank, tag)
+function recv_yield_inplace(_value::InplaceInfo, comm, my_rank, their_rank, tag, alloc=inplace_mpi_alloc)
     T = _value.type
-    parts = inplace_mpi_alloc(T, _value.header)
+    parts = alloc(T, _value.header)
     parts = map(p -> recv_yield_inplace!(p, comm, my_rank, their_rank, tag), parts)
     return inplace_mpi_build(T, parts, _value.header)
 end
@@ -1236,19 +1478,34 @@ end
 
 function __wait_for_request(req, comm, my_rank, their_rank, tag, fn::String, kind::String)
     timer = DeadlockTimer()
-    while true
-        finish, status = MPI.Test(req, MPI.Status)
-        if finish
-            if MPI.Get_error(status) != MPI.SUCCESS
-                error("$fn failed with error $(MPI.Get_error(status))")
+    try
+        while true
+            finish, status = MPI.Test(req, MPI.Status)
+            if finish
+                if MPI.Get_error(status) != MPI.SUCCESS
+                    error("$fn failed with error $(MPI.Get_error(status))")
+                end
+                # Every completed request is this rank's proof of life for the
+                # waits running concurrently with it (see `MPI_PROGRESS`).
+                note_mpi_progress!()
+                return
             end
-            # Every completed request is this rank's proof of life for the
-            # waits running concurrently with it (see `MPI_PROGRESS`).
-            note_mpi_progress!()
-            return
+            timer = mpi_deadlock_detect(timer, my_rank, tag, kind, their_rank)
+            yield()
         end
-        timer = mpi_deadlock_detect(timer, my_rank, tag, kind, their_rank)
-        yield()
+    catch
+        # Request_free does not finish the transfer. Its finalizer releases the
+        # Julia buffer, so retain the request until MPI is done with that buffer.
+        # An unmatched send can be cancelled; Imrecv has already matched a
+        # message and must finish receiving it. Cleanup deliberately ignores
+        # poison and sleeps between polls to let peer tasks make progress.
+        if !MPI.isnull(req)
+            kind == "send" && MPI.Cancel!(req)
+            while !MPI.Test(req)
+                sleep(0.0001)
+            end
+        end
+        rethrow()
     end
 end
 
@@ -1303,6 +1560,11 @@ end
 function mpi_deadlock_detect(timer::DeadlockTimer, rank, tag, kind, srcdest)
     # A wait on a task's result ends in that task's error when its owner failed
     POISON_REF[] === nothing || mpi_check_poison()
+    task_state = POISON_TASK[]
+    if task_state !== nothing
+        err = @atomic task_state.error
+        err === nothing || throw(err)
+    end
     timer.detect || return timer
     progress = MPI_PROGRESS[]
     if progress != timer.last_progress
@@ -1429,6 +1691,11 @@ function bcast_slot!(state::BcastState, key::Tuple{Int,UInt32})
 end
 
 function bcast_deliver!(state::BcastState, root::Int, tag::UInt32, value)
+    if value isa OwnerFailure
+        owner_elision_deliver!(root, tag, value.error)
+        note_mpi_progress!()
+        return
+    end
     # `@lock`, not `lock(...) do`: the `do` block is a closure over `state`,
     # `root`, `tag` and `value`, which boxes them and allocates on a path the
     # relay runs for every delivered payload.
@@ -1453,6 +1720,11 @@ function bcast_heartbeat!(state::BcastState)
         for slot in values(state.slots)
             cond = slot.cond
             cond === nothing || notify(cond)
+        end
+    end
+    @lock OWNER_ELISION_LOCK begin
+        for waiting in values(OWNER_ELISION_WAITING)
+            notify(waiting.ready_cond::Threads.Condition)
         end
     end
     return
@@ -1591,6 +1863,10 @@ function bcast_relay_loop(state::BcastState, spin_iters::Int=BCAST_RELAY_SPIN_IT
             req = MPI.Imrecv!(MPI.Buffer(buf), msg)
             __wait_for_request(req, comm, rank, src, tag, "bcast_relay", "recv")
             root, value = Serialization.deserialize(IOBuffer(buf))
+            if value isa OwnerMoveReady
+                owner_elision_ready!(tag)
+                continue
+            end
             for child in bcast_tree_children(rank, Int(root), sz)
                 Threads.atomic_add!(BCAST_TX_MSGS, 1); Threads.atomic_add!(BCAST_TX_BYTES, length(buf))
                 sreq = MPI.Isend(buf, comm; dest=child, tag=tag)
@@ -1627,6 +1903,7 @@ function start_bcast_relay!(accel_comm::MPI.Comm)
     # One that stays on the driver's thread shares that thread and must yield to the tasks there.
     spin_iters = migratable ? 0 : BCAST_RELAY_SPIN_ITERS
     t = Task(() -> bcast_relay_loop(state, spin_iters))
+    Dagger.clear_task_scope!(t)
     if migratable
         Dagger.set_task_migratable!(t)
     else
@@ -1707,37 +1984,28 @@ end
 # tasks `elide_task!` handles (see "Owner elision") the status is instead sent
 # *only on failure*: ranks never wait for success, and a rank that later needs the
 # task's data -- an argument move or a fetch -- stops waiting when the failure
-# arrives. The failure is the `(:error, ex)` payload of the owner's broadcast on
-# the task's tag, which the relay keeps in the task's (root, tag) slot; the data
-# the task produced carries that tag in its ref id (`MPIRefID.tid`), so a wait on
-# a `MPIRef` can look the failure up. Waits install the ref they are on behalf of
+# arrives. A typed failure notification updates a state shared by the local
+# task and its result refs. The relay owns only weak state references, so
+# exceptions outlive repeated fetches without accumulating in global slots.
+# Waits install the ref they are on behalf of
 # in `POISON_REF`, and every polling wait already goes through
 # `mpi_deadlock_detect`, which checks it.
 
 const POISON_REF = ScopedValue{Union{MPIRef,Nothing}}(nothing)
+const POISON_TASK = ScopedValue{Union{OwnerElisionState,Nothing}}(nothing)
 
 function mpi_check_poison()
     ref = POISON_REF[]::MPIRef
-    ref.id.generic && return
-    state = lock(BCAST_STATES) do states
-        get(states, ref.comm, nothing)
-    end
+    state = ref.owner_elision
     state === nothing && return
-    err = nothing
-    @lock state.cond begin
-        slot = get(state.slots, (ref.rank, UInt32(ref.id.tid)), nothing)
-        if slot !== nothing && !isempty(slot.values)
-            msg = slot.values[1]
-            msg isa Tuple && first(msg) === :error && (err = msg[2])
-        end
-    end
+    err = @atomic state.error
     err === nothing || throw(err)
     return
 end
 
 # Run `f` (a wait on data of `ref`'s task) so that it ends in that task's error
 mpi_poisonable(f, ref::MPIRef) =
-    Dagger.ELIDE_FOREIGN_TASKS[] ? with(f, POISON_REF => ref) : f()
+    ref.owner_elision === nothing ? f() : with(f, POISON_REF => ref)
 
 WeakChunk(c::Chunk{T,H}) where {T,H<:MPIRef} = WeakChunk(c.handle.rank, c.handle.id.id, WeakRef(c), T)
 
@@ -1770,7 +2038,8 @@ function move!(dep_mod, to_space::MPIMemorySpace, from_space::MPIMemorySpace, to
         # source handle's tag outside of task context
         tag = Dagger.in_task() ? to_tag() : to_tag(from.handle)
         @dagdebug nothing :mpi "[$local_rank][$tag] Moving from  $(from_space.rank)  to  $(to_space.rank)\n"
-        if dep_mod === identity
+        # A whole-object wrapper transports its aliasing root as a full value.
+        if dep_mod === identity || dep_mod === Dagger.aliasing_root
             # Below the crossover, handle+ack overhead makes host staging
             # competitive; each side checks its own (equal-sized) buffer
             local_nbytes = local_rank == from_space.rank ? from.handle.size :
@@ -1787,15 +2056,16 @@ function move!(dep_mod, to_space::MPIMemorySpace, from_space::MPIMemorySpace, to
                 end
             # Full copy: receive directly into the destination buffer when possible
             elseif local_rank == from_space.rank
-                send_yield!(poolget(from.handle; uniform=false), to_space.comm, to_space.rank, tag)
+                from_val = dep_mod(poolget(from.handle; uniform=false))
+                send_yield!(from_val, to_space.comm, to_space.rank, tag)
             elseif local_rank == to_space.rank
-                to_val = poolget(to.handle; uniform=false)
+                to_val = dep_mod(poolget(to.handle; uniform=false))
                 val, inplace = recv_yield!(to_val, from_space.comm, from_space.rank, tag)
                 if !inplace
                     # Dense payloads may arrive host-staged; materialize in
                     # dest storage so inner move! sees matching spaces
                     val = mpi_localize(to_space.innerSpace, val)
-                    move!(dep_mod, to_space.innerSpace, from_space.innerSpace, to_val, val)
+                    move!(identity, to_space.innerSpace, from_space.innerSpace, to_val, val)
                 end
             end
         else
@@ -2108,6 +2378,15 @@ end
 # uniform Chunk (real payload on the destination, placeholder elsewhere).
 # Both ranks run move: owner does egress before send, dest does ingress after
 # recv. Chunk type is computed uniformly on every rank via move_type.
+#
+# The result is a Datadeps slot copy, which Datadeps frees at region end. Like
+# the generic leaf (`tochunk(libc_backed(move(...)))`), the payload is made
+# Libc-backed so that free actually releases it; this has to happen here, on
+# the rank holding the payload, because the Chunk returned to every rank is
+# only a handle (`libc_backed` passes a Chunk through unchanged). Only the
+# destination rank's local storage is affected, never the Chunk's type or the
+# messages exchanged, so the ranks stay uniform. `libc_backed` leaves anything
+# but a CPU isbits `Array` alone, so device payloads are unaffected.
 function mpi_endpoint_transfer(accel::MPIAcceleration, from_proc, to_proc, from_space, to_space, w::MPIWireValue{T}) where T
     local_rank = MPI.Comm_rank(accel.comm)
     from_mpi = as_mpi_proc(from_proc, from_space)
@@ -2120,6 +2399,11 @@ function mpi_endpoint_transfer(accel::MPIAcceleration, from_proc, to_proc, from_
         # converting between inner spaces (e.g. CPU -> GPU) when they differ
         if local_rank == from_space.rank
             value = move(from_mpi, to_mpi, wire_value(w))
+            # Within one space `move` is the identity: the "copy" is the value
+            # itself, which must be neither duplicated nor ever freed.
+            if from_space != to_space
+                value = Dagger.libc_backed(value)
+            end
             return tochunk(value, to_proc, to_space; type=T_new)
         else
             return tochunk(nothing, to_proc, to_space; type=T_new)
@@ -2146,9 +2430,14 @@ function mpi_endpoint_transfer(accel::MPIAcceleration, from_proc, to_proc, from_
         send_yield(value, accel.comm, to_space.rank, tag)
         return tochunk(nothing, to_proc, to_space; type=T_new)
     elseif local_rank == to_space.rank
-        value = recv_yield(accel.comm, from_space.rank, tag)
-        # Dest: ingress move into this space's native storage
+        # Dest: receive a CPU slot's dense payload straight into Libc memory
+        # (see `mpi_slot_alloc`); a device slot's host staging stays ordinary
+        alloc = to_space.innerSpace isa CPURAMMemorySpace ? mpi_slot_alloc : inplace_mpi_alloc
+        value = recv_yield(accel.comm, from_space.rank, tag, alloc)
+        # Ingress move into this space's native storage
         value = move(from_mpi, to_mpi, value)
+        # A no-op for a payload received into Libc memory; covers any other
+        value = Dagger.libc_backed(value)
         return tochunk(value, to_proc, to_space; type=T_new)
     else
         return tochunk(nothing, to_proc, to_space; type=T_new)
@@ -2223,8 +2512,9 @@ function move_rewrap(accel::MPIAcceleration, cache::AliasedObjectCache, from_pro
                 return mpi_endpoint_alloc(accel, to_proc, to_space, T_dest, w)
             end
         end
+        # The transfer makes its payload freeable on the destination rank
         return aliased_object!(cache, w) do w
-            return Dagger.libc_backed(mpi_endpoint_transfer(accel, from_proc, to_proc, from_space, to_space, w))
+            return mpi_endpoint_transfer(accel, from_proc, to_proc, from_space, to_space, w)
         end
     end
 
@@ -2327,8 +2617,8 @@ end
 # The aliased-object cache is a per-rank replicated store; every rank updates
 # its own copy at the same logical point during SPMD planning, so no
 # cross-rank communication is required here.
-function set_stored!(accel::MPIAcceleration, cache::AliasedObjectCache, value::Chunk, ainfo::AbstractAliasing)
-    set_stored!(unwrap(cache.chunk)::AliasedObjectCacheStore, cache.space, value, ainfo)
+function set_stored!(accel::MPIAcceleration, cache::AliasedObjectCache, value::Chunk, ainfo::AbstractAliasing, original::Bool=false)
+    set_stored!(unwrap(cache.chunk)::AliasedObjectCacheStore, cache.space, value, ainfo, original)
     return
 end
 function set_key_stored!(accel::MPIAcceleration, cache::AliasedObjectCache, space::MemorySpace, ainfo::AbstractAliasing, value::Chunk)
@@ -2382,6 +2672,14 @@ function move(src::MPIProcessor, dst::MPIProcessor, x::Chunk)
             # Source processor for egress uses the chunk's owning rank
             from = src.rank == x.handle.rank ? src :
                    MPIProcessor(src.innerProc, src.comm, x.handle.rank)
+            state = POISON_TASK[]
+            if state !== nothing
+                if local_rank == x.handle.rank
+                    owner_elision_wait_ready!(state)
+                elseif local_rank == dst.rank
+                    owner_elision_request_argument!(dst.comm, x.handle.rank, state)
+                end
+            end
             if local_rank == x.handle.rank
                 value = move(from, dst, poolget(x.handle; uniform=false))
                 send_yield(value, dst.comm, dst.rank, tag)
@@ -2509,56 +2807,82 @@ function mpi_execute_bcast_plan(f, args, proc::MPIProcessor)
 end
 
 # --- Running a task on a free thread of its rank --------------------------------------
+
+function Dagger.task_processor(proc::MPIProcessor{ThreadProc})
+    inner = ThreadProc(proc.innerProc.owner, Threads.threadid())
+    return MPIProcessor(inner, proc.comm, proc.rank)
+end
 #
 # `execute!(::ThreadProc)` binds the function to the processor's thread, so an MPI task
 # waits behind anything that occupies that thread without yielding (a long kernel, a
 # rank-local task), whichever thread the scheduler happened to name. A task whose scope
 # leaves every thread of its rank open did not ask for a thread: the choice is the
-# runtime's and need not be kept, so it runs on whichever thread of its rank is free.
+# runtime's and need not be kept, so it runs on whichever eligible thread of its rank is free.
+# Custom function/argument compatibility that excludes a CPU thread also pins execution
+# to the processor selected by the scheduler.
 # A task whose scope excludes some thread of its rank (an `ExactScope`, which is what
 # Datadeps and explicit pinning use, or a union of only some threads) did ask for one:
 # it stays on the thread of the processor the scheduler picked within that scope.
 
+function mpi_thread_scopes(proc::MPIProcessor)
+    key = (proc.comm, proc.rank)
+    while true
+        @lock MPI_PROC_CACHE_LOCK begin
+            haskey(MPIThreadScopesCache, key) && return MPIThreadScopesCache[key]
+        end
+        children = ensure_children!(proc.comm)
+        scopes = Dagger.ExactScope[]
+        for inner in children
+            inner isa ThreadProc || continue
+            push!(scopes, Dagger.ExactScope(MPIProcessor(inner, proc.comm, proc.rank)))
+        end
+        @lock MPI_PROC_CACHE_LOCK begin
+            # A processor callback may have refreshed children while these
+            # scopes were built outside the registry lock. Retry that snapshot.
+            if get(MPIClusterProcChildren, proc.comm, nothing) === children
+                return get!(MPIThreadScopesCache, key, scopes)
+            end
+        end
+    end
+end
+
 # Does `scope` leave out a thread of the rank of `proc`?
 function mpi_thread_requested(proc::MPIProcessor, scope)
     (scope === nothing || scope isa Dagger.AnyScope || scope === Dagger.DefaultScope()) && return false
-    nthreads = count(p -> p isa Dagger.ThreadProc, ensure_children!(proc.comm))
-    if scope isa Dagger.UnionScope
-        # A union of `ExactScope`s (what `scope(mpi_rank=...)` builds) is the common shape: count
-        # the distinct threads of this rank it names instead of testing every thread against it
-        named = 0
-        for sub in scope.scopes
-            if sub isa Dagger.ExactScope && sub.processor isa MPIProcessor{Dagger.ThreadProc}
-                p = sub.processor
-                (p.rank == proc.rank && p.comm == proc.comm) && (named += 1)
-            else
-                return mpi_thread_requested_slow(proc, scope)
-            end
+    thread_scopes = mpi_thread_scopes(proc)
+    # The scheduler has already established that this processor is eligible.
+    # On a one-thread rank there is no other CPU thread a scope could exclude.
+    length(thread_scopes) <= 1 && return false
+    members = scope isa Dagger.UnionScope ? mpi_exact_scope_members(scope) : nothing
+    if members !== nothing
+        for candidate in thread_scopes
+            haskey(members, candidate) || return true
         end
-        return named < nthreads
+        return false
     end
-    return mpi_thread_requested_slow(proc, scope)
+    return mpi_thread_requested_slow(thread_scopes, scope)
 end
-function mpi_thread_requested_slow(proc::MPIProcessor, scope)
-    for inner in ensure_children!(proc.comm)
-        inner isa Dagger.ThreadProc || continue
-        Dagger.proc_in_scope(MPIProcessor(inner, proc.comm, proc.rank), scope) || return true
+function mpi_thread_requested_slow(thread_scopes, scope)
+    for candidate in thread_scopes
+        Dagger.proc_in_scope(candidate.processor, scope) || return true
     end
     return false
 end
 
-# The task that runs `execute!` is a pooled, migratable task with its TLS in place, so
-# the function can simply be called: Julia runs it on whichever thread is free
-function mpi_run_unbound(f, args...; kwargs...)
-    if Dagger.task_logging_enabled()
-        Dagger.TimespanLogging.prof_task_put!(Dagger.get_tls().sch_handle.thunk_id.id)
+# A broad scope does not override extension compatibility constraints. A
+# custom function/argument predicate may support only some CPU threads, so
+# every physical candidate must be eligible before Julia may migrate the task.
+function mpi_task_thread_requested(proc::MPIProcessor, task::Dagger.Sch.TaskSpec, scope=task.scope)
+    mpi_thread_requested(proc, scope) && return true
+    options = task.options::Dagger.Options
+    for scope in mpi_thread_scopes(proc)
+        candidate = scope.processor::MPIProcessor{ThreadProc}
+        Dagger.iscompatible_func(candidate, options, task.Tf) || return true
+        for idx in 2:length(task.data)
+            Dagger.iscompatible_arg(candidate, options, chunktype(task.data[idx])) || return true
+        end
     end
-    try
-        return @invokelatest f(args...; kwargs...)
-    catch err
-        err isa InterruptException && rethrow()
-        rethrow(CapturedException(err, catch_backtrace()))
-    end
+    return false
 end
 
 # Start the task of an MPI processor already pinned to the thread of its inner processor.
@@ -2571,14 +2895,26 @@ end
 # of chunk arguments), the same one `mpi_execute_inner` looks at.
 function Dagger.Sch.task_tid_for_processor(proc::MPIProcessor{Dagger.ThreadProc}, task)
     proc.rank == MPI.Comm_rank(proc.comm) || return nothing
-    mpi_thread_requested(proc, task.scope) || return nothing
+    mpi_task_thread_requested(proc, task, mpi_execution_scope(task)) || return nothing
     return Dagger.Sch.task_tid_for_processor(proc.innerProc)
 end
 
+function mpi_execution_scope(task)
+    # Owner elision pins the logical processor to keep result metadata equal.
+    # The user's original scope still decides whether a CPU thread was requested.
+    if hasproperty(task, :options)
+        state = task.options._owner_elision
+        state isa OwnerElisionState && state.owner >= 0 && return state.requested_scope
+    end
+    return task.scope
+end
+
 function mpi_execute_inner(proc::MPIProcessor, f, args...; kwargs...)
-    if proc.innerProc isa ThreadProc && Dagger.in_task() &&
-       !mpi_thread_requested(proc, Dagger.get_tls().task_spec.scope)
-        return mpi_run_unbound(f, args...; kwargs...)
+    if proc.innerProc isa ThreadProc && Dagger.in_task()
+        task = Dagger.get_tls().task_spec
+        if !mpi_task_thread_requested(proc, task, mpi_execution_scope(task))
+            return Dagger.execute_thread_function(f, args...; kwargs...)
+        end
     end
     return execute!(proc.innerProc, f, args...; kwargs...)
 end
@@ -2623,7 +2959,9 @@ function mpi_execute_body(proc::MPIProcessor, f, args...; kwargs...)
         elseif local_rank == from_space.rank
             first(processors(from_space.innerSpace))
         else
-            ThreadProc(myid(), 1)
+            # The first default-pool thread; thread 1 is interactive
+            # whenever an interactive thread exists.
+            ThreadProc(myid(), Dagger.first_default_tid())
         end
         execute!(local_proc, f, raw_args...; kwargs...)
         space = memory_space(nothing, proc)::MPIMemorySpace
@@ -2640,6 +2978,7 @@ function mpi_execute_body(proc::MPIProcessor, f, args...; kwargs...)
     end
 
     plan = mpi_execute_bcast_plan(f, args, proc)
+    owner_state = Dagger.in_task() ? Dagger.get_tls().task_spec.options._owner_elision : nothing
 
     # Concrete + nothrow: type/space known locally and the call cannot throw,
     # so non-owners need no status or metadata traffic. Stamp the inferred
@@ -2648,10 +2987,10 @@ function mpi_execute_body(proc::MPIProcessor, f, args...; kwargs...)
         if islocal
             result = mpi_execute_inner(proc, f, raw_args...; kwargs...)
             space = mpi_result_space(result, proc)
-            return tochunk(result, proc, space; type=plan.inferred)
+            return tochunk(result, proc, space; type=plan.inferred, _owner_elision=owner_state)
         else
             space = memory_space(nothing, proc)::MPIMemorySpace
-            return tochunk(nothing, proc, space; type=plan.inferred)
+            return tochunk(nothing, proc, space; type=plan.inferred, _owner_elision=owner_state)
         end
     end
 
@@ -2664,12 +3003,12 @@ function mpi_execute_body(proc::MPIProcessor, f, args...; kwargs...)
             if islocal
                 # N.B. A failure reaches the other ranks from `task_failed!`, which
                 # covers every way this task can fail, not only an error in `f`
-                result = execute!(proc.innerProc, f, raw_args...; kwargs...)
+                result = mpi_execute_inner(proc, f, raw_args...; kwargs...)
                 space = mpi_result_space(result, proc)
-                return tochunk(result, proc, space; type=plan.inferred)
+                return tochunk(result, proc, space; type=plan.inferred, _owner_elision=owner_state)
             else
                 space = memory_space(nothing, proc)::MPIMemorySpace
-                return tochunk(nothing, proc, space; type=plan.inferred)
+                return tochunk(nothing, proc, space; type=plan.inferred, _owner_elision=owner_state)
             end
         end
         if islocal
@@ -2683,14 +3022,14 @@ function mpi_execute_body(proc::MPIProcessor, f, args...; kwargs...)
             @opcounter :execute_bcast_send_yield
             bcast_meta_yield(proc.comm, proc.rank, tag, :ok)
             space = mpi_result_space(result, proc)
-            return tochunk(result, proc, space; type=plan.inferred)
+            return tochunk(result, proc, space; type=plan.inferred, _owner_elision=owner_state)
         else
             msg = bcast_meta_yield(proc.comm, proc.rank, tag)
             if msg isa Tuple && first(msg) === :error
                 throw(msg[2])
             end
             space = memory_space(nothing, proc)::MPIMemorySpace
-            return tochunk(nothing, proc, space; type=plan.inferred)
+            return tochunk(nothing, proc, space; type=plan.inferred, _owner_elision=owner_state)
         end
     end
 
@@ -2757,8 +3096,6 @@ function initialize_acceleration!(a::MPIAcceleration)
         a.comm in comms
     end
     already && return
-    # Tiles crossing ranks are libc buffers allocated and freed per region: keep their pages in the heap
-    Dagger.tune_malloc!()
     if !MPI.Initialized()
         MPI.Init(;threadlevel=:multiple)
     end
@@ -2972,46 +3309,6 @@ function mpi_union_scope_processor(scope::Dagger.UnionScope)
     return proc
 end
 
-# The processors of a single-rank union scope in the order the owner's scheduler sees them
-# (`select_processors_uniform!`: the canonical order), so that a rank which elides the task
-# can stamp its placeholder with the processor the owner will pick: under uniform execution
-# that is the candidate at `mod(id - 1, n) + 1` (`select_processors_uniform!`; the owner rank
-# is either the whole candidate list or not in it, so no preferred block shortens it).
-# `mpi_union_scope_processor` names a fixed member, which gives the right rank but, on a
-# non-owner, another thread than the owner's: the placeholder and the real result then
-# disagreed on `chunk.processor`. Same content-keyed, lock-free cache as above.
-const MPI_UNION_ORDER_CACHE = MPIUnionScopeCache(Dict{UInt,Tuple{Any,Any}}())
-const MPI_UNION_ORDER_CACHE_LOCK = ReentrantLock()
-function mpi_union_scope_ordered(accel::MPIAcceleration, scope::Dagger.UnionScope)::Union{Nothing,Vector{Processor}}
-    key = mpi_union_key(scope)
-    hit = get((@atomic MPI_UNION_ORDER_CACHE.table), key, nothing)
-    hit !== nothing && hit[1] === scope && return hit[2]::Union{Nothing,Vector{Processor}}
-    ordered = nothing
-    if mpi_union_scope_processor(scope) !== nothing
-        ordered = Processor[sc.processor for sc in scope.scopes]
-        unique!(ordered)
-        # Without a task: the canonical order only, no rotation
-        Dagger.select_processors_uniform!(ordered, accel)
-    end
-    lock(MPI_UNION_ORDER_CACHE_LOCK) do
-        old = @atomic MPI_UNION_ORDER_CACHE.table
-        table = length(old) >= 256 ? Dict{UInt,Tuple{Any,Any}}() : copy(old)
-        table[key] = (scope, ordered)
-        @atomic MPI_UNION_ORDER_CACHE.table = table
-    end
-    return ordered
-end
-
-# The processor the owner's scheduler will run task `uid` on, when its scope names one
-# rank; `proc` (the scope's fixed member) otherwise
-function mpi_planned_processor(accel::MPIAcceleration, opts::Options, proc::MPIProcessor, uid)::MPIProcessor
-    scope = mpi_task_scope(opts)
-    scope isa Dagger.UnionScope || return proc
-    ordered = mpi_union_scope_ordered(accel, scope)
-    ordered === nothing && return proc
-    return ordered[mod(Int(uid) - 1, length(ordered)) + 1]::MPIProcessor
-end
-
 # At spawn time the scheduler has not yet filled in the execution or result scope
 function mpi_task_processor(opts::Options)::Union{Nothing,MPIProcessor}
     (opts.exec_scope === nothing && opts.result_scope === nothing) || return nothing
@@ -3019,20 +3316,54 @@ function mpi_task_processor(opts::Options)::Union{Nothing,MPIProcessor}
 end
 
 # Whether the owner of this task reports only failures (see "Failure-only task
-# status"). Decided from the task's own options alone, so every rank agrees; it
-# holds for every task `elide_task!` may elide. Uniformity checks are collective
-# and so rule it out, as does an explicit tag (Datadeps tasks, whose copies and
-# waits do not know about failures that arrive this way).
+# status"). Captured in the task's own options at submission, independently of
+# later optimization/uniformity switches. Only tasks with a validated placement
+# bind an owner and use this protocol.
 mpi_failure_only(::Nothing) = false
-function mpi_failure_only(opts::Options)
-    Dagger.ELIDE_FOREIGN_TASKS[] && !CHECK_UNIFORMITY[] && opts.tag === nothing || return false
-    return mpi_failure_only(opts, mpi_scope_processor(opts))
-end
+mpi_failure_only(opts::Options) =
+    opts._owner_elision isa OwnerElisionState && opts._owner_elision.owner >= 0
+Dagger.preplaced_scope(::MPIAcceleration, opts::Options) =
+    mpi_failure_only(opts) ? opts._owner_elision.pinned_scope : nothing
 # With the task's processor already worked out (`elide_task!` needs it for other things too)
 function mpi_failure_only(opts::Options, proc::Union{Nothing,MPIProcessor})
-    Dagger.ELIDE_FOREIGN_TASKS[] && !CHECK_UNIFORMITY[] && opts.tag === nothing || return false
+    opts._owner_elision isa OwnerElisionState && opts.tag === nothing || return false
     # Only the world communicator: ids and failure tags of other graphs are not uniform
     return proc !== nothing && proc.comm == MPI.COMM_WORLD
+end
+
+function Dagger.prepare_owner_elision!(accel::MPIAcceleration, spec, task)
+    accel.comm == MPI.COMM_WORLD || return
+    # Root submissions are rank-uniform and ordered. Other producers use the
+    # ordinary status protocol; their interleaving cannot define a watermark.
+    current_task() === Base.roottask && !Dagger.in_task() || return
+    @lock OWNER_ELISION_LOCK begin
+        if Threads.atomic_xchg!(OWNER_ELISION_DIRTY, false)
+            for (tid, ref) in OWNER_ELISION_STATES
+                ref.value === nothing && delete!(OWNER_ELISION_STATES, tid)
+            end
+        end
+        OWNER_ELISION_REGISTERED[] = task.uid
+        eligible = Dagger.ELIDE_FOREIGN_TASKS[] && !CHECK_UNIFORMITY[] &&
+                   spec.options.tag === nothing && 0 < task.uid < MPI.tag_ub() &&
+                   mpi_elision_host_type(task.metadata.return_type)
+        if eligible
+            queue = Dagger.get_options(:task_queue, Dagger.DefaultTaskQueue())
+            eligible = queue isa Union{Dagger.DefaultTaskQueue,Dagger.LazyTaskQueue}
+        end
+        early = eligible ? pop!(OWNER_ELISION_EARLY, UInt32(task.uid), nothing) : nothing
+        if eligible
+            state = owner_elision_lookup(UInt32(task.uid))
+            state === nothing && (state = owner_elision_register!(OwnerElisionState(UInt32(task.uid), -1, nothing)))
+            if early !== nothing
+                early.error === nothing || (@atomic state.error = early.error)
+                # An existing deserialized state has already counted these.
+                state.ready = max(state.ready, early.ready)
+            end
+            spec.options._owner_elision = state
+            task.owner_elision = state
+        end
+    end
+    return
 end
 
 # Whether `local_rank` takes part in moving `v` to the task's rank, or cannot tell
@@ -3059,12 +3390,17 @@ end
 function Dagger.Sch.task_failed!(::MPIAcceleration, thunk, value)
     opts = thunk.options
     mpi_failure_only(opts) || return
-    proc = mpi_scope_processor(opts)
-    MPI.Comm_rank(proc.comm) == proc.rank || return
+    proc = opts._owner_elision.pinned_scope.processor
+    # An argument's source rank can fail before the owner receives its data.
+    # Every participating rank must publish such a failure, so the owner's
+    # pending receive and spectators' result fetches can both terminate.
+    reporter = MPI.Comm_rank(proc.comm)
     ex = mpi_wire_exception(value isa Dagger.DTaskFailedException ? value.ex : value)
-    tag = UInt32(thunk.id)
+    state = opts._owner_elision::OwnerElisionState
+    @atomic state.error = ex
+    tag = state.tid
     Dagger.Sch.errormonitor_tracked("mpi_task_failed", Threads.@spawn begin
-        bcast_meta_yield(proc.comm, proc.rank, tag, (:error, ex))
+        bcast_meta_yield(proc.comm, reporter, tag, OwnerFailure(ex))
     end)
     return
 end
@@ -3072,7 +3408,7 @@ end
 # A fetch that throws on the owner still has to take the generic id that the
 # broadcast of a successful fetch takes on every other rank (see `poolget`)
 function Dagger.fetch_failed_uniform!(::MPIAcceleration)
-    Dagger.ELIDE_FOREIGN_TASKS[] && !CHECK_UNIFORMITY[] && take_ref_id!()
+    take_ref_id!()
     return
 end
 
@@ -3088,12 +3424,6 @@ end
 # decided at spawn time (an argument whose owner is unknown, a result scope, a
 # processor list, a processor that rejects the function or an argument) is left to
 # the scheduler and nothing is elided.
-
-struct MPIPlacementRequest
-    id::Int
-    pref::Union{Int,Nothing}
-end
-Dagger.task_processor_preference(::MPIAcceleration, req::MPIPlacementRequest, state) = req.pref
 
 # Rank that owns `v`, `nothing` for a plain value (the scheduler ignores those when it
 # looks for the owner), `-1` when it cannot be told at spawn time
@@ -3112,9 +3442,23 @@ end
 
 function mpi_preplace!(accel::MPIAcceleration, spec, task)
     opts = spec.options
+    state = Dagger.Sch.EAGER_STATE[]
+    state === nothing && return false
+    # Match the scheduler's option defaults before proving eligibility. Defaults
+    # may restrict processors even when the caller supplied only a rank scope.
+    Dagger.options_merge!(opts, state.sch_options)
+    fargs = spec.fargs
+    for arg in fargs
+        Dagger.ispositional(arg) || return false
+    end
+    sig = Dagger.Signature(Any[chunktype(Dagger.value(arg)) for arg in fargs])
+    Base.invokelatest(Dagger.populate_defaults!, opts, sig)
     opts.exec_scope === nothing && opts.result_scope === nothing && opts.proclist === nothing &&
         (opts.single === nothing || opts.single == 0) && opts.restore === nothing &&
         opts.tag === nothing || return false
+    opts.checkpoint === nothing || return false
+    opts.get_result === true && return false
+    opts.meta === true && return false
     (opts.syncdeps === nothing || isempty(opts.syncdeps)) || return false
     scope = if opts.compute_scope === nothing
         opts.scope
@@ -3124,7 +3468,6 @@ function mpi_preplace!(accel::MPIAcceleration, spec, task)
         return false
     end
     scope === nothing && (scope = Dagger.DefaultScope())
-    fargs = spec.fargs
     f = Dagger.value(fargs[1])
     (f isa Function || f isa Type) || return false
     pref = nothing
@@ -3136,28 +3479,46 @@ function mpi_preplace!(accel::MPIAcceleration, spec, task)
         owner < 0 && return false
         pref === nothing && (pref = owner)
     end
-    state = Dagger.Sch.EAGER_STATE[]
-    state === nothing && return false
+    for i in 2:length(fargs)
+        val = Dagger.value(fargs[i])
+        val isa Chunk || continue
+        scope = Dagger.constrain(scope, val.scope)
+        scope isa Dagger.InvalidScope && return false
+    end
     ctx = Dagger.Sch.eager_context()
-    procs = filter(p -> haskey(state.worker_chans, root_worker_id(p)), Dagger.Sch.procs_to_use(ctx, state.sch_options))
+    procs = Dagger.@reusable_vector :mpi_elision_procs Processor OSProc() 32
+    for candidate in Dagger.Sch.procs_to_use(ctx, state.sch_options)
+        haskey(state.worker_chans, root_worker_id(candidate)) && push!(procs, candidate)
+    end
     isempty(procs) && return false
     # The scheduler's own rule (`schedule_one!`): the compatible processors, re-ordered under uniform
     # execution by the canonical key with the owner of the first MPI argument in front, then rotated by the id
-    candidates = Processor[p for p in Dagger.Sch.compatible_processors_cached(accel, scope, procs)]
+    candidates = Dagger.Sch.compatible_processors_ordered(accel, scope, procs)
     isempty(candidates) && return false
-    Dagger.select_processors_uniform!(candidates, accel, MPIPlacementRequest(Int(task.uid), pref), nothing)
-    proc = first(candidates)
+    # Only the first candidate is needed. Select the same preferred rank/ring
+    # offset as place_processors_uniform!, without copying or rotating the cache.
+    lo, hi = 1, length(candidates)
+    if pref !== nothing
+        first_pref, last_pref = Dagger.preferred_processor_range(candidates, accel, pref)
+        if first_pref <= last_pref
+            lo, hi = first_pref, last_pref
+        end
+    end
+    proc = candidates[lo + mod(Int(task.uid) - 1, hi - lo + 1)]
     proc isa MPIProcessor || return false
+    proc.innerProc isa ThreadProc || return false
     # What `can_use_proc` would check of the processor the scheduler picks first
     Dagger.proc_in_scope(proc, scope) || return false
-    Dagger.iscompatible_func(proc, opts, typeof(f)) || return false
+    Base.invokelatest(Dagger.iscompatible_func, proc, opts, typeof(f)) || return false
     for i in 2:length(fargs)
-        Dagger.iscompatible_arg(proc, opts, chunktype(Dagger.value(fargs[i]))) || return false
+        Base.invokelatest(Dagger.iscompatible_arg, proc, opts, chunktype(Dagger.value(fargs[i]))) || return false
         # The scheduler also constrains the task's scope by that of every chunk argument
         val = Dagger.value(fargs[i])
         val isa Chunk && !Dagger.proc_in_scope(proc, val.scope) && return false
     end
-    opts.compute_scope = Dagger.ExactScope(proc)
+    pinned = Dagger.ExactScope(proc)
+    opts._owner_elision.requested_scope = scope
+    opts._owner_elision.pinned_scope = pinned
     return true
 end
 
@@ -3200,29 +3561,48 @@ function Dagger.reset_elision_stats!(::MPIAcceleration)
 end
 
 function Dagger.elide_task!(accel::MPIAcceleration, spec, task)
-    CHECK_UNIFORMITY[] && return elide_no(E_NOT_APPLICABLE)
+    try
+        return mpi_elide_task!(accel, spec, task)
+    finally
+        state = spec.options._owner_elision
+        if state isa OwnerElisionState && state.owner < 0
+            spec.options._owner_elision = nothing
+            task.owner_elision = nothing
+        end
+    end
+end
+
+# A placeholder may use the predicted processor's host space only when the
+# actual result cannot introduce another backend. Custom structs and GPU values
+# need the normal metadata exchange, even with a concrete declared return type.
+mpi_elision_host_type(T) = isconcretetype(T) && T !== Union{} &&
+    ((isbitstype(T) && parentmodule(T) in (Core, Base)) ||
+     T === String || T === Symbol || T <: Array)
+
+function mpi_elide_task!(accel::MPIAcceleration, spec, task)
     # Placement, ids and failure tags here are those of the world communicator only
     accel.comm == MPI.COMM_WORLD || return elide_no(E_NOT_APPLICABLE)
     opts = spec.options
-    # Tasks without a scope are placed here, so that every rank knows the owner.
-    # N.B. The processor a union scope names is looked up once per task: it is the same
-    # answer every time, and each lookup is a hash-table probe on every task.
-    proc = mpi_task_processor(opts)
-    if proc === nothing && opts.compute_scope === nothing && opts.scope === nothing
-        mpi_preplace!(accel, spec, task)
-        proc = mpi_task_processor(opts)
-    end
-    proc === nothing && return elide_no(E_NO_OWNER_KNOWN)
+    T = task.metadata.return_type
+    mpi_elision_host_type(T) || return false
+    # An explicit scope that permits several ranks stays a scheduler decision.
+    mpi_task_scope(opts) === nothing || mpi_scope_processor(opts) !== nothing || return elide_no(E_NO_OWNER_KNOWN)
+    # Use the scheduler's registered candidate set and compatibility predicates
+    # for every scope, then pin the proven decision. A union's syntactic members
+    # alone do not account for disabled/custom/incompatible processors.
+    mpi_preplace!(accel, spec, task) || return elide_no(E_NO_OWNER_KNOWN)
+    proc = opts._owner_elision.pinned_scope.processor
+    proc === nothing && return false
+    proc.innerProc isa ThreadProc || return false
     # Later submissions use this to decide about their own arguments, and `fetch`
     # to stay uniform when the task fails. Only failure-only tasks have an owner.
-    mpi_failure_only(opts, proc) || return elide_no(E_NOT_FAILURE_ONLY)
+    mpi_failure_only(opts, proc) || return false
+    opts._owner_elision.owner = proc.rank
     task.owner = proc.rank
     local_rank = MPI.Comm_rank(proc.comm)
     proc.rank == local_rank && return elide_no(E_OWN_TASK)
-    (opts.syncdeps === nothing || isempty(opts.syncdeps)) || return elide_no(E_SYNCDEPS_OR_RESTORE)
-    opts.restore === nothing || return elide_no(E_SYNCDEPS_OR_RESTORE)
-    T = task.metadata.return_type
-    (isconcretetype(T) && T !== Union{}) || return elide_no(E_RETURN_TYPE_NOT_CONCRETE)
+    (opts.syncdeps === nothing || isempty(opts.syncdeps)) || return false
+    opts.restore === nothing || return false
     fargs = spec.fargs
     f = Dagger.value(fargs[1])
     (f isa Function || f isa Type) || return elide_no(E_FUNCTION_NOT_PLAIN)
@@ -3234,14 +3614,13 @@ function Dagger.elide_task!(accel::MPIAcceleration, spec, task)
     mpi_chunk_scopes_fit(opts, fargs) || return elide_no(E_SCOPE_CONFLICT)
     # The placeholder `execute!` stamps on a non-owner, with the id it would get, on the
     # processor the owner will run it on
-    proc = mpi_planned_processor(accel, opts, proc, task.uid)
     space = memory_space(nothing, proc)::MPIMemorySpace
     # N.B. `execute!` first takes a ref id for the task's tag when the task has no
     # tag option (`to_tag()`), so the result chunk is the second id of its task.
     # The owner builds the real chunk with that id, and every rank must agree on it.
     stub = with(DATADEPS_THUNK_ID => Int64(task.uid)) do
         opts.tag === nothing && take_ref_id!()
-        tochunk(nothing, proc, space; type=T)
+        tochunk(nothing, proc, space; type=T, _owner_elision=opts._owner_elision)
     end
     mpi_cleanup_tid(task.uid)
     task.stub = stub

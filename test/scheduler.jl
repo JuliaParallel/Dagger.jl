@@ -391,8 +391,8 @@ end
         end
 
         state = Dagger.Sch.EAGER_STATE[]
-        tproc1_1 = Dagger.ThreadProc(1, 1)
-        tproc2_1 = Dagger.ThreadProc(first(workers()), 1)
+        tproc1_1 = Dagger.first_thread_proc(1)
+        tproc2_1 = Dagger.first_thread_proc(first(workers()))
         procs = [tproc1_1, tproc2_1]
 
         # Ensure that this worker has been used at least once
@@ -779,7 +779,7 @@ end
 @testset "Cancellation" begin
     # Ready task cancellation
     start_time = time_ns()
-    t = Dagger.@spawn scope=Dagger.scope(worker=1, thread=1) sleep(100)
+    t = Dagger.@spawn scope=Dagger.scope(worker=1, thread=Dagger.first_default_tid()) sleep(100)
     Dagger.cancel!(t)
     @test timedwait(()->istaskdone(t), 10) == :ok
     if istaskdone(t)
@@ -789,7 +789,7 @@ end
 
     # Running task cancellation
     start_time = time_ns()
-    t = Dagger.@spawn scope=Dagger.scope(worker=1, thread=1) sleep(100)
+    t = Dagger.@spawn scope=Dagger.scope(worker=1, thread=Dagger.first_default_tid()) sleep(100)
     sleep(0.1) # Give the scheduler a chance to schedule the task
     Dagger.cancel!(t)
     @test timedwait(()->istaskdone(t), 10) == :ok
@@ -800,7 +800,7 @@ end
 
     # Normal task execution
     start_time = time_ns()
-    t = Dagger.@spawn scope=Dagger.scope(worker=1, thread=1) yield()
+    t = Dagger.@spawn scope=Dagger.scope(worker=1, thread=Dagger.first_default_tid()) yield()
     @test timedwait(()->istaskdone(t), 10) == :ok
     if istaskdone(t)
         @test (time_ns() - start_time) * 1e-9 < 100
@@ -867,5 +867,46 @@ end
     # A scope that matches no processor leaves `estimate_task_costs!` with an empty candidate list; the
     # task must fail with the usual "No processors available" message, not with an UndefRefError.
     nowhere = Dagger.ExactScope(Dagger.ThreadProc(1, typemax(Int) - 1))
-    @test_throws_unwrap (Dagger.DTaskFailedException, Dagger.Sch.SchedulingException) reason="No processors available, try widening scope" fetch(Dagger.@spawn scope=nowhere identity(1))
+    @test_throws_unwrap (Dagger.DTaskFailedException, Dagger.Sch.SchedulingException) reason<"No processors available, try widening scope" fetch(Dagger.@spawn scope=nowhere identity(1))
+end
+
+@everywhere begin
+    const NO_PROC_SHOW_CALLS = Threads.Atomic{Int}(0)
+    struct NoProcShowThrows end
+    (::NoProcShowThrows)(x) = x
+    struct NoProcDiagnosticScope <: Dagger.AbstractScope end
+    Dagger.constrain(scope::NoProcDiagnosticScope, worker::Dagger.ProcessScope) =
+        Dagger.InvalidScope(scope, worker)
+    function Base.show(::IO, ::Union{NoProcShowThrows,NoProcDiagnosticScope})
+        Threads.atomic_add!(NO_PROC_SHOW_CALLS, 1)
+        error("show failed")
+    end
+end
+@testset "No processors available: the task description stays short and safe" begin
+    thread = typemax(Int) - 1
+    nowhere = Dagger.ExactScope(Dagger.ThreadProc(1, thread))
+    reason_of(f, scope=nowhere) = try
+        fetch(Dagger.@spawn scope=scope f(1)); ""
+    catch err
+        cause = Dagger.Sch.unwrap_nested_exception(err)
+        cause isa Dagger.Sch.SchedulingException || rethrow()
+        cause.reason
+    end
+    # Large captured data has no effect on the diagnostic.
+    big = reason_of(Base.Fix1(+, zeros(10^5)))
+    @test startswith(big, "No processors available, try widening scope")
+    @test length(big) < 1000
+    @test occursin("ExactScope(worker=1, thread=$thread)", big)
+
+    calls = NO_PROC_SHOW_CALLS[]
+    bad = reason_of(NoProcShowThrows())
+    @test startswith(bad, "No processors available, try widening scope")
+    @test occursin("NoProcShowThrows", bad)
+    bad_scope = reason_of(identity, NoProcDiagnosticScope())
+    @test startswith(bad_scope, "No processors available, try widening scope")
+    @test occursin("NoProcDiagnosticScope", bad_scope)
+    @test NO_PROC_SHOW_CALLS[] == calls
+
+    prefix = repeat("a", 95)
+    @test Dagger.Sch.scheduling_name(Symbol(prefix * "é")) == prefix * "…"
 end
