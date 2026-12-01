@@ -1322,3 +1322,16 @@ this section verbatim). Each entry is one bullet starting with `- `.
 
 
 117. **A docstring link needs a rendered binding, including its own links.** Documenter cannot resolve a function `@ref` merely because that function has a source docstring. Include its binding in an API `@docs` block, and follow the referenced docstring's links too: documenting `skip_tasks!` requires both `elide_foreign_tasks!` and its linked `elide_task!` hook. A source-only name check is not a complete documentation build.
+
+118. **Assert free-thread progress inside the kernel, before result delivery.**
+    Timing `fetch` in an MPI scheduling test includes result metadata and
+    broadcast progress after the kernel has run. Keep an explicitly pinned
+    thread occupied behind a rank-local atomic gate and record whether a
+    broad-scope kernel runs before release. Waiters must sleep, release the
+    gate in `finally`, and give the non-yielding busy kernel a bounded escape
+    deadline. Record wait statuses while occupied, then report assertions only
+    after release. In the forced-bound control, reporting an assertion before
+    `finally` deferred release past the busy kernel's watchdog. Fetch every
+    busy task before resetting shared test state. An
+    exact-scope negative control must run only after release. This distinguishes
+    execution progress from delivery latency without relaxing a speed bound.

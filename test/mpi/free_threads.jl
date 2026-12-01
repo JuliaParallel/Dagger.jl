@@ -6,6 +6,79 @@ free_where() = Threads.threadid()
 free_reported_where() = (Threads.threadid(), Dagger.task_processor().innerProc.tid)
 free_scope_value() = Dagger.UnionScope(Dagger.ProcessorTypeScope(Dagger.ThreadProc))
 
+# Rank-local state is read inside the kernel, before MPI result delivery. A
+# deadline only rescues a broken test; successful execution must beat release,
+# not a wall-clock performance threshold.
+const FREE_GATE_ENTERED = Threads.Atomic{Int}(0)
+const FREE_GATE_ACTIVE = Threads.Atomic{Int}(0)
+const FREE_GATE_RELEASE = Threads.Atomic{Bool}(true)
+const FREE_GATE_COMPLETED = Threads.Atomic{Int}(0)
+const FREE_GATE_WAIT_SECONDS = 30.0
+
+function free_gated_hog()
+    start = time_ns()
+    Threads.atomic_add!(FREE_GATE_ACTIVE, 1)
+    Threads.atomic_add!(FREE_GATE_ENTERED, 1)
+    try
+        while !FREE_GATE_RELEASE[] && time_ns() - start < UInt64(90_000_000_000)
+            # Deliberately non-yielding: this is the occupied CPU thread.
+        end
+        return FREE_GATE_RELEASE[]
+    finally
+        Threads.atomic_sub!(FREE_GATE_ACTIVE, 1)
+    end
+end
+
+function free_gated_quick(x::Int, busy::Int)
+    ran_while_busy = FREE_GATE_ACTIVE[] == busy && !FREE_GATE_RELEASE[]
+    tid = Threads.threadid()
+    Threads.atomic_add!(FREE_GATE_COMPLETED, 1)
+    return (x + 1, ran_while_busy, tid)
+end
+
+function free_progress_case(scope, rank0, count::Int; expect_progress=true)
+    busy = length(rank0) - 1
+    # Compile the exact kernels with an open gate before occupying any CPU.
+    FREE_GATE_RELEASE[] = true
+    foreach(fetch, [Dagger.@spawn(scope=Dagger.ExactScope(p), free_gated_hog()) for p in rank0])
+    foreach(fetch, [Dagger.@spawn(scope=scope, free_gated_quick(i, busy)) for i in 1:count])
+    FREE_GATE_ENTERED[] = 0
+    FREE_GATE_ACTIVE[] = 0
+    FREE_GATE_COMPLETED[] = 0
+    FREE_GATE_RELEASE[] = false
+    hogs = Dagger.DTask[]
+    tasks = Dagger.DTask[]
+    entered_status = :not_checked
+    completed_status = :not_checked
+    local hog_results
+    try
+        for p in rank0[2:end]
+            push!(hogs, Dagger.@spawn(scope=Dagger.ExactScope(p), free_gated_hog()))
+        end
+        if rank == 0
+            entered_status = timedwait(() -> FREE_GATE_ENTERED[] == busy,
+                                       FREE_GATE_WAIT_SECONDS; pollint=0.001)
+        end
+        for i in 1:count
+            push!(tasks, Dagger.@spawn(scope=scope, free_gated_quick(i, busy)))
+        end
+        if rank == 0 && expect_progress
+            completed_status = timedwait(() -> FREE_GATE_COMPLETED[] == count,
+                                         FREE_GATE_WAIT_SECONDS; pollint=0.001)
+        end
+    finally
+        # Even a failed progress assertion must release the occupied threads.
+        # Peers may already be fetching; that delivery latency is not asserted.
+        FREE_GATE_RELEASE[] = true
+        hog_results = fetch.(hogs)
+    end
+    # Failure reporting may compile and block; do it after releasing every CPU.
+    rank == 0 && @test entered_status === :ok
+    rank == 0 && expect_progress && @test completed_status === :ok
+    @test all(hog_results)
+    return fetch.(tasks)
+end
+
 @testset "MPI CPU processor reports the executing thread" begin
     tasks = [Dagger.@spawn free_reported_where() for _ in 1:32]
     @test all(pair -> first(pair) == last(pair), fetch.(tasks))
@@ -66,30 +139,19 @@ end
     if Threads.nthreads() >= 2
         cpus = filter(p -> p.innerProc isa Dagger.ThreadProc, mpi_procs())
         rank0 = sort(filter(p -> p.rank == 0, cpus); by=p -> p.innerProc.tid)
-        # Warm up first: the first fetch of a task compiles for a second on slow nodes, which would be measured otherwise
-        foreach(fetch, Dagger.with_options(; scope=Dagger.scope(mpi_rank=0)) do
-            [Dagger.@spawn(free_quick(i)) for i in 1:16]
-        end)
-        foreach(fetch, [Dagger.@spawn(scope=Dagger.ExactScope(p), hog_busy(0.01)) for p in rank0])
-        MPI.Barrier(comm)
-        # Occupy every thread of rank 0 but the first with a pinned (so bound) task that never yields
-        hogs = [Dagger.@spawn(scope=Dagger.ExactScope(p), hog_busy(2.5)) for p in rank0[2:end]]
-        sleep(0.3)
-        MPI.Barrier(comm)
-        t0 = time()
-        # Scope = the whole rank, 16 tasks: the scheduler names every thread in turn, busy ones included
-        tasks = Dagger.with_options(; scope=Dagger.scope(mpi_rank=0)) do
-            [Dagger.@spawn(free_quick(i)) for i in 1:16]
-        end
-        vals = fetch.(tasks)
-        elapsed = time() - t0
-        @test vals == [i + 1 for i in 1:16]
-        # Before tasks ran on free threads, the tasks the scheduler places on a busy thread wait for the hogs (measured: 3.3 s of 4 s)
-        rank == 0 && @test elapsed < 1.5       # the hogs still have a second to run
+        # Whole-rank work must run while the other threads remain occupied.
+        res = free_progress_case(Dagger.scope(mpi_rank=0), rank0, 16)
+        @test first.(res) == [i + 1 for i in 1:16]
+        @test all(r -> r[2], res)
+        @test all(r -> r[3] == first(rank0).innerProc.tid, res)
+        # Negative control: exact placement on the occupied thread cannot run
+        # before release, even though another thread is free.
+        bound = free_progress_case(Dagger.ExactScope(last(rank0)), rank0, 1;
+                                   expect_progress=false)
+        @test only(bound) == (2, false, last(rank0).innerProc.tid)
         # An explicit thread is still a promise
         where = fetch(Dagger.@spawn scope=Dagger.ExactScope(last(rank0)) free_where())
         @test where == last(rank0).innerProc.tid
-        foreach(wait, hogs)
     end
     MPI.Barrier(comm)
 end
@@ -120,15 +182,10 @@ end
         @test all(in(subset_tids), fetch.(tasks))
         foreach(wait, hogs)
         all_threads = Dagger.UnionScope(map(Dagger.ExactScope, rank0))
-        MPI.Barrier(comm)
-        hogs = [Dagger.@spawn(scope=Dagger.ExactScope(p), hog_busy(2.5)) for p in rank0[2:end]]
-        sleep(0.3)
-        MPI.Barrier(comm)
-        t0 = time()
-        vals = fetch.([Dagger.@spawn(scope=all_threads, free_quick(i)) for i in 1:8])
-        @test vals == [i + 1 for i in 1:8]
-        rank == 0 && @test time() - t0 < 1.5    # the hogs still have a second to run
-        foreach(wait, hogs)
+        res = free_progress_case(all_threads, rank0, 8)
+        @test first.(res) == [i + 1 for i in 1:8]
+        @test all(r -> r[2], res)
+        @test all(r -> r[3] == first(rank0).innerProc.tid, res)
     end
     MPI.Barrier(comm)
 end
