@@ -223,6 +223,34 @@ end
         @test Dagger.allgather(coll_task_list(r -> r), Int) == collect(0:nranks-1)
     end
 
+    @testset "allgather rejects an unlaunched bulk task" begin
+        queue = Dagger.LazyTaskQueue()
+        task = Dagger.with_options(; task_queue=queue) do
+            Dagger.@spawn identity(1)
+        end
+        @test !istaskstarted(task)
+        @test_throws ConcurrencyViolationError fetch(task)
+        acceleration = Dagger.current_acceleration()
+        caller = Threads.@spawn begin
+            Dagger.set_task_acceleration!(acceleration)
+            try
+                Dagger.allgather_tasks([task])
+            catch err
+                err
+            end
+        end
+        status = timedwait(() -> istaskdone(caller), 30; pollint=0.01)
+        # Rescue an implementation that waits for the unsubmitted future;
+        # the test then fails its pre-flush completion assertion, not by hanging.
+        Dagger.enqueue!(Dagger.DefaultTaskQueue(), queue.tasks)
+        @test timedwait(() -> istaskdone(caller), 30; pollint=0.01) === :ok
+        result = fetch(caller)
+        @test status === :ok
+        @test result isa CapturedException && result.ex isa ConcurrencyViolationError
+        wait(task)
+        Dagger.barrier()
+    end
+
     @testset "allgather of tasks: the value form is unchanged" begin
         @test Dagger.allgather(rank) == collect(0:nranks-1)
         @test Dagger.allgather([rank]) == [[r] for r in 0:nranks-1]   # a vector is a value here, not a task list

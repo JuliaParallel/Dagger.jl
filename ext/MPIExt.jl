@@ -3044,12 +3044,12 @@ end
 function Dagger.allgather_tasks(accel::MPIAcceleration, tasks::AbstractVector)
     comm = accel.comm
     rank = MPI.Comm_rank(comm)
-    # The value of every task whose result this rank owns, or the failure it saw. Read from the task's future, not by
-    # `fetch(task)`: nothing here may take a task or reference id.
+    # Read raw results without moving/unwrapping them or taking reference IDs.
+    # DTask's fetch guard also rejects an unlaunched bulk task before waiting.
     mine = Tuple{Int,Bool,Any}[]
     for (i, t) in enumerate(tasks)
         try
-            raw = fetch(t.future; move_value=false, unwrap=false, uniform=false)
+            raw = fetch(t; raw=true, uniform=false)
             raw isa Chunk && raw.handle isa MPIRef ||
                 error("Dagger.allgather_tasks needs tasks whose results are MPI chunks, got $(typeof(raw))")
             h = raw.handle
