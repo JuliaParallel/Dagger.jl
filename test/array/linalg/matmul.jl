@@ -73,11 +73,10 @@ function test_gemm!(T, szA, szB, partA, partB)
     DC = DA' * DB'
     C = A' * B'
     @test collect(DC) ≈ C
-    #= Sparse
+    # Sparse
     DSC = DSA' * DSB'
     SC = SA' * SB'
     @test collect(DSC) ≈ SC
-    =#
 
     ## In-place gemm
     # No transA, No transB
@@ -87,13 +86,12 @@ function test_gemm!(T, szA, szB, partA, partB)
     mul!(C, A, B)
     mul!(DC, DA, DB)
     @test collect(DC) ≈ C
-    #= Sparse
+    # Sparse
     SC = zeros(T, szC...)
     DSC = distribute(SC, partC)
     mul!(SC, SA, SB)
     mul!(DSC, DSA, DSB)
     @test collect(DSC) ≈ SC
-    =#
 
     if szA == szB
         # No transA, transB
