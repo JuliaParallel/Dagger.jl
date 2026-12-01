@@ -14,9 +14,14 @@ function monitor_task_pending(task_weak::WeakRef)
     task = task_weak.value
     return task !== nothing && !isready(task)
 end
+function prune_monitor_tasks!(queue::MonitorTaskQueue)
+    before = length(queue.running_tasks)
+    filter!(monitor_task_pending, queue.running_tasks)
+    return before - length(queue.running_tasks)
+end
 function track_monitor_task!(queue::MonitorTaskQueue, task)
     if length(queue.running_tasks) >= queue.prune_at
-        filter!(monitor_task_pending, queue.running_tasks)
+        prune_monitor_tasks!(queue)
         queue.prune_at = max(MONITOR_PRUNE_MIN, 2 * length(queue.running_tasks))
     end
     push!(queue.running_tasks, WeakRef(task))
@@ -48,12 +53,10 @@ function monitor()
                      desc="Waiting for $ntasks tasks...",
                      dt=0.01, showspeed=true)
     while !isempty(running_tasks)
-        for (i, task_weak) in reverse(collect(enumerate(running_tasks)))
-            task = task_weak.value
-            if task === nothing || isready(task)
-                next!(meter)
-                deleteat!(running_tasks, i)
-            end
+        # Compact once: repeated deletions would shift the same pending tail.
+        finished = prune_monitor_tasks!(queue)
+        for _ in 1:finished
+            next!(meter)
         end
         sleep(0.01)
     end

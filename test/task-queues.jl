@@ -130,6 +130,19 @@ end
     @test any(ref -> ref.value === pending, queue.running_tasks)
 end
 
+@testset "MonitorTaskQueue compacts a completed prefix" begin
+    queue = Dagger.MonitorTaskQueue()
+    completed = Dagger.@spawn identity(1)
+    wait(completed)
+    pending = [Dagger.EagerThunk(0, Dagger.ThunkFuture(), completed.finalizer_ref) for _ in 1:4]
+    append!(queue.running_tasks, [WeakRef(completed) for _ in 1:8])
+    append!(queue.running_tasks, WeakRef.(pending))
+    push!(queue.running_tasks, WeakRef(nothing))
+    @test Dagger.prune_monitor_tasks!(queue) == 9
+    @test [ref.value for ref in queue.running_tasks] == pending
+    @test Dagger.prune_monitor_tasks!(queue) == 0
+end
+
 @testset "Explicit MonitorTaskQueue submits through its parent" begin
     queue = Dagger.MonitorTaskQueue()
     task = Dagger.with_options(;task_queue=queue) do
