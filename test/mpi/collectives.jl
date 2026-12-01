@@ -5,6 +5,26 @@ const CollSerialization = Base.require(Base.PkgId(Base.UUID("9e88b42a-f829-5b0c-
 struct CollBad end
 CollSerialization.serialize(::CollSerialization.AbstractSerializer, ::CollBad) = error("CollBad does not serialize")
 
+struct CollBadLength <: AbstractVector{Int} end
+Base.size(::CollBadLength) = error("collective input length failed")
+Base.getindex(::CollBadLength, i::Int) = i
+struct CollBadIndex <: AbstractVector{Int}
+    n::Int
+end
+Base.size(x::CollBadIndex) = (x.n,)
+Base.getindex(::CollBadIndex, i::Int) = error("collective input index failed")
+
+struct CollLongError end
+CollSerialization.serialize(::CollSerialization.AbstractSerializer, ::CollLongError) = error(repeat("x", 2048))
+
+struct CollUnrenderableError <: Exception end
+Base.showerror(::IO, ::CollUnrenderableError) = error("rendering failed")
+struct CollUnrenderable end
+CollSerialization.serialize(::CollSerialization.AbstractSerializer, ::CollUnrenderable) = throw(CollUnrenderableError())
+struct CollUnrenderableLength <: AbstractVector{Int} end
+Base.size(::CollUnrenderableLength) = throw(CollUnrenderableError())
+Base.getindex(::CollUnrenderableLength, i::Int) = i
+
 struct CollPoint
     x::Float64
     tag::String
@@ -29,6 +49,17 @@ const coll_watchdog = Timer(300) do _
 end
 
 @testset "Cooperative collectives" begin
+    @testset "error frames obey the contribution budget" begin
+        frame = MPIExt.coll_encode(CollLongError(), 128)
+        @test length(frame) <= 128 && first(frame) == MPIExt.COLL_ERR
+        @test_throws ErrorException MPIExt.coll_decode(frame, rank)
+        tiny = MPIExt.coll_encode(CollLongError(), 1)
+        @test tiny == [MPIExt.COLL_ERR]
+        @test_throws ErrorException MPIExt.coll_decode(tiny, rank)
+        unicode = MPIExt.coll_error_blob(repeat("αβ", 64), 128)
+        @test length(unicode) <= 128 && isvalid(String(unicode[2:end]))
+    end
+
     @testset "barrier" begin
         # rank 0 arrives late, nobody leaves before it. The other ranks measure from their own start, so the delay
         # must be much longer than the skew between the ranks' starts (a loaded machine easily makes it 100 ms)
@@ -134,6 +165,7 @@ end
         # the failing rank must not leave the others waiting in the collective
         bad = nranks - 1
         @test_throws ErrorException Dagger.allgather(rank == bad ? CollBad() : 1)
+        @test_throws ErrorException Dagger.allgather(rank == bad ? CollUnrenderable() : 1)
         @test_throws ErrorException Dagger.bcast(rank == 0 ? CollBad() : 1)
         @test_throws ErrorException Dagger.alltoall([rank == bad && d == nranks - 1 ? CollBad() : 1 for d in 0:nranks-1])   # bad for one destination only: all must throw
         @test_throws ErrorException Dagger.alltoall([1])                   # one element per rank is required, on every rank
@@ -237,11 +269,22 @@ end
         Dagger.barrier()
     end
 
+    @testset "input access errors reach every rank" begin
+        for bad in (CollBadLength(), CollBadIndex(nranks), CollUnrenderableLength())
+            @test_throws Exception Dagger.scatter(rank == 0 ? bad : nothing)
+            @test_throws Exception Dagger.alltoall(rank == 0 ? bad : fill(rank, nranks))
+            Dagger.barrier()
+        end
+    end
+
     @testset "contribution size limit" begin
         # a contribution that does not fit one Cint count together with those of the other ranks is an error contribution
         @test MPIExt.coll_limit(comm) == typemax(Cint) ÷ nranks
         ok = MPIExt.coll_encode(fill(1.0, 100), 10_000)
         @test ok[1] == MPIExt.COLL_OK
+        exact = MPIExt.coll_encode(42, 10_000)
+        @test MPIExt.coll_encode(42, length(exact))[1] == MPIExt.COLL_OK
+        @test MPIExt.coll_encode(42, length(exact) - 1)[1] == MPIExt.COLL_ERR
         big = MPIExt.coll_encode(fill(1.0, 100), 100)
         @test big[1] == MPIExt.COLL_ERR
         @test_throws ErrorException MPIExt.coll_decode(big, 3)

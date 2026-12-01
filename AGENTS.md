@@ -1217,3 +1217,12 @@ this section verbatim). Each entry is one bullet starting with `- `.
     the protocol alone is not enough for them. Test with a remote reader
     *and* a remote writer, in both orders: in one process every slot is the
     argument itself, so none of this is visible.
+
+109. **Collective errors must fit the same transport contract as values.** A
+    serializer or container accessor can throw an exception whose `showerror`
+    also throws. If rendering escapes before the collective is posted, peers
+    hang. Guard rendering and frame a fixed fallback; cap the entire error
+    frame to the same count limit as successful contributions. Tiny valid
+    budgets may fit only a status byte, and truncated UTF-8 messages must end
+    on a character boundary. The decoder must still turn those frames into
+    errors on every receiving rank.

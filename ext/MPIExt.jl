@@ -2749,11 +2749,27 @@ const COLL_ERR = 0x01
 # One contribution is at most this many bytes, so that `P` of them still fit one `Cint` count in a gather or scatter.
 coll_limit(comm::MPI.Comm) = typemax(Cint) ÷ max(1, MPI.Comm_size(comm))
 
-function coll_error_blob(msg::String)
-    io = IOBuffer()
-    write(io, COLL_ERR)
-    Serialization.serialize(io, msg)
-    return take!(io)
+function coll_error_blob(msg::String, limit::Integer)
+    # Error contributions share the same Cint count budget as successful
+    # values. Raw UTF-8 text has no serialization overhead and permits even
+    # a one-byte, flag-only frame. Keep any truncation on a character boundary.
+    @assert limit >= 1
+    n = min(ncodeunits(msg), limit - 1)
+    n < ncodeunits(msg) && (n = thisind(msg, n + 1) - 1)
+    blob = Vector{UInt8}(undef, n + 1)
+    blob[1] = COLL_ERR
+    copyto!(blob, 2, codeunits(msg), 1, n)
+    return blob
+end
+
+# User exceptions can have throwing showerror methods. Failure framing must
+# survive their rendering so every peer still enters the collective.
+function coll_error_message(err)
+    try
+        return sprint(showerror, err)
+    catch
+        return "a contribution could not be sent (its error could not be displayed)"
+    end
 end
 
 function coll_encode(x, limit::Integer)
@@ -2761,10 +2777,10 @@ function coll_encode(x, limit::Integer)
     try
         write(io, COLL_OK)
         Serialization.serialize(io, x)
-        io.size - 1 <= limit || error("a contribution of $(io.size - 1) bytes exceeds the limit of $limit bytes (2 GiB divided by the number of ranks)")
+        io.size <= limit || error("a contribution of $(io.size) bytes exceeds the limit of $limit bytes (2 GiB divided by the number of ranks)")
     catch err
         err isa InterruptException && rethrow()
-        return coll_error_blob(sprint(showerror, err))
+        return coll_error_blob(coll_error_message(err), limit)
     end
     return take!(io)
 end
@@ -2772,9 +2788,13 @@ end
 function coll_decode(blob::AbstractVector{UInt8}, from_rank::Integer)
     io = IOBuffer(blob)
     flag = read(io, UInt8)
-    v = Serialization.deserialize(io)
-    flag == COLL_OK || error("collective failed, the contribution of rank $from_rank could not be sent: $v")
-    return v
+    if flag == COLL_ERR
+        message = String(read(io))
+        isempty(message) && (message = "serialization failed")
+        error("collective failed, the contribution of rank $from_rank could not be sent: $message")
+    end
+    flag == COLL_OK || error("collective failed: invalid contribution flag from rank $from_rank")
+    return Serialization.deserialize(io)
 end
 
 coll_wait(req, comm::MPI.Comm, name::String) =
@@ -3049,23 +3069,29 @@ function Dagger.allgather_tasks(accel::MPIAcceleration, tasks::AbstractVector)
     end
     failure === nothing || throw(failure[2])
     all(filled) || error("Dagger.allgather_tasks: no process owned the result of task $(findfirst(!, filled))")
-    return Any[v for v in values]
+    return values
 end
 
 # One blob per rank from a vector with one element per rank; a wrong length or an element that cannot be sent becomes an
 # error blob for every rank, so that nobody is left waiting.
 function coll_encode_each(xs, comm::MPI.Comm, what::String)
     sz = MPI.Comm_size(comm)
-    length(xs) == sz || return fill(coll_error_blob("$what needs one element per rank ($sz), got $(length(xs))"), sz)
     limit = coll_limit(comm)
-    blobs = Vector{Vector{UInt8}}(undef, sz)
-    for i in 1:sz
-        blobs[i] = coll_encode(xs[i], limit)
-        if blobs[i][1] != COLL_OK
-            return fill(blobs[i], sz)
+    try
+        n = length(xs)
+        n == sz || throw(ArgumentError("$what needs one element per rank ($sz), got $n"))
+        blobs = Vector{Vector{UInt8}}(undef, sz)
+        for i in 1:sz
+            blobs[i] = coll_encode(xs[i], limit)
+            if blobs[i][1] != COLL_OK
+                return fill(blobs[i], sz)
+            end
         end
+        return blobs
+    catch err
+        err isa InterruptException && rethrow()
+        return fill(coll_error_blob(coll_error_message(err), limit), sz)
     end
-    return blobs
 end
 
 function Dagger.scatter(accel::MPIAcceleration, xs; root::Integer=0, comm::MPI.Comm=accel.comm)
