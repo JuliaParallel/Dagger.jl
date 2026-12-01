@@ -1430,3 +1430,51 @@ end
     @test length(ordered)==length(unique_args)
     @test ordered!=collect(values(unique_args))
 end
+
+@testset "Hierarchical metadata preserves argument and value dependencies" begin
+    for typed in (false, true)
+        data = Dagger.tochunk(reshape(collect(1.0:16.0), 4, 4))
+        wrapped = view(data, 2:3, 2:3)
+        completed = Dagger.@spawn identity(data)
+        wait(completed)
+        tasks = [Dagger.DTask(rand(UInt), Dagger.ThunkFuture(), Dagger.DTaskMetadata(Any)) for _ in 1:8]
+        arguments = [
+            Dagger.Argument[Dagger.Argument(0, identity), Dagger.Argument(1, In(data))],
+            Dagger.Argument[Dagger.Argument(0, identity), Dagger.Argument(:input, InOut(wrapped))],
+            Dagger.Argument[Dagger.Argument(0, identity), Dagger.Argument(1, Deps(data, In(UpperTriangular), Out(Diagonal)))],
+            Dagger.Argument[Dagger.Argument(0, identity), Dagger.Argument(1, 3.0)],
+            Dagger.Argument[Dagger.Argument(0, identity), Dagger.Argument(1, In(tasks[1]))],
+            Dagger.Argument[Dagger.Argument(0, identity), Dagger.Argument(1, In(tasks[8]))],
+            Dagger.Argument[Dagger.Argument(0, identity), Dagger.Argument(1, In(completed))],
+        ]
+        pairs = Dagger.DTaskPair[]
+        for (i, args) in enumerate(arguments)
+            fargs = typed ? Tuple(Dagger.TypedArgument(arg.pos, arg.value) for arg in args) : args
+            push!(pairs, Dagger.DTaskPair(Dagger.DTaskSpec(fargs, Dagger.Options()), tasks[i]))
+        end
+        metas = Vector{Dagger.HierarchicalTaskMeta}(undef, length(pairs))
+        unique_args = Dict{Dagger.ArgumentWrapper,Dagger.ArgumentWrapper}()
+        supports = IdDict{Any,Bool}()
+        raw = IdDict{Any,Any}()
+        indices = IdDict{Dagger.DTask,Int}(pair.task => i for (i, pair) in enumerate(pairs))
+        result = @inferred Dagger._collect_aliased_args_range!(metas, unique_args, pairs,
+            1:length(pairs), supports, raw, nothing, indices)
+        @test result === nothing
+        @test metas[1].arg_chunk === data
+        @test metas[1].may_alias && metas[1].inplace_move
+        @test only(metas[1].deps).readdep && !only(metas[1].deps).writedep
+        @test Dagger.unwrap(metas[2].arg_chunk) == wrapped
+        @test only(metas[2].deps).readdep && only(metas[2].deps).writedep
+        @test [dep.arg_w.dep_mod for dep in metas[3].deps] == [UpperTriangular, Diagonal]
+        @test [(dep.readdep, dep.writedep) for dep in metas[3].deps] == [(true, false), (false, true)]
+        @test metas[4].arg_chunk === nothing
+        @test !metas[4].may_alias && isempty(metas[4].deps)
+        @test metas[5].value_deps == [1]
+        @test metas[5].arg_chunk === nothing && isempty(metas[5].deps)
+        @test isempty(metas[6].value_deps) && isempty(metas[6].deps)
+        @test metas[7].arg_chunk isa Dagger.Chunk
+        @test isempty(metas[7].value_deps) && length(metas[7].deps) == 1
+        @test raw[data] === data
+        @test raw[wrapped] === metas[2].arg_chunk
+    end
+end
