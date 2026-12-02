@@ -173,6 +173,7 @@ end
 include("spawn.jl")
 include("noaliasing_args.jl")
 include("nonconcrete_fields.jl")
+include("struct_transport.jl")
 
 @testset "Datadeps" begin
 
