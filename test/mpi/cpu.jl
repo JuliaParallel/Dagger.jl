@@ -27,8 +27,13 @@
 #
 # GPU coverage lives in test/mpi/cuda.jl (CUDA) and test/mpi/rocm.jl (ROCm).
 #
-# Known gaps (not tested): NaiveScheduler/UltraScheduler use rank-local cost
-# measurements and are not deterministic across ranks.
+# Known gaps (not tested here): the non-default `DataDepsScheduler`s. Both now
+# raise under uniform execution rather than deadlocking. `NaiveScheduler`
+# ranks with per-rank measurements and breaks ties with `randperm!`, so it
+# cannot agree across ranks. `UltraScheduler` was *built* to be rank-uniform
+# (flattened task times, no locality weights, positional tie-breaks) but
+# measured otherwise: 3 of 4 isolated 2-rank runs hung on recv. The divergent
+# input has not been found.
 #
 # Run: mpiexec -n 4 julia --project --threads=2 test/mpi/cpu.jl
 
@@ -54,6 +59,15 @@ const accel = Dagger.current_acceleration()
 
 include("broadcast.jl")
 include("receive.jl")
+include("callables.jl")
+include("scoped_procgrid.jl")
+@testset "MPI scoped array placement" begin
+    test_scoped_mpi_procgrid(Dagger.scope(mpi_ranks=:))
+    test_scoped_mpi_procgrid(Dagger.scope(mpi_rank=0))
+end
+include("collect_dense.jl")
+test_mpi_dense_collect(Dagger.scope(mpi_ranks=:))
+include(joinpath(@__DIR__, "..", "datadeps", "launch_order.jl"))
 
 mpi_procs() = sort(collect(Dagger.get_processors(MPIExt.MPIClusterProc(comm)));
                    by=p->(p.rank, Dagger.short_name(p)))
@@ -110,6 +124,15 @@ concrete_fail(x) = x > 0 ? error("Test concrete") : x + 1 # inferred Int, throws
 nothrow_add(x) = x + 1 # concrete Int, proven nothrow → execute! skips status bcast
 mut_ref!(R) = (R[] .= 0; nothing)
 exec_rank() = MPI.Comm_rank(MPI.COMM_WORLD) # rank actually executing a task
+# Burns CPU, returning the thread CPU time it measured itself
+function metrics_probe()
+    t0 = Dagger.MT.cputhreadtime()
+    x = 0.0
+    for i in 1:2_000_000
+        x += sin(i)
+    end
+    return (Dagger.MT.cputhreadtime() - t0, x)
+end
 
 function fresh_cache(dst_space)
     backing = Dagger._with_default_acceleration() do
@@ -838,7 +861,8 @@ end
 function count_move_tasks(logs)
     n = 0
     for w in keys(logs), name in logs[w][:tasknames]
-        if name isa String && occursin("move!", name)
+        # Datadeps spawns its copies as `move_toplevel!` (see `is_move_task`)
+        if name isa String && occursin(r"\bmove(_toplevel)?!", name)
             n += 1
         end
     end
@@ -944,6 +968,28 @@ end
     @test collect(DA) == A .+ 1
 end
 
+@testset "local_only fetch" begin
+    # `fetch` is collective here, so a rank cannot read just its own results with it.
+    # `local_only` can: each rank gets what it holds and `nothing` for the rest, without
+    # communicating -- so the ranks are free to disagree on what they ask for.
+    tasks = [Dagger.@spawn scope=rank_scope(mod(i, nranks)) fill(i, 4) for i = 1:2*nranks]
+    local_results = [fetch(t; local_only=true) for t in tasks]
+    for (i, result) in enumerate(local_results)
+        if mod(i, nranks) == rank
+            @test result == fill(i, 4)
+        else
+            @test result === nothing
+        end
+    end
+    @test count(!isnothing, local_results) == 2
+
+    # Chunks answer the same way, and a value that never went through Dagger is local
+    # to whoever holds it.
+    chunk = Dagger.tochunk(ones(3), proc_for_rank(0), space_for_rank(0))
+    @test fetch(chunk; local_only=true) == (rank == 0 ? ones(3) : nothing)
+    @test Dagger.fetch_local([1, 2, 3]) == [1, 2, 3]
+end
+
 @testset "Untyped task results" begin
     # Non-concrete inferred return types rely on the owner's result-status
     # broadcast carrying the actual result type to all ranks
@@ -951,6 +997,26 @@ end
     @test fetch(t1) === 3
     t2 = Dagger.@spawn untyped_result(-3.0)
     @test fetch(t2) === -3.0
+end
+
+@testset "Metrics record only the tasks a rank ran" begin
+    # Every rank runs every task, but only the owner computes it. What a
+    # spectator measures is not the task's cost, and rank 0 plans every rank's
+    # work from its own cache -- so each rank must record only the tasks it
+    # ran, clocked on the thread that ran them (the MPI runner is not pinned
+    # to that thread; see `KernelTimeMetric`).
+    ts = [Dagger.@spawn scope=rank_scope(r) metrics_probe() for r in 0:nranks-1]
+    own = [fetch(t)[1] for t in ts]
+    snap = Dagger.MT.snapshot(Dagger.MT.global_metrics_cache())
+    ctx = snap.contexts[(Dagger, :execute!)]
+    sigs = ctx.storages[Dagger.SignatureMetric()].data
+    procs = ctx.storages[Dagger.ProcessorMetric()].data
+    kernel = ctx.storages[Dagger.KernelTimeMetric()].data
+    probe_keys = [k for (k, s) in sigs if s !== nothing && s[1] === typeof(metrics_probe)]
+    @test length(probe_keys) == 1
+    k = only(probe_keys)
+    @test procs[k].rank == rank
+    @test own[rank+1] <= kernel[k] < own[rank+1] + 100_000_000
 end
 
 @testset "Nothing task results" begin
@@ -973,7 +1039,9 @@ end
         local U
         for _ in 1:2
             DA = DArray(A, Blocks(B, B))
-            U = collect(cholesky(DA).U)
+            # Collect the tiled parent once; generic collect of the triangular
+            # wrapper fetches every scalar separately under MPI.
+            U = UpperTriangular(collect(parent(cholesky(DA).U)))
         end
         @test U ≈ cholesky(A).U
     finally

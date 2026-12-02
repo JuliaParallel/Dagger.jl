@@ -580,17 +580,27 @@ end
 
 function has_capacity(state, p, gp, time_util, alloc_util, occupancy, sig)
     T = typeof(p)
+    sig_hash = sig isa Dagger.Signature ? sig.hash : Dagger.signature_hash(sig)
+    worker_id = gp isa Int ? gp : (gp isa OSProc ? gp.pid : myid())
+    # Estimates come from the running per-signature summary, not the bounded
+    # per-task cache: a region larger than that cache's bound evicts every
+    # sample of the signatures before it, and the placeholder below then
+    # decides placement (see `CostSummary`). Reading the summary is a few
+    # dictionary lookups; the cache needed a snapshot and a scan per task.
+    summary = global_cost_summary()
     # FIXME: MaxUtilization
-    est_time_util = round(UInt64, if time_util !== nothing && haskey(time_util, T)
-        time_util[T] * 1000^3
+    est_time_util = if time_util !== nothing && haskey(time_util, T)
+        round(UInt64, time_util[T] * 1000^3)::UInt64
     else
-        lock(state.signature_time_cost) do stc; get(stc, sig, 1000^3); end
-    end)::UInt64
+        runtime = runtime_estimate(summary, sig_hash, T)
+        runtime !== nothing ? runtime : UInt64(1000^3)
+    end
     est_alloc_util = if alloc_util !== nothing && haskey(alloc_util, T)
-        alloc_util[T]
+        (alloc_util[T])::UInt64
     else
-        lock(state.signature_alloc_cost) do sac; get(sac, sig, UInt64(0)); end
-    end::UInt64
+        alloc = alloc_estimate(summary, sig_hash, p)
+        alloc !== nothing ? alloc : UInt64(0)
+    end
     est_occupancy::UInt32 = typemax(UInt32)
     if occupancy !== nothing
         occ = nothing
@@ -732,20 +742,15 @@ function fill_pressures!(pressures, procs, wtp, ::Type{P}) where {P}
 end
 
 # Returns whether every candidate costs the same
-function fill_costs!(cost_vec, procs, wtr, pressures, tx_costs, est_time_util, have_chunks, ::Type{P}) where {P}
+function fill_costs!(cost_vec, procs, summary, sig_hash, pressures, tx_costs, have_chunks, ::Type{P}) where {P}
     first_cost = 0.0
     all_equal = true
-    last_pid = -1
-    rates = EMPTY_TRANSFER_RATES
     for idx in eachindex(procs)
         proc = (@inbounds procs[idx])::P
         gproc = get_parent(proc)
         pid = Dagger.root_worker_id(gproc)
-        if pid != last_pid
-            rates = get(wtr, pid, EMPTY_TRANSFER_RATES)
-            last_pid = pid
-        end
-
+        runtime = runtime_estimate(summary, sig_hash, typeof(proc))
+        est_time_util = runtime !== nothing ? runtime : UInt64(1000^3)
         # Add fixed cost for cross-worker task transfer (esimated at 1ms)
         # TODO: Actually estimate/benchmark this
         task_xfer_cost = pid != myid() ? 1_000_000 : 0 # 1ms
@@ -757,7 +762,8 @@ function fill_costs!(cost_vec, procs, wtr, pressures, tx_costs, est_time_util, h
         # up, or transfer cost is discounted by a factor of a billion and
         # data locality never affects the choice of processor.
         tx_cost = if have_chunks
-            tx_rate = get(rates, proc, DEFAULT_TRANSFER_RATE)
+            rate = transfer_rate_estimate(summary, proc, pid)
+            tx_rate = rate !== nothing ? rate : DEFAULT_TRANSFER_RATE
             (tx_costs[gproc]/tx_rate) * 1e9
         else
             0.0
@@ -811,11 +817,19 @@ candidate lookups cost about 130 us for 16 threads and grew with the thread coun
     end
     have_chunks = !isempty(chunks)
 
-    # Estimate the cost of executing the task itself
+    # Estimate the cost of executing the task itself. Unlike the old
+    # signature-keyed cache, MetricsTracker records a runtime per (signature,
+    # processor), so this is resolved per candidate in the cost loop below --
+    # that per-processor split is what lets the scheduler prefer a processor
+    # type that is actually faster for this signature.
     if sig === nothing
         sig = signature(task.f, task.inputs)
     end
-    est_time_util = lock(state.signature_time_cost) do stc; get(stc, sig, 1000^3); end
+    sig_hash = sig isa Dagger.Signature ? sig.hash : Dagger.signature_hash(sig)
+    # Runtimes and transfer rates come from the running summary (see
+    # `CostSummary`): a few dictionary lookups per candidate, and the
+    # estimates survive the per-task cache's bound.
+    summary = global_cost_summary()
 
     # Estimate network transfer cost per *parent* processor. Chunks are located
     # per worker, so this depends only on `get_parent(proc)`, and `procs` is
@@ -858,9 +872,7 @@ candidate lookups cost about 130 us for 16 threads and grew with the thread coun
     # to a captured outer local, which would Core.Box it.
     cost_vec = @reusable_vector :estimate_task_costs_costs Float64 0.0 32
     resize!(cost_vec, np)
-    all_equal = lock(state.worker_transfer_rate) do wtr
-        fill_costs!(cost_vec, procs, wtr, pressures, tx_costs, est_time_util, have_chunks, P)
-    end
+    all_equal = fill_costs!(cost_vec, procs, summary, sig_hash, pressures, tx_costs, have_chunks, P)
     empty!(tx_costs)
     empty!(pressures)
 

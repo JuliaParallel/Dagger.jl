@@ -43,7 +43,9 @@
 #   destination chunk's aliasing info to every rank (needed because the object
 #   cache is replicated and keyed by pointer spans, which only the destination
 #   rank can compute). So MPI planning cost tracks the number of *new slot
-#   chunks* a region creates, at ~2 rendezvous each.
+#   chunks* a region creates, at ~2 rendezvous each -- which is why an iterative
+#   region's second and later sweeps are so much cheaper once the slot cache
+#   (`datadeps/slotcache.jl`) makes those chunks not new.
 #
 # ### Not-yet-parallelized work (performance only; results are unaffected)
 #
@@ -128,6 +130,7 @@ end
 BatchedEnqueueQueue(inner::AbstractTaskQueue, lock::ReentrantLock;
                     limit::Int=DATADEPS_BATCH_LIMIT[]) =
     BatchedEnqueueQueue(inner, lock, DTaskPair[], limit)
+datadeps_managed_queue(q::BatchedEnqueueQueue) = datadeps_managed_queue(q.inner)
 function enqueue!(beq::BatchedEnqueueQueue, pair::DTaskPair)
     push!(beq.pending, pair)
     length(beq.pending) >= beq.limit && flush_batch!(beq)
@@ -142,6 +145,97 @@ function flush_batch!(beq::BatchedEnqueueQueue)
     isempty(beq.pending) && return
     @lock beq.lock enqueue!(beq.inner, beq.pending)
     empty!(beq.pending)
+    return
+end
+
+"""
+    ConcurrentEnqueueQueue(inner, lock)
+
+Submits each task as soon as it is prepared, holding `lock` only across
+`inner`'s own shared bookkeeping rather than across submission itself.
+
+This is what parallel per-partition planning (`schedule_partition_full!`) uses
+instead of `BatchedEnqueueQueue`. Batching was there to collapse lock traffic,
+because that path's partitions share one lock over the region's queue -- but the
+lock was held across `enqueue!(inner, batch)`, i.e. across the actual scheduler
+submission, so partitions still submitted strictly one at a time. Measured on a
+3-D pencil FFT, `add_thunk` had `union == sum` (no two submissions ever
+overlapping) in every configuration, at ~50% of wall; hierarchical planning
+parallelized its own `datadeps_execute` 2.5x and then convoyed here.
+
+Almost none of that lock is needed. Cross-partition ordering is enforced by the
+`task_submitted` events in `schedule_partition_full!`, not by mutual exclusion,
+and Dagger's eager submission path is already safe to call concurrently -- it is
+what any user spawning from several threads does. The only genuinely shared
+state is `WaitAllQueue`'s `tasks` vector, so that is all this locks.
+
+Submitting 4000 independent tasks measures 14.9k tasks/s from one submitter
+against 26.3k from four (saturating there), so this is worth ~1.76x on the
+submission path. Dropping the batch also lets tasks start executing as soon as
+they are prepared, rather than waiting for a batch of 16 to fill, and removes
+the flush-before-`notify`/`fetch` obligations that batching imposed.
+
+`BatchedEnqueueQueue` is still used by `schedule_partitions_sequential!`, where
+a single planning thread submits and there is no concurrency to recover -- and
+where, under uniform (MPI) execution, withholding submission until planning
+finishes is a rank-uniformity requirement rather than an optimization.
+"""
+struct ConcurrentEnqueueQueue <: AbstractTaskQueue
+    inner::AbstractTaskQueue
+    lock::ReentrantLock
+end
+datadeps_managed_queue(q::ConcurrentEnqueueQueue) = datadeps_managed_queue(q.inner)
+enqueue!(ceq::ConcurrentEnqueueQueue, pair::DTaskPair) =
+    _enqueue_concurrent!(ceq.inner, ceq.lock, pair)
+enqueue!(ceq::ConcurrentEnqueueQueue, pairs::Vector{DTaskPair}) =
+    _enqueue_concurrent!(ceq.inner, ceq.lock, pairs)
+# Nothing is ever buffered, so a flush has nothing to do.
+flush_batch!(::ConcurrentEnqueueQueue) = nothing
+
+# Whether `enqueue!` on this queue may be called from several threads at once.
+#
+# This is a whitelist, not a default: an unrecognized queue keeps the wide lock,
+# since it may hold arbitrary shared state behind `enqueue!`. Getting this wrong
+# in the permissive direction is a silent data race, so new queue types opt in
+# deliberately.
+#
+# N.B. The queue reached here is whatever was ambient at `spawn_datadeps`
+# (`wait_all_queue = get_options(:task_queue)`), which in practice is a
+# `ContextQueue` -- *not* a `WaitAllQueue`, despite the variable's name. Both are
+# handled below; dispatching on only one of them silently falls back to the wide
+# lock and reintroduces exactly the serialization this queue exists to remove.
+enqueue_concurrent_safe(::AbstractTaskQueue) = false
+# Locks `ctx.lock` around its own `inflight`/`task_region` bookkeeping and then
+# delegates outside it -- already precisely the discipline we want.
+enqueue_concurrent_safe(::ContextQueue) = true
+# Submits straight to the eager scheduler, which is what any user spawning from
+# several threads already does.
+enqueue_concurrent_safe(::DefaultTaskQueue) = true
+# Safe exactly when whatever it wraps is; its own `tasks` vector is handled by
+# the method below.
+enqueue_concurrent_safe(q::WaitAllQueue) = enqueue_concurrent_safe(q.upper_queue)
+
+function _enqueue_concurrent!(inner::AbstractTaskQueue, lk::ReentrantLock, pair)
+    if enqueue_concurrent_safe(inner)
+        enqueue!(inner, pair)
+    else
+        @lock lk enqueue!(inner, pair)
+    end
+    return
+end
+# `WaitAllQueue`'s `tasks` is a plain `Vector` shared by every partition, so that
+# push needs the lock; the submission it wraps does not, and is the part worth
+# overlapping.
+function _enqueue_concurrent!(inner::WaitAllQueue, lk::ReentrantLock, pair::DTaskPair)
+    @lock lk push!(inner.tasks, pair.task)
+    _enqueue_concurrent!(inner.upper_queue, lk, pair)
+    return
+end
+function _enqueue_concurrent!(inner::WaitAllQueue, lk::ReentrantLock, pairs::Vector{DTaskPair})
+    @lock lk for pair in pairs
+        push!(inner.tasks, pair.task)
+    end
+    _enqueue_concurrent!(inner.upper_queue, lk, pairs)
     return
 end
 
@@ -180,6 +274,7 @@ mutable struct AsyncEnqueueQueue <: AbstractTaskQueue
     # failure surfaces as the region's error rather than a silent hang.
     failure::Any
 end
+datadeps_managed_queue(q::AsyncEnqueueQueue) = datadeps_managed_queue(q.inner)
 function AsyncEnqueueQueue(inner::AbstractTaskQueue, lock::ReentrantLock;
                            limit::Int=DATADEPS_ASYNC_BATCH_LIMIT[])
     chan = Channel{Union{Vector{DTaskPair},Base.Event}}(Inf)
@@ -352,6 +447,7 @@ function report_hier_stats(ntasks::Int, nargs::Int, npartitions::Int)
     slot_ns = UInt64(0); slot_count = 0
     moved_ns = UInt64(0); moved_count = 0
     samespace_ns = UInt64(0); samespace_count = 0
+    reused_ns = UInt64(0); reused_count = 0
     # Per-event durations (ns), for distribution rather than just totals.
     slot_samples = Dict{Symbol,Vector{UInt64}}()
     for ev in TimespanLogging.steal_typed(LogHierSlot)
@@ -363,6 +459,8 @@ function report_hier_stats(ntasks::Int, nargs::Int, npartitions::Int)
             moved_ns += d; moved_count += 1
         elseif kind === :samespace
             samespace_ns += d; samespace_count += 1
+        elseif kind === :reused
+            reused_ns += d; reused_count += 1
         end
     end
 
@@ -379,6 +477,7 @@ function report_hier_stats(ntasks::Int, nargs::Int, npartitions::Int)
              prescan_ns=ns(:prescan), aliasing_ns=ns(:aliasing), dag_ns=ns(:dag),
              partition_ns=ns(:partition), schedule_ns=ns(:schedule), epilogue_ns=ns(:epilogue),
              slot_ns, slot_count, moved_ns, moved_count, samespace_ns, samespace_count,
+             reused_ns, reused_count,
              ainfo_ns, ainfo_count, samples=slot_samples)
     LAST_HIER_STATS[] = stats
     HIER_TIMING_REPORT[] && _print_hier_stats(stats)
@@ -395,7 +494,7 @@ function _print_hier_stats(stats)
       phase 1 aliasing  $(ms(stats.aliasing_ns)) ms  ($(stats.ainfo_count) ainfos, $(ms(stats.ainfo_ns)) ms in aliasing())
       phase 2 dag       $(ms(stats.dag_ns)) ms
       phase 3 partition $(ms(stats.partition_ns)) ms
-      phase 4 schedule  $(ms(stats.schedule_ns)) ms  ($(stats.slot_count) slots, $(ms(stats.slot_ns)) ms, of which $(stats.moved_count) moved data in $(ms(stats.moved_ns)) ms, $(stats.samespace_count) of those within one space in $(ms(stats.samespace_ns)) ms)
+      phase 4 schedule  $(ms(stats.schedule_ns)) ms  ($(stats.slot_count) slots, $(ms(stats.slot_ns)) ms, of which $(stats.moved_count) moved data in $(ms(stats.moved_ns)) ms, $(stats.samespace_count) of those within one space in $(ms(stats.samespace_ns)) ms; $(stats.reused_count) reused in $(ms(stats.reused_ns)) ms)
       epilogue          $(ms(stats.epilogue_ns)) ms"""
     return nothing
 end
@@ -412,6 +511,10 @@ struct HierarchicalTaskMeta
     # arguments (e.g. `In(t1)`). These cannot be `fetch`'d during the
     # pre-scan because they are not launched yet; they become hard DAG edges.
     value_deps::Vector{Int}
+    # An unresolved mutable result can overlap any argument in the region.
+    # These effects supplement the known spans until distribute_task! resolves it.
+    unresolved_read::Bool
+    unresolved_write::Bool
 end
 
 ### Cross-partition chunk ownership ###
@@ -742,6 +845,8 @@ function _collect_task_meta!(spec::DTaskSpec, pair::DTaskPair, task_idx::Int,
 
     all_deps = HierarchicalTaskInfo[]
     value_deps = Int[]
+    unresolved_read = false
+    unresolved_write = false
     first_chunk = nothing
     task_may_alias = false
     task_inplace = false
@@ -755,7 +860,10 @@ function _collect_task_meta!(spec::DTaskSpec, pair::DTaskPair, task_idx::Int,
         arg_chunk = _collect_arg_meta!(all_deps, value_deps, unique_arg_ws,
                                        supports_cache, raw_arg_cache, cache_lock,
                                        task_to_idx, task_idx, fargs[arg_idx])
-        if arg_chunk !== nothing && first_chunk === nothing
+        if arg_chunk isa UnresolvedArgAccess
+            unresolved_read |= arg_chunk.readdep
+            unresolved_write |= arg_chunk.writedep
+        elseif arg_chunk !== nothing && first_chunk === nothing
             first_chunk = arg_chunk
             task_may_alias = true
             task_inplace = true
@@ -763,12 +871,23 @@ function _collect_task_meta!(spec::DTaskSpec, pair::DTaskPair, task_idx::Int,
     end
 
     return HierarchicalTaskMeta(
-        pair, first_chunk, task_may_alias, task_inplace, all_deps, value_deps
+        pair, first_chunk, task_may_alias, task_inplace, all_deps, value_deps,
+        unresolved_read, unresolved_write
     )
 end
 
-# Per-argument body of `_collect_task_meta!`. Returns the argument's `Chunk` (or
-# raw handle) when it aliases and supports in-place move, else `nothing`.
+# A small result marker carries unresolved effects across the argument barrier
+# without allocating a mutable accumulator for every task.
+struct UnresolvedArgAccess
+    readdep::Bool
+    writedep::Bool
+end
+const UNRESOLVED_ARG_READ = UnresolvedArgAccess(true, false)
+const UNRESOLVED_ARG_WRITE = UnresolvedArgAccess(false, true)
+const UNRESOLVED_ARG_READWRITE = UnresolvedArgAccess(true, true)
+
+# Per-argument body of `_collect_task_meta!`. Returns a known aliasing argument,
+# unresolved access flags, or `nothing` when the argument cannot alias.
 function _collect_arg_meta!(all_deps::Vector{HierarchicalTaskInfo}, value_deps::Vector{Int},
                             unique_arg_ws::Dict{ArgumentWrapper,ArgumentWrapper},
                             supports_cache::IdDict{Any,Bool}, raw_arg_cache::IdDict{Any,Any},
@@ -783,19 +902,26 @@ function _collect_arg_meta!(all_deps::Vector{HierarchicalTaskInfo}, value_deps::
     # which `build_dependency_dag` turns into a hard edge; aliasing of its
     # result is picked up in `distribute_task!`.
     #
-    # N.B. An unlaunched producer from *outside* the region (`pred_idx == 0`,
-    # reachable when the region is nested inside a `spawn_bulk` that has not
-    # flushed) is skipped entirely: no value dep and no aliasing entry.
-    # `distribute_task!` still fetches and tracks it, so the task itself is
-    # correct, but it contributes no DAG edges -- so if another in-region task
-    # aliases the same underlying data, the dependency between them is missed.
-    # Handling this needs the pre-scan to be able to wait on out-of-region
-    # producers.
+    # Preserve possible conflicts without fetching the result. Only an isbits
+    # return type proves it cannot alias. This covers out-of-region producers
+    # too, although submitting one is still its enclosing queue's job.
     if arg_pre_unwrap isa DTask
         if !istaskstarted(arg_pre_unwrap)
             pred_idx = get(task_to_idx, arg_pre_unwrap, 0)
             if pred_idx != 0 && pred_idx != task_idx
                 push!(value_deps, pred_idx)
+            end
+            if !isbitstype(arg_pre_unwrap.metadata.return_type)
+                reads = false
+                writes = false
+                for (_, readdep, writedep) in deps
+                    reads |= readdep
+                    writes |= writedep
+                end
+                # Share the flag states across the argument barrier without a
+                # mutable accumulator allocated for every task.
+                return reads ? (writes ? UNRESOLVED_ARG_READWRITE : UNRESOLVED_ARG_READ) :
+                               (writes ? UNRESOLVED_ARG_WRITE : nothing)
             end
             return nothing
         end
@@ -1114,7 +1240,130 @@ function build_dependency_dag(task_metas::Vector{HierarchicalTaskMeta},
         write_num += 1
     end
 
+    add_syncdep_edges!(dag, task_metas)
+    add_unresolved_alias_edges!(dag, task_metas)
     return dag
+end
+
+# Explicit synchronization also constrains submission: the eager scheduler
+# resolves its IDs when a task is submitted, so its predecessors must exist.
+function add_syncdep_edges!(dag::SimpleDiGraph, task_metas::Vector{HierarchicalTaskMeta})
+    has_syncdeps = false
+    for meta in task_metas
+        deps = meta.pair.spec.options.syncdeps
+        has_syncdeps |= deps !== nothing && !isempty(deps)
+    end
+    has_syncdeps || return dag
+    uid_to_idx = @reusable_dict :hierarchical_syncdep_vertices UInt Int UInt(0) 0 32
+    for (v, meta) in enumerate(task_metas)
+        uid_to_idx[meta.pair.task.uid] = v
+    end
+    for (v, meta) in enumerate(task_metas)
+        deps = meta.pair.spec.options.syncdeps
+        deps === nothing && continue
+        for dep in deps
+            dep.id === nothing && continue
+            pred = get(uid_to_idx, UInt(dep.id.id), 0)
+            pred != 0 && pred != v && add_edge!(dag, pred, v)
+        end
+    end
+    return dag
+end
+
+# Unknown result spans obey the same RAW/WAR/WAW rules as known spans, but
+# potentially overlap every mutable argument. Read-only branches remain
+# independent. An unknown writer starts a new epoch: it depends on every
+# earlier access, so its successors need only that writer and later accesses.
+function add_unresolved_alias_edges!(dag::SimpleDiGraph,
+                                     task_metas::Vector{HierarchicalTaskMeta})
+    any_unknown = false
+    for meta in task_metas
+        any_unknown |= meta.unresolved_read | meta.unresolved_write
+    end
+    any_unknown || return dag
+
+    readers = @reusable_vector :unresolved_alias_readers Int 0 32
+    writers = @reusable_vector :unresolved_alias_writers Int 0 32
+    unknown_readers = @reusable_vector :unresolved_alias_unknown_readers Int 0 32
+    unknown_writer = 0
+    for (v, meta) in enumerate(task_metas)
+        reads = false
+        writes = false
+        for dep in meta.deps
+            reads |= dep.readdep
+            writes |= dep.writedep
+        end
+        if unknown_writer != 0 &&
+           (reads || writes || meta.unresolved_read || meta.unresolved_write)
+            add_edge!(dag, unknown_writer, v)
+        end
+        if meta.unresolved_write
+            for pred in readers
+                add_edge!(dag, pred, v)
+            end
+            for pred in writers
+                add_edge!(dag, pred, v)
+            end
+            for pred in unknown_readers
+                add_edge!(dag, pred, v)
+            end
+            empty!(readers)
+            empty!(writers)
+            empty!(unknown_readers)
+            unknown_writer = v
+        else
+            if meta.unresolved_read
+                for pred in writers
+                    add_edge!(dag, pred, v)
+                end
+            end
+            if writes
+                for pred in unknown_readers
+                    add_edge!(dag, pred, v)
+                end
+            end
+            reads && push!(readers, v)
+            writes && push!(writers, v)
+            meta.unresolved_read && push!(unknown_readers, v)
+        end
+    end
+    return dag
+end
+
+"""
+    datadeps_launch_order(dag, has_value_deps) -> Vector{Int}
+
+Keep the existing DFS traversal for buffer-only regions. For value-dependent
+regions, use a FIFO topological frontier: independent producers are prepared
+before newly unlocked consumers can block planning by fetching their results.
+This is a submission order, not an execution barrier between graph levels.
+The DAG must include conservative edges for unresolved mutable result aliases.
+Vertex and neighbor order are deterministic so MPI ranks replay the same plan.
+"""
+function datadeps_launch_order(dag::SimpleDiGraph, has_value_deps::Bool)
+    if !has_value_deps
+        return topological_sort_by_dfs(dag)
+    end
+    n = nv(dag)
+    remaining = @reusable_vector :datadeps_launch_indegrees Int 0 32
+    resize!(remaining, n)
+    order = Int[]
+    sizehint!(order, n)
+    for v in vertices(dag)
+        remaining[v] = length(inneighbors(dag, v))
+        remaining[v] == 0 && push!(order, v)
+    end
+    head = 1
+    while head <= length(order)
+        v = order[head]
+        for succ in outneighbors(dag, v)
+            remaining[succ] -= 1
+            remaining[succ] == 0 && push!(order, succ)
+        end
+        head += 1
+    end
+    length(order) == n || throw(ArgumentError("Datadeps dependency graph contains a cycle"))
+    return order
 end
 
 """
@@ -1153,16 +1402,26 @@ single_owner_partition_count(ntasks::Int, nprocs::Int) =
     1
 
 """
-    partition_dag(dag, task_metas, all_procs) -> (vertex_to_partition, n_partitions, partition_procs)
+    partition_dag(dag, task_metas, all_procs; schedule=nothing)
+        -> (vertex_to_partition, n_partitions, partition_procs, multi_owner)
 
-Phase 3: Assigns each task vertex to a partition using data-affinity. For
-multi-owner setups (Distributed workers, or MPI ranks via
-`partition_affinity_id`), tasks are assigned to the owner holding the most
-argument data. For single-owner multi-threaded setups, tasks are balanced
-across available processors in topological order.
+Phase 3: Assigns each task vertex to a partition. For multi-owner setups
+(Distributed workers, or MPI ranks via `partition_affinity_id`), a task goes to
+the owner of the processor an AOT `schedule` placed it on, if there is one,
+and otherwise to the owner holding the most of its argument data. For
+single-owner multi-threaded setups, tasks are balanced across available
+processors in topological order.
+
+Letting the plan pick the owner is what puts a cost-model planner in charge of
+placement in this, the default, mode. Before, the plan was made after
+partitioning and any placement outside a task's partition was dropped, so
+the planners could only choose a thread within the owner that data affinity
+had already chosen, and their cross-process decisions -- the ones that beat
+RoundRobin by up to 2x in flat mode -- never took effect here.
 """
 function partition_dag(dag::SimpleDiGraph, task_metas::Vector{HierarchicalTaskMeta},
-                       all_procs::Vector{<:Processor})
+                       all_procs::Vector{<:Processor};
+                       schedule::Union{Dict{DTask,Processor},Nothing}=nothing)
     n = length(task_metas)
     # Stable order so SPMD ranks (and Distributed workers) agree on partition
     # indexing when affinity ids are collected from an unordered processor set.
@@ -1227,6 +1486,18 @@ function partition_dag(dag::SimpleDiGraph, task_metas::Vector{HierarchicalTaskMe
             if length(matching) == 1
                 vertex_to_partition[v] = only(matching)
                 continue
+            end
+
+            # A planned processor names the owner outright.
+            if schedule !== nothing
+                planned = get(schedule, meta.pair.task, nothing)
+                if planned !== nothing
+                    pidx = get(owner_to_partition, partition_affinity_id(planned), 0)
+                    if pidx > 0 && pidx in matching
+                        vertex_to_partition[v] = pidx
+                        continue
+                    end
+                end
             end
 
             # Owners are ranked by (written args, read args) rather than by one
@@ -1346,6 +1617,7 @@ function _schedule_vertex!(v::Int, partition_id::Int,
                            dag::SimpleDiGraph,
                            seen_tasks::Vector{DTaskPair},
                            vertex_to_partition::Vector{Int},
+                           schedule::Dict{DTask,Processor},
                            proc_to_scope_lfu,
                            write_num::Int,
                            registry::Union{SharedChunkRegistry,Nothing})
@@ -1366,9 +1638,17 @@ function _schedule_vertex!(v::Int, partition_id::Int,
         end
     end
 
+    # Use the AOT-assigned processor, unless it is not one of this partition's
+    # own `local_procs` (possible when `all_procs` changed since the schedule
+    # was cached), in which case fall back to JIT placement.
+    proc = get(schedule, task, nothing)
+    if proc !== nothing && !(proc in local_procs)
+        proc = nothing
+    end
+
     return distribute_task!(temp_queue, state, local_procs, local_scope,
                             spec, task, spec.fargs,
-                            proc_to_scope_lfu, write_num; ownership=registry)
+                            proc_to_scope_lfu, write_num; proc, ownership=registry)
 end
 
 """
@@ -1388,7 +1668,7 @@ Processor assignment is performed by a partition-local scheduler shard (see
 `similar` below) over just `local_procs`.
 """
 function schedule_partition_full!(queue::DataDepsTaskQueue,
-                                  batch_queue::BatchedEnqueueQueue,
+                                  batch_queue::AbstractTaskQueue,
                                   partition_id::Int,
                                   partition_verts::Vector{Int},
                                   dag::SimpleDiGraph,
@@ -1397,9 +1677,12 @@ function schedule_partition_full!(queue::DataDepsTaskQueue,
                                   vertex_to_partition::Vector{Int},
                                   task_submitted::Vector{Base.Event},
                                   value_dep_verts::Set{Int},
-                                  registry::Union{SharedChunkRegistry,Nothing})
+                                  region_uids::Set{UInt},
+                                  registry::Union{SharedChunkRegistry,Nothing},
+                                  ddctx::DataDepsContext;
+                                  precomputed_schedule::Union{Dict{DTask,Processor},Nothing}=nothing)
     if isempty(partition_verts) || isempty(local_procs)
-        return DataDepsState()
+        return DataDepsState(), Dict{DTask,Processor}()
     end
 
     local_scope = UnionScope(map(ExactScope, local_procs))
@@ -1409,11 +1692,7 @@ function schedule_partition_full!(queue::DataDepsTaskQueue,
     proc_to_scope_lfu = BasicLFUCache{Processor,AbstractScope}(1024)
 
     vert_set = Set{Int}(partition_verts)
-    topo = try
-        topological_sort_by_dfs(dag)
-    catch
-        collect(vertices(dag))
-    end
+    topo = datadeps_launch_order(dag, !isempty(value_dep_verts))
     ordered_verts = filter(v -> v in vert_set, topo)
 
     # N.B. Each partition gets its own fresh scheduler shard via `similar`
@@ -1434,6 +1713,28 @@ function schedule_partition_full!(queue::DataDepsTaskQueue,
     #     scheduling. Giving each partition its own scheduler instance,
     #     scoped to its own `local_procs`, fixes both issues at once.
     temp_queue = DataDepsTaskQueue(batch_queue; scheduler=similar(queue.scheduler))
+
+    # Plan this partition ahead of time over its own `local_procs`, or, on a
+    # whole-region cache hit, just take our own tasks out of the recovered
+    # schedule. `region_uids` stops the partial DAG build before it reaches a
+    # task fed by a producer in another partition, which has not been submitted
+    # yet and so cannot be fetched.
+    partition_pairs = DTaskPair[seen_tasks[v] for v in partition_verts]
+    schedule = if precomputed_schedule === nothing
+        _pdag, sched = datadeps_build_schedule!(temp_queue.scheduler, partition_pairs,
+                                                local_procs, local_scope; region_uids,
+                                                cache=false)
+        sched
+    else
+        filtered = Dict{DTask,Processor}()
+        for pair in partition_pairs
+            proc = get(precomputed_schedule, pair.task, nothing)
+            proc === nothing || (filtered[pair.task] = proc)
+        end
+        filtered
+    end
+    # Partition-local pools share the context epoch's budget and lifetime.
+    prefill_slot_pool!(ddctx, state, partition_pairs, schedule)
 
     # N.B. If this partition throws partway through (e.g. from
     # `distribute_task!`), any of our vertices that haven't yet been
@@ -1488,7 +1789,7 @@ function schedule_partition_full!(queue::DataDepsTaskQueue,
             # `ThunkSyncdep`s recorded for `v` are valid.
             write_num = _schedule_vertex!(
                 v, partition_id, temp_queue, state, local_procs, local_scope,
-                dag, seen_tasks, vertex_to_partition,
+                dag, seen_tasks, vertex_to_partition, schedule,
                 proc_to_scope_lfu, write_num, registry)
 
             v in has_external_successor && flush_batch!(batch_queue)
@@ -1502,11 +1803,11 @@ function schedule_partition_full!(queue::DataDepsTaskQueue,
         end
     end
 
-    return state
+    return state, schedule
 end
 
 """
-    schedule_partitions_sequential!(...) -> Vector{DataDepsState}
+    schedule_partitions_sequential!(...) -> (Vector{DataDepsState}, Int)
 
 SPMD-safe Phase 4: schedule every partition's tasks on the root task in global
 topological order. Processor assignment remains partition-local (MPI-rank /
@@ -1515,8 +1816,19 @@ history, remainders, and final copy-back stay coherent across ranks -- the same
 model as flat `distribute_tasks!`. Per-partition states would otherwise
 split-brain overlapping writes (e.g. whole-array + view + triangular dep_mods).
 
+The shared state *is* `ddctx.state` and the starting `write_num` *is*
+`ddctx.write_num` (both already initialized by the caller) -- not fresh, region
+-scoped values -- so this plans directly on top of everything earlier regions
+on this context have recorded, exactly like flat `distribute_tasks!` does. See
+the carry-in/publish-back N.B. in `_distribute_tasks_hierarchical!`.
+
 Returns a one-element vector containing the shared state (for the hierarchical
-copy-from/free epilogue).
+epilogue) and the `write_num` after the last scheduled task, for the caller to
+publish back into `ddctx.write_num` (via `defer_writeback_and_free!`) once it
+has also decided what to do with the state -- this function does not persist
+either itself, since publish-back also needs to run `retain_reusable_slots!`
+against the *final* state first, and doing that here would split the "what
+this function does" story across two unrelated concerns.
 """
 function schedule_partitions_sequential!(queue::DataDepsTaskQueue,
                                          queue_lock::ReentrantLock,
@@ -1527,13 +1839,16 @@ function schedule_partitions_sequential!(queue::DataDepsTaskQueue,
                                          vertex_to_partition::Vector{Int},
                                          registry::Union{SharedChunkRegistry,Nothing},
                                          wait_all_queue,
-                                         value_dep_verts::Set{Int})
+                                         value_dep_verts::Set{Int},
+                                         schedule::Dict{DTask,Processor},
+                                         ddctx::DataDepsContext)
     n_partitions = length(partitions)
     temp_queues = Vector{DataDepsTaskQueue}(undef, n_partitions)
     local_scopes = Vector{AbstractScope}(undef, n_partitions)
     proc_to_scope_lfus = [BasicLFUCache{Processor,AbstractScope}(1024) for _ in 1:n_partitions]
-    shared_state = DataDepsState()
-    write_num = 1
+    shared_state = ddctx.state
+    prefill_slot_pool!(ddctx, shared_state, seen_tasks, schedule)
+    write_num = ddctx.write_num
 
     # Uniform execution inverts `BatchedEnqueueQueue`'s latency/throughput
     # tradeoff, so there we buffer the whole region rather than a few tasks.
@@ -1585,11 +1900,7 @@ function schedule_partitions_sequential!(queue::DataDepsTaskQueue,
         temp_queues[pid] = DataDepsTaskQueue(submit_queue; scheduler=similar(queue.scheduler))
     end
 
-    topo = try
-        topological_sort_by_dfs(dag)
-    catch
-        collect(vertices(dag))
-    end
+    topo = datadeps_launch_order(dag, !isempty(value_dep_verts))
 
     # Copy tasks spawned from within `distribute_task!` go through the same queue
     # as the tasks they serve, so that they are held (or not) alongside them.
@@ -1605,7 +1916,7 @@ function schedule_partitions_sequential!(queue::DataDepsTaskQueue,
                 v in value_dep_verts && maybe_flush_batch!(submit_queue)
                 write_num = _schedule_vertex!(
                     v, pid, temp_queues[pid], shared_state, local_procs,
-                    local_scopes[pid], dag, seen_tasks, vertex_to_partition,
+                    local_scopes[pid], dag, seen_tasks, vertex_to_partition, schedule,
                     proc_to_scope_lfus[pid], write_num, ownership)
             end
         finally
@@ -1614,13 +1925,14 @@ function schedule_partitions_sequential!(queue::DataDepsTaskQueue,
         end
     end
 
-    return DataDepsState[shared_state]
+    return (DataDepsState[shared_state], write_num)
 end
 
 struct LockedEnqueueQueue <: AbstractTaskQueue
     inner::AbstractTaskQueue
     lock::ReentrantLock
 end
+datadeps_managed_queue(q::LockedEnqueueQueue) = datadeps_managed_queue(q.inner)
 function enqueue!(leq::LockedEnqueueQueue, pair::DTaskPair)
     @lock leq.lock enqueue!(leq.inner, pair)
 end
@@ -1644,7 +1956,71 @@ function _unwrap_partition_exception(e)
 end
 
 """
-    distribute_tasks_hierarchical!(queue)
+    _hierarchical_schedule_cache_lookup(scheduler, seen_tasks)
+        -> (dag_spec::DAGSpec, schedule::Union{Dict{DTask,Processor},Nothing}, stale)
+
+Build the whole-region `DAGSpec` and look for a cached schedule matching it.
+Returns the spec (needed later to key the cache on a miss), the recovered
+task-to-processor mapping or `nothing` if nothing reusable matched, and any
+matching provisional plan, which the replan replaces (see
+`datadeps_plan_informed`).
+
+This deliberately does *not* compute a schedule on a miss: under hierarchical
+partitioning, planning happens per partition, over that partition's own
+processors. The whole-region spec exists only as the cache key that ties those
+per-partition results back together.
+"""
+function _hierarchical_schedule_cache_lookup(scheduler::DataDepsScheduler,
+                                             seen_tasks::Vector{DTaskPair})
+    dag_spec = DAGSpec()
+    datadeps_uses_aot(scheduler) || return dag_spec, nothing, nothing
+    for (spec, task) in seen_tasks
+        dag_add_task!(dag_spec, spec, task) || break
+    end
+    isempty(dag_spec) && return dag_spec, nothing, nothing
+
+    found, stale = _schedule_cache_find(scheduler, datadeps_schedule_cache(scheduler), dag_spec)
+    found === nothing && return dag_spec, nothing, stale
+    @dagdebug nothing :spawn_datadeps "Found matching hierarchical DAG spec!"
+    schedule = Dict{DTask,Processor}()
+    for (id, proc) in found.id_to_proc
+        uid = dag_spec.id_to_uid[id]
+        idx = findfirst(pair -> pair.task.uid == uid, seen_tasks)
+        idx === nothing && continue
+        schedule[seen_tasks[idx].task] = proc
+    end
+    return dag_spec, schedule, nothing
+end
+
+"""
+    _hierarchical_persist_schedule!(scheduler, dag_spec, partition_schedules)
+
+Merge every partition's task-to-processor assignments and cache them under the
+whole-region `dag_spec`, so a later equivalent region can recover the full
+schedule in one lookup instead of replanning each partition.
+"""
+function _hierarchical_persist_schedule!(scheduler::DataDepsScheduler,
+                                         dag_spec::DAGSpec,
+                                         partition_schedules::Vector{Dict{DTask,Processor}},
+                                         stale::Union{DAGSpecSchedule,Nothing}=nothing)
+    isempty(dag_spec) && return
+    spec_schedule = DAGSpecSchedule(stale === nothing &&
+                                    !datadeps_plan_informed(scheduler, dag_spec))
+    for idx in eachindex(partition_schedules)
+        isassigned(partition_schedules, idx) || continue
+        for (task, proc) in partition_schedules[idx]
+            id = get(dag_spec.uid_to_id, task.uid, nothing)
+            id === nothing && continue
+            spec_schedule.id_to_proc[id] = proc
+        end
+    end
+    isempty(spec_schedule.id_to_proc) && return
+    _schedule_cache_store!(datadeps_schedule_cache(scheduler), dag_spec, spec_schedule, stale)
+    return
+end
+
+"""
+    distribute_tasks_hierarchical!(queue, ddctx)
 
 Main entry point for hierarchical scheduling. Runs the 4-phase pipeline:
 1. Parallel aliasing construction
@@ -1664,7 +2040,7 @@ broke `ChunkView` / custom schedulers).
 Under uniform execution (MPI), Phase 4 runs sequentially on the root task so
 SPMD tag / `MPIRefID` allocation stays deterministic across ranks.
 """
-function distribute_tasks_hierarchical!(queue::DataDepsTaskQueue)
+function distribute_tasks_hierarchical!(queue::DataDepsTaskQueue, ddctx::DataDepsContext)
     seen_tasks = queue.seen_tasks
     if isempty(seen_tasks)
         return
@@ -1698,27 +2074,52 @@ function distribute_tasks_hierarchical!(queue::DataDepsTaskQueue)
     if !uniform_execution(accel) &&
        allequal(partition_affinity_id(proc) for proc in all_procs) &&
        single_owner_partition_count(length(seen_tasks), length(all_procs)) == 1
-        return distribute_tasks!(queue)
+        return distribute_tasks!(queue, ddctx)
     end
 
-    return _distribute_tasks_hierarchical!(queue, seen_tasks, accel, all_procs)
+    return _distribute_tasks_hierarchical!(queue, seen_tasks, accel, all_procs, ddctx)
 end
 
 function _distribute_tasks_hierarchical!(queue::DataDepsTaskQueue,
                                          seen_tasks::Vector{DTaskPair},
                                          accel::Acceleration,
-                                         all_procs::Vector{<:Processor})
+                                         all_procs::Vector{<:Processor},
+                                         ddctx::DataDepsContext)
     # Phase 1: Collect arguments and compute aliasing in parallel
     task_metas, unique_arg_ws = @hier_phase prescan collect_aliased_args(seen_tasks)
+    slot_region = SLOT_REUSE_REGION[]
+    if slot_region !== nothing
+        union!(slot_region.eligible, slot_reuse_eligible_args(keys(unique_arg_ws)))
+    end
     _lookup, ainfos_overlaps, arg_to_ainfo =
         @hier_phase aliasing build_aliasing_parallel(unique_arg_ws)
 
     # Phase 2: Build dependency DAG
     dag = @hier_phase dag build_dependency_dag(task_metas, arg_to_ainfo, ainfos_overlaps)
 
+    # Plan the whole region over every processor *before* partitioning, so the
+    # plan chooses each task's owner (see `partition_dag`). Only worth doing
+    # when there is more than one owner to choose between; a single owner's
+    # partitions are planned individually below. `datadeps_build_schedule!`
+    # consults and fills the plan cache, and under uniform execution makes the
+    # one exchange every rank must make at this same point.
+    # The planner is told how fast this path will release the tasks it places
+    # (see `DATADEPS_HIER_LAUNCH_NS_PER_TASK`).
+    region_plan = if datadeps_uses_aot(queue.scheduler) &&
+                     length(unique(partition_affinity_id.(all_procs))) > 1
+        region_scope = UnionScope(map(ExactScope, all_procs))
+        release_ns = DATADEPS_HIER_LAUNCH_NS_PER_TASK[]
+        _rdag, sched = @hier_phase plan with(DATADEPS_RELEASE_NS => release_ns) do
+            datadeps_build_schedule!(queue.scheduler, seen_tasks, all_procs, region_scope)
+        end
+        sched
+    else
+        nothing
+    end
+
     # Phase 3: Partition the DAG
     vertex_to_partition, n_partitions, partition_procs, multi_owner =
-        @hier_phase partition partition_dag(dag, task_metas, all_procs)
+        @hier_phase partition partition_dag(dag, task_metas, all_procs; schedule=region_plan)
 
     # Detect backing chunks shared across partitions in different memory spaces.
     # These need runtime ownership transfer to avoid split-brain concurrent
@@ -1790,27 +2191,131 @@ function _distribute_tasks_hierarchical!(queue::DataDepsTaskQueue,
     # See PERF(hier-2)/(hier-3).
     exec_spaces = unique(Iterators.flatten(memory_spaces(proc) for proc in all_procs))
     use_shared_state = uniform_execution(accel) || length(exec_spaces) > 1
-    partition_states = @hier_phase schedule try
+    # Unless the region was planned above, look for a cached AOT schedule for
+    # the region as a whole before doing any per-partition planning; on a hit
+    # each partition just filters it, and no partition-local AOT runs at all.
+    region_uids = Set{UInt}(pair.task.uid for pair in seen_tasks)
+    region_dag_spec, precomputed_schedule, stale_schedule = if region_plan === nothing
+        _hierarchical_schedule_cache_lookup(queue.scheduler, seen_tasks)
+    else
+        DAGSpec(), nothing, nothing
+    end
+
+    partition_schedules = Vector{Dict{DTask,Processor}}(undef, n_partitions)
+
+    # Carry-in / publish-back (Phase 7b). The shared-state branch below plans
+    # directly against `ddctx.state`/`ddctx.write_num` instead of a fresh,
+    # region-scoped `DataDepsState()`, exactly like flat `distribute_tasks!`
+    # (queue.jl) does: region N+1's planning sees region N's
+    # `arg_owner`/`arg_current`/`ainfos_owner`/`ainfos_readers` directly (carry-in,
+    # for free -- it's literally the same `Dict`s), and its epilogue defers
+    # write-back/free into `ddctx.pending_writeback`/`ddctx.pending_free`
+    # (`defer_writeback_and_free!`, queue.jl) instead of copying-from-and-freeing
+    # immediately (publish-back). This is what lets
+    # `spawn_datadeps(hierarchical=true (the default), sync=false)` pipeline at
+    # all -- see `spawn_datadeps`'s N.B. on why it no longer forces `sync=true`.
+    #
+    # The *other* strategy (parallel per-partition planning, `schedule_partition_full!`,
+    # only reachable when every processor shares one memory space -- see the
+    # N.B. above `exec_spaces`) does not participate. Its `n_partitions`
+    # independent, from-scratch `DataDepsState`s each number their own writes
+    # from 1, and those numbers are not comparable across partitions (see
+    # `_hierarchical_max_write_num` and the cross-partition merge in
+    # `_hierarchical_copy_from_and_free!` below) -- let alone to
+    # `ddctx.write_num`. That merge is already the reconciliation this strategy
+    # needs, and it is deliberately kept entirely internal to one region rather
+    # than extended to survive across regions: doing so would need either
+    # giving every partition a disjoint slice of `ddctx.write_num` up front
+    # (moot, since rank-uniformity is not a concern here -- this strategy only
+    # runs when `!uniform_execution()` -- but partition sizes also are not
+    # known before scheduling starts) or a truly shared, lockable state
+    # (PERF(hier-2) already found not worth it: this strategy's reason to exist
+    # is spreading *planning* CPU cost across partitions, which a shared lock
+    # would simply re-serialize). And this strategy only ever runs for a
+    # single memory space, where this phase's own measurements found
+    # cross-region pipelining delivers ~zero benefit anyway (nothing to elide
+    # a copy to). So it isn't worth the risk here; it keeps exactly its
+    # pre-Phase-7b behavior instead, a synchronous island:
+    #  * A full drain *before* planning, of anything an earlier region (of
+    #    either strategy, or flat) left outstanding on this context. Its
+    #    from-scratch states have no way to discover a still in-flight
+    #    producer for an argument they're about to touch (they never consult
+    #    `ddctx.state`), so without this, a race -- not just stale data, an
+    #    actual missing syncdep -- is possible.
+    #  * A full drain *after* its own (still eager) copy-from-and-free
+    #    epilogue, so it never *leaves* untracked in-flight work of its own for
+    #    a later region (of either strategy) to race against either.
+    # Both drains are full, not partial: partial tracking is exactly the
+    # machinery this strategy is opting out of participating in.
+    if !use_shared_state
+        _do_synchronize!(ddctx; write_back=true, free=true, gpu_sync=:fence,
+                         check_errors=true, wrap_errors=false, from_owner=true)
+        # The drain just evicted this region's own backtrace entry (it keeps
+        # only a failing region's); restore it so a failure discovered later
+        # in *this* region can still be attributed to its call site.
+        @lock ddctx.lock ddctx.region_bt[ddctx.region_id] = backtrace()
+    elseif !isdefined(ddctx, :state)
+        ddctx.state = DataDepsState()
+    end
+
+    partition_states, shared_write_num = @hier_phase schedule try
         if use_shared_state
-            schedule_partitions_sequential!(
+            # This path shares one `DataDepsState` across partitions and walks
+            # the whole DAG in topological order, so it takes one *region-wide*
+            # schedule rather than per-partition ones: planned over `all_procs`
+            # on a miss, or recovered from the cache on a hit.
+            # N.B. Planning here is not optional. This branch is taken whenever
+            # `all_procs` spans more than one memory space -- i.e. every
+            # multi-worker run, which is exactly where placement matters most.
+            # Leaving the schedule empty would silently reduce every AOT
+            # scheduler to JIT round-robin there.
+            shared_schedule = if region_plan !== nothing
+                # Multi-owner: planned before partitioning, and the partitions
+                # follow the plan, so every assignment is within its
+                # partition's `local_procs`.
+                region_plan
+            elseif precomputed_schedule !== nothing
+                # The same exchange `datadeps_build_schedule!` makes on a miss,
+                # so every rank makes exactly one either way.
+                uniform_aot_schedule!(accel, precomputed_schedule, seen_tasks, all_procs)
+            else
+                region_scope = UnionScope(map(ExactScope, all_procs))
+                _rdag, sched = datadeps_build_schedule!(queue.scheduler, seen_tasks,
+                                                        all_procs, region_scope)
+                sched
+            end
+            # `datadeps_build_schedule!` already cached what it computed, keyed
+            # on the region DAG, so there is nothing further to persist below.
+            # N.B. `_schedule_vertex!` drops any assignment naming a processor
+            # outside its partition's `local_procs`, which can only happen
+            # for a single-owner region whose `all_procs` changed since the
+            # plan was cached.
+            for pid in 1:n_partitions
+                partition_schedules[pid] = Dict{DTask,Processor}()
+            end
+            launch_start = time_ns()
+            states = schedule_partitions_sequential!(
                 queue, queue_lock, partitions, dag, seen_tasks,
                 partition_procs, vertex_to_partition, registry,
-                wait_all_queue, value_dep_verts)
+                wait_all_queue, value_dep_verts, shared_schedule, ddctx)
+            record_hier_launch_rate!(length(seen_tasks), time_ns() - launch_start)
+            states
         else
             states = Vector{DataDepsState}(undef, n_partitions)
             @sync for pid in 1:n_partitions
                 Threads.@spawn begin
-                    batch_queue = BatchedEnqueueQueue(wait_all_queue, queue_lock)
+                    batch_queue = ConcurrentEnqueueQueue(wait_all_queue, queue_lock)
                     # Copy tasks spawned from within `distribute_task!` pick the
                     # queue up from options, so they batch alongside their task.
                     with_options(; task_queue=batch_queue) do
                         try
-                            states[pid] = schedule_partition_full!(
+                            states[pid], partition_schedules[pid] = schedule_partition_full!(
                                 queue, batch_queue, pid, partitions[pid],
                                 dag, seen_tasks,
                                 partition_procs[pid], vertex_to_partition,
                                 task_submitted, value_dep_verts,
-                                registry
+                                region_uids, registry, ddctx;
+                                precomputed_schedule
                             )
                         finally
                             flush_batch!(batch_queue)
@@ -1818,22 +2323,45 @@ function _distribute_tasks_hierarchical!(queue::DataDepsTaskQueue,
                     end
                 end
             end
-            states
+            (states, nothing)
         end
     catch e
         rethrow(_unwrap_partition_exception(e))
     end
 
-    # The shared-state path returns a one-element state vector and does not
-    # commit into `registry` (`ownership=nothing` there); copy-back must therefore
-    # ignore the registry and use the shared state's full history (same as flat).
-    # Passing the registry would skip every multi-partition chunk: the registry
-    # path needs `owner_state` (never set), and the private path skips shared keys.
-    # Distributed keeps per-partition states and needs the registry for coherent
-    # cross-partition write-back.
-    epilogue_registry = use_shared_state ? nothing : registry
-    @hier_phase epilogue _hierarchical_copy_from_and_free!(
-        partition_states, length(partition_states), epilogue_registry)
+    # Merge the per-partition assignments and cache them under the whole-region
+    # DAG, so an equivalent region next time skips partition-local planning.
+    if precomputed_schedule === nothing && !use_shared_state
+        _hierarchical_persist_schedule!(queue.scheduler, region_dag_spec,
+                                        partition_schedules, stale_schedule)
+    end
+
+    if use_shared_state
+        # Publish-back: defer instead of copying-from-and-freeing now. `only`
+        # is always valid -- `schedule_partitions_sequential!` always returns a
+        # one-element vector -- and it *is* `ddctx.state` (the carry-in
+        # above), not a region-scoped copy, so there is nothing left to merge:
+        # the next region that also takes this branch sees these facts
+        # directly, the same way two consecutive flat regions do.
+        state = only(partition_states)
+        @assert state === ddctx.state "Shared-state hierarchical scheduling must plan directly against ddctx.state"
+        @hier_phase epilogue begin
+            retain_reusable_slots!(state)
+            @lock ddctx.lock union!(ddctx.pending_retained_slots, ddctx.slots.retained)
+            defer_writeback_and_free!(ddctx, state, shared_write_num)
+        end
+    else
+        # Does not commit into `registry` from this branch either
+        # (`ownership=nothing` was passed to `schedule_partition_full!` above);
+        # copy-back therefore uses each partition's own full history (same as
+        # flat), which is why `registry` is always `nothing` here in practice
+        # (single memory space; see `build_shared_chunk_registry`) -- see the
+        # "Cross-partition chunk ownership" dead-code note above.
+        @hier_phase epilogue _hierarchical_copy_from_and_free!(
+            partition_states, length(partition_states), registry)
+        _do_synchronize!(ddctx; write_back=true, free=true, gpu_sync=:fence,
+                         check_errors=true, wrap_errors=false, from_owner=true)
+    end
     report_hier_stats(length(seen_tasks), length(unique_arg_ws), n_partitions)
     return
 end
@@ -1967,6 +2495,8 @@ function _hierarchical_copy_from_and_free!(partition_states::Vector{DataDepsStat
     freed = IdDict{Any,Nothing}()
     for pid in 1:n_partitions
         state = partition_states[pid]
+        # Claim what the next region can reuse before deciding what to free.
+        retain_reusable_slots!(state)
         obj_cache = unwrap(state.ainfo_backing_chunk)
         write_num = typemax(Int) - 1
 
@@ -1994,8 +2524,13 @@ function _hierarchical_copy_from_and_free!(partition_states::Vector{DataDepsStat
             for (ainfo, remote_arg) in space_entries
                 # Skip the user's original data; only free copies we allocated.
                 is_original(obj_cache, remote_space, ainfo) && continue
+                # Skip buffers handed to the slot cache: the next region over
+                # this data expects to find them intact.
+                slot_is_retained(remote_arg) && continue
                 haskey(freed, remote_arg) && continue
                 freed[remote_arg] = nothing
+                # Arena slots retire together at the context epoch's drain.
+                freed_with_its_arena(remote_arg) && continue
                 free_syncdeps = Set{ThunkSyncdep}()
                 buf_ainfo = stored_value_ainfo(obj_cache, remote_space, ainfo)
                 gather_free_syncdeps!(state, remote_space, buf_ainfo, remote_arg,

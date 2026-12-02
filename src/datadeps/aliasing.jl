@@ -783,6 +783,58 @@ function aliased_object!(f, cache::AliasedObjectCache, x; ainfo=aliasing(cache.a
 end
 
 """
+    ArenaRef{T,N}
+
+The handle of a Datadeps slot carved out of a `SlotArena`: an `Array{T,N}` of
+size `dims` at address `addr` on worker `owner`, inside arena `arena`. Unlike a
+`DRef`, the planner makes one without asking `owner`, since it already knows the
+arena's base address: so it knows the slot's aliasing before the slot exists.
+"""
+struct ArenaRef{T,N}
+    owner::Int
+    arena::UInt
+    addr::UInt
+    dims::NTuple{N,Int}
+end
+
+"""
+    SlotArena
+
+One block of memory a context epoch reserved on a worker for its slots, which the
+planner hands out by bumping `used`. It is freed whole, once, when the region
+epoch is fully drained (see `EpochSlotArenas`).
+"""
+mutable struct SlotArena
+    const space::CPURAMMemorySpace
+    const id::UInt
+    const base::UInt
+    const capacity::Int
+    used::Int
+end
+
+"An epoch's arenas, owned by its DataDepsContext rather than a dynamic scope."
+mutable struct EpochSlotArenas
+    const lock::ReentrantLock
+    const arenas::Vector{Tuple{Int,UInt}}
+    reserved_bytes::Int
+    freed::Bool
+end
+EpochSlotArenas() = EpochSlotArenas(ReentrantLock(), Tuple{Int,UInt}[], 0, false)
+
+"Planner-local bump allocation over an epoch's bounded, worker-owned arenas."
+struct SlotPool
+    epoch::EpochSlotArenas
+    arenas::Dict{CPURAMMemorySpace,Vector{SlotArena}}
+end
+SlotPool(epoch::EpochSlotArenas) = SlotPool(epoch, Dict{CPURAMMemorySpace,Vector{SlotArena}}())
+
+# N.B. Declared `mutable` (despite no field ever being rebound) purely for
+# identity: an immutable struct this large is re-boxed on every dynamic call
+# that passes it, and planning threads it through hundreds of such calls per
+# task. A mutable struct has a stable heap identity and is passed by pointer
+# instead, so those boxes disappear. It is never used as a `Dict` key, so the
+# resulting identity-based `hash`/`==` are not observed.
+"""
     slot_holds_value(accel, x, y::Chunk) -> Bool
 
 Whether the slot `y` made for `x` holds `x`'s own payload rather than a copy of
@@ -963,6 +1015,8 @@ mutable struct DataDepsState
     scratch_deps::Vector{DataDepsTaskDependency}
     scratch_remote::Vector{Any}
 
+    # Slot buffers allocated ahead of need (see `SlotPool`)
+    slot_pool::Union{SlotPool,Nothing}
     # Reuse the hashed wrapper and populated aliasing for identical dependency
     # descriptors. One variant lives directly in the entry, with a vector only
     # for arguments used with multiple variants.
@@ -997,7 +1051,7 @@ mutable struct DataDepsState
 
         return new(arg_to_chunk, sparse_arg_wrap, arg_origin, remote_args, remote_arg_to_original, remote_arg_w, ainfo_arg, arg_history, arg_owner, arg_current, arg_overlaps, ainfo_backing_chunk, ainfo_backing, nothing,
                    supports_inplace_cache, ainfo_cache, ainfos_lookup, ainfos_overlaps, ainfos_owner, ainfos_readers,
-                   TaskArgInfo[], DataDepsTaskDependency[], Any[],
+                   TaskArgInfo[], DataDepsTaskDependency[], Any[], nothing,
                    IdDict{Any,Union{DataDepsTaskDependency,Vector{DataDepsTaskDependency}}}())
     end
 end
@@ -1489,33 +1543,45 @@ end
 """
     gather_overlap_syncdeps!(state, ainfo, write_num, syncdeps)
 
-Register `ainfo` into `state.ainfos_lookup` and add to `syncdeps` the owner and
-readers of every *other* tracked ainfo overlapping it. Used by
-`gather_free_syncdeps!` for buffers that are not themselves a directly-tracked
-task dependency, so their overlaps are not already precomputed in
-`state.ainfos_overlaps`.
+Add to `syncdeps` the owner and readers of every tracked ainfo in
+`state.ainfos_lookup` overlapping `ainfo`. Used by `gather_free_syncdeps!` for
+buffers that are not themselves a directly-tracked task dependency, so their
+overlaps are not already precomputed in `state.ainfos_overlaps`.
 
 We reuse the lookup's interval-tree overlap search (which prunes most
 `will_alias` comparisons via bounding spans) rather than scanning every tracked
-ainfo. `intersect` requires its query ainfo to be registered, so we `push!` it
-in first; this is safe because the free loop is the final step of
-`distribute_tasks!`, after which the lookup is no longer consulted for
-scheduling. The search is space-filtered for free: every span carries its space,
-so only ainfos in `ainfo`'s own space can be returned.
+ainfo, via `intersect_ad_hoc` -- a variant of `intersect` for a query `ainfo`
+that is not registered in the lookup and never will be.
 
-Safe to call with an `ainfo` that has a content-equal (same `.hash`) entry
-already registered elsewhere in the lookup: `AliasingWrapper` equality (and
-`Dict` lookups keyed by it) are by content hash, not object identity, so a
-redundant push here costs only a duplicate interval-tree entry, never a missed
-or double-counted syncdep -- `syncdeps` is a `Set`, and the `other_ainfo ===
-ainfo` self-skip below excludes only the literal instance just pushed (which,
-being brand new, was never itself recorded as anyone's owner or reader).
+# N.B. Why not just `push!` and `intersect`, like a normal query
+
+An earlier version of this function `push!`ed `ainfo` into `state.ainfos_lookup`
+to satisfy `intersect`'s requirement that its query be a registered entry,
+reasoning that this was safe because the free loop was the final step of
+`distribute_tasks!`, after which the lookup was never consulted again -- the
+whole `state` was dropped at the end of the region.
+
+`DataDepsContext` (`context.jl`) now exists to eventually give `state` a
+longer lifetime than one region; as of this phase `distribute_tasks!` still
+rebuilds `state` fresh every region (see the N.B. there), so that assumption
+happens to still hold today. But it is exactly the assumption a later phase
+removes on purpose, and it was already shakier than it looked even within one
+region: the free loop calls this function once per freed buffer, all against
+the *same* `state`, so every earlier buffer's throwaway push was still sitting
+in the lookup -- and being walked as a candidate, then rejected -- for every
+later buffer's query in that same loop. Once `state` does outlive a region,
+"walked and rejected" becomes "unbounded growth of the interval tree, and
+query results that have to filter out entries naming no tracked argument", for
+the next region's planning and (Phase 6) `AliasingLookupFinder` interop queries
+alike. Fixing it now, alongside the container that will eventually make it a
+real bug rather than a wasted comparison, means it ships as a pure improvement
+today instead of a fire drill later. `intersect_ad_hoc` computes the query's
+bounding spans on the fly instead of registering them, so there is nothing to
+walk past and nothing to undo.
 """
 function gather_overlap_syncdeps!(state::DataDepsState, ainfo::AliasingWrapper, write_num::Int, syncdeps)
     ainfo.inner isa NoAliasing && return
-    ainfo_idx = push!(state.ainfos_lookup, ainfo)
-    for other_ainfo in intersect(state.ainfos_lookup, ainfo; ainfo_idx)
-        other_ainfo === ainfo && continue
+    for other_ainfo in intersect_ad_hoc(state.ainfos_lookup, ainfo)
         owner = get(state.ainfos_owner, other_ainfo, nothing)
         if owner !== nothing
             owner_task, owner_write_num = owner
@@ -1525,6 +1591,50 @@ function gather_overlap_syncdeps!(state::DataDepsState, ainfo::AliasingWrapper, 
             reader_write_num != write_num && push!(syncdeps, ThunkSyncdep(reader_task))
         end
     end
+end
+
+@inline append_producer_tasks!(out::IdDict{DTask,Nothing}, task::DTask) = (out[task] = nothing)
+function append_producer_tasks!(out::IdDict{DTask,Nothing}, batch::CopyBatchOwner)
+    for task in batch.tasks
+        out[task] = nothing
+    end
+    return
+end
+
+"""
+    gather_overlap_tasks!(state::DataDepsState, ainfo::AliasingWrapper, out::IdDict{DTask,Nothing})
+
+Every task that has written or read memory overlapping `ainfo`, collected as
+the `DTask` objects themselves rather than as `ThunkSyncdep`s.
+
+Same traversal as [`gather_overlap_syncdeps!`](@ref) -- and deliberately
+alongside it, so a change to how overlap is determined can't update one and
+miss the other -- but for a different consumer: `synchronize(args...)`
+(synchronize.jl) needs to *identify* in-flight tasks by identity in order to
+wait on exactly those, whereas `gather_overlap_syncdeps!` is building a
+dependency set to hand to the scheduler. `ThunkSyncdep`'s equality runs over a
+`ThunkID` (uid plus a possibly-undefined `thunk_ref`), which is the wrong key
+for "is this the same task object": an `IdDict` on the `DTask` is exact.
+
+Unlike `gather_overlap_syncdeps!` there is no `write_num` exclusion. That
+parameter exists to keep a task from depending on itself (its own writes carry
+the write_num being planned); here there is no task being planned, and every
+recorded writer and reader is a genuine candidate to wait on.
+
+Collecting *readers* as well as the writer is load-bearing, not conservatism:
+after `synchronize(A)` returns, plain code may write `A`, and a still-running
+reader of any replica of `A` would race that write.
+"""
+function gather_overlap_tasks!(state::DataDepsState, ainfo::AliasingWrapper, out::IdDict{DTask,Nothing})
+    ainfo.inner isa NoAliasing && return
+    for other_ainfo in intersect_ad_hoc(state.ainfos_lookup, ainfo)
+        owner = get(state.ainfos_owner, other_ainfo, nothing)
+        owner === nothing || append_producer_tasks!(out, owner.first)
+        for (reader_task, _) in get(state.ainfos_readers, other_ainfo, ())
+            out[reader_task] = nothing
+        end
+    end
+    return
 end
 
 # Debug-only invariant: freeing a buffer must never produce an empty syncdep
@@ -1816,7 +1926,11 @@ function generate_slot!(state::DataDepsState, dest_space, data)
     t0 = timing ? time_ns() : UInt64(0)
     cache_keys = state.ainfo_backing.keys
     n_keys = length(cache_keys)
-    data_chunk = if slot_is_already_in_place(data, orig_space, dest_space)
+    reused = reusable_slot(data, orig_space, dest_space)
+    data_chunk = if reused !== nothing
+        timing && hier_log!(LogHierSlot, 0x01, LogHierSlotId(:reused), time_ns() - t0)
+        aliased_object!(Returns(reused), aliased_object_cache, data)::Chunk
+    elseif slot_is_already_in_place(data, orig_space, dest_space)
         # Nothing to move: the slot for data already in `dest_space` is the data
         # itself. Going through `move_rewrap` here would allocate a second Chunk
         # (and DRef) over the very same memory, which costs a MemPool round-trip
@@ -1835,8 +1949,21 @@ function generate_slot!(state::DataDepsState, dest_space, data)
         end
         data
     else
-        moved = with(DATADEPS_THUNK_ID=>tid) do
-            remotecall_endpoint_toplevel(move_rewrap, current_acceleration(), aliased_object_cache, from_proc, to_proc, orig_space, dest_space, data)
+        direct = direct_uninit_slot(current_acceleration(), data, from_proc, to_proc, orig_space, dest_space)
+        moved = if direct !== nothing
+            # What `move_rewrap` would do on the source worker, done from here:
+            # the object cache lives with the planner, and the slot is only
+            # allocated, so the source worker has nothing to contribute.
+            T_dest, header = direct
+            slot = aliased_object!(aliased_object_cache, data) do _
+                alloc_slot_with_aliasing!(arena_slot_cacheable(data, orig_space, dest_space) ? nothing : state.slot_pool,
+                                         to_proc, dest_space, T_dest, header)
+            end
+            slot::Chunk
+        else
+            with(DATADEPS_THUNK_ID=>tid) do
+                remotecall_endpoint_toplevel(move_rewrap, current_acceleration(), aliased_object_cache, from_proc, to_proc, orig_space, dest_space, data)
+            end
         end
         if timing
             move_ns = time_ns() - t0
@@ -1899,6 +2026,72 @@ function remotecall_endpoint_alloc(accel::DistributedAcceleration, to_proc, to_s
     return remotecall_fetch(wid, to_proc, to_space, T, header) do to_proc, to_space, T, header
         return tochunk(alloc_uninit(to_space, T, header), to_proc, to_space)
     end
+end
+
+"""
+    direct_uninit_slot(accel, data, from_proc, to_proc, from_space, to_space)
+        -> Union{Tuple{Type,Any},Nothing}
+
+The type and `alloc_header` of the slot `move_rewrap` would conjure
+uninitialized for `data` in `to_space`, when the planning process can tell both
+from `data`'s handle alone; `nothing` when only the source worker can.
+
+Creating a slot through `move_rewrap` runs on the source worker, which then
+calls back to the planner for each object cache lookup (the cache lives with
+the planner) and on to the destination to allocate: ~6 round trips in series
+per slot. When the slot is only allocated, none of that needs the source
+worker, so `generate_slot!` does the lookups locally and allocates with one
+round trip (`alloc_slot_with_aliasing!`). That was ~90% of a flat-mode launch
+loop: a 4096^2 matmul with 512^2 tiles on 4 Distributed workers spent 2.8 s of
+a 3.4 s loop creating 461 slots under RoundRobin.
+
+Only Distributed qualifies: under MPI the cache is replicated and every rank
+takes part in each step.
+"""
+direct_uninit_slot(::Acceleration, data, from_proc, to_proc, from_space, to_space) = nothing
+function direct_uninit_slot(::DistributedAcceleration, data::Chunk, from_proc, to_proc, from_space, to_space)
+    T = chunktype(data)
+    isconcretetype(T) && T <: DenseArray || return nothing
+    # A wrapper is rebuilt from its children on the destination
+    move_rewrap_child_types(T) === nothing || return nothing
+    T_dest = move_type(from_proc, to_proc, T)
+    slot_may_be_uninit(from_space, to_space, T_dest) || return nothing
+    # `tochunk` records `domain(x)`, whose ranges span `size(x)`: what
+    # `alloc_header` would compute from the array itself.
+    dom = domain(data)
+    dom isa ArrayDomain || return nothing
+    header = map(length, dom.indexes)
+    header isa alloc_header_type(T_dest) || return nothing
+    return T_dest, header
+end
+
+"""
+    alloc_slot_with_aliasing!(pool::SlotPool, to_proc, to_space, ::Type{T}, header) -> Chunk
+
+`remotecall_endpoint_alloc`, but bringing the new slot's aliasing back with it
+and memoizing it, so that planning does not pay another round trip to ask.
+With `pool` enabled, a dense CPU slot instead comes out of an arena on its
+destination, with no round trip at all once the arena is reserved.
+"""
+alloc_slot_with_aliasing!(to_proc, to_space, ::Type{T}, header) where T =
+    alloc_slot_with_aliasing!(nothing, to_proc, to_space, T, header)
+function alloc_slot_with_aliasing!(pool::Union{SlotPool,Nothing}, to_proc, to_space, ::Type{T}, header) where T
+    if pool !== nothing && _arena_slot_type(T, to_space)
+        slot = _arena_slot!(pool, to_proc, to_space, T, header)
+        slot === nothing || return slot
+    end
+    wid = root_worker_id(to_proc)
+    slot, ainfo = if wid == myid()
+        _alloc_slot_with_aliasing(to_proc, to_space, T, header)
+    else
+        remotecall_fetch(_alloc_slot_with_aliasing, wid, to_proc, to_space, T, header)
+    end
+    memoize_ainfo!(ainfo_memo_key(slot, identity), ainfo)
+    return slot
+end
+function _alloc_slot_with_aliasing(to_proc, to_space, ::Type{T}, header) where T
+    x = alloc_uninit(to_space, T, header)
+    return tochunk(x, to_proc, to_space), aliasing_unwrapped(x, identity)
 end
 
 function remotecall_endpoint_transfer(f, accel::DistributedAcceleration, from_proc, to_proc, from_space, to_space, data)
@@ -2035,7 +2228,10 @@ function move_rewrap(accel, cache::AliasedObjectCache, from_proc::Processor, to_
         @check_uniform(cc.handle)
     end
     return remotecall_endpoint_transfer(accel, from_proc, to_proc, from_space, to_space, child_chunks) do accel, from_proc, to_proc, from_space, to_space, child_chunks
-        children_local = map(c -> move(from_proc, to_proc, c), child_chunks)
+        # Recursion already materialized these children in the destination
+        # space. Reusing the original source processor here mislabels their
+        # handles and can route a destination-owned GPU Chunk to the sender.
+        children_local = map(unwrap, child_chunks)
         v_new = move_rewrap_build(T, children_local, header)
         return tochunk(v_new, to_proc, to_space)
     end

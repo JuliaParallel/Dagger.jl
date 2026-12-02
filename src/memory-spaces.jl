@@ -359,8 +359,27 @@ function memory_spans(x::AliasingWrapper)
     x.spans = spans
     return spans
 end
+"""
+    equivalent_structure(x::AbstractAliasing, y::AbstractAliasing) -> Bool
+
+Returns `true` if `x` and `y` describe aliasing regions of the same *structure*,
+ignoring absolute memory addresses. Two aliasings that originate from different
+allocations of identically-shaped data should compare equal.
+
+Used as the default `datadeps_ainfo_equivalent` for `DAGSpec` cache lookups,
+which lets schedulers reuse a previously-computed schedule across re-runs of
+the same algorithm with freshly-allocated inputs.
+
+Default fallback returns `false` when the two arguments are of differing
+concrete subtypes; specialized methods exist for each concrete subtype.
+"""
+equivalent_structure(x::AbstractAliasing, y::AbstractAliasing) = false
 equivalent_structure(x::AliasingWrapper, y::AliasingWrapper) =
     x.hash == y.hash || equivalent_structure(x.inner, y.inner)
+equivalent_structure(x::AliasingWrapper, y::AbstractAliasing) =
+    equivalent_structure(x.inner, y)
+equivalent_structure(x::AbstractAliasing, y::AliasingWrapper) =
+    equivalent_structure(x, y.inner)
 Base.hash(x::AliasingWrapper, h::UInt64) = hash(x.hash, h)
 Base.isequal(x::AliasingWrapper, y::AliasingWrapper) = x.hash == y.hash
 Base.:(==)(x::AliasingWrapper, y::AliasingWrapper) = x.hash == y.hash
@@ -479,7 +498,12 @@ end
 struct AliasingLookupFinder
     lookup::AliasingLookup
     ainfo::AliasingWrapper
-    ainfo_idx::Int
+    # The query's own bounding span in each space it occupies, keyed by the
+    # same `space_idx` used everywhere else in `lookup`. Stored directly
+    # (rather than as an index to look up in `lookup.bounding_spans`) so that
+    # `intersect_ad_hoc` can supply one for a query `ainfo` that is not, and
+    # will not be, registered in `lookup` at all -- see its docstring.
+    self_bounding_spans::SmallDict{Int,LocalMemorySpan}
     spaces_idx::Vector{Int}
     to_consider::Vector{Int}
 end
@@ -491,15 +515,64 @@ function Base.intersect(lookup::AliasingLookup, ainfo::AliasingWrapper; ainfo_id
         ainfo_idx = something(findfirst(==(ainfo), lookup.ainfos))
     end
     spaces_idx = lookup.ainfos_spaces[ainfo_idx]
+    self_bounding_spans = lookup.bounding_spans[ainfo_idx]
     to_consider_spans = LocatorMemorySpan{Int}[]
     for space_idx in spaces_idx
         bounding_spans_tree = lookup.bounding_spans_tree[space_idx]
-        self_bounding_span = LocatorMemorySpan(lookup.bounding_spans[ainfo_idx][space_idx], 0)
+        self_bounding_span = LocatorMemorySpan(self_bounding_spans[space_idx], 0)
         find_overlapping!(bounding_spans_tree, self_bounding_span, to_consider_spans; exact=false)
     end
     to_consider = Int[locator.owner for locator in to_consider_spans]
     @assert all(to_consider .> 0)
-    return AliasingLookupFinder(lookup, ainfo, ainfo_idx, spaces_idx, to_consider)
+    return AliasingLookupFinder(lookup, ainfo, self_bounding_spans, spaces_idx, to_consider)
+end
+
+"""
+    intersect_ad_hoc(lookup::AliasingLookup, ainfo::AliasingWrapper) -> AliasingLookupFinder
+
+Like `intersect(lookup, ainfo)`, but for a throwaway query `ainfo` that must
+never be registered in `lookup`: computes `ainfo`'s own bounding spans directly
+from `memory_spans(ainfo)`, the same computation `push!` does, instead of
+looking them up by index -- and consequently never mutates `lookup` at all.
+
+A space that no tracked ainfo currently occupies is skipped: nothing in
+`lookup` could overlap there regardless, and (unlike `push!`) this must not
+grow `lookup.spaces`/`lookup.bounding_spans_tree` to accommodate a query that
+isn't being kept.
+
+Used by the free path (`gather_overlap_syncdeps!`, aliasing.jl) to search for
+overlaps of a Datadeps-allocated buffer that has no `ArgumentWrapper` of its
+own -- see that function's docstring for why registering it, even
+temporarily, is no longer safe once the state that owns `lookup` can outlive
+one region.
+"""
+function intersect_ad_hoc(lookup::AliasingLookup, ainfo::AliasingWrapper)
+    spans_by_space = SmallDict{Int,Vector{LocalMemorySpan}}()
+    for span in memory_spans(ainfo)
+        space_idx = findfirst(==(span.ptr.space), lookup.spaces)
+        space_idx === nothing && continue
+        spans_in_space = get!(Vector{LocalMemorySpan}, spans_by_space, space_idx)
+        push!(spans_in_space, LocalMemorySpan(span))
+    end
+
+    self_bounding_spans = SmallDict{Int,LocalMemorySpan}()
+    for space_idx in keys(spans_by_space)
+        space_spans = spans_by_space[space_idx]
+        bound_start = minimum(span_start, space_spans)
+        bound_end = maximum(span_end, space_spans)
+        self_bounding_spans[space_idx] = LocalMemorySpan(bound_start, bound_end - bound_start)
+    end
+
+    spaces_idx = collect(keys(self_bounding_spans))
+    to_consider_spans = LocatorMemorySpan{Int}[]
+    for space_idx in spaces_idx
+        bounding_spans_tree = lookup.bounding_spans_tree[space_idx]
+        self_bounding_span = LocatorMemorySpan(self_bounding_spans[space_idx], 0)
+        find_overlapping!(bounding_spans_tree, self_bounding_span, to_consider_spans; exact=false)
+    end
+    to_consider = Int[locator.owner for locator in to_consider_spans]
+    @assert all(to_consider .> 0)
+    return AliasingLookupFinder(lookup, ainfo, self_bounding_spans, spaces_idx, to_consider)
 end
 Base.iterate(finder::AliasingLookupFinder) = iterate(finder, 1)
 function Base.iterate(finder::AliasingLookupFinder, cursor_ainfo_idx)
@@ -542,7 +615,7 @@ function Base.iterate(finder::AliasingLookupFinder, cursor_ainfo_idx)
 
     # Check if this ainfo's bounding span is part of our target ainfo's bounding span in this memory space
     other_ainfo_bounding_span = finder.lookup.bounding_spans[ainfo_idx][space_idx]
-    self_bounding_span = finder.lookup.bounding_spans[finder.ainfo_idx][space_idx]
+    self_bounding_span = finder.self_bounding_spans[space_idx]
     if !spans_overlap(other_ainfo_bounding_span, self_bounding_span)
         cursor_space_idx += 1
         @goto space_restart
@@ -565,8 +638,13 @@ end
 
 struct NoAliasing <: AbstractAliasing end
 memory_spans(::NoAliasing) = MemorySpan{CPURAMMemorySpace}[]
+equivalent_structure(::NoAliasing, ::NoAliasing) = true
 struct UnknownAliasing <: AbstractAliasing end
 memory_spans(::UnknownAliasing) = [MemorySpan{CPURAMMemorySpace}(C_NULL, typemax(UInt))]
+# Two UnknownAliasings have no known structure to compare; conservatively
+# treat them as equivalent so cache lookups don't permanently miss when
+# aliasing analysis falls back to UnknownAliasing.
+equivalent_structure(::UnknownAliasing, ::UnknownAliasing) = true
 
 error_unknown_aliasing(T) =
     throw(ConcurrencyViolationError("Cannot resolve aliasing for object of type $T, execution may become sequential"))
@@ -591,6 +669,13 @@ Base.:(==)(ca1::CombinedAliasing, ca2::CombinedAliasing) =
     ca1.sub_ainfos == ca2.sub_ainfos
 Base.hash(ca1::CombinedAliasing, h::UInt) =
     hash(ca1.sub_ainfos, hash(CombinedAliasing, h))
+function equivalent_structure(ca1::CombinedAliasing, ca2::CombinedAliasing)
+    length(ca1.sub_ainfos) == length(ca2.sub_ainfos) || return false
+    @inbounds for i in eachindex(ca1.sub_ainfos)
+        equivalent_structure(ca1.sub_ainfos[i], ca2.sub_ainfos[i]) || return false
+    end
+    return true
+end
 
 struct ObjectAliasing{S<:MemorySpace} <: AbstractAliasing
     ptr::RemotePtr{Cvoid,S}
@@ -608,6 +693,8 @@ function memory_spans(oa::ObjectAliasing{S}) where S
     span = MemorySpan{S}(oa.ptr, oa.sz)
     return [span]
 end
+equivalent_structure(x::ObjectAliasing{S}, y::ObjectAliasing{S}) where S =
+    x.sz == y.sz
 
 # Acceleration entry point used by Datadeps. Unwrap whole-object containers
 # (e.g. views of `DSparseArray`) before computing aliasing. SPMD backends
@@ -734,7 +821,7 @@ function aliasing(x::Chunk, T)
         if root_worker_id(x.processor) == myid()
             return aliasing_unwrapped(unwrap(x), T)
         end
-        @assert x.handle isa DRef
+        @assert x.handle isa Union{DRef,ArenaRef}
         return remotecall_fetch(root_worker_id(x.processor), x, T) do x, T
             aliasing_unwrapped(unwrap(x), T)
         end
@@ -761,6 +848,8 @@ end
 memory_spans(a::ContiguousAliasing{S}) where S = MemorySpan{S}[a.span]
 will_alias(x::ContiguousAliasing{S}, y::ContiguousAliasing{S}) where S =
     will_alias(x.span, y.span)
+equivalent_structure(x::ContiguousAliasing{S}, y::ContiguousAliasing{S}) where S =
+    x.span.len == y.span.len
 struct IteratedAliasing{T} <: AbstractAliasing
     x::T
 end
@@ -843,6 +932,14 @@ function aliasing(x::SubArray{T,N}) where {T,N}
         return UnknownAliasing()
     end
 end
+function equivalent_structure(x::StridedAliasing{T,N,S}, y::StridedAliasing{T,N,S}) where {T,N,S}
+    x.base_inds == y.base_inds || return false
+    x.lengths   == y.lengths   || return false
+    x.strides   == y.strides   || return false
+    # Compare the offset of the view into its parent, not the absolute pointers,
+    # so views into different (but identically-shaped) parents match.
+    return (x.ptr.addr - x.base_ptr.addr) == (y.ptr.addr - y.base_ptr.addr)
+end
 function will_alias(x::StridedAliasing{T1,N1,S1}, y::StridedAliasing{T2,N2,S2}) where {T1,T2,N1,N2,S1,S2}
     # Check if the base pointers are the same
     # FIXME: Conservatively incorrect via `unsafe_wrap` and friends
@@ -892,6 +989,8 @@ function memory_spans(a::TriangularAliasing{T,S}) where {T,S}
     end
     return spans
 end
+equivalent_structure(x::TriangularAliasing{T,S}, y::TriangularAliasing{T,S}) where {T,S} =
+    x.stride == y.stride && x.isupper == y.isupper && x.diagonal == y.diagonal
 function aliasing(x::UpperTriangular{T}) where T
     p = parent(x)
     space = memory_space(p)
@@ -932,6 +1031,8 @@ function aliasing(x::AbstractMatrix{T}, ::Type{Diagonal}) where T
     rptr = RemotePtr{Cvoid}(ptr, S)
     return DiagonalAliasing{T,typeof(S)}(rptr, size(parent(x), 1))
 end
+equivalent_structure(x::DiagonalAliasing{T,S}, y::DiagonalAliasing{T,S}) where {T,S} =
+    x.stride == y.stride
 # FIXME: Bidiagonal
 # FIXME: Tridiagonal
 

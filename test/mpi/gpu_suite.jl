@@ -37,6 +37,7 @@ using Dagger: In, Out, InOut, Deps
 const MPIExt = Base.get_extension(Dagger, :MPIExt)
 
 include(joinpath(@__DIR__, "..", "util.jl"))
+include(joinpath(@__DIR__, "scoped_procgrid.jl"))
 include(joinpath(@__DIR__, "..", "array", "stencil_defs.jl"))
 include(joinpath(@__DIR__, "..", "array", "sparse_defs.jl"))
 include(joinpath(@__DIR__, "..", "array", "linalg", "matvec_defs.jl"))
@@ -123,6 +124,11 @@ function run_mpi_gpu_suite(cfg)
     end
 end
 
+@testset "Scoped GPU array placement" begin
+    test_scoped_mpi_procgrid(all_gpu_scope())
+    test_scoped_mpi_procgrid(gpu_scope(0))
+end
+
 if gpu_key !== nothing
     @testset "scope(mpi_rank/worker, $gpu_key=...) dispatches correctly" begin
         # `mpi_rank=r` alongside a GPU key targets exactly that rank's device,
@@ -190,6 +196,33 @@ end
     ref .+= 1; ref .*= 2; ref .+= 1
     if rank == 0
         @test A ≈ ref
+    end
+end
+
+@testset "Deferred GPU regions, hierarchical=$hierarchical" for hierarchical in (false, true)
+    A = reshape(elt.(1:64), 8, 8)
+    reference = (A .+ 1) .* 2 .+ 1
+    r1 = min(1, nranks-1)
+    Dagger.with_options(; scope=mixed_scope()) do
+        try
+            Dagger.spawn_datadeps(; hierarchical, sync=false) do
+                Dagger.@spawn scope=gpu_scope(r1) add1!(InOut(A))
+            end
+            Dagger.spawn_datadeps(; hierarchical, sync=false) do
+                Dagger.@spawn scope=gpu_scope(0) scale2!(InOut(A))
+            end
+            Dagger.spawn_datadeps(; hierarchical, sync=false) do
+                Dagger.@spawn scope=gpu_scope(r1) add1!(InOut(A))
+            end
+            @test !Dagger.issynchronized()
+            Dagger.synchronize(A)
+            if rank == 0
+                @test A == reference
+            end
+        finally
+            Dagger.synchronize()
+        end
+        @test Dagger.issynchronized()
     end
 end
 

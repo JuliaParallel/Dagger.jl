@@ -71,6 +71,24 @@ else
     fail "mpi"
 fi
 
+# A separate interactive coordinator observes progress while sticky polling
+# tasks occupy every default thread. Keep the normal suites' thread layout.
+if THREADS="${THREADS%%,*},1" run_mpi "mpi_polling" "${N}" "${DAGGER_DIR}" "${DAGGER_DIR}/test/mpi/polling.jl"; then
+    pass "mpi_polling"
+else
+    fail "mpi_polling"
+fi
+
+# Deferred regions use separate Julia processes so their context and tag state
+# cannot leak between suites.
+for suite in async hierarchical_async; do
+    if run_mpi "mpi_${suite}" "${N}" "${DAGGER_DIR}" "${DAGGER_DIR}/test/mpi/${suite}.jl"; then
+        pass "mpi_${suite}"
+    else
+        fail "mpi_${suite}"
+    fi
+done
+
 # --- MPI GPU (CUDA, optional) ---
 if [[ "${SKIP_GPU:-0}" == "1" || "${SKIP_CUDA:-0}" == "1" ]]; then
     echo ""

@@ -7,6 +7,9 @@ import Dagger: sch_handle, exec!, halt!, get_dag_ids, add_thunk!
 function inc(x)
     x+1
 end
+function metrics_probe(x)
+    x + 1
+end
 function checkwid(x...)
     @assert myid() == 1
     return 1
@@ -211,6 +214,7 @@ end
             @testset "Add new workers" begin
                 ps = []
                 try
+                    ps1 = addprocs(2; lazy=false, exeflags=`--project=$(Base.active_project())`)
                     ps1 = addprocs(2, exeflags=`--project=$(Base.active_project())`)
                     append!(ps, ps1)
 
@@ -226,6 +230,10 @@ end
                     end
 
                     # Will not be added, so they should never appear in output
+                    ps2 = addprocs(2; lazy=false, exeflags=`--project=$(Base.active_project())`)
+                    append!(ps, ps2)
+
+                    ps3 = addprocs(2; lazy=false, exeflags=`--project=$(Base.active_project())`)
                     ps2 = addprocs(2, exeflags=`--project=$(Base.active_project())`)
                     append!(ps, ps2)
 
@@ -253,6 +261,7 @@ end
             #=@testset "Remove workers" begin
                 ps = []
                 try
+                    ps1 = addprocs(4; lazy=false, exeflags=`--project=$(Base.active_project())`)
                     ps1 = addprocs(4, exeflags=`--project=$(Base.active_project())`)
                     append!(ps, ps1)
 
@@ -312,6 +321,7 @@ end
             @testset "Remove all workers throws" begin
                 ps = []
                 try
+                    ps1 = addprocs(2; lazy=false, exeflags=`--project=$(Base.active_project())`)
                     ps1 = add_test_workers(Distributed, 2)
                     append!(ps, ps1)
 
@@ -404,9 +414,8 @@ end
         end
         pres1_1 = get_pressure(1, tproc1_1)
         pres2_1 = get_pressure(first(workers()), tproc2_1)
-        tx_rate = lock(state.worker_transfer_rate) do wtr
-            get(get(wtr, first(workers()), Dict{Dagger.Processor,UInt64}()), tproc2_1, Dagger.Sch.DEFAULT_TRANSFER_RATE)
-        end
+        observed_rate = Dagger.transfer_rate_estimate(Dagger.global_cost_summary(), tproc2_1, first(workers()))
+        tx_rate = observed_rate !== nothing ? observed_rate : Dagger.Sch.DEFAULT_TRANSFER_RATE
         tx_xfer_cost = 1e6
         sig_unknown_cost = 1e9
 
@@ -478,29 +487,587 @@ end
             end
         end
 
+        @testset "Identical processors cost the same" begin
+            # Candidates are ranked by a type-level runtime estimate, so two
+            # threads of one worker tie whatever each measured for the
+            # signature, and the tie is broken by the shuffle rather than by
+            # measurement noise or by which thread compiled the task.
+            summary = Dagger.global_cost_summary()
+            sig = Dagger.Sch.signature(mynothing, [Dagger.Argument(1, 1), Dagger.Argument(2, 2)])
+            tproc1_2 = Dagger.ThreadProc(1, 2)
+            @lock summary.lock begin
+                summary.runtime_by_proc[(sig.hash, tproc1_1)] = UInt64(280_000_000)
+                summary.runtime_by_proc[(sig.hash, tproc1_2)] = UInt64(10_000)
+                summary.runtime_by_type[(sig.hash, Dagger.ThreadProc)] = UInt64(20_000)
+            end
+            try
+                t = delayed(mynothing)(1, 2)
+                Dagger.Sch.collect_task_inputs!(state, t)
+                _, costs = Dagger.Sch.estimate_task_costs(state, [tproc1_1, tproc1_2], t; sig)
+                @test costs[tproc1_1] - get_pressure(1, tproc1_1) ≈ 20_000
+                @test costs[tproc1_2] - get_pressure(1, tproc1_2) ≈ 20_000
+            finally
+                @lock summary.lock begin
+                    delete!(summary.runtime_by_proc, (sig.hash, tproc1_1))
+                    delete!(summary.runtime_by_proc, (sig.hash, tproc1_2))
+                    delete!(summary.runtime_by_type, (sig.hash, Dagger.ThreadProc))
+                end
+            end
+        end
+
         @testset "Per-Processor Transfer Rate" begin
             wid = first(workers())
+            summary = Dagger.global_cost_summary()
+            saved_local = Dagger.transfer_rate_estimate(summary, tproc1_1, 1)
+            saved_remote = Dagger.transfer_rate_estimate(summary, tproc2_1, wid)
+            # Rates are per processor: a slow link to one worker must cost
+            # transfers there more, and not elsewhere.
+            sig_h = Dagger.signature_hash(Any[typeof(mynothing), Int])
+            try
+                @lock summary.lock begin
+                    summary.rate_by_proc[tproc1_1] = UInt64(2_000_000)
+                    summary.rate_by_proc[tproc2_1] = UInt64(500_000)
+                end
+                args = [Dagger.tochunk(1), Dagger.tochunk(2)]
+                tx_size = 2 * sizeof(Int)
+                t = delayed(mynothing)(args...)
+                Dagger.Sch.collect_task_inputs!(state, t)
+                _, costs = Dagger.Sch.estimate_task_costs(state, procs, t)
 
-            lock(state.worker_transfer_rate) do wtr
-                wtr[1][tproc1_1] = UInt64(2_000_000)
-                wtr[wid][tproc2_1] = UInt64(500_000)
+                if nprocs() > 1
+                    @test costs[tproc2_1] ≈ sig_unknown_cost + (tx_size / 500_000)*1e9 + tx_xfer_cost
+                end
+                @test costs[tproc1_1] ≈ sig_unknown_cost
+            finally
+                @lock summary.lock begin
+                    saved_local === nothing ? delete!(summary.rate_by_proc, tproc1_1) : (summary.rate_by_proc[tproc1_1] = saved_local)
+                    saved_remote === nothing ? delete!(summary.rate_by_proc, tproc2_1) : (summary.rate_by_proc[tproc2_1] = saved_remote)
+                end
+            end
+        end
+
+        @testset "Metrics Integration" begin
+            cache = MetricsTracker.global_metrics_cache()
+            pre_snap = MetricsTracker.snapshot(cache)
+            pre_count = haskey(pre_snap.contexts, (Dagger, :execute!)) ?
+                length(MetricsTracker.values_for_metric(pre_snap, Dagger, :execute!, MetricsTracker.TimeMetric())) :
+                0
+
+            for _ in 1:5
+                fetch(Dagger.@spawn metrics_probe(7))
             end
 
-            args = [Dagger.tochunk(1), Dagger.tochunk(2)]
-            tx_size = 2 * sizeof(Int)
-            t = delayed(mynothing)(args...)
-            Dagger.Sch.collect_task_inputs!(state, t)
-            _, costs = Dagger.Sch.estimate_task_costs(state, procs, t)
+            sleep(0.1)
+            post_snap = MetricsTracker.snapshot(cache)
+            @test haskey(post_snap.contexts, (Dagger, :execute!))
+            time_values = MetricsTracker.values_for_metric(post_snap, Dagger, :execute!, MetricsTracker.TimeMetric())
+            # The global cache is bounded to the most-recent METRICS_CACHE_MAX_TASKS
+            # tasks (plus the slack it may overshoot by between trims), so the
+            # count grows by the 5 new tasks only up to that cap.
+            keep = Dagger.METRICS_CACHE_MAX_TASKS[]
+            @test length(time_values) >= min(pre_count + 5, keep)
+            @test length(time_values) <= keep + Dagger.metrics_cache_trim_slack(keep)
 
-            if nprocs() > 1
-                @test costs[tproc2_1] ≈ sig_unknown_cost + (tx_size / 500_000)*1e9 + tx_xfer_cost
-            end
-            @test costs[tproc1_1] ≈ sig_unknown_cost
+            time_inferred = Base.return_types(MetricsTracker.lookup_value,
+                Tuple{MetricsTracker.MetricsSnapshot, Module, Symbol, MetricsTracker.TimeMetric, Int})[1]
+            @test time_inferred === Union{UInt64, Nothing}
 
-            lock(state.worker_transfer_rate) do wtr
-                delete!(wtr[1], tproc1_1)
-                delete!(wtr[wid], tproc2_1)
+            sig_values = MetricsTracker.values_for_metric(post_snap, Dagger, :execute!, Dagger.SignatureMetric())
+            @test !isempty(sig_values)
+            @test any(v -> v isa Vector && typeof(metrics_probe) in v, values(sig_values))
+
+            proc_values = MetricsTracker.values_for_metric(post_snap, Dagger, :execute!, Dagger.ProcessorMetric())
+            @test any(v -> v isa Dagger.Processor, values(proc_values))
+        end
+
+        @testset "Runtime estimates outlive the metrics cache bound" begin
+            # The scheduler prices a task from a running per-signature
+            # estimate, not from the per-task cache: that cache keeps only the
+            # most recent tasks, so a region larger than its bound evicts every
+            # sample of the signatures before it, and the 1 s placeholder for an
+            # unknown task then decides placement (spreading a task off its
+            # data as soon as its owner has one more task queued).
+            bounded_probe(x) = x + 1
+            bounded_filler(x) = x - 1
+            summary = Dagger.global_cost_summary()
+            old_bound = Dagger.metrics_cache_max_tasks!(4)
+            try
+                for _ in 1:3
+                    fetch(Dagger.@spawn bounded_probe(1))
+                end
+                sig = Dagger.Sch.signature(bounded_probe, [Dagger.Argument(1, 1)])
+                @test sig.hash == Dagger.signature_hash(sig.sig)
+                est = Dagger.runtime_estimate(summary, sig.hash, Dagger.ThreadProc(1, 1), 1)
+                @test est isa UInt64
+                @test est > 0
+                # Flush the per-task cache with more tasks than its bound
+                for _ in 1:20
+                    fetch(Dagger.@spawn bounded_filler(1))
+                end
+                snap = MetricsTracker.snapshot(MetricsTracker.global_metrics_cache())
+                @test Dagger.metrics_lookup_runtime(snap, sig.sig, Dagger.ThreadProc(1, 1), 1) === nothing
+                @test Dagger.runtime_estimate(summary, sig.hash, Dagger.ThreadProc(1, 1), 1) == est
+            finally
+                Dagger.metrics_cache_max_tasks!(old_bound)
             end
+        end
+
+        @testset "CostSummary blends samples and falls back by processor" begin
+            summary = Dagger.CostSummary()
+            sig = Any[typeof(+), Int, Int]
+            h = Dagger.signature_hash(sig)
+            p1 = Dagger.ThreadProc(1, 1)
+            p2 = Dagger.ThreadProc(1, 2)
+            p3 = Dagger.ThreadProc(2, 1)
+            @test Dagger.runtime_estimate(summary, h, p1, 1) === nothing
+            Dagger.summarize_task_metrics!(summary, h, p1, 1; kernel_ns=UInt64(100))
+            @test Dagger.runtime_estimate(summary, h, p1, 1) == UInt64(100)
+            # The first sample of a key (it compiled the task) is replaced by
+            # the second, not blended with it
+            Dagger.summarize_task_metrics!(summary, h, p1, 1; kernel_ns=UInt64(300))
+            @test Dagger.runtime_estimate(summary, h, p1, 1) == UInt64(300)
+            # From the third on, samples blend
+            Dagger.summarize_task_metrics!(summary, h, p1, 1; kernel_ns=UInt64(500))
+            @test Dagger.runtime_estimate(summary, h, p1, 1) == UInt64(400)
+            # Unseen processor of the same type on the same worker, then on
+            # another worker, then any processor at all
+            @test Dagger.runtime_estimate(summary, h, p2, 1) == UInt64(400)
+            @test Dagger.runtime_estimate(summary, h, p3, 2) == UInt64(400)
+            @test Dagger.runtime_estimate(summary, h, Dagger.OSProc(1), 1) == UInt64(400)
+            # The type-level estimate the scheduler ranks by is shared by every
+            # processor of the type, whatever each one measured
+            Dagger.summarize_task_metrics!(summary, h, p2, 1; kernel_ns=UInt64(50_000))
+            @test Dagger.runtime_estimate(summary, h, p2, 1) == UInt64(50_000)
+            @test Dagger.runtime_estimate(summary, h, p1, 1) == UInt64(400)
+            @test Dagger.runtime_estimate(summary, h, Dagger.ThreadProc) == (UInt64(400) + UInt64(50_000)) ÷ 2
+            @test Dagger.runtime_estimate(summary, h, Dagger.OSProc) == Dagger.runtime_estimate(summary, h)
+            # A process's first sample of a signature compiled it. Once the
+            # type has real samples from elsewhere, that first sample is not
+            # recorded at all: a lookup for the process falls through to them.
+            Dagger.summarize_task_metrics!(summary, h, p3, 2; kernel_ns=UInt64(1_000_000))
+            @test Dagger.runtime_estimate(summary, h, p3, 2) == (UInt64(400) + UInt64(50_000)) ÷ 2
+            @test Dagger.runtime_estimate(summary, h, Dagger.ThreadProc) == (UInt64(400) + UInt64(50_000)) ÷ 2
+            # The process's second sample is real, wherever it lands
+            p4 = Dagger.ThreadProc(2, 2)
+            Dagger.summarize_task_metrics!(summary, h, p4, 2; kernel_ns=UInt64(700))
+            @test Dagger.runtime_estimate(summary, h, p4, 2) == UInt64(700)
+            @test Dagger.runtime_estimate(summary, h, p3, 2) == UInt64(700)
+            # While nothing has measured a type anywhere, the first sample is
+            # the estimate, and the process's second replaces it
+            h2 = Dagger.signature_hash(Any[typeof(*), Int, Int])
+            Dagger.summarize_task_metrics!(summary, h2, p1, 1; kernel_ns=UInt64(9_000_000))
+            @test Dagger.runtime_estimate(summary, h2, p1, 1) == UInt64(9_000_000)
+            @test Dagger.runtime_estimate(summary, h2, p3, 2) == UInt64(9_000_000)
+            Dagger.summarize_task_metrics!(summary, h2, p2, 1; kernel_ns=UInt64(60))
+            @test Dagger.runtime_estimate(summary, h2, p2, 1) == UInt64(60)
+            @test Dagger.runtime_estimate(summary, h2, p1, 1) == UInt64(60)
+            @test Dagger.runtime_estimate(summary, h2, p3, 2) == UInt64(60)
+            # Later samples on other processors of a settled process are kept
+            p5 = Dagger.ThreadProc(2, 3)
+            Dagger.summarize_task_metrics!(summary, h, p5, 2; kernel_ns=UInt64(900))
+            Dagger.summarize_task_metrics!(summary, h, p3, 2; kernel_ns=UInt64(800))
+            @test Dagger.runtime_estimate(summary, h, p4, 2) == UInt64(700)
+            @test Dagger.runtime_estimate(summary, h, p5, 2) == UInt64(900)
+            @test Dagger.runtime_estimate(summary, h, p3, 2) == UInt64(800)
+            # Another signature is separate
+            @test Dagger.runtime_estimate(summary, Dagger.signature_hash(Any[typeof(-), Int]), p1, 1) === nothing
+            # Allocation is by signature and processor; a transfer rate is by
+            # processor alone
+            @test Dagger.alloc_estimate(summary, h, p1) === nothing
+            @test Dagger.transfer_rate_estimate(summary, p1, 1) === nothing
+            Dagger.summarize_task_metrics!(summary, h, p1, 1; alloc_bytes=UInt64(4096), rate=UInt64(1_000_000))
+            @test Dagger.alloc_estimate(summary, h, p1) == UInt64(4096)
+            @test Dagger.alloc_estimate(summary, h, p3) == UInt64(4096)
+            @test Dagger.transfer_rate_estimate(summary, p1, 1) == UInt64(1_000_000)
+            @test Dagger.transfer_rate_estimate(summary, p2, 1) == UInt64(1_000_000)
+            @test Dagger.transfer_rate_estimate(summary, p3, 2) == UInt64(1_000_000)
+            # A task that moved nothing leaves the rate alone
+            Dagger.summarize_task_metrics!(summary, h, p1, 1; kernel_ns=UInt64(1))
+            @test Dagger.transfer_rate_estimate(summary, p1, 1) == UInt64(1_000_000)
+            empty!(summary)
+            @test Dagger.runtime_estimate(summary, h, p1, 1) === nothing
+            @test Dagger.alloc_estimate(summary, h, p1) === nothing
+        end
+
+        @testset "A task's metrics travel as measurements only" begin
+            # The worker sends a fixed record; the scheduler tags it with the
+            # signature and processor it knows the task by. Shipping the
+            # signature (a vector of types) with every result cost more than
+            # the rest of the scheduler path.
+            @test isbitstype(fieldtype(Dagger.TaskMetrics, :alloc))
+            cache = MetricsTracker.MetricsCache()
+            sig = Dagger.Sch.signature(+, [Dagger.Argument(1, 1), Dagger.Argument(2, 2)])
+            proc = Dagger.ThreadProc(1, 1)
+            m = Dagger.TaskMetrics(UInt64(5000), UInt64(4000),
+                                   Base.GC_Diff(Base.gc_num(), Base.gc_num()),
+                                   UInt64(0), UInt64(0), UInt64(0), nothing, nothing, UInt64(0))
+            key = 424242
+            Dagger.apply_task_metrics!(cache, key, m, sig, proc, 1)
+            snap = MetricsTracker.snapshot(cache)
+            @test MetricsTracker.lookup_value(snap, Dagger, :execute!, Dagger.SignatureMetric(), key) == sig.sig
+            @test MetricsTracker.lookup_value(snap, Dagger, :execute!, Dagger.ProcessorMetric(), key) == proc
+            @test MetricsTracker.lookup_value(snap, Dagger, :execute!, Dagger.WorkerMetric(), key) == 1
+            @test MetricsTracker.lookup_value(snap, Dagger, :execute!, Dagger.KernelTimeMetric(), key) == UInt64(4000)
+            @test MetricsTracker.lookup_value(snap, Dagger, :execute!, MetricsTracker.TimeMetric(), key) == UInt64(5000)
+            @test MetricsTracker.lookup_value(snap, Dagger, :execute!, Dagger.FromSpaceMetric(), key) === nothing
+            @test Dagger.metrics_lookup_runtime(snap, sig.sig, proc, 1) == UInt64(4000)
+            # A copy's spaces and size come along
+            space = Dagger.memory_space(1)
+            mc = Dagger.TaskMetrics(UInt64(1), UInt64(0), m.alloc, UInt64(0), UInt64(0), UInt64(0),
+                                    space, space, UInt64(4096))
+            Dagger.apply_task_metrics!(cache, key + 1, mc, sig, proc, 1)
+            snap = MetricsTracker.snapshot(cache)
+            @test MetricsTracker.lookup_value(snap, Dagger, :execute!, Dagger.FromSpaceMetric(), key + 1) === space
+            @test MetricsTracker.lookup_value(snap, Dagger, :execute!, Dagger.MoveSizeMetric(), key + 1) == UInt64(4096)
+            # No kernel time recorded: nothing to price by
+            @test MetricsTracker.lookup_value(snap, Dagger, :execute!, Dagger.KernelTimeMetric(), key + 1) === nothing
+        end
+
+        @testset "Move Metric Types" begin
+            @test MetricsTracker.metric_type(Dagger.FromSpaceMetric) === Union{Dagger.MemorySpace, Nothing}
+            @test MetricsTracker.metric_type(Dagger.ToSpaceMetric) === Union{Dagger.MemorySpace, Nothing}
+            @test MetricsTracker.metric_type(Dagger.MoveSizeMetric) === Union{UInt64, Nothing}
+            @test MetricsTracker.metric_applies(Dagger.FromSpaceMetric(), Val{:execute!}())
+            @test MetricsTracker.metric_applies(Dagger.ToSpaceMetric(), Val{:execute!}())
+            @test MetricsTracker.metric_applies(Dagger.MoveSizeMetric(), Val{:execute!}())
+        end
+
+        @testset "_record_move_metrics! writes From/To/Size to cache" begin
+            cache = MetricsTracker.MetricsCache()
+            src_space = Dagger.memory_space(1)
+            dst_space = Dagger.memory_space(1)
+            test_key = 1234
+            Dagger._record_move_metrics!(cache, test_key, src_space, dst_space, UInt64(4096))
+            snap = MetricsTracker.snapshot(cache)
+            @test MetricsTracker.lookup_value(snap, Dagger, :execute!, Dagger.FromSpaceMetric(), test_key) === src_space
+            @test MetricsTracker.lookup_value(snap, Dagger, :execute!, Dagger.ToSpaceMetric(), test_key) === dst_space
+            @test MetricsTracker.lookup_value(snap, Dagger, :execute!, Dagger.MoveSizeMetric(), test_key) == UInt64(4096)
+        end
+
+        @testset "A remainder copy is sized by its spans" begin
+            # A halo copy moves a few kilobytes cut from a megabyte tile; the
+            # tile's size would give a rate hundreds of times too high.
+            space = Dagger.memory_space(1)
+            spans = [(Dagger.LocalMemorySpan(UInt(0), UInt(2048)), Dagger.LocalMemorySpan(UInt(0), UInt(2048))),
+                     (Dagger.LocalMemorySpan(UInt(0), UInt(1024)), Dagger.LocalMemorySpan(UInt(0), UInt(1024)))]
+            ra = Dagger.RemainderAliasing(space, spans, Dagger.AliasingWrapper[], Set{Dagger.ThunkSyncdep}())
+            big = Dagger.tochunk(zeros(1024, 1024))
+            @test Dagger._move_bytes(ra, big) == UInt64(3072)
+            @test Dagger._move_bytes(Dagger.MultiRemainderAliasing([ra, ra]), big) == UInt64(6144)
+            @test Dagger._move_bytes(identity, big) == Dagger._move_source_size(big)
+        end
+
+        @testset "_record_move_metrics! skips MoveSizeMetric when size is nothing" begin
+            cache = MetricsTracker.MetricsCache()
+            src_space = Dagger.memory_space(1)
+            dst_space = Dagger.memory_space(1)
+            test_key = 1235
+            Dagger._record_move_metrics!(cache, test_key, src_space, dst_space, nothing)
+            snap = MetricsTracker.snapshot(cache)
+            @test MetricsTracker.lookup_value(snap, Dagger, :execute!, Dagger.FromSpaceMetric(), test_key) === src_space
+            @test MetricsTracker.lookup_value(snap, Dagger, :execute!, Dagger.ToSpaceMetric(), test_key) === dst_space
+            @test MetricsTracker.lookup_value(snap, Dagger, :execute!, Dagger.MoveSizeMetric(), test_key) === nothing
+        end
+
+        @testset "EXECUTE_METRICS_SPEC measures only" begin
+            # Move metrics are recorded by `move_toplevel!`; the signature,
+            # processor and worker are attached by the scheduler.
+            spec_metrics = Dagger.execute_metrics_spec().metrics
+            @test !any(m -> m isa Dagger.FromSpaceMetric, spec_metrics)
+            @test !any(m -> m isa Dagger.ToSpaceMetric, spec_metrics)
+            @test !any(m -> m isa Dagger.MoveSizeMetric, spec_metrics)
+            @test !any(m -> m isa Dagger.SignatureMetric, spec_metrics)
+            @test !any(m -> m isa Dagger.ProcessorMetric, spec_metrics)
+            @test !any(m -> m isa Dagger.WorkerMetric, spec_metrics)
+            @test any(m -> m isa MetricsTracker.TimeMetric, spec_metrics)
+            @test any(m -> m isa Dagger.KernelTimeMetric, spec_metrics)
+        end
+
+        @testset "DTaskTLS carries metrics_cache field" begin
+            @test :metrics_cache in fieldnames(Dagger.DTaskTLS)
+        end
+
+        @testset "Kernel time is clocked on the thread that ran the kernel" begin
+            # A runner not pinned to its processor's thread (as under MPI)
+            # has `ThreadProc.execute!` run the kernel on a pinned sub-task, so
+            # the runner's own thread clock never sees the kernel's work.
+            function burn()
+                t0 = MetricsTracker.cputhreadtime()
+                x = 0.0
+                for i in 1:2_000_000
+                    x += sin(i)
+                end
+                return (MetricsTracker.cputhreadtime() - t0, x)
+            end
+            proc = Dagger.ThreadProc(myid(), 1)
+            own, kernel = fetch(Threads.@spawn begin
+                Dagger.set_tls!(proc, UInt(0), nothing, nothing, Dagger.CancelToken(),
+                                false, Dagger.current_acceleration())
+                own = Dagger.execute!(proc, burn)[1]
+                (own, Dagger.get_tls().metrics_kernel_time)
+            end)
+            @test own <= kernel < own + 100_000_000
+        end
+
+        @testset "Move Lookups" begin
+            cache = MetricsTracker.global_metrics_cache()
+            src_space = Dagger.memory_space(1)
+            dst_space = Dagger.memory_space(1)
+            move_key_a = 888_888_001
+            move_key_b = 888_888_002
+
+            MetricsTracker.bulk_update!(cache) do c
+                ctx = MetricsTracker.pending_context!(c, Dagger, :execute!, Int)
+                from_storage = MetricsTracker.get_or_create_storage!(ctx, Dagger.FromSpaceMetric())
+                to_storage = MetricsTracker.get_or_create_storage!(ctx, Dagger.ToSpaceMetric())
+                size_storage = MetricsTracker.get_or_create_storage!(ctx, Dagger.MoveSizeMetric())
+                time_storage = MetricsTracker.get_or_create_storage!(ctx, MetricsTracker.TimeMetric())
+                MetricsTracker.set_metric_value!(from_storage, move_key_a, src_space)
+                MetricsTracker.set_metric_value!(to_storage, move_key_a, dst_space)
+                MetricsTracker.set_metric_value!(size_storage, move_key_a, UInt64(1_000_000))
+                MetricsTracker.set_metric_value!(time_storage, move_key_a, UInt64(1_000_000))
+                MetricsTracker.set_metric_value!(from_storage, move_key_b, src_space)
+                MetricsTracker.set_metric_value!(to_storage, move_key_b, dst_space)
+                MetricsTracker.set_metric_value!(size_storage, move_key_b, UInt64(3_000_000))
+                MetricsTracker.set_metric_value!(time_storage, move_key_b, UInt64(3_000_000))
+            end
+
+            snap = MetricsTracker.snapshot(cache)
+            t = Dagger.metrics_lookup_move_time(snap, src_space, dst_space)
+            @test t isa UInt64 && t > 0
+            r = Dagger.metrics_lookup_move_rate(snap, src_space, dst_space)
+            @test r isa UInt64
+            @test r ≈ round(UInt64, 4_000_000 / (4_000_000 / 1e9))
+
+            MetricsTracker.bulk_update!(cache) do c
+                ctx = MetricsTracker.pending_context!(c, Dagger, :execute!, Int)
+                for m in (Dagger.FromSpaceMetric(), Dagger.ToSpaceMetric(),
+                          Dagger.MoveSizeMetric(), MetricsTracker.TimeMetric())
+                    storage = MetricsTracker.get_or_create_storage!(ctx, m)
+                    MetricsTracker.delete_metric_value!(storage, move_key_a)
+                    MetricsTracker.delete_metric_value!(storage, move_key_b)
+                end
+            end
+        end
+
+        @testset "Move rate ignores copies too small to measure bandwidth" begin
+            # A halo copy of a few kilobytes is all launch and round-trip
+            # latency; its size over its time is not a rate.
+            cache = MetricsTracker.MetricsCache()
+            a = Dagger.CPURAMMemorySpace(41); b = Dagger.CPURAMMemorySpace(42)
+            MetricsTracker.bulk_update!(cache) do c
+                ctx = MetricsTracker.pending_context!(c, Dagger, :execute!, Int)
+                from = MetricsTracker.get_or_create_storage!(ctx, Dagger.FromSpaceMetric())
+                to = MetricsTracker.get_or_create_storage!(ctx, Dagger.ToSpaceMetric())
+                size = MetricsTracker.get_or_create_storage!(ctx, Dagger.MoveSizeMetric())
+                time = MetricsTracker.get_or_create_storage!(ctx, MetricsTracker.TimeMetric())
+                MetricsTracker.set_metric_value!(from, 1, a); MetricsTracker.set_metric_value!(to, 1, b)
+                MetricsTracker.set_metric_value!(size, 1, UInt64(4096)); MetricsTracker.set_metric_value!(time, 1, UInt64(2_000_000))
+            end
+            snap = MetricsTracker.snapshot(cache)
+            @test Dagger.metrics_lookup_move_rate(snap, a, b) === nothing
+            MetricsTracker.bulk_update!(cache) do c
+                ctx = MetricsTracker.pending_context!(c, Dagger, :execute!, Int)
+                size = MetricsTracker.get_or_create_storage!(ctx, Dagger.MoveSizeMetric())
+                MetricsTracker.set_metric_value!(size, 1, Dagger.MOVE_RATE_MIN_SIZE_BYTES)
+            end
+            snap = MetricsTracker.snapshot(cache)
+            @test Dagger.metrics_lookup_move_rate(snap, a, b) == round(UInt64, Dagger.MOVE_RATE_MIN_SIZE_BYTES / 2e-3)
+        end
+
+        @testset "Move rate looks past exact samples without a size" begin
+            # Under MPI only a copy's source rank knows its size, so a rank
+            # holds unsized samples for every copy into it. Those must not
+            # shadow the rate it measured for other pairs of the same kind.
+            cache = MetricsTracker.MetricsCache()
+            a, b, c = (Dagger.CPURAMMemorySpace(w) for w in 1:3)
+            MetricsTracker.bulk_update!(cache) do cc
+                ctx = MetricsTracker.pending_context!(cc, Dagger, :execute!, Int)
+                from = MetricsTracker.get_or_create_storage!(ctx, Dagger.FromSpaceMetric())
+                to = MetricsTracker.get_or_create_storage!(ctx, Dagger.ToSpaceMetric())
+                size = MetricsTracker.get_or_create_storage!(ctx, Dagger.MoveSizeMetric())
+                time = MetricsTracker.get_or_create_storage!(ctx, MetricsTracker.TimeMetric())
+                # b -> a: timed, but unsized
+                MetricsTracker.set_metric_value!(from, 1, b)
+                MetricsTracker.set_metric_value!(to, 1, a)
+                MetricsTracker.set_metric_value!(time, 1, UInt64(1_000_000))
+                # a -> c: 1 MB in 1 ms
+                MetricsTracker.set_metric_value!(from, 2, a)
+                MetricsTracker.set_metric_value!(to, 2, c)
+                MetricsTracker.set_metric_value!(size, 2, UInt64(1_000_000))
+                MetricsTracker.set_metric_value!(time, 2, UInt64(1_000_000))
+            end
+            snap = MetricsTracker.snapshot(cache)
+            @test Dagger.metrics_lookup_move_rate(snap, a, c) == 1_000_000_000
+            @test Dagger.metrics_lookup_move_rate(snap, b, a) == 1_000_000_000
+        end
+
+        @testset "metrics_lookup_move_* nothing on empty" begin
+            empty_cache = MetricsTracker.MetricsCache()
+            snap = MetricsTracker.snapshot(empty_cache)
+            src_space = Dagger.memory_space(1)
+            dst_space = Dagger.memory_space(1)
+            @test Dagger.metrics_lookup_move_time(snap, src_space, dst_space) === nothing
+            @test Dagger.metrics_lookup_move_rate(snap, src_space, dst_space) === nothing
+        end
+
+        @testset "Runtime Reducer Variants" begin
+            cache = MetricsTracker.global_metrics_cache()
+            test_sig = Any[typeof(MyStruct), MyStruct, Int64]
+            test_proc = Dagger.ThreadProc(1, 1)
+            base_key = 777_777_000
+
+            keys_used = Int[]
+            try
+                MetricsTracker.bulk_update!(cache) do c
+                    ctx = MetricsTracker.pending_context!(c, Dagger, :execute!, Int)
+                    sig_storage = MetricsTracker.get_or_create_storage!(ctx, Dagger.SignatureMetric())
+                    proc_storage = MetricsTracker.get_or_create_storage!(ctx, Dagger.ProcessorMetric())
+                    worker_storage = MetricsTracker.get_or_create_storage!(ctx, Dagger.WorkerMetric())
+                    time_storage = MetricsTracker.get_or_create_storage!(ctx, Dagger.KernelTimeMetric())
+                    for (i, t) in enumerate([UInt64(100), UInt64(200), UInt64(300), UInt64(500), UInt64(900)])
+                        key = base_key + i
+                        push!(keys_used, key)
+                        MetricsTracker.set_metric_value!(sig_storage, key, test_sig)
+                        MetricsTracker.set_metric_value!(proc_storage, key, test_proc)
+                        MetricsTracker.set_metric_value!(worker_storage, key, 1)
+                        MetricsTracker.set_metric_value!(time_storage, key, t)
+                    end
+                end
+                snap = MetricsTracker.snapshot(cache)
+                @test Dagger.metrics_lookup_runtime_min(snap, test_sig, test_proc, 1) == UInt64(100)
+                @test Dagger.metrics_lookup_runtime_max(snap, test_sig, test_proc, 1) == UInt64(900)
+                @test Dagger.metrics_lookup_runtime_mean(snap, test_sig, test_proc, 1) == UInt64(400)
+                @test Dagger.metrics_lookup_runtime_median(snap, test_sig, test_proc, 1) == UInt64(300)
+                @test Dagger.metrics_lookup_runtime(snap, test_sig, test_proc, 1) in [UInt64(100), UInt64(200), UInt64(300), UInt64(500), UInt64(900)]
+                @test Dagger.metrics_lookup_runtime(snap, test_sig, test_proc, 1; reducer=Statistics.mean) == UInt64(400)
+
+                empty_sig = Any[typeof(println)]
+                @test Dagger.metrics_lookup_runtime_median(snap, empty_sig, test_proc, 1) === nothing
+            finally
+                MetricsTracker.bulk_update!(cache) do c
+                    ctx = MetricsTracker.pending_context!(c, Dagger, :execute!, Int)
+                    for m in (Dagger.SignatureMetric(), Dagger.ProcessorMetric(),
+                              Dagger.WorkerMetric(), Dagger.KernelTimeMetric())
+                        storage = MetricsTracker.get_or_create_storage!(ctx, m)
+                        for k in keys_used
+                            MetricsTracker.delete_metric_value!(storage, k)
+                        end
+                    end
+                end
+            end
+        end
+
+        @testset "Alloc Reducer Variants" begin
+            cache = MetricsTracker.global_metrics_cache()
+            test_sig = Any[typeof(MyStruct), MyStruct, Float64]
+            test_proc = Dagger.ThreadProc(1, 1)
+            base_key = 666_666_000
+
+            keys_used = Int[]
+            try
+                MetricsTracker.bulk_update!(cache) do c
+                    ctx = MetricsTracker.pending_context!(c, Dagger, :execute!, Int)
+                    sig_storage = MetricsTracker.get_or_create_storage!(ctx, Dagger.SignatureMetric())
+                    proc_storage = MetricsTracker.get_or_create_storage!(ctx, Dagger.ProcessorMetric())
+                    alloc_storage = MetricsTracker.get_or_create_storage!(ctx, MetricsTracker.AllocMetric())
+                    for (i, allocd_bytes) in enumerate([100, 200, 300, 500, 900])
+                        key = base_key + i
+                        push!(keys_used, key)
+                        MetricsTracker.set_metric_value!(sig_storage, key, test_sig)
+                        MetricsTracker.set_metric_value!(proc_storage, key, test_proc)
+                        gc_diff = Base.GC_Diff(allocd_bytes, 0, 0, 0, 0, 0, 0, 0, 0)
+                        MetricsTracker.set_metric_value!(alloc_storage, key, gc_diff)
+                    end
+                end
+                snap = MetricsTracker.snapshot(cache)
+                @test Dagger.metrics_lookup_alloc_min(snap, test_sig, test_proc) == UInt64(100)
+                @test Dagger.metrics_lookup_alloc_max(snap, test_sig, test_proc) == UInt64(900)
+                @test Dagger.metrics_lookup_alloc_mean(snap, test_sig, test_proc) == UInt64(400)
+                @test Dagger.metrics_lookup_alloc_median(snap, test_sig, test_proc) == UInt64(300)
+            finally
+                MetricsTracker.bulk_update!(cache) do c
+                    ctx = MetricsTracker.pending_context!(c, Dagger, :execute!, Int)
+                    for m in (Dagger.SignatureMetric(), Dagger.ProcessorMetric(),
+                              MetricsTracker.AllocMetric())
+                        storage = MetricsTracker.get_or_create_storage!(ctx, m)
+                        for k in keys_used
+                            MetricsTracker.delete_metric_value!(storage, k)
+                        end
+                    end
+                end
+            end
+        end
+
+        @testset "Move Time Reducer Variants" begin
+            cache = MetricsTracker.global_metrics_cache()
+            src_space = Dagger.memory_space(1)
+            dst_space = Dagger.memory_space(1)
+            base_key = 555_555_000
+
+            keys_used = Int[]
+            try
+                MetricsTracker.bulk_update!(cache) do c
+                    ctx = MetricsTracker.pending_context!(c, Dagger, :execute!, Int)
+                    from_storage = MetricsTracker.get_or_create_storage!(ctx, Dagger.FromSpaceMetric())
+                    to_storage = MetricsTracker.get_or_create_storage!(ctx, Dagger.ToSpaceMetric())
+                    time_storage = MetricsTracker.get_or_create_storage!(ctx, MetricsTracker.TimeMetric())
+                    for (i, t) in enumerate([UInt64(100), UInt64(200), UInt64(300), UInt64(500), UInt64(900)])
+                        key = base_key + i
+                        push!(keys_used, key)
+                        MetricsTracker.set_metric_value!(from_storage, key, src_space)
+                        MetricsTracker.set_metric_value!(to_storage, key, dst_space)
+                        MetricsTracker.set_metric_value!(time_storage, key, t)
+                    end
+                end
+                snap = MetricsTracker.snapshot(cache)
+                @test Dagger.metrics_lookup_move_time(snap, src_space, dst_space) == UInt64(400)
+                @test Dagger.metrics_lookup_move_time_median(snap, src_space, dst_space) == UInt64(300)
+                @test Dagger.metrics_lookup_move_time_min(snap, src_space, dst_space) == UInt64(100)
+                @test Dagger.metrics_lookup_move_time_max(snap, src_space, dst_space) == UInt64(900)
+            finally
+                MetricsTracker.bulk_update!(cache) do c
+                    ctx = MetricsTracker.pending_context!(c, Dagger, :execute!, Int)
+                    for m in (Dagger.FromSpaceMetric(), Dagger.ToSpaceMetric(),
+                              MetricsTracker.TimeMetric())
+                        storage = MetricsTracker.get_or_create_storage!(ctx, m)
+                        for k in keys_used
+                            MetricsTracker.delete_metric_value!(storage, k)
+                        end
+                    end
+                end
+            end
+        end
+
+        @testset "move_toplevel! records via TLS in real Dagger task" begin
+            cache = MetricsTracker.global_metrics_cache()
+            pre_snap = MetricsTracker.snapshot(cache)
+            pre_count = if haskey(pre_snap.contexts, (Dagger, :execute!))
+                length(MetricsTracker.values_for_metric(pre_snap, Dagger, :execute!, Dagger.FromSpaceMetric()))
+            else
+                0
+            end
+
+            src_data = rand(64)
+            dst_data = zeros(64)
+            src_chunk = Dagger.tochunk(src_data)
+            dst_chunk = Dagger.tochunk(dst_data)
+            src_space = Dagger.memory_space(src_chunk)
+            dst_space = Dagger.memory_space(dst_chunk)
+
+            move_task = Dagger.@spawn meta=true Dagger.move_toplevel!(identity, dst_space, src_space, dst_chunk, src_chunk)
+            fetch(move_task)
+            sleep(0.1)
+
+            post_snap = MetricsTracker.snapshot(cache)
+            from_values = MetricsTracker.values_for_metric(post_snap, Dagger, :execute!, Dagger.FromSpaceMetric())
+            to_values = MetricsTracker.values_for_metric(post_snap, Dagger, :execute!, Dagger.ToSpaceMetric())
+            size_values = MetricsTracker.values_for_metric(post_snap, Dagger, :execute!, Dagger.MoveSizeMetric())
+
+            @test length(from_values) > pre_count
+            @test any(v -> v === src_space, values(from_values))
+            @test any(v -> v === dst_space, values(to_values))
+            @test any(v -> v isa UInt64 && v > 0, values(size_values))
         end
     end
 end

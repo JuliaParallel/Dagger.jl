@@ -1122,25 +1122,43 @@ function recv_yield_inplace!(array::DenseArray, comm, my_rank, their_rank, tag)
 end
 recv_yield_inplace!(array::Array, comm, my_rank, their_rank, tag) =
     _recv_yield_inplace_raw!(array, comm, my_rank, their_rank, tag)
-function _recv_yield_inplace_raw!(array, comm, my_rank, their_rank, tag)
-    timer = DeadlockTimer()
+const MPI_POLL_SPIN_ITERS = 4096
 
-    while true
-        (got, msg, stat) = MPI.Improbe(their_rank, tag, comm, MPI.Status)
-        if got
-            if MPI.Get_error(stat) != MPI.SUCCESS
-                error("recv_yield failed with error $(MPI.Get_error(stat))")
-            end
-            count = MPI.Get_count(stat, UInt8)
-            @assert count == sizeof(array) "recv_yield_inplace: expected $(sizeof(array)) bytes, got $count"
-            buf = MPI.Buffer(array)
-            req = MPI.Imrecv!(buf, msg)
-            __wait_for_request(req, comm, my_rank, their_rank, tag, "recv_yield", "recv")
-            return array
-        end
-        timer = mpi_deadlock_detect(timer, my_rank, tag, "recv", their_rank)
+# Julia's sub-millisecond sleep creates a millisecond-resolution timer. Only
+# sticky tasks need that full deschedule: their yield cannot reach spawned work
+# in the multiqueue. Re-check on each backoff, since library code can make a
+# previously nonsticky task sticky. A nonsticky task can yield fairly after a
+# short OS sleep without paying for a timer on each brief MPI handshake.
+@inline function mpi_poll_backoff(seconds::Float64)
+    if current_task().sticky
+        sleep(seconds)
+    else
+        Libc.systemsleep(seconds)
         yield()
     end
+    return nothing
+end
+
+@inline function mpi_poll_pause(polls::Int)
+    if polls == MPI_POLL_SPIN_ITERS - 1
+        mpi_poll_backoff(0.0001)
+        return 0
+    end
+    yield()
+    return polls + 1
+end
+
+function _recv_yield_inplace_raw!(array, comm, my_rank, their_rank, tag)
+    # The destination and its capacity are already known. Post the receive
+    # directly instead of using the matched-message path needed for unknown
+    # serialized lengths. Concurrent Improbe/Imrecv corrupts host data on the
+    # tested Cray stack even without Dagger; ordinary Irecv passes that control.
+    buf = MPI.Buffer(array)
+    req = MPI.Irecv!(buf, comm; source=their_rank, tag)
+    stat = __wait_for_request_status(req, comm, my_rank, their_rank, tag, "recv_yield", "recv")
+    count = MPI.Get_count(stat, buf.datatype)
+    @assert count == buf.count "recv_yield_inplace: expected $(buf.count) datatype elements, got $count"
+    return array
 end
 
 function recv_yield_inplace(_value::InplaceInfo, comm, my_rank, their_rank, tag, alloc=inplace_mpi_alloc)
@@ -1152,6 +1170,7 @@ end
 
 function recv_yield_serialized(comm, my_rank, their_rank, tag)
     timer = DeadlockTimer()
+    polls = 0
 
     while true
         (got, msg, stat) = MPI.Improbe(their_rank, tag, comm, MPI.Status)
@@ -1166,7 +1185,7 @@ function recv_yield_serialized(comm, my_rank, their_rank, tag)
             return MPI.deserialize(buf)
         end
         timer = mpi_deadlock_detect(timer, my_rank, tag, "recv", their_rank)
-        yield()
+        polls = mpi_poll_pause(polls)
     end
 end
 
@@ -1246,7 +1265,13 @@ function send_yield_serialized(value, comm, my_rank, their_rank, tag)
 end
 
 function __wait_for_request(req, comm, my_rank, their_rank, tag, fn::String, kind::String)
+    __wait_for_request_status(req, comm, my_rank, their_rank, tag, fn, kind)
+    return nothing
+end
+
+function __wait_for_request_status(req, comm, my_rank, their_rank, tag, fn::String, kind::String)
     timer = DeadlockTimer()
+    polls = 0
     while true
         finish, status = MPI.Test(req, MPI.Status)
         if finish
@@ -1256,10 +1281,10 @@ function __wait_for_request(req, comm, my_rank, their_rank, tag, fn::String, kin
             # Every completed request is this rank's proof of life for the
             # waits running concurrently with it (see `MPI_PROGRESS`).
             note_mpi_progress!()
-            return
+            return status
         end
         timer = mpi_deadlock_detect(timer, my_rank, tag, kind, their_rank)
-        yield()
+        polls = mpi_poll_pause(polls)
     end
 end
 
@@ -1531,8 +1556,8 @@ end
 # message of the next one.
 const BCAST_RELAY_SPIN_ITERS = 4096
 const BCAST_RELAY_IDLE_SLEEP = 1e-4
-# Heartbeat cadence once idle, counted in backoff iterations: at ~150us apiece
-# this wakes blocked consumers roughly every 150ms, which is fine granularity
+# Heartbeat cadence once idle, counted in backoff iterations: at Julia's 1ms
+# timer resolution this wakes blocked consumers roughly every second, enough
 # for a 10s warn / 120s error timer and costs nothing when nobody is waiting.
 const BCAST_RELAY_HEARTBEAT_ITERS = 1000
 
@@ -1545,30 +1570,19 @@ function bcast_relay_loop(state::BcastState)
     rank = MPI.Comm_rank(comm)
     sz = MPI.Comm_size(comm)
     idle = 0
-    # Backing off means blocking the OS thread, which only gives time back to
-    # anyone else if this rank has another thread to run them on. On a
-    # single-threaded rank it would instead starve the very tasks the relay
-    # exists to serve, so there we keep the pure `yield()` loop.
-    may_backoff = Threads.nthreads() > 1
+    # Back off on every rank, including one-thread ranks. Sticky relays must
+    # park their Julia task; nonsticky relays can yield through the multiqueue
+    # after a shorter OS sleep (see mpi_poll_backoff).
     while state.running[]
         try
             MPI.Finalized() && break
             got, msg, stat = MPI.Improbe(MPI.ANY_SOURCE, MPI.ANY_TAG, comm, MPI.Status)
             if !got
                 idle += 1
-                if idle <= BCAST_RELAY_SPIN_ITERS || !may_backoff
+                if idle <= BCAST_RELAY_SPIN_ITERS
                     yield()
                 else
-                    # N.B. `Libc.systemsleep`, not `sleep`: `sleep` parks the
-                    # task on a libuv timer, which only fires when some thread
-                    # reaches the scheduler's idle loop. A rank whose other
-                    # thread is inside a blocking `ccall` has no such thread, so
-                    # the relay could stay asleep exactly when it is needed
-                    # most. Sleeping the thread outright cannot be starved that
-                    # way, and 100us is short enough that the GC-unsafe window
-                    # it opens is irrelevant.
-                    Libc.systemsleep(BCAST_RELAY_IDLE_SLEEP)
-                    yield()
+                    mpi_poll_backoff(BCAST_RELAY_IDLE_SLEEP)
                 end
                 # Nothing is arriving, which is exactly when a stalled consumer
                 # needs its deadlock timer re-checked -- and the relay is the
@@ -1693,6 +1707,65 @@ function MemPool.poolget(ref::MPIRef; uniform::Bool=uniform_execution())
     end
 end
 fetch_handle(ref::MPIRef; uniform::Bool=uniform_execution()) = poolget(ref; uniform)
+
+# A rank can always read what it owns without talking to anyone; for what it does not own
+# there is nothing to read, and saying so is the point -- see `Dagger.fetch_local`.
+Dagger.fetch_local(ref::MPIRef) =
+    ref.rank == MPI.Comm_rank(ref.comm) ? poolget(ref; uniform=false) : nothing
+
+function Dagger._collect_uniform(accel::MPIAcceleration, a::Dagger.DArray{T,N}) where {T,N}
+    eligible = a.concat === cat && isbitstype(T) &&
+               all(c -> c isa Chunk && c.handle isa MPIRef &&
+                        c.handle.comm == accel.comm &&
+                        Dagger._collect_is_dense_tile(c, Val(N)), a.chunks)
+    Dagger.@check_uniform eligible
+    Dagger.@check_uniform T
+    Dagger.@check_uniform size(a)
+    Dagger.@check_uniform size(a.chunks)
+    eligible || return Dagger._collect_uniform_tree(a)
+
+    # A prior async region can have finished its kernels while its newest
+    # contents still live in a dirty replica. Preserve the task-graph gather's
+    # read dependency by publishing those writes before reading owner storage.
+    Dagger.synchronize(a)
+
+    # collect returns the complete host array on EVERY rank. Broadcast each
+    # owner-readback tile once and assemble it directly, without task-graph
+    # concatenation intermediates or host->device round trips between levels.
+    result = Array{T,N}(undef, size(a))
+    for i in eachindex(a.chunks, a.subdomains)
+        chunk = a.chunks[i]
+        ranges = Dagger.indexes(Dagger.project(Dagger.domain(a), a.subdomains[i]))
+        Dagger.@check_uniform chunk.handle
+        Dagger.@check_uniform chunktype(chunk)
+        Dagger.@check_uniform ranges
+        tile = mpi_collect_host_tile(accel, chunk)
+        copyto!(view(result, ranges...), tile)
+    end
+    return result
+end
+
+function mpi_collect_host_tile(accel::MPIAcceleration, chunk::Chunk)
+    owner = chunk.handle.rank
+    tile = nothing
+    failure = nothing
+    if MPI.Comm_rank(accel.comm) == owner
+        try
+            value = fetch(chunk; uniform=false)
+            # The wrapper does not own a GPU stream; synchronize/bind the
+            # actual inner processor before owner-side device readback.
+            proc = mpi_inner_proc(chunk.processor)
+            Dagger.gpu_synchronize(proc)
+            tile = Dagger.with_context(() -> Dagger._collect_host_tile_value(value), proc)
+        catch err
+            failure = mpi_wire_exception(err)
+        end
+    end
+    # Publish readback failures before any peer waits for the tile's payload.
+    failure = bcast_yield(accel.comm, owner, to_tag(), failure)
+    failure === nothing || throw(failure)
+    return bcast_yield(accel.comm, owner, to_tag(), tile)
+end
 
 function move!(dep_mod, to_space::MPIMemorySpace, from_space::MPIMemorySpace, to::Chunk, from::Chunk)
     @assert to.handle isa MPIRef && from.handle isa MPIRef "MPIRef expected"
@@ -1857,8 +1930,10 @@ end
 
 # Functions route through the inner processor, so GPU backends can swap
 # kernels for device equivalents (e.g. LAPACK.potrf! -> CUSOLVER.potrf!)
-move(::MPIOSProc, dst::MPIProcessor, x::Union{Function,Type}) = move(OSProc(), dst.innerProc, x)
-move(::MPIOSProc, ::MPIProcessor, x::Chunk{<:Union{Function,Type}}) = poolget(x.handle)
+# Kernel is a zero-field callable, not a subtype of Function. It must remain
+# available on spectators too: Datadeps inspects the moved callable on all ranks.
+move(::MPIOSProc, dst::MPIProcessor, x::Union{Function,Type,Dagger.Kernel}) = move(OSProc(), dst.innerProc, x)
+move(::MPIOSProc, ::MPIProcessor, x::Chunk{<:Union{Function,Type,Dagger.Kernel}}) = poolget(x.handle)
 
 # Out-of-place MPI move for OSProc-labeled Chunks: delegate to the
 # MPIProcessor Chunk path so egress runs on the owner and ingress on dest.
@@ -2339,9 +2414,9 @@ move(src::MPIOSProc, dst::MPIProcessor, x) =
 
 # Functions route through the inner processor, so GPU backends can swap
 # kernels for device equivalents (e.g. BLAS.gemm! -> CUBLAS.gemm!)
-move(src::MPIProcessor, dst::MPIProcessor, x::Union{Function,Type}) =
+move(src::MPIProcessor, dst::MPIProcessor, x::Union{Function,Type,Dagger.Kernel}) =
     move(OSProc(), dst.innerProc, x)
-move(::MPIProcessor, ::MPIProcessor, x::Chunk{<:Union{Function,Type}}) = poolget(x.handle)
+move(::MPIProcessor, ::MPIProcessor, x::Chunk{<:Union{Function,Type,Dagger.Kernel}}) = poolget(x.handle)
 
 function move(src::MPIProcessor, dst::MPIProcessor, x::Chunk)
     if Dagger.Sch.SCHED_MOVE[]
@@ -2487,6 +2562,17 @@ function mpi_execute_bcast_plan(f, args, proc::MPIProcessor)
     return (; need_type_bcast=false, nothrow, inferred)
 end
 
+# Every rank runs every task below, but a non-owning rank only takes part, so
+# only the owner's measurements are the task's cost. A copy has two ranks doing
+# real work: the destination (which owns it) receives, and the source sends --
+# the only rank that knows the copy's size, so the only source of move rates.
+function Dagger.records_metrics(proc::MPIProcessor, f, args)
+    local_rank = MPI.Comm_rank(proc.comm)
+    local_rank == proc.rank && return true
+    Dagger.is_move_task(f) || return false
+    return (mpi_unwrap_arg(args[3])::MPIMemorySpace).rank == local_rank
+end
+
 # A task that is not part of a Datadeps region (no tag option) generates ref ids only while it
 # is moved to and executed on its processor, never during planning, so once `execute!` returns
 # nobody takes another id for its thunk id and its sub-counter is dead. Without this the table
@@ -2509,7 +2595,7 @@ end
 function mpi_execute_body(proc::MPIProcessor, f, args...; kwargs...)
     local_rank = MPI.Comm_rank(proc.comm)
     islocal = local_rank == proc.rank
-    inplace_move = f === move!
+    inplace_move = Dagger.is_move_task(f)
     tag = to_tag()
     # Plan from SPMD-uniform chunktypes (Chunk / MPILocalArg); run on unwrapped values
     raw_args = map(mpi_unwrap_arg, args)
@@ -2717,19 +2803,45 @@ end
 # construction (the scheduler's measured costs are rank-local and cannot be
 # used for placement decisions under SPMD).
 #
-# This CPU-only grid only applies when the ambient scope is unrestricted
-# (`DefaultScope()`). When the caller has narrowed the scope explicitly (e.g.
-# `with_options(;scope=<gpu scope>)` around a GPU-targeted allocation, as the
-# MPI x GPU stencil suite does), defer to the ambient scope instead by
-# returning `nothing`, mirroring the base (non-MPI) Acceleration's
-# `default_procgrid`: `procgrid_scope` then falls back to `get_compute_scope()`
-# per chunk, so every allocation task's compute_scope matches the datadeps
-# region's `all_scope` and round-robins across the caller's chosen processors.
-# Hard-coding the CPU-only grid unconditionally would otherwise place every
-# chunk on a `ThreadProc`, which conflicts with a GPU-only ambient scope and
-# raises a `SchedulingException`.
+# `uniform_mpi_processors` already filters by the ambient scope, including GPU
+# scopes. Keep an explicit grid there too: without one, hierarchical data
+# affinity can put every allocation on the rank holding the host input array.
+# A scope admitting two GPUs does not by itself distribute array chunks.
+# Only rank 0 runs AOT planners; the others adopt its plan in
+# `uniform_aot_schedule!`, rather than computing one they would then discard.
+Dagger.aot_plans_locally(accel::MPIAcceleration) = MPI.Comm_rank(accel.comm) == 0
+
+# Processors travel as indices into `all_procs`, whose order is rank-uniform
+# (`select_processors_uniform!`, checked by the planners), and `pairs` is the
+# region's uniform submission order, so an index names the same task and
+# processor on every rank. 0 means the task was left to JIT placement.
+function Dagger.uniform_aot_schedule!(accel::MPIAcceleration,
+                                      schedule::Dict{Dagger.DTask,Processor},
+                                      pairs::Vector{Dagger.DTaskPair}, all_procs)
+    tag = to_tag()
+    check_uniform(tag)
+    check_uniform(length(pairs))
+    check_uniform(length(all_procs))
+    if MPI.Comm_rank(accel.comm) == 0
+        enc = Vector{Int32}(undef, length(pairs))
+        for (i, pair) in enumerate(pairs)
+            proc = get(schedule, pair.task, nothing)
+            idx = proc === nothing ? nothing : findfirst(==(proc), all_procs)
+            enc[i] = idx === nothing ? Int32(0) : Int32(idx)
+        end
+        @opcounter :aot_schedule_bcast_send_yield
+        bcast_yield(accel.comm, 0, tag, enc)
+    else
+        enc = bcast_yield(accel.comm, 0, tag)::Vector{Int32}
+    end
+    empty!(schedule)
+    for (i, idx) in enumerate(enc)
+        idx == 0 || (schedule[pairs[i].task] = all_procs[idx])
+    end
+    return schedule
+end
+
 function default_procgrid(accel::MPIAcceleration, nblocks::NTuple{N,Int}) where N
-    Dagger.get_compute_scope() == Dagger.DefaultScope() || return nothing
     return CyclicProcGrid(uniform_mpi_processors(accel), nblocks)
 end
 

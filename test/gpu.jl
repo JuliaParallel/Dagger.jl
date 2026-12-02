@@ -12,8 +12,12 @@ end
 # Sparse test bodies are shared with the CPU and MPI suites; see the file
 # header for the acceleration/backend matrix they cover.
 include(joinpath(@__DIR__, "array", "sparse_defs.jl"))
-include(joinpath(@__DIR__, "array", "linalg", "matvec_defs.jl"))
 include(joinpath(@__DIR__, "gpu_distributed.jl"))
+include(joinpath(@__DIR__, "datadeps", "chunkview_lifetime.jl"))
+@testset "ChunkView lifetime ($name)" for (name, scope) in GPU_SCOPES
+    Dagger.with_options(test_chunkview_lifetime; scope)
+end
+include(joinpath(@__DIR__, "array", "linalg", "matvec_defs.jl"))
 
 @testset "Dense matvec ($name)" for (name, scope) in GPU_SCOPES
     Dagger.with_options(; scope) do
@@ -140,6 +144,9 @@ end
 end
 
 @everywhere begin
+    gpu_fixture_increment(x) = x + 1
+    gpu_fixture_sum(xs...) = [sum(xs)]
+
     function isongpu(X)
         return !(X isa Array)
     end
@@ -186,8 +193,8 @@ end
 end
 
 function generate_thunks()
-    as = [Dagger.spawn(x->x+1, 1) for i in 1:10]
-    Dagger.spawn((xs...)->[sum(xs)], as...)
+    as = [Dagger.spawn(gpu_fixture_increment, 1) for i in 1:10]
+    Dagger.spawn(gpu_fixture_sum, as...)
 end
 
 @test (!USE_CUDA || Dagger.gpu_can_compute(:CUDA)) &&
@@ -1161,4 +1168,106 @@ end
             test_sparse_bare_args(; scope, T=Float32)
         end
     end
+end
+
+# Asynchronous Datadeps regions (`sync=false`) on GPU processors, plus the
+# `synchronize` family's device-synchronization step.
+#
+# Written backend-agnostically -- the scope comes from `gpu_processor(kind)`
+# rather than each backend's own scope key -- so this runs against whichever
+# GPU is enabled rather than needing a near-identical copy per backend. The
+# per-backend blocks above cover backend-specific behavior; what's being
+# checked here is Dagger-side and identical everywhere.
+@testset "Datadeps async + synchronize ($kind)" for kind in (:CUDA, :ROC, :oneAPI, :Metal, :OpenCL)
+    if !Dagger.gpu_can_compute(kind)
+        @test_skip "No $kind devices available"
+        continue
+    end
+    P = Dagger.gpu_processor(kind)
+    # Local processors only, matching the `Dagger.scope(worker=1, ...)` the
+    # per-backend testsets above use. `all_processors()` spans every worker,
+    # and picking a remote GPU proc would be testing cross-worker device
+    # placement rather than the async machinery this testset is about.
+    gpu_procs = filter(collect(Dagger.all_processors())) do p
+        p isa P && Dagger.root_worker_id(p) == myid()
+    end
+    if isempty(gpu_procs)
+        @test_skip "No local $kind processors registered"
+        continue
+    end
+    gpu_scope = Dagger.ExactScope(first(gpu_procs))
+
+    @testset "Host-origin data, async region" begin
+        A = zeros(Float32, 64)
+        Dagger.with_options(;scope=gpu_scope) do
+            Dagger.spawn_datadeps(; sync=false) do
+                Dagger.@spawn addarray!(Dagger.InOut(A))
+            end
+        end
+        Dagger.synchronize()
+        @test all(==(1f0), A)
+    end
+
+    @testset "Targeted synchronize" begin
+        A = zeros(Float32, 64)
+        Dagger.with_options(;scope=gpu_scope) do
+            Dagger.spawn_datadeps(; sync=false) do
+                Dagger.@spawn addarray!(Dagger.InOut(A))
+            end
+        end
+        Dagger.synchronize(A)
+        @test all(==(1f0), A)
+        Dagger.synchronize()
+    end
+
+    @testset "Multi-region pipeline" begin
+        A = zeros(Float32, 64)
+        for _ in 1:3
+            Dagger.with_options(;scope=gpu_scope) do
+                Dagger.spawn_datadeps(; sync=false) do
+                    Dagger.@spawn addarray!(Dagger.InOut(A))
+                end
+            end
+        end
+        Dagger.synchronize()
+        @test all(==(3f0), A)
+    end
+
+    @testset "Device-origin DArray" begin
+        # Chunks allocated under the GPU scope live in device memory, so the
+        # final write-back is elided (the origin already holds the current
+        # replica) and nothing does a DtoH move on the way out. This is the
+        # case `_gpu_sync_spaces!` exists for.
+        DA = Dagger.with_options(;scope=gpu_scope) do
+            zeros(Blocks(4, 4), Float32, 8, 8)
+        end
+        Dagger.with_options(;scope=gpu_scope) do
+            Dagger.spawn_datadeps(; sync=false) do
+                for chunk in DA.chunks
+                    Dagger.@spawn addarray!(Dagger.InOut(chunk))
+                end
+            end
+        end
+        Dagger.synchronize()
+        @test all(==(1f0), collect(DA))
+    end
+
+    @testset "gpu_sync modes are accepted and correct" begin
+        for mode in (:fence, :block, :none)
+            A = zeros(Float32, 64)
+            Dagger.with_options(;scope=gpu_scope) do
+                Dagger.spawn_datadeps(; sync=false) do
+                    Dagger.@spawn addarray!(Dagger.InOut(A))
+                end
+            end
+            Dagger.synchronize(; gpu_sync=mode)
+            @test all(==(1f0), A)
+        end
+        @test_throws ArgumentError Dagger.synchronize(; gpu_sync=:bogus)
+    end
+end
+
+if USE_ROCM
+    include(joinpath(@__DIR__, "array", "roc_kernel_move.jl"))
+    include(joinpath(@__DIR__, "array", "roc_slots.jl"))
 end

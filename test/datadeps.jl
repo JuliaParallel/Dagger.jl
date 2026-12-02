@@ -32,6 +32,12 @@ using SparseArrays
     @test populate_dep!(read_dep) === first_dep
 end
 
+include("datadeps/launch_order.jl")
+include("datadeps/chunkview_lifetime.jl")
+@testset "ChunkView lifetime on worker $p" for p in workers()
+    Dagger.with_options(test_chunkview_lifetime;scope=Dagger.scope(worker=p))
+end
+
 @testset "Hierarchical timing gates" begin
     # Exercise both the identity slot and the general move_rewrap path. Timing
     # must remain available when enabled, independently of scheduler logging.
@@ -107,6 +113,48 @@ end
                 @test cached === arg_to_ainfo[arg_w].inner
                 @test aliasing(Dagger.current_acceleration(), arg_w.arg, arg_w.dep_mod) === cached
             end
+        end
+    end
+end
+
+@testset "Flat prefetch of chunk aliasing" begin
+    # Every remote chunk the tasks name, directly or as a finished DTask's
+    # result, is resolved in one batch per owner and memoized under the key
+    # `aliasing` itself would look up. Local chunks are left to `aliasing`, and
+    # unfinished DTasks too: fetching one would block. Each remote chunk is
+    # named under two dep_mods, so its owner's batch must carry its `DRef` once
+    # (the same `DRef` twice in one message used to hang the owner).
+    remote = Chunk[remotecall_fetch(Dagger.tochunk, wid, zeros(4, 4))
+                   for wid in procs() if wid != myid()]
+    done = Dagger.@spawn scope=Dagger.scope(worker=last(procs())) zeros(4, 4)
+    wait(done)
+    done_chunk = fetch(done; raw=true)
+    local_chunk = Dagger.tochunk(zeros(4, 4))
+    unlaunched = Dagger.DTask(rand(UInt), Dagger.ThunkFuture(), Dagger.DTaskMetadata(Any))
+    task = Dagger.DTask(rand(UInt), Dagger.ThunkFuture(), Dagger.DTaskMetadata(Any))
+    pair(fargs) = Dagger.DTaskPair(Dagger.DTaskSpec(fargs, Dagger.Options()), task)
+    pairs = [pair(Dagger.Argument[Dagger.Argument(1, identity), Dagger.Argument(2, In(c)),
+                                  Dagger.Argument(3, Deps(c, InOut(UpperTriangular)))])
+             for c in remote]
+    # A typed spec, as `@spawn` builds for concretely-typed arguments
+    push!(pairs, pair((Dagger.TypedArgument(1, identity), Dagger.TypedArgument(2, InOut(done)),
+                       Dagger.TypedArgument(3, In(local_chunk)), Dagger.TypedArgument(4, In(unlaunched)))))
+    expected = Dict{Tuple{Chunk,Any},AbstractAliasing}((c, dep_mod) => aliasing(c, dep_mod)
+                                                       for c in remote for dep_mod in (identity, UpperTriangular))
+    # With no other workers (`-p 0`) the finished task ran here, so its result
+    # is local and left alone, like every other chunk
+    if Dagger.root_worker_id(done_chunk.processor) != myid()
+        expected[(done_chunk, identity)] = aliasing(done_chunk, identity)
+    end
+    memo = Dagger.ChunkAinfoMemo()
+    Dagger.with(Dagger.CHUNK_AINFO_MEMO => memo) do
+        Dagger.prefetch_chunk_aliasing!(pairs)
+        @test length(memo.entries) == length(expected)
+        for ((c, dep_mod), ainfo) in expected
+            key = Dagger.ainfo_memo_key(c, dep_mod)
+            # A cache miss must fail, not silently recompute the same answer.
+            cached = Dagger.memoized_ainfo(() -> error("prefetch did not memoize"), key)
+            @test cached == ainfo
         end
     end
 end
@@ -771,6 +819,16 @@ end
 @everywhere do_nothing(Xs...) = nothing
 @everywhere mut_ref!(R) = (R[] .= 0;)
 @everywhere mut_V!(V) = (V .= 1;)
+
+@testset "Region body return values" for hierarchical in (false, true), launch_wait in (false, true)
+    @test Dagger.spawn_datadeps(() -> :body_result; hierarchical, launch_wait) === :body_result
+    result = Dagger.spawn_datadeps(; hierarchical, launch_wait) do
+        Dagger.@spawn do_nothing()
+        :body_result
+    end
+    @test result === :body_result
+end
+
 function test_datadeps(;args_chunks::Bool,
                         args_thunks::Bool,
                         args_loc::Int)
@@ -1198,6 +1256,33 @@ function test_datadeps(;args_chunks::Bool,
     @test isapprox(M_dense, expected)
 end
 
+@testset "Read-only data is copied once per space" begin
+    # A copy only adds a replica; only a write makes other replicas stale.
+    # Copies used to be decided from the write history alone, which records a
+    # copy as a write in its destination space, so a tile read on workers
+    # 3, 4, 3, 4 bounced between them: four copies for the two it needed.
+    if nprocs() >= 4
+        @testset "hierarchical=$hier" for hier in (false, true)
+            A = Dagger.@spawn scope=Dagger.scope(worker=2) rand(4, 4)
+            wait(A)
+            logs = with_logs() do
+                Dagger.with(Dagger.DATADEPS_HIERARCHICAL => hier) do
+                    Dagger.spawn_datadeps() do
+                        for w in (3, 4, 3, 4)
+                            Dagger.@spawn scope=Dagger.scope(worker=w) sum(Dagger.In(A))
+                        end
+                    end
+                end
+            end
+            ncopies = 0
+            for w in keys(logs), ev in logs[w][:core]
+                ev.category == :datadeps_copy && ev.kind == :finish && (ncopies += 1)
+            end
+            @test ncopies == 2
+        end
+    end
+end
+
 @testset "$args_mode Data" for args_mode in (:Raw, :Chunk, :Thunk)
     args_chunks = args_mode == :Chunk
     args_thunks = args_mode == :Thunk
@@ -1283,6 +1368,67 @@ function Dagger.datadeps_schedule_task(::DummyErrorScheduler, state, all_procs, 
     throw(DummySchedulerError())
 end
 
+# Shared workload for the per-scheduler tests below. Kernels are `@everywhere`
+# because a scheduler is free to place any of them on any worker -- which is
+# the entire point of the exercise.
+@everywhere sched_fill_tile!(y, v) = (fill!(y, v); nothing)
+@everywhere sched_axpy_tile!(y, x, a) = (y .+= a .* x; nothing)
+@everywhere sched_scale_tile!(y, a) = (y .*= a; nothing)
+@everywhere sched_accum_tile!(acc, x) = (acc[1] += sum(x); nothing)
+@everywhere sched_where(_) = Dagger.task_processor()
+
+const SCHED_NT = 4      # tiles
+const SCHED_TILE = 32   # elements per tile
+
+sched_region_args() = ([zeros(SCHED_TILE) for _ in 1:SCHED_NT], zeros(1))
+
+"""
+    sched_region!(C, acc; spawn::Bool)
+
+One region's worth of work, or -- with `spawn=false` -- the plain sequential
+Julia that must produce the identical answer.
+
+Shaped to be hostile to a broken scheduler rather than merely non-trivial:
+
+- every `C[j]` is written by four separate tasks in sequence (`Out`, then
+  three `InOut`s), so a lost or reordered write-after-write shows up in the
+  result rather than being masked;
+- `acc` is `InOut` in every tile's last task, which serializes across tiles
+  and therefore forces the copy-back/copy-to path whenever consecutive tiles
+  land in different memory spaces;
+- the constants depend on both `j` and `k`, so a task placed correctly but
+  fed a stale replica of `C[j]` produces a wrong number rather than a
+  coincidentally-equal one.
+
+`spawn_datadeps` guarantees results equivalent to sequential execution in
+submission order, so `spawn=false` is a genuine oracle, not an approximation.
+"""
+function sched_region!(C, acc; spawn::Bool)
+    for j in 1:SCHED_NT
+        if spawn
+            Dagger.@spawn sched_fill_tile!(Out(C[j]), Float64(j))
+        else
+            sched_fill_tile!(C[j], Float64(j))
+        end
+        for k in 1:3
+            a = 1 / (j + k)
+            if spawn
+                Dagger.@spawn sched_axpy_tile!(InOut(C[j]), In(C[mod1(j + k, SCHED_NT)]), a)
+            else
+                sched_axpy_tile!(C[j], C[mod1(j + k, SCHED_NT)], a)
+            end
+        end
+        if spawn
+            Dagger.@spawn sched_scale_tile!(InOut(C[j]), 0.5)
+            Dagger.@spawn sched_accum_tile!(InOut(acc), In(C[j]))
+        else
+            sched_scale_tile!(C[j], 0.5)
+            sched_accum_tile!(acc, C[j])
+        end
+    end
+    return
+end
+
 @testset "Custom Schedulers" begin
     @testset "DummyErrorScheduler" begin
         # Test that our custom scheduler is actually called by Datadeps
@@ -1291,35 +1437,179 @@ end
         end
     end
 
-    @testset "RoundRobinScheduler" begin
-        # RoundRobinScheduler is the default and tested extensively above,
-        # but let's explicitly test passing it as an argument
-        A = rand(10)
-        result = Dagger.spawn_datadeps(; scheduler=Dagger.RoundRobinScheduler()) do
-            Dagger.@spawn sum(In(A))
-        end
-        @test fetch(result) ≈ sum(A)
-    end
-
-    @testset "NaiveScheduler" begin
-        # NaiveScheduler uses estimate_task_costs from the main scheduler
-        @test_skip begin
+    @testset "$sched_name" for (sched_name, make_sched) in
+            ("RoundRobinScheduler" => Dagger.RoundRobinScheduler,
+             "NaiveScheduler"      => Dagger.NaiveScheduler,
+             "UltraScheduler"      => Dagger.UltraScheduler)
+        @testset "Smoke" begin
             A = rand(10)
-            result = Dagger.spawn_datadeps(; scheduler=Dagger.NaiveScheduler()) do
+            result = Dagger.spawn_datadeps(; scheduler=make_sched()) do
                 Dagger.@spawn sum(In(A))
             end
-            fetch(result) ≈ sum(A)
+            @test fetch(result) ≈ sum(A)
+        end
+
+        # The real test. A single read-only `sum(In(A))` cannot distinguish a
+        # scheduler that works from one that returns an arbitrary processor:
+        # there is nothing to order and nothing to copy back, so *any*
+        # placement produces the right answer. `sched_region!` below is
+        # write-heavy and cross-tile-serialized, so it is only correct if the
+        # scheduler's placement, the resulting copies, and the dependency
+        # ordering all hold together.
+        @testset "Multi-task, mixed read/write" begin
+            for hierarchical in (true, false)
+                @testset "hierarchical=$hierarchical" begin
+                    C, acc = sched_region_args()
+                    C_ref, acc_ref = sched_region_args()
+                    sched_region!(C_ref, acc_ref; spawn=false)
+                    Dagger.spawn_datadeps(; scheduler=make_sched(), hierarchical) do
+                        sched_region!(C, acc; spawn=true)
+                    end
+                    @test C ≈ C_ref
+                    @test acc ≈ acc_ref
+                end
+            end
+        end
+
+        # A scheduler that always returned the same processor would still pass
+        # the correctness tests above, so assert placement actually spreads.
+        #
+        # `hierarchical=false` deliberately. Under the default hierarchical
+        # partitioner this measures the *partitioner*, not the scheduler:
+        # `partition_dag` assigns each task to the owner holding the most of
+        # its argument data before any scheduler runs, and these tiles are all
+        # freshly allocated on worker 1, so every task is (correctly, for a
+        # locality heuristic) partitioned onto worker 1 and every scheduler --
+        # including plain round robin -- returns one processor. Measured with
+        # 4 workers x 1 thread: all three schedulers place all 16 tasks on
+        # `ThreadProc(1, 1)` with `hierarchical=true`. See the report in the
+        # commit message for why that is the partitioner's call to make.
+        #
+        # Skipped when there is only one processor to spread *over*, which is
+        # a property of how the suite was invoked, not of the scheduler.
+        #
+        # What counts as "spread" depends on the invocation, and getting this
+        # wrong makes the test lie about `NaiveScheduler`. With more than one
+        # memory space present, the meaningful question is whether tasks reach
+        # more than one *space*: `NaiveScheduler` never sends one across (see
+        # below), but `estimate_task_costs` shuffles equally-costly processors
+        # with `randperm!`, so it does scatter over the threads of whichever
+        # single worker it picked -- which looks like spreading and isn't. With
+        # only one space, that shuffle is the only spreading available to
+        # anyone and processor identity is the right measure.
+        @testset "Uses more than one processor (flat path)" begin
+            all_procs = collect(Dagger.all_processors())
+            spaces = unique(only(Dagger.memory_spaces(p)) for p in all_procs)
+            multi_space = length(spaces) > 1
+            if length(all_procs) < 2
+                @test_skip "Needs >1 processor (more workers, or -t 2+)"
+            else
+                tiles = [rand(64) for _ in 1:16]
+                tasks = Dagger.spawn_datadeps(; scheduler=make_sched(), hierarchical=false) do
+                    map(t->Dagger.@spawn(sched_where(In(t))), tiles)
+                end
+                placed = fetch.(tasks)
+                spread = if multi_space
+                    length(unique(only(Dagger.memory_spaces(p)) for p in placed)) > 1
+                else
+                    length(unique(placed)) > 1
+                end
+                if make_sched === Dagger.NaiveScheduler && multi_space
+                    # Known and inherent, not a regression: `NaiveScheduler`
+                    # costs every task against the *live* scheduler's pressure,
+                    # which planning does not move -- only tasks that have
+                    # actually run do. With every tile resident on worker 1,
+                    # `estimate_task_costs` charges every other worker a
+                    # cross-worker transfer plus the fixed 1ms task-transfer
+                    # cost, for every task, so worker 1 wins all 16 times.
+                    # `@test_broken` rather than a skip so this flags if the
+                    # scheduler ever grows a memory of its own decisions.
+                    @test_broken spread
+                else
+                    @test spread
+                end
+            end
+        end
+
+        # Placement must respect a per-task scope, not just the region-wide
+        # one: `all_procs` is pre-filtered by the region scope, but a
+        # `scope=`/`compute_scope=` on an individual `@spawn` is handed to the
+        # scheduler as `task_scope`, and honoring it is the scheduler's job.
+        # Both `NaiveScheduler` and `UltraScheduler` used to ignore it
+        # entirely and hand back whatever their cost model ranked first, which
+        # `distribute_task!` then rejected with an `InvalidScope` -- a region
+        # failing on a constraint that was perfectly satisfiable.
+        #
+        # Pinned to the *last* processor rather than the first, and run on the
+        # flat path, so the answer can't be right by accident: the data all
+        # starts on worker 1, so "wherever the data is" and "whatever comes
+        # first in `all_procs`" are both the wrong answer here.
+        @testset "Respects a per-task scope" begin
+            if length(Dagger.all_processors()) < 2
+                @test_skip "Needs >1 processor (more workers, or -t 2+)"
+            else
+                pinned = last(sort!(collect(Dagger.all_processors()); by=repr))
+                tiles = [rand(64) for _ in 1:8]
+                tasks = Dagger.spawn_datadeps(; scheduler=make_sched(), hierarchical=false) do
+                    map(tiles) do t
+                        Dagger.@spawn scope=Dagger.ExactScope(pinned) sched_where(In(t))
+                    end
+                end
+                @test all(==(pinned), fetch.(tasks))
+            end
         end
     end
 
-    @testset "UltraScheduler" begin
-        # UltraScheduler is currently broken (references undefined exec_spaces)
-        @test_skip begin
-            A = rand(10)
-            result = Dagger.spawn_datadeps(; scheduler=Dagger.UltraScheduler()) do
-                Dagger.@spawn sum(In(A))
+    # `UltraScheduler` is the only one of the three that simulates the region
+    # it is planning, so it is the only one whose decisions are worth
+    # inspecting directly. These are white-box assertions about the model, run
+    # against the same synthetic setup `datadeps_locality.jl` uses.
+    @testset "UltraScheduler placement model" begin
+        if length(Dagger.all_processors()) < 2
+            @test_skip "Needs >1 processor (more workers, or -t 2+)"
+        else
+            all_procs = sort!(collect(Dagger.all_processors()); by=repr)
+            all_scope = Dagger.UnionScope(map(Dagger.ExactScope, all_procs))
+            state = Dagger.DataDepsState()
+            probe = Dagger.@spawn 1 + 1
+            fetch(probe)
+            spec = Dagger.DTaskSpec(Dagger.Argument[Dagger.Argument(1, sched_where),
+                                                     Dagger.Argument(2, In(rand(8)))],
+                                    Dagger.Options())
+
+            # Every task costs the same (nothing has been measured, so they
+            # all get the placeholder) and nothing is resident anywhere, so
+            # earliest-finish-time reduces to strict round robin over
+            # `all_procs` -- the same load-spreading round robin does, but
+            # arrived at by simulation rather than by rotation.
+            sched = Dagger.UltraScheduler()
+            n = length(all_procs)
+            placed = map(1:(2n)) do _
+                Dagger.datadeps_schedule_task(sched, state, all_procs, all_scope,
+                                              all_scope, spec, probe)
             end
-            fetch(result) ≈ sum(A)
+            @test placed == vcat(all_procs, all_procs)
+
+            # Placement is a pure function of the scheduler's state, so a
+            # fresh shard (what `similar` hands each hierarchical partition)
+            # must replay identically rather than continuing the first one.
+            sched2 = Base.similar(sched)
+            @test sched2 !== sched
+            replayed = map(1:n) do _
+                Dagger.datadeps_schedule_task(sched2, state, all_procs, all_scope,
+                                              all_scope, spec, probe)
+            end
+            @test replayed == all_procs
+
+            # Pinning every task to one processor must not silently spill onto
+            # another just because that one now looks less loaded.
+            pinned = all_procs[end]
+            sched3 = Dagger.UltraScheduler()
+            pinned_scope = Dagger.ExactScope(pinned)
+            @test all(1:(2n)) do _
+                Dagger.datadeps_schedule_task(sched3, state, all_procs, all_scope,
+                                              pinned_scope, spec, probe) === pinned
+            end
         end
     end
 end
@@ -1428,6 +1718,484 @@ end
     end
 end
 
+@testset "Dagger.synchronize" begin
+    # These scenarios select the flat path explicitly. Hierarchical and MPI
+    # deferred execution have additional coverage in their own test suites.
+
+    @testset "Empty regions preserve barriers" for hierarchical in (false, true), launch_wait in (false, true)
+        source = rand(16)
+        destination = zeros(16)
+        try
+            Dagger.spawn_datadeps(; hierarchical=false, sync=false) do
+                Dagger.@spawn copyto!(Out(destination), In(source))
+            end
+            @test !Dagger.issynchronized()
+            result = Dagger.spawn_datadeps(; hierarchical, launch_wait) do
+                :empty
+            end
+            @test result === :empty
+            @test Dagger.issynchronized()
+            @test destination == source
+        finally
+            Dagger.synchronize()
+        end
+    end
+
+    @testset "Empty regions report preceding failures" for hierarchical in (false, true), launch_wait in (false, true)
+        try
+            Dagger.spawn_datadeps(; hierarchical=false, sync=false) do
+                Dagger.@spawn error("empty region failure")
+            end
+            failure = try
+                Dagger.spawn_datadeps(() -> :empty; hierarchical, launch_wait)
+            catch err
+                err
+            end
+            @test failure isa Exception
+            if failure isa Exception
+                @test occursin("empty region failure", sprint(showerror, failure))
+            end
+            @test Dagger.issynchronized()
+        finally
+            try
+                Dagger.synchronize()
+            catch
+            end
+        end
+    end
+
+    @testset "Pipelining across regions" begin
+        # Three consecutive regions, none synchronized in between: region N+1's
+        # planning must see region N's writes without an intervening flush,
+        # and a single trailing `synchronize()` must produce the same result
+        # as three fully-synchronous regions would.
+        A = rand(64)
+        B = zeros(64)
+        C = zeros(64)
+        Dagger.spawn_datadeps(; hierarchical=false, sync=false) do
+            Dagger.@spawn copyto!(Out(B), In(A))
+        end
+        @test !Dagger.issynchronized()
+        Dagger.spawn_datadeps(; hierarchical=false, sync=false) do
+            Dagger.@spawn (x -> x .+= 1)(InOut(B))
+        end
+        Dagger.spawn_datadeps(; hierarchical=false, sync=false) do
+            Dagger.@spawn copyto!(Out(C), In(B))
+        end
+        @test !Dagger.issynchronized()
+        Dagger.synchronize()
+        @test Dagger.issynchronized()
+        @test C == A .+ 1
+    end
+
+    @testset "Error locality" begin
+        # A throwing task in region 1, with regions 2 and 3 already queued
+        # before anyone observes region 1's failure: the eventual report
+        # names region 1 specifically (not region 2 or 3, which are perfectly
+        # healthy), its backtrace contains region 1's `spawn_datadeps` call
+        # site, and -- once the failure has been discovered but deliberately
+        # not "handled" (`check_errors=false`) -- the context refuses to plan
+        # further work.
+        good1 = rand(4)
+        good2 = zeros(4)
+        region1_line = (@__LINE__) + 1
+        Dagger.spawn_datadeps(; hierarchical=false, sync=false) do
+            Dagger.@spawn error("region 1 boom")
+        end
+        Dagger.spawn_datadeps(; hierarchical=false, sync=false) do
+            Dagger.@spawn identity(In(good1))
+        end
+        Dagger.spawn_datadeps(; hierarchical=false, sync=false) do
+            Dagger.@spawn copyto!(Out(good2), In(good1))
+        end
+
+        # Force discovery without "handling" it (`check_errors=false`): the
+        # drain completes (nothing is left in flight, buffers are freed), but
+        # the poison stays in place because nobody has actually been shown
+        # the error yet -- see `_do_synchronize!`'s docstring.
+        Dagger.synchronize(; check_errors=false)
+        # Still considered "not synchronized": the drain itself completed
+        # (nothing is left in flight, buffers are freed), but `issynchronized`
+        # also requires no *unreported* error, and this one deliberately
+        # wasn't reported (`check_errors=false`).
+        @test !Dagger.issynchronized()
+
+        # A *new* region must now be refused outright.
+        threw_poisoned = false
+        local poisoned_err
+        try
+            Dagger.spawn_datadeps(; hierarchical=false, sync=false) do
+                Dagger.@spawn identity(In(good1))
+            end
+        catch err
+            threw_poisoned = true
+            poisoned_err = err
+        end
+        @test threw_poisoned
+        @test poisoned_err isa Dagger.DataDepsPoisonedError
+        @test poisoned_err.region == 1
+        @test poisoned_err.bt !== nothing
+        @test any(frame -> frame.line == region1_line, poisoned_err.bt)
+
+        # Now actually observe it: the region-1 failure is reported, named,
+        # and the poison clears so work can proceed again.
+        threw_reported = false
+        local reported_err
+        try
+            Dagger.synchronize()
+        catch err
+            threw_reported = true
+            reported_err = err
+        end
+        @test threw_reported
+        @test reported_err isa Dagger.DataDepsRegionError
+        @test reported_err.region == 1
+        @test occursin("region 1 boom", sprint(showerror, Dagger.Sch.unwrap_nested_exception(reported_err)))
+        @test reported_err.bt !== nothing
+        @test any(frame -> frame.line == region1_line, reported_err.bt)
+
+        # Poison cleared: planning works again.
+        Dagger.spawn_datadeps(; hierarchical=false, sync=false) do
+            Dagger.@spawn identity(In(good1))
+        end
+        Dagger.synchronize()
+        @test Dagger.issynchronized()
+    end
+
+    @testset "Task-exit drain" begin
+        # A task runs a failing async region and returns without
+        # synchronizing -- the error must surface (loudly, via `@error`,
+        # since there's nobody left to rethrow into) rather than vanish.
+        mktemp() do path, io
+            t = redirect_stderr(io) do
+                inner = Threads.@spawn begin
+                    D = rand(4)
+                    Dagger.spawn_datadeps(; hierarchical=false, sync=false) do
+                        Dagger.@spawn error("task-exit-drain boom")
+                    end
+                    nothing
+                end
+                wait(inner)
+                # Give the watcher a chance to notice `inner` is done and drain.
+                for _ in 1:200
+                    sleep(0.02)
+                end
+                inner
+            end
+            flush(io)
+            captured = read(path, String)
+            @test occursin("task-exit-drain boom", captured)
+        end
+    end
+
+    @testset "Finalizer backstop" begin
+        # Drop the task (and its context) reference entirely without ever
+        # waiting on it, force GC, and confirm the finalizer reports loudly
+        # rather than the process hanging or the failure vanishing silently.
+        function make_orphan()
+            t = Threads.@spawn begin
+                D = rand(4)
+                Dagger.spawn_datadeps(; hierarchical=false, sync=false) do
+                    Dagger.@spawn error("finalizer boom")
+                end
+                nothing
+            end
+            wait(t)
+            return nothing
+        end
+        mktemp() do path, io
+            redirect_stderr(io) do
+                make_orphan()
+                GC.gc(true)
+                GC.gc(true)
+                sleep(0.5)
+            end
+            flush(io)
+            captured = read(path, String)
+            # Either the task-exit watcher or the finalizer backstop (whichever
+            # gets there first) reports; both are acceptable, the point is that
+            # *something* reports and the process doesn't hang.
+            @test occursin("finalizer boom", captured) ||
+                  occursin("garbage-collected with unresolved work", captured)
+        end
+    end
+
+    @testset "Multi-task isolation" begin
+        # Two tasks, independent async pipelines, disjoint data:
+        # `synchronize_task!(t)` on one must not disturb the other.
+        A1, B1 = rand(16), zeros(16)
+        A2, B2 = rand(16), zeros(16)
+        queued1 = Base.Event()
+        release1 = Base.Event()
+        t1 = Threads.@spawn begin
+            Dagger.spawn_datadeps(; hierarchical=false, sync=false) do
+                Dagger.@spawn copyto!(Out(B1), In(A1))
+            end
+            notify(queued1)
+            wait(release1)
+        end
+        wait(queued1)
+        @test !istaskdone(t1)
+
+        # A completely independent pipeline on *this* task must not be
+        # affected by, or drain, t1's context.
+        Dagger.spawn_datadeps(; hierarchical=false, sync=false) do
+            Dagger.@spawn copyto!(Out(B2), In(A2))
+        end
+        Dagger.synchronize()
+        @test B2 == A2
+        @test !istaskdone(t1) # t1 untouched by our own bare `synchronize`
+
+        Dagger.synchronize_task!(t1)
+        notify(release1)
+        wait(t1)
+        @test B1 == A1
+
+        # Shared argument: `synchronize(A)` must not drain a *different*
+        # task's context even when they happen to reference the same data;
+        # `synchronize_all!(A)` must drain every registered context.
+        Ashared = rand(16)
+        Bshared_other = zeros(16)
+        Bshared_here = zeros(16)
+        queued2 = Base.Event()
+        release2 = Base.Event()
+        t2 = Threads.@spawn begin
+            Dagger.spawn_datadeps(; hierarchical=false, sync=false) do
+                Dagger.@spawn copyto!(Out(Bshared_other), In(Ashared))
+            end
+            notify(queued2)
+            wait(release2)
+        end
+        wait(queued2)
+        @test !istaskdone(t2)
+
+        Dagger.spawn_datadeps(; hierarchical=false, sync=false) do
+            Dagger.@spawn copyto!(Out(Bshared_here), In(Ashared))
+        end
+        Dagger.synchronize(Ashared)
+        @test Bshared_here == Ashared
+        @test !istaskdone(t2) # a same-named-argument sync on *our* task doesn't touch t2
+
+        Dagger.synchronize_all!(Ashared)
+        notify(release2)
+        wait(t2)
+        @test Bshared_other == Ashared
+    end
+
+    @testset "inflight_limit backpressure" begin
+        # A tiny watermark forces `apply_inflight_backpressure!` to actually
+        # wait mid-planning; correctness (not just that it doesn't hang)
+        # is what's being checked here.
+        old_limit = Dagger.DATADEPS_INFLIGHT_LIMIT[]
+        Dagger.DATADEPS_INFLIGHT_LIMIT[] = 2
+        try
+            arrs = [zeros(8) for _ in 1:8]
+            src = rand(8)
+            for arr in arrs
+                Dagger.spawn_datadeps(; hierarchical=false, sync=false) do
+                    Dagger.@spawn copyto!(Out(arr), In(src))
+                end
+            end
+            Dagger.synchronize()
+            @test all(arr -> arr == src, arrs)
+        finally
+            Dagger.DATADEPS_INFLIGHT_LIMIT[] = old_limit
+        end
+    end
+
+    @testset "Cross-region per-tile syncdeps" begin
+        # Two disjoint tiles, each written by region A and read by region B
+        # (a *separate*, unsynchronized `spawn_datadeps` call). Since `state`
+        # persists across the region boundary, region B's syncdeps must be
+        # per-tile: the reader of tile 1 depends on the writer of tile 1
+        # only, not on the writer of tile 2 as well. A whole-region barrier
+        # could not distinguish this -- it would simply make *everything* in
+        # B depend on *everything* in A, and a bug that regressed to
+        # per-region granularity would still produce the right answer (the
+        # ordering would just be needlessly serialized), so this checks the
+        # logged dependency edges directly rather than only the result.
+        T1 = zeros(4)
+        T2 = zeros(4)
+        local tA1, tA2, tB1, tB2
+        logs = with_logs() do
+            Dagger.spawn_datadeps(; hierarchical=false, sync=false) do
+                tA1 = Dagger.@spawn do_nothing(Out(T1))
+                tA2 = Dagger.@spawn do_nothing(Out(T2))
+            end
+            Dagger.spawn_datadeps(; hierarchical=false, sync=false) do
+                tB1 = Dagger.@spawn do_nothing(In(T1))
+                tB2 = Dagger.@spawn do_nothing(In(T2))
+            end
+            Dagger.synchronize() # flush both regions before logs are fetched
+        end
+        tid_A1, tid_A2, tid_B1, tid_B2 = task_id.([tA1, tA2, tB1, tB2])
+        deps_B1 = taskdeps_for_task(logs, tid_B1)
+        deps_B2 = taskdeps_for_task(logs, tid_B2)
+        @test tid_A1 in deps_B1
+        @test !(tid_A2 in deps_B1)
+        @test tid_A2 in deps_B2
+        @test !(tid_A1 in deps_B2)
+    end
+
+    @testset "Write-back elision across regions" begin
+        # Same argument, used by two consecutive regions on a remote worker.
+        # Synchronous (`sync=true`) regions write back to origin at the end
+        # of *each* region and then copy to the worker again at the start of
+        # the next, so this touches `move!` twice. Deferred (`sync=false`)
+        # regions share one persisted `state`: region 2 sees the worker
+        # already holds the current replica (`arg_current`) and never emits
+        # a copy-to at all, so this exercises `move!` only *once* for the
+        # (deferred) final write-back. A correct final result doesn't prove
+        # this happened -- either path produces the same numbers -- so this
+        # asserts the move-task *count* dropped, which is the mechanism that
+        # actually makes cross-region pipelining cheaper.
+        if nprocs() >= 2
+            count_moves(logs) = count(
+                logs[w][:core][idx].category == :add_thunk &&
+                logs[w][:core][idx].kind == :start &&
+                logs[w][:taskfuncnames][idx] in ("move!", "move_toplevel!")
+                for w in keys(logs) for idx in 1:length(logs[w][:core])
+            )
+
+            w = workers()[1]
+            A_sync = rand(8)
+            logs_sync = with_logs() do
+                Dagger.spawn_datadeps(; hierarchical=false) do
+                    Dagger.@spawn scope=Dagger.scope(worker=w) do_nothing(InOut(A_sync))
+                end
+                Dagger.spawn_datadeps(; hierarchical=false) do
+                    Dagger.@spawn scope=Dagger.scope(worker=w) do_nothing(InOut(A_sync))
+                end
+            end
+            moves_sync = count_moves(logs_sync)
+
+            A_async = rand(8)
+            logs_async = with_logs() do
+                Dagger.spawn_datadeps(; hierarchical=false, sync=false) do
+                    Dagger.@spawn scope=Dagger.scope(worker=w) do_nothing(InOut(A_async))
+                end
+                Dagger.spawn_datadeps(; hierarchical=false, sync=false) do
+                    Dagger.@spawn scope=Dagger.scope(worker=w) do_nothing(InOut(A_async))
+                end
+                Dagger.synchronize()
+            end
+            moves_async = count_moves(logs_async)
+
+            @test moves_async < moves_sync
+        end
+    end
+
+    @testset "Deferred free racing an in-flight reader" begin
+        # The Phase 1 free-syncdeps hole (`gather_free_syncdeps!` emitting an
+        # empty syncdep set for a buffer still in use) was masked by the old
+        # region barrier: every task had already retired by the time the
+        # free loop ran. Under deferral the free for a buffer region 1
+        # touched can be computed (and submitted, with syncdeps) *before*
+        # region 1's own reader task has necessarily finished -- a real race
+        # the barrier used to hide. Run with the debug-mode invariant
+        # (`DATADEPS_ASSERT_FREE_SYNCDEPS`) on, which independently re-derives
+        # each free's required syncdeps via a linear scan + `will_alias` and
+        # `@assert`s the fast path didn't omit one; this would fail loudly
+        # (as a task exception surfaced through `synchronize()`) if the hole
+        # were still reachable here.
+        old_assert = Dagger.DATADEPS_ASSERT_FREE_SYNCDEPS[]
+        Dagger.DATADEPS_ASSERT_FREE_SYNCDEPS[] = true
+        try
+            if nprocs() >= 2
+                w = workers()[1]
+                A = rand(4, 4)
+                v1 = view(A, 1:2, :)
+                v2 = view(A, 3:4, :)
+                # Two views sharing one parent buffer (per the existing
+                # "buffer underlying shared views" test above), but now each
+                # view's writer is in its *own*, separately-synchronized
+                # region -- so the shared parent's free (computed once both
+                # regions' writes are known, via `flush_pending_frees!`) must
+                # still find both writers' syncdeps correctly, even though
+                # they were queued by two different `spawn_datadeps` calls.
+                Dagger.spawn_datadeps(; hierarchical=false, sync=false) do
+                    Dagger.@spawn scope=Dagger.scope(worker=w) mut_V!(Out(v1))
+                end
+                Dagger.spawn_datadeps(; hierarchical=false, sync=false) do
+                    Dagger.@spawn scope=Dagger.scope(worker=w) mut_V!(Out(v2))
+                end
+                Dagger.synchronize()
+                @test all(==(1), A)
+            end
+        finally
+            Dagger.DATADEPS_ASSERT_FREE_SYNCDEPS[] = old_assert
+        end
+    end
+
+    @testset "Slot reuse plumbing under deferred release" begin
+        # `retiring_slots` (context.jl) exists because a region's
+        # `SlotReuseRegion` can no longer be released the moment its
+        # *planning* finishes: the copy/free tasks that actually touch a
+        # checked-out slot can now outlive the region under `sync=false`,
+        # and releasing early would let a concurrently-planning later region
+        # take a slot those tasks are still writing into. This exercises
+        # that plumbing directly against the slot cache.
+        #
+        # N.B. End-to-end slot reuse (`retain_reusable_slots!`/`reusable_slot`)
+        # is currently wired into the *hierarchical* scheduling path only --
+        # the flat path this phase's deferral lives on has never called it,
+        # independent of this phase -- and hierarchical forces `sync=true`
+        # here. So there is not yet a full user-level async program where
+        # slot reuse and deferred frees interact; this test covers the
+        # mechanism (`retiring_slots` + `release_slot_reuse_region!`) that
+        # will matter the moment either gap closes (slot reuse reaching the
+        # flat path, or hierarchical planning outliving a region in a later
+        # phase).
+        data = Dagger.tochunk(rand(4))
+        slot = Dagger.tochunk(rand(4))
+        space = Dagger.memory_space(data)
+        key = (Dagger._identity_hash(data), space)
+        try
+            region = Dagger.SlotReuseRegion(Set{UInt}([Dagger._identity_hash(data)]))
+            Dagger.retain_slot!(region, data, space, slot)
+
+            # Checked out: a fresh region asking for the same key is refused.
+            probe() = Dagger.SlotReuseRegion(Set{UInt}([Dagger._identity_hash(data)]))
+            @test Dagger.slot_cache_take!(probe(), data, space) === nothing
+
+            ddctx = Dagger.get_context!()
+            push!(ddctx.retiring_slots, region)
+            # Still not released: nothing has drained it yet.
+            @test Dagger.slot_cache_take!(probe(), data, space) === nothing
+
+            Dagger.synchronize()
+
+            # A full drain must have released it: `slot_cache_take!` now
+            # succeeds (and immediately re-checks it out).
+            @test Dagger.slot_cache_take!(probe(), data, space) === slot
+        finally
+            Dagger.empty_slot_cache!()
+        end
+    end
+
+    @testset "Plain @spawn interleaved between async regions" begin
+        # A plain (non-Datadeps) `Dagger.@spawn` between two async regions,
+        # over the *same* argument. Interop boundary hooks (making a plain
+        # task automatically sync against tracked data) are future work
+        # (Phase 6); today this only works because the plain task is on the
+        # *same* underlying array object and Dagger's normal scheduler
+        # dependency tracking (via the shared `DTask`/value handle) still
+        # applies -- this documents that today's behavior is correct for
+        # that case, not that interop hooks exist yet.
+        A = zeros(4)
+        Dagger.spawn_datadeps(; hierarchical=false, sync=false) do
+            Dagger.@spawn (x -> x .+= 1)(InOut(A))
+        end
+        Dagger.synchronize() # `A`'s write-back must land before the plain task below touches it directly
+        t = Dagger.@spawn (x -> x .+= 1)(A)
+        fetch(t)
+        Dagger.spawn_datadeps(; hierarchical=false, sync=false) do
+            Dagger.@spawn (x -> x .+= 1)(InOut(A))
+        end
+        Dagger.synchronize()
+        @test A == fill(3.0, 4)
+    end
+end
 # A memory space and processor defined outside Dagger, as the processor docs
 # invite. It relies on the default `move`, which is the identity, so a slot made
 # in this space for an argument from host memory is the argument itself.

@@ -130,6 +130,108 @@ end
 
 If you need to synchronize or fetch results, these operations should be performed outside the `spawn_datadeps` block. The primary purpose of `spawn_datadeps` is to define a region where data dependencies for mutable operations are automatically managed.
 
+## Asynchronous Regions
+
+By default, `spawn_datadeps` is *synchronous*: it does not return until every
+task it launched has finished, every argument has been written back to where it
+came from, and every temporary copy has been freed. That makes each region a
+full barrier. Consecutive regions therefore cannot overlap, even when the second
+region's first tasks depend on only a small part of the first region's output.
+
+Passing `sync=false` makes the region *asynchronous*. `spawn_datadeps` returns as
+soon as it has finished planning; the tasks keep running, and the write-back and
+free steps are deferred. You then drain the pipeline explicitly with
+`Dagger.synchronize()`:
+
+```julia
+Dagger.spawn_datadeps(; sync=false) do
+    Dagger.@spawn stage1!(InOut(A))
+end
+
+Dagger.spawn_datadeps(; sync=false) do
+    Dagger.@spawn stage2!(InOut(A))
+end
+
+# Nothing above is guaranteed to have finished yet. This is the barrier:
+Dagger.synchronize()
+
+# `A` is now safe to read from plain Julia code.
+@show sum(A)
+```
+
+Dependencies between regions are still tracked and still enforced — `stage2!`
+will not start before `stage1!` finishes, exactly as with `sync=true`. What
+changes is that the *planning* of the second region overlaps with the
+*execution* of the first, and that data which stays inside Dagger's tracking is
+no longer copied back and forth at every region boundary.
+
+`Dagger.synchronize()` always operates on the calling task's own region history,
+so it can never accidentally wait on unrelated work elsewhere in the program. To
+reach beyond the calling task, use the explicitly-named
+[`Dagger.synchronize_task!`](@ref) or [`Dagger.synchronize_all!`](@ref).
+
+If a task launched by an asynchronous region fails, the failure is not raised at
+`spawn_datadeps` time (it had not happened yet) but at the next
+`Dagger.synchronize()` call, wrapped in a `DataDepsRegionError` naming the region
+that queued the failing task. Planning a further region on top of an unobserved
+failure raises `DataDepsPoisonedError` rather than silently building on a broken
+pipeline.
+
+!!! warning "`sync=false` requires everything downstream to stay inside Dagger"
+    An asynchronous region is only safe if every consumer of its data is either
+    another Datadeps region or comes after an explicit `Dagger.synchronize()`.
+    Plain, non-Dagger code that reads or writes the same arrays relies on the
+    region boundary being a barrier, and with `sync=false` it no longer is.
+
+    This is not a theoretical hazard. Enabling `sync=false` ambiently over
+    Dagger's own FFT test suite produced **silently wrong numerical results** in
+    4 of 48 cases: the 1-D `fft!` path does `copyto!(A, DA); fft!(A); copyto!(DA, A)`
+    with a plain, untracked `Array` in the middle, and the asynchronous region
+    raced that plain code against its own input. Wrong numbers, no error.
+
+    So: request `sync=false` per call, for regions whose consumers you control.
+    Never bind it as an ambient default (via the `DATADEPS_SYNC` scoped value)
+    over code you do not own.
+
+### Synchronizing only what you need
+
+`Dagger.synchronize(A, B)` narrows the drain to the named values: it writes back
+only `A` and `B`, waits only on the tasks that have read or written them, and
+leaves everything else in the pipeline running. This is what lets you consume
+one result without collapsing the pipeline behind it:
+
+```julia
+Dagger.spawn_datadeps(; sync=false) do
+    Dagger.@spawn compute_fast!(InOut(A))
+end
+Dagger.spawn_datadeps(; sync=false) do
+    Dagger.@spawn compute_slow!(InOut(B))
+end
+
+Dagger.synchronize(A)   # returns as soon as A is ready; B keeps running
+report(A)
+
+Dagger.synchronize()    # now wait for B as well
+```
+
+A `DArray` resolves to its individual chunks, so `Dagger.synchronize(DA)` works
+as you would expect.
+
+If an argument names something Dagger isn't tracking, the call falls back to a
+full drain rather than guessing — narrowing can fail to be lazy, but it cannot
+fail to synchronize. Two further properties worth knowing: a targeted call never
+frees buffers (whether a buffer is dead depends on regions you didn't name), and
+it does not clear a poisoned context, so a failure still requires a full
+`Dagger.synchronize()` before you can plan again.
+
+`Dagger.synchronize_all!` accepts arguments for signature symmetry but ignores
+them; draining every context completely is its whole purpose.
+
+!!! warning "MPI/SPMD uniformity"
+    Under MPI, every rank must call `synchronize` naming the same data: which
+    write-back copies get emitted is a collective decision, so a rank that
+    narrows differently desynchronizes rather than merely doing less work.
+
 ## Aliasing Support
 
 Datadeps is smart enough to detect when two arguments from different tasks
@@ -231,9 +333,18 @@ The `spawn_datadeps` function accepts an optional `scheduler` keyword argument t
 
 ### Built-in Schedulers
 
-- **`RoundRobinScheduler()`** (default): Assigns tasks to processors in round-robin order. This is a simple and effective scheduler for most use cases.
-- **`NaiveScheduler()`**: Uses the main Dagger scheduler's cost estimation to select processors. (Currently experimental)
-- **`UltraScheduler()`**: An advanced scheduler that tracks task completion times and tries to minimize overall execution time. (Currently experimental)
+- **`RoundRobinScheduler()`** (default): Assigns tasks to processors in round-robin order, optionally biased toward processors that already hold the task's data (see `DATADEPS_LOCALITY_BIAS`). Simple, cheap, and rank-uniform under MPI.
+- **`NaiveScheduler()`**: Costs each task with the main Dagger scheduler's `estimate_task_costs` and takes the cheapest processor. Each task is costed in isolation against the *live* scheduler's pressure, which planning does not move — so a region's own decisions are invisible to it, and it tends to place a whole region in the same spot. Not usable under MPI/SPMD (raises rather than deadlocking).
+- **`UltraScheduler()`**: Places each task where it is predicted to *finish* earliest, simulating the region as it plans it: earlier decisions push a processor's predicted idle time forward and so steer later ones. Understands data movement (via `DATADEPS_LOCALITY_BIAS`) and per-task scopes, but is **not usable under MPI/SPMD** (raises rather than deadlocking). It was built to be rank-uniform there -- flattened task times, no locality weights, positional tie-breaks -- but measured otherwise, hanging in 3 of 4 two-rank runs; the divergent input has not yet been identified.
+
+!!! note "The hierarchical partitioner usually decides first"
+    With `hierarchical=true` (the default), `partition_dag` assigns each task
+    to the owner holding the most of its argument data *before* any
+    `DataDepsScheduler` runs, and then hands the scheduler only that owner's
+    processors. On a single-node, single-worker run that leaves the scheduler
+    choosing among threads of one memory space, where all three schedulers
+    behave near-identically. The choice of scheduler matters most on the flat
+    path (`hierarchical=false`) or across multiple owners.
 
 ### Using a Different Scheduler
 

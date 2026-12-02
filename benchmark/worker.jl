@@ -56,12 +56,12 @@ end
 # on Julia versions that otherwise add an interactive thread by default.
 const worker_exeflags = `--project=$(Base.active_project()) --threads=$(benchmark_thread_spec(nt))`
 if np > 0
-    addprocs(np; exeflags=worker_exeflags)
+    addprocs(np; lazy=false, exeflags=worker_exeflags)
 end
 if haskey(ENV, "BENCHMARK_REMOTES")
     const remotes = split(ENV["BENCHMARK_REMOTES"], ":")
     if !isempty(remotes)
-        addprocs(remotes; exeflags=worker_exeflags)
+        addprocs(remotes; lazy=false, exeflags=worker_exeflags)
     end
 end
 
@@ -178,7 +178,16 @@ function serve(bench_by_path, workdir)
         bench = bench_by_path[kp]
         @info "[worker] Running: $(join(kp, " / "))"
         try
-            trial = with_benchmark_scope(() -> BenchmarkTools.run(bench))
+            trial = with_benchmark_scope() do
+                if bench_warmups > 1
+                    # The measured run adds the final warmup itself. Discard
+                    # this trial so cache population stays outside samples.
+                    for _ in 1:(bench_warmups - 1)
+                        BenchmarkTools.run(bench; warmup=false, samples=1)
+                    end
+                end
+                BenchmarkTools.run(bench)
+            end
             BenchmarkTools.save(joinpath(workdir, "result_$(id).json"), trial)
             atomic_write(resppath, JSON3.write((; status="ok")))
         catch err
