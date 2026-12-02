@@ -117,6 +117,7 @@ include("array/stencil.jl")
 include("stream.jl")
 include("stream-buffers.jl")
 include("stream-transfer.jl")
+include("stream-utils.jl")
 
 # File IO
 include("file-io.jl")

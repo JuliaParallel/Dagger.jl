@@ -34,6 +34,7 @@ tests = [
     ("Thread Pinning", "threadpinning.jl"),
     ("Datadeps", "datadeps.jl"),
     ("Streaming", "streaming.jl"),
+    ("Streaming Throughput", "stream-utils.jl"),
     ("Domain Utilities", "domain.jl"),
     ("Array - Allocation", "array/allocation.jl"),
     ("Array - Indexing", "array/indexing.jl"),
