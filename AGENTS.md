@@ -1218,7 +1218,22 @@ this section verbatim). Each entry is one bullet starting with `- `.
     *and* a remote writer, in both orders: in one process every slot is the
     argument itself, so none of this is visible.
 
-109. **Specify both thread pools for benchmark subprocesses.** On Julia 1.13,
+109. **Disabling interactive threads needs version-specific Julia CLI flags.**
+    Julia 1.10 and 1.11 reject `-t N,0`; their `-t N` already creates only
+    default-pool threads. On Julia 1.12 and later, `-t N` adds an interactive
+    thread, so use `-t N,0` when a subprocess requires no interactive pool.
+    Test the old parser as well as modern pool placement.
+
+110. **Report upstream failures without surviving workflow cancellation.** A
+     job guarded by `always()` remains eligible after cancellation. Superseded
+     PR runs were left queued on the combined benchmark summary and held their
+     per-ref concurrency slots; normal cancellation left that summary queued.
+     Use `!cancelled()` with the event condition for failure-reporting jobs.
+     This explicit status check still permits reports after ordinary upstream
+     failures, while allowing cancelled workflows to finish. Workflow-level
+     policy about which refs cancel older runs is a separate decision.
+
+111. **Specify both thread pools for benchmark subprocesses.** On Julia 1.13,
     `--threads=2` starts two default threads plus an interactive thread. A
     benchmark that records only `Threads.nthreads()` can therefore report two
     threads while Dagger revisions that register physical IDs `1:2` include the
