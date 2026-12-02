@@ -132,6 +132,18 @@ end
         # default pool is threads 2 and 3.
         script = """
             using Dagger, Test
+            struct LateCallable end
+            (::LateCallable)(x) = :thread
+            struct RestrictedArgument end
+            read_restricted_arg(x) = :thread
+            struct LateProcessor <: Dagger.Processor end
+            Dagger.root_worker_id(::LateProcessor) = 1
+            Dagger.get_parent(::LateProcessor) = Dagger.OSProc(1)
+            Dagger.default_enabled(::LateProcessor) = true
+            Dagger.iscompatible_func(::LateProcessor, opts, ::Type{LateCallable}) = true
+            Dagger.iscompatible_func(::LateProcessor, opts, ::Type{typeof(read_restricted_arg)}) = true
+            Dagger.iscompatible_arg(::LateProcessor, opts, x) = true
+            Dagger.execute!(::LateProcessor, f, args...) = :special
             const Distributed = parentmodule(Dagger.myid)
             using .Distributed
             worker = only(addprocs(1; exeflags=`--project=\$(Base.active_project()) -t 2,2`))
@@ -168,6 +180,22 @@ end
                 @test grid_tids == [first(default_tids)]
                 @test worker_first_tid == 3
                 @test mixed_grid_ok
+            end
+            # The CPU runners above predate this compatibility override, as
+            # happens when PythonCall loads after ordinary Dagger tasks ran.
+            @eval Dagger.iscompatible_func(::Dagger.ThreadProc, opts, ::Type{LateCallable}) = false
+            @eval Dagger.iscompatible_arg(::Dagger.ThreadProc, opts, ::Type{RestrictedArgument}) = false
+            Dagger.add_processor_callback!(()->LateProcessor(), :late_processor)
+            try
+                @testset "Stealing preserves late compatibility hooks" begin
+                    for _ in 1:64
+                        parent = Dagger.@spawn sleep(0.005)
+                        @test fetch(Dagger.spawn(LateCallable(), parent)) == :special
+                        @test fetch(Dagger.spawn(read_restricted_arg, RestrictedArgument())) == :special
+                    end
+                end
+            finally
+                Dagger.delete_processor_callback!(:late_processor)
             end
             """
         # Resolve packages and preferences (the transport) like this process

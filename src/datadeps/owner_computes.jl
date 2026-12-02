@@ -306,6 +306,7 @@ end
 
 owner_computes_queue_safe(::AbstractTaskQueue) = false
 owner_computes_queue_safe(::DefaultTaskQueue) = true
+owner_computes_queue_safe(queue::ContextQueue) = owner_computes_queue_safe(queue.upper_queue)
 owner_computes_queue_safe(queue::WaitAllQueue) = owner_computes_queue_safe(queue.upper_queue)
 
 """

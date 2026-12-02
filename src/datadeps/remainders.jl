@@ -147,6 +147,22 @@ function compute_remainder_for_arg!(state::DataDepsState,
     if compute_syncdeps && current !== nothing && target_space in current
         return NoAliasing(), 0
     end
+    # A move may change the concrete value type (e.g. Array -> device array),
+    # and its physical aliasing can then differ. The original dependency's
+    # by-value contract still applies to every converted slot.
+    origin_ainfo = get(state.ainfo_cache, arg_w, nothing)
+    if origin_ainfo === nothing
+        # A wrapper containing handles can be rebuilt even in its own space.
+        origin_ainfo = aliasing!(state, state.arg_origin[arg_w.arg], arg_w)
+    end
+    describes_memory(origin_ainfo)::Bool || return NoAliasing(), 0
+
+    target_ainfo = aliasing!(state, target_space, arg_w)
+
+    # An argument whose aliasing describes no memory is read-only and passed by
+    # value: its slot in `target_space` is already `move`'s copy of it (see
+    # `move_rewrap`), so nothing is ever copied into it -- nor back to its origin.
+    describes_memory(target_ainfo)::Bool || return NoAliasing(), 0
 
     # Whole-object containers (e.g. `DSparseArray`) reallocate their entire
     # storage on every write, so they can never be *partially* current in a
@@ -156,7 +172,7 @@ function compute_remainder_for_arg!(state::DataDepsState,
     # `FullCopy` of the aliasing root. The latest history entry includes writes
     # through overlapping wrappers, while `arg_owner` only records direct
     # writes to this argument.
-    if aliases_as_whole(aliasing!(state, target_space, arg_w))
+    if aliases_as_whole(target_ainfo)
         history = state.arg_history[arg_w]
         source_space = isempty(history) ? owner_space : history[end].space
         return source_space == target_space ? (NoAliasing(), 0) : (FullCopy(source_space), 0)
@@ -609,10 +625,13 @@ function move!(dep_mod::RemainderAliasing{S}, to_space::MemorySpace, from_space:
     # Gather source spans into a host buffer (device arrays pack via KA first).
     # Pin when the source is device memory so DtoH hits page-locked host RAM.
     copies = remotecall_fetch(root_worker_id(from_space), from_space, dep_mod, from) do from_space, dep_mod, from
+        from_raw = unwrap(from)
+        if remainder_needs_fields(typeof(from_raw))
+            return gather_field_remainder(from_raw, Iterators.map(first, dep_mod.spans))
+        end
         len = sum(span_tuple->span_len(span_tuple[1]), dep_mod.spans)
         copies = Vector{UInt8}(undef, len)
         pin_buffer!(gpu_memory_kind(from_space), copies)
-        from_raw = unwrap(from)
         with_context!(from_space)
         # `from_raw` is preserved alongside `copies`. For device-backed arrays
         # (`CuArray`, `ROCArray`, `CLArray`, …) the underlying device memory is
@@ -632,6 +651,11 @@ function move!(dep_mod::RemainderAliasing{S}, to_space::MemorySpace, from_space:
     # Scatter into the destination spans (pin again after remotecall deserialize)
     to_raw = unwrap(to)
     with_context!(to_space)
+    if copies isa FieldRemainder
+        scatter_field_remainder!(to_raw, copies, Iterators.map(last, dep_mod.spans))
+        Base.Threads.atomic_fence()
+        return
+    end
     pin_buffer!(gpu_memory_kind(to_space), copies)
     # See the gather above -- the same finalizer lifetime hazard applies to
     # `to_raw` on the scatter side.
@@ -671,7 +695,135 @@ function read_remainder!(copies::Vector{UInt8}, copies_offset::UInt64, from::Den
     copies_typed = unsafe_wrap(Vector{eltype(from)}, Ptr{eltype(from)}(pointer(copies, copies_offset)), n)
     copyto!(copies_typed, 1, from_vec, Int(from_offset_n), Int(n))
 end
+# Whether `[ptr, ptr+n)` lies in the inline storage of the mutable object `x`,
+# as an isbits field of it does (see `field_aliasing`).
+function span_is_inline(x, ptr::UInt64, n::UInt64)
+    ismutable(x) || return false
+    base = UInt64(pointer_from_objref(x))
+    return base <= ptr && ptr + n <= base + UInt64(sizeof(typeof(x)))
+end
+# A mutable object's reference fields contain process-local GC pointers. Keep
+# those out of the byte payload and serialize scalar field values separately.
+struct FieldRemainder
+    bytes::Vector{UInt8}
+    values::Vector{Pair{UInt64,Any}}
+end
+
+function remainder_needs_fields(::Type{T}) where T
+    T <: AbstractArray && return false
+    isbitstype(T) && return false
+    isconcretetype(T) || return true
+    fields = fieldtypes(T)
+    ismutabletype(T) && any(FT -> !isbitstype(FT), fields) && return true
+    # Immutable wrappers have no writable storage of their own, but their
+    # spans can reach a mutable child's reference-valued fields.
+    return any(remainder_needs_fields, fields)
+end
+
+function gather_field_remainder(from, spans)
+    len = sum(span_len, spans; init=UInt64(0))
+    # Omitted reference slots stay zero, never uninitialized or pointer bytes.
+    copies = FieldRemainder(zeros(UInt8, len), Pair{UInt64,Any}[])
+    offset = UInt64(1)
+    for span in spans
+        read_field_remainder!(copies, offset, from, UInt64(span_start(span)), UInt64(span_len(span)))
+        offset += span_len(span)
+    end
+    return copies
+end
+function scatter_field_remainder!(to, copies::FieldRemainder, spans)
+    offset = UInt64(1)
+    for span in spans
+        write_field_remainder!(copies, offset, to, UInt64(span_start(span)), UInt64(span_len(span)))
+        offset += span_len(span)
+    end
+    return
+end
+function read_field_remainder!(copies::FieldRemainder, offset::UInt64, from::AbstractArray, ptr::UInt64, n::UInt64)
+    read_remainder!(copies.bytes, offset, from, ptr, n)
+end
+function read_field_remainder!(copies::FieldRemainder, offset::UInt64, from::T, ptr::UInt64, n::UInt64) where T
+    if !span_is_inline(from, ptr, n)
+        holder = find_object_holding_ptr(from, ptr)
+        return read_field_remainder!(copies, offset, holder, ptr, n)
+    end
+    base = UInt64(pointer_from_objref(from))
+    cursor = ptr
+    stop = ptr + n
+    GC.@preserve from copies begin
+        for i in 1:fieldcount(T)
+            isbitstype(fieldtype(T, i)) && continue
+            field_start = base + UInt64(fieldoffset(T, i))
+            field_stop = field_start + UInt64(field_storage_size(T, i))
+            (field_start >= stop || field_stop <= ptr) && continue
+            @assert ptr <= field_start && field_stop <= stop "Remainder splits a reference-valued field"
+            unsafe_copyto!(pointer(copies.bytes, offset + cursor - ptr), Ptr{UInt8}(cursor), field_start - cursor)
+            value = getfield(from, i)
+            # Memory-bearing fields retain the destination binding; their
+            # referent spans carry the contents separately, as for array fields.
+            if !(describes_memory(aliasing(value))::Bool)
+                push!(copies.values, (offset + field_start - ptr) => value)
+            end
+            cursor = field_stop
+        end
+        unsafe_copyto!(pointer(copies.bytes, offset + cursor - ptr), Ptr{UInt8}(cursor), stop - cursor)
+    end
+    return
+end
+function write_field_remainder!(copies::FieldRemainder, offset::UInt64, to::AbstractArray, ptr::UInt64, n::UInt64)
+    write_remainder!(copies.bytes, offset, to, ptr, n)
+end
+function write_field_remainder!(copies::FieldRemainder, offset::UInt64, to::T, ptr::UInt64, n::UInt64) where T
+    if !span_is_inline(to, ptr, n)
+        holder = find_object_holding_ptr(to, ptr)
+        return write_field_remainder!(copies, offset, holder, ptr, n)
+    end
+    base = UInt64(pointer_from_objref(to))
+    cursor = ptr
+    stop = ptr + n
+    GC.@preserve to copies begin
+        for i in 1:fieldcount(T)
+            isbitstype(fieldtype(T, i)) && continue
+            field_start = base + UInt64(fieldoffset(T, i))
+            field_stop = field_start + UInt64(field_storage_size(T, i))
+            (field_start >= stop || field_stop <= ptr) && continue
+            @assert ptr <= field_start && field_stop <= stop "Remainder splits a reference-valued field"
+            unsafe_copyto!(Ptr{UInt8}(cursor), pointer(copies.bytes, offset + cursor - ptr), field_start - cursor)
+            key = offset + field_start - ptr
+            for value in copies.values
+                if first(value) == key
+                    setfield!(to, i, last(value))
+                    break
+                end
+            end
+            cursor = field_stop
+        end
+        unsafe_copyto!(Ptr{UInt8}(cursor), pointer(copies.bytes, offset + cursor - ptr), stop - cursor)
+    end
+    return
+end
+
+# An ordinary mutable struct's aliasing includes memory reachable through its
+# fields. Resolve those spans without requiring a pointer hook per struct type.
+function find_object_holding_ptr(x::T, ptr::UInt64) where T
+    for i in 1:fieldcount(T)
+        isdefined(x, i) || continue
+        value = getfield(x, i)
+        isbits(value) && continue
+        for span in memory_spans(aliasing(value))
+            if UInt64(span_start(span)) <= ptr <= UInt64(span_end(span))
+                return value
+            end
+        end
+    end
+    throw(ArgumentError("No field of $T holds remainder pointer $ptr"))
+end
+
 function read_remainder!(copies::Vector{UInt8}, copies_offset::UInt64, from, from_ptr::UInt64, n::UInt64)
+    if span_is_inline(from, from_ptr, n)
+        GC.@preserve from unsafe_copyto!(pointer(copies, copies_offset), Ptr{UInt8}(from_ptr), n)
+        return
+    end
     real_from = find_object_holding_ptr(from, from_ptr)
     return read_remainder!(copies, copies_offset, real_from, from_ptr, n)
 end
@@ -697,6 +849,10 @@ function write_remainder!(copies::Vector{UInt8}, copies_offset::UInt64, to::Dens
     copyto!(to_vec, Int(to_offset_n), copies_typed, 1, Int(n))
 end
 function write_remainder!(copies::Vector{UInt8}, copies_offset::UInt64, to, to_ptr::UInt64, n::UInt64)
+    if span_is_inline(to, to_ptr, n)
+        GC.@preserve to unsafe_copyto!(Ptr{UInt8}(to_ptr), pointer(copies, copies_offset), n)
+        return
+    end
     real_to = find_object_holding_ptr(to, to_ptr)
     return write_remainder!(copies, copies_offset, real_to, to_ptr, n)
 end

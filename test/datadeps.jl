@@ -1636,6 +1636,109 @@ include(joinpath(@__DIR__, "array", "sparse_defs.jl"))
     end
 end
 
+include("field_deps_defs.jl")
+@testset "Nested field remainder payload" test_nested_field_remainders()
+
+# The same body runs under MPI from test/mpi/cpu.jl.
+@testset "Isbits Field Dependencies" begin
+    on(w) = Dagger.scope(worker=w)
+    @testset "hierarchical=$hierarchical" for hierarchical in (false, true)
+        @testset "in place" test_isbits_field_writes(; hierarchical, scope=on(1))
+        @testset "reference fields in place" test_reference_field_writes(; hierarchical, scope=on(1))
+        @testset "nested fields in place" test_nested_field_writes(; hierarchical, scope=on(1))
+        if nprocs() >= 3
+            w1, w2 = workers()[1], workers()[2]
+            @testset "on another worker" test_isbits_field_writes(; hierarchical, scope=on(w1))
+            @testset "read on a third worker" test_isbits_field_writes(; hierarchical, scope=on(w1), reader_scope=on(w2))
+            @testset "reference fields across workers" test_reference_field_writes(; hierarchical, scope=on(w1), reader_scope=on(w2))
+            @testset "nested fields across workers" test_nested_field_writes(; hierarchical, scope=on(w1), reader_scope=on(w2))
+        end
+    end
+end
+
+include("noaliasing_defs.jl")
+@testset "Bounded escaped-storage inspection" test_noaliasing_retention_budget()
+@testset "Pending handles retain escaped storage" test_noaliasing_pending_handles()
+
+# The same bodies run under MPI from test/mpi/noaliasing_args.jl.
+@testset "NoAliasing Arguments" begin
+    on(w) = Dagger.scope(worker=w)
+    @testset "$(nameof(mk)), hierarchical=$hierarchical" for mk in (noalias_val, noalias_wrap), hierarchical in (false, true)
+        @testset "write access is rejected" begin
+            test_noaliasing_write_rejected(; mk, hierarchical, scope=on(1))
+        end
+        mk === noalias_val && @testset "write access to an immutable isbits field is rejected" begin
+            test_immutable_field_write_rejected(; hierarchical, scope=on(1))
+        end
+        @testset "in place" begin
+            test_noaliasing_args(; mk, hierarchical, src_scope=_->on(1), dst_scope=_->on(1))
+        end
+        if nprocs() >= 3
+            w1, w2 = workers()[1], workers()[2]
+            @testset "in place, on a worker" begin
+                test_noaliasing_args(; mk, hierarchical, src_scope=_->on(w1), dst_scope=_->on(w1))
+            end
+            # Every value lands in the same destination space, each needing a
+            # slot of its own there.
+            @testset "across memory spaces" begin
+                test_noaliasing_args(; mk, hierarchical, src_scope=_->on(w1), dst_scope=_->on(w2))
+            end
+            @testset "across memory spaces, mixed" begin
+                test_noaliasing_args(; mk, hierarchical, nvals=6,
+                                     src_scope=i->on(isodd(i) ? 1 : w1),
+                                     dst_scope=i->on(isodd(i) ? w2 : 1))
+            end
+        end
+    end
+
+    if nprocs() >= 3
+        @testset "passed by value across memory spaces, hierarchical=$hierarchical" for hierarchical in (false, true)
+            w1, w2 = workers()[1], workers()[2]
+            test_noaliasing_by_value(; hierarchical, src_scope=on(w1), dst_scope=on(w2))
+            test_noaliasing_by_value(; hierarchical, src_scope=on(w1), dst_scope=on(1))
+        end
+        @testset "unkeyed copies are freed, hierarchical=$hierarchical" for hierarchical in (false, true)
+            w1, w2 = workers()[1], workers()[2]
+            test_noaliasing_copy_freed(; hierarchical, src_scope=on(w1), dst_scope=on(w2))
+            test_noaliasing_copy_freed(; hierarchical, src_scope=on(w1), dst_scope=on(1))
+            test_noaliasing_copy_freed(; hierarchical, src_scope=on(w1), dst_scope=on(w2),
+                                      mk=noalias_view_tiles, reader=noalias_view_keep!)
+            test_noaliasing_returns(; hierarchical, src_scope=on(w1), dst_scope=on(w2))
+            test_noaliasing_returns(; hierarchical, src_scope=on(w1), dst_scope=on(1))
+        end
+    end
+
+    @testset "unkeyed slot construction" begin
+        accel = Dagger.current_acceleration()
+        backing = Dagger.tochunk(Dagger.AliasedObjectCacheStore(accel))
+        x = Dagger.tochunk(noalias_val(1))
+        space = Dagger.memory_space(x)
+        # In its own space the value is its own slot, never a copy: a copy
+        # there would not be copied back after a write.
+        cache = Dagger.AliasedObjectCache(accel, space, backing)
+        @test Dagger.aliased_object!(_->error("copied an in-place value"), cache, x) === x
+        # Elsewhere, a copy made in the wrong space is caught, as on the
+        # cached path.
+        if nprocs() >= 2
+            other = Dagger.CPURAMMemorySpace(workers()[1])
+            other_cache = Dagger.AliasedObjectCache(accel, other, backing)
+            @test_throws AssertionError Dagger.aliased_object!(
+                _->Dagger.tochunk(noalias_val(2)), other_cache, x)
+
+            # A copy is recorded for freeing at region end; the argument's own
+            # payload, should a move ever hand it back, never is.
+            store = Dagger.unwrap(backing)
+            proc = first(Dagger.processors(other))
+            y = Dagger.aliased_object!(_->Dagger.tochunk(Dagger.unwrap(x), proc, other), other_cache, x)
+            @test Dagger.unwrap(y) === Dagger.unwrap(x)
+            @test isempty(store.keys)
+            y = Dagger.aliased_object!(_->Dagger.tochunk(noalias_val(1), proc, other), other_cache, x)
+            @test only(store.keys) isa Dagger.CopyKey
+            @test store.values[other][only(store.keys)] === y
+        end
+    end
+end
+
 # Custom scheduler tests
 
 struct DummyErrorScheduler <: Dagger.DataDepsScheduler end
@@ -2113,7 +2216,7 @@ end
                 for idx in 1:length(_logs[:core])
                     core_log = _logs[:core][idx]
                     if core_log.category == :add_thunk && core_log.kind == :start &&
-                       _logs[:taskfuncnames][idx] == "unsafe_free!"
+                       _logs[:taskfuncnames][idx] in ("unsafe_free!", "free_unkeyed_copy!")
                         push!(free_tids, _logs[:id][idx].thunk_id::Int)
                     end
                 end
@@ -2705,7 +2808,7 @@ function count_free_tasks(logs)
         for idx in 1:length(_logs[:core])
             core_log = _logs[:core][idx]
             if core_log.category == :add_thunk && core_log.kind == :start &&
-               _logs[:taskfuncnames][idx] == "unsafe_free!"
+               _logs[:taskfuncnames][idx] in ("unsafe_free!", "free_unkeyed_copy!")
                 n += 1
             end
         end
@@ -3157,29 +3260,32 @@ end
 end
 
 @testset "Collective alias arguments follow first encounter order" begin
-    A=ones(2,2)
-    B=Float32[1,2]
-    C=ComplexF64[1+im 2;3 4-im]
-    a,b,c = Dagger.tochunk(A),Dagger.tochunk(B),Dagger.tochunk(C)
+    A = ones(2, 2)
+    B = Float32[1, 2]
+    C = ComplexF64[1 + im 2; 3 4 - im]
+    a, b, c = Dagger.tochunk(A), Dagger.tochunk(B), Dagger.tochunk(C)
     wrappers = Dagger.ArgumentWrapper[
-        Dagger.ArgumentWrapper(a,identity),
-        Dagger.ArgumentWrapper(a,UpperTriangular),
-        Dagger.ArgumentWrapper(a,LowerTriangular),
-        Dagger.ArgumentWrapper(b,identity),
-        Dagger.ArgumentWrapper(c,identity)]
-    unique_args=Dict(w=>w for w in wrappers)
+        Dagger.ArgumentWrapper(a, identity),
+        Dagger.ArgumentWrapper(a, UpperTriangular),
+        Dagger.ArgumentWrapper(a, LowerTriangular),
+        Dagger.ArgumentWrapper(b, identity),
+        Dagger.ArgumentWrapper(c, identity),
+    ]
+    unique_args = Dict(w => w for w in wrappers)
     # Deliberately choose a task walk different from this Dict's iteration.
-    expected=reverse(collect(values(unique_args)))
-    task=Dagger.DTask(rand(UInt),Dagger.ThunkFuture(),Dagger.DTaskMetadata(Nothing))
-    pair=Dagger.DTaskPair(Dagger.DTaskSpec((Dagger.TypedArgument(1,identity),),Dagger.Options()),task)
-    dependencies(ws)=[Dagger.HierarchicalTaskInfo(w,true,false) for w in ws]
-    metas=Dagger.HierarchicalTaskMeta[
-        Dagger.HierarchicalTaskMeta(pair,nothing,true,true,dependencies(expected[1:3]),Int[]),
-        Dagger.HierarchicalTaskMeta(pair,nothing,true,true,dependencies(expected[[1,4,2,5]]),Int[])]
-    ordered=@inferred Dagger.ordered_aliasing_args(unique_args,metas)
-    @test ordered==expected
-    @test length(ordered)==length(unique_args)
-    @test ordered!=collect(values(unique_args))
+    expected = reverse(collect(values(unique_args)))
+    task = Dagger.DTask(rand(UInt), Dagger.ThunkFuture(), Dagger.DTaskMetadata(Nothing))
+    pair = Dagger.DTaskPair(
+        Dagger.DTaskSpec((Dagger.TypedArgument(1, identity),), Dagger.Options()), task)
+    dependencies(ws) = [Dagger.HierarchicalTaskInfo(w, true, false) for w in ws]
+    metas = Dagger.HierarchicalTaskMeta[
+        Dagger.HierarchicalTaskMeta(pair, nothing, true, true, dependencies(expected[1:3]), Int[]),
+        Dagger.HierarchicalTaskMeta(pair, nothing, true, true, dependencies(expected[[1, 4, 2, 5]]), Int[]),
+    ]
+    ordered = @inferred Dagger.ordered_aliasing_args(unique_args, metas)
+    @test ordered == expected
+    @test length(ordered) == length(unique_args)
+    @test ordered != collect(values(unique_args))
 end
 
 struct FailingFinalFlushQueue <: Dagger.AbstractTaskQueue end

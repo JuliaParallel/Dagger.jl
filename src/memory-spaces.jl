@@ -196,8 +196,33 @@ function unwrap(handle::DRef)
     @assert root_worker_id(handle) == myid() "DRef $handle is not owned by this process: $(root_worker_id(handle)) != $(myid())"
     return MemPool.poolget(handle)
 end
-move!(dep_mod, to_space::MemorySpace, from_space::MemorySpace, to::T, from::F) where {T,F} =
+function move!(dep_mod, to_space::MemorySpace, from_space::MemorySpace, to::T, from::F) where {T,F}
+    # A field dependency (`Deps(x, InOut(:field))`) of any struct. Handled here
+    # rather than by a `dep_mod::Symbol` method, which would be ambiguous with
+    # every `move!` that specializes the values instead (`Chunk`s, arrays, ...).
+    if dep_mod isa Symbol && T === F
+        return move_field!(to_space, from_space, to, from, dep_mod)
+    end
     throw(ArgumentError("No `move!` implementation defined for $F -> $T"))
+end
+# Aggregates cannot rebind their fields, but their memory-bearing children can
+# be updated in place. No-memory children already arrived by value with the slot.
+function move!(::typeof(identity), to_space::MemorySpace, from_space::MemorySpace,
+               to::Tuple, from::Tuple)
+    length(to) == length(from) || throw(DimensionMismatch("Tuple copy lengths differ"))
+    for i in eachindex(to)
+        from_child = from[i]
+        describes_memory(aliasing(from_child))::Bool || continue
+        move!(identity, to_space, from_space, to[i], from_child)
+    end
+    return
+end
+function move!(::typeof(identity), to_space::MemorySpace, from_space::MemorySpace,
+               to::NamedTuple, from::NamedTuple)
+    keys(to) == keys(from) || throw(ArgumentError("NamedTuple copy keys differ"))
+    return move!(identity, to_space, from_space, values(to), values(from))
+end
+
 function move!(dep_mod, to_space::MemorySpace, from_space::MemorySpace, to::Chunk, from::Chunk)
     to_w = root_worker_id(to_space)
     remotecall_wait(to_w, dep_mod, to_space, from_space, to, from) do dep_mod, to_space, from_space, to, from
@@ -228,16 +253,29 @@ function move!(dep_mod, to_space::MemorySpace, from_space::MemorySpace, to::Base
     to[] = from[]
     return
 end
-function move!(dep_mod::Symbol, to_space::MemorySpace, from_space::MemorySpace, to::Base.RefValue{T}, from::Base.RefValue{T}) where {T}
-    to_f = getfield(to, dep_mod)
-    from_f = getfield(from, dep_mod)
+move!(dep_mod::Symbol, to_space::MemorySpace, from_space::MemorySpace, to::Base.RefValue{T}, from::Base.RefValue{T}) where {T} =
+    move_field!(to_space, from_space, to, from, dep_mod)
+
+"""
+    move_field!(to_space, from_space, to, from, field::Symbol)
+
+Copy one field of `from` into `to`, for a field dependency (see
+`field_aliasing`).
+"""
+function move_field!(to_space::MemorySpace, from_space::MemorySpace, to::T, from::T, field::Symbol) where T
+    return move_field_value!(to_space, from_space, to, field, getfield(from, field))
+end
+function move_field_value!(to_space::MemorySpace, from_space::MemorySpace, to::T, field::Symbol, from_f) where T
+    to_f = getfield(to, field)
     if to_f isa AbstractArray && from_f isa AbstractArray && axes(to_f) == axes(from_f)
         # Update the field's storage in place: aliasing spans computed when the
         # destination slot was created point into that storage, and rebinding
         # the field would silently disconnect them
         move!(to_space, from_space, to_f, from_f)
+    elseif ismutabletype(T)
+        setfield!(to, field, from_f)
     else
-        setfield!(to, dep_mod, from_f)
+        throw(ArgumentError("Cannot copy field `$field` of an immutable `$T`"))
     end
     return
 end
@@ -1060,6 +1098,41 @@ function equivalent_structure(ca1::CombinedAliasing, ca2::CombinedAliasing)
     return true
 end
 
+"""
+    describes_memory(ainfo::AbstractAliasing) -> Bool
+
+Whether `ainfo` refers to any memory at all. `false` means a value with this
+aliasing shares no memory with any other value: `NoAliasing`, and a
+`CombinedAliasing` made only of such parts -- including an empty one, which is
+what a struct whose fields all report `NoAliasing` gets.
+
+Datadeps shares one slot per memory space between arguments whose aliasing
+compares equal (see `aliased_object!`). Aliasing that describes no memory cannot
+be used that way: it carries no identity (every `NoAliasing()` compares equal),
+so sharing would hand one argument another argument's value, and there is no
+shared memory to preserve. Such arguments get a slot of their own instead. A
+custom `AbstractAliasing` that likewise describes no memory should add a method
+returning `false`.
+
+`UnknownAliasing` returns `true`: it means "may alias any memory", not "aliases
+none". Two arguments with unknown aliasing may be one object reached through
+different wrappers, which separate copies would silently split. (Dagger's own
+`aliasing` methods throw rather than return it.)
+
+Datadeps treats such arguments as read-only, by-value inputs: `Out` and `InOut`
+are rejected, a slot in another memory space is a complete `move` copy rather
+than an uninitialized buffer, and no later copy-to or copy-back is scheduled.
+Private copies are released after their readers finish, except when retained
+by a task result, which then owns their lifetime through GC.
+
+Dependency tracking skips bare `NoAliasing` alone. Empty `CombinedAliasing`
+values retain their existing per-argument dependency tracking.
+"""
+describes_memory(::AbstractAliasing) = true
+describes_memory(::NoAliasing) = false
+describes_memory(ca::CombinedAliasing) = any(describes_memory, ca.sub_ainfos)
+describes_memory(x::AliasingWrapper) = describes_memory(x.inner)
+
 struct ObjectAliasing{S<:MemorySpace} <: AbstractAliasing
     ptr::RemotePtr{Cvoid,S}
     sz::UInt
@@ -1079,6 +1152,14 @@ end
 equivalent_structure(x::ObjectAliasing{S}, y::ObjectAliasing{S}) where S =
     x.sz == y.sz
 
+"A field's storage: divisible alongside its parent, unlike a whole-object container."
+struct FieldAliasing{A<:AbstractAliasing} <: AbstractAliasing
+    storage::A
+end
+memory_spans(fa::FieldAliasing) = memory_spans(fa.storage)
+Base.:(==)(a::FieldAliasing, b::FieldAliasing) = a.storage == b.storage
+Base.hash(a::FieldAliasing, h::UInt) = hash(a.storage, hash(FieldAliasing, h))
+
 # Acceleration entry point used by Datadeps. Unwrap whole-object containers
 # (e.g. views of `DSparseArray`) before computing aliasing. SPMD backends
 # (MPI) overload this for `Chunk`/`ChunkView` to broadcast owner-computed
@@ -1086,9 +1167,40 @@ equivalent_structure(x::ObjectAliasing{S}, y::ObjectAliasing{S}) where S =
 aliasing(accel::Acceleration, x, T) = aliasing_unwrapped(x, T)
 function aliasing(x, dep_mod)
     if dep_mod isa Symbol
-        return aliasing(getfield(x, dep_mod))
+        return field_aliasing(x, dep_mod)
     end
     return aliasing(dep_mod(x))
+end
+
+field_storage_size(::Type{T}, i::Int) where T =
+    (i < fieldcount(T) ? fieldoffset(T, i + 1) : sizeof(T)) - fieldoffset(T, i)
+
+"""
+    field_aliasing(x, field::Symbol) -> AbstractAliasing
+
+The aliasing of a `Deps(x, In(:field))`-style dependency on one field of `x`.
+
+- Every field of a mutable struct includes its own storage inside `x`, so
+  rebinding scalar, `Any`, `Union`, string and symbol fields is tracked and
+  copied back. Memory reachable through a reference field is included too.
+- A field of an immutable struct aliases its value. An isbits value then
+  describes no writable memory; an array value still supports writes through
+  the field.
+"""
+function field_aliasing(x::T, field::Symbol) where T
+    idx = Base.fieldindex(T, field)
+    FT = fieldtype(T, idx)
+    if ismutabletype(T)
+        addr = UInt(pointer_from_objref(x)) + UInt(fieldoffset(T, idx))
+        # A field is a splittable part of its parent object, unlike a bare
+        # ObjectAliasing (the contract for indivisible containers).
+        own = ObjectAliasing(RemotePtr{Cvoid}(addr, CPURAMMemorySpace(myid())), field_storage_size(T, idx))
+        isbitstype(FT) && return FieldAliasing(own)
+        referent = aliasing(getfield(x, field))
+        describes_memory(referent)::Bool || return FieldAliasing(own)
+        return FieldAliasing(CombinedAliasing(AbstractAliasing[own, referent]))
+    end
+    return aliasing(getfield(x, field))
 end
 function aliasing(x::T) where T
     if isbits(x)

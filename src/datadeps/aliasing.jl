@@ -424,7 +424,7 @@ struct HistoryEntry
     task::WriterProducer
 end
 
-struct AliasedObjectCacheStore
+mutable struct AliasedObjectCacheStore
     accel::Acceleration
     keys::Vector{AbstractAliasing}
     derived::Dict{AbstractAliasing,AbstractAliasing}
@@ -754,7 +754,7 @@ function aliased_object!(f, cache::AliasedObjectCache, x; ainfo=aliasing(cache.a
     # the second distinct argument would be handed the first one's slot. There is
     # no aliasing to preserve, so each value gets its own copy, which is recorded
     # under a fresh key so that region teardown still frees it.
-    aliasing_has_identity(ainfo) || return aliased_object_unkeyed!(f, cache, x)
+    (describes_memory(ainfo)::Bool && aliasing_has_identity(ainfo)) || return aliased_object_unkeyed!(f, cache, x)
     x_space = memory_space(x)
     if !is_key_present(cache, x_space, ainfo)
         # Preserve the object's memory-space/processor pairing when inserting
@@ -875,6 +875,7 @@ end
 
 function aliased_object_unkeyed!(f, cache::AliasedObjectCache, x)
     x_space = memory_space(x)
+    x_space == cache.space && x isa Chunk && return x
     y = f(x)
     @assert y isa Chunk "Didn't get a Chunk from functor"
     # Only a copy made for another space is ours to free. `y === x` is the
@@ -1262,7 +1263,10 @@ function _populate_arg_deps!(state::DataDepsState, infos::Vector{TaskArgInfo},
         # Anything per-use added there would be skipped from the second use on.
         if dep_full === nothing
             dep_full = DataDepsTaskDependency(arg_chunk, dep)
-            populate_argument_info!(state, dep_full.arg_w, memory_space(arg_chunk))
+            ainfo = populate_argument_info!(state, dep_full.arg_w, memory_space(arg_chunk))
+            if dep_full.writedep && !(describes_memory(ainfo)::Bool)
+                throw_unwritable(arg_chunk, dep_full.arg_w.dep_mod)
+            end
             if !checking_uniformity
                 if memo === nothing
                     memo = state.dep_memo[arg_chunk] = dep_full
@@ -1277,6 +1281,21 @@ function _populate_arg_deps!(state::DataDepsState, infos::Vector{TaskArgInfo},
     end
     push!(infos, TaskArgInfo(arg_chunk, pos, may_alias, inplace_move, dep_start, length(deps_vec)))
     return
+end
+# An argument whose aliasing describes no memory is read-only and passed by
+# value (see `move_rewrap` and `compute_remainder_for_arg!`): Datadeps never
+# copies a write to it anywhere, so a write would be silently lost. The aliasing
+# is rank-uniform under MPI, so every rank throws together.
+@noinline function throw_unwritable(arg, dep_mod)
+    T = arg isa Chunk ? chunktype(arg) : typeof(arg)
+    target = dep_mod === identity ? "a `$T` argument" : "a `$T` argument (through `$dep_mod`)"
+    throw(ArgumentError("""
+    Datadeps cannot take write access (`Out`/`InOut`) to $target whose aliasing describes no memory.
+
+    Such an argument (e.g. one whose `aliasing` returns `NoAliasing()`) is read-only
+    and passed by value: tasks in other memory spaces get a copy, and nothing is
+    ever copied back, so a write would be lost. Pass it as `In`, or give its type an
+    `aliasing` method that describes the memory it holds."""))
 end
 function populate_argument_info!(state::DataDepsState, arg_w::ArgumentWrapper, origin_space::MemorySpace)
     # Initialize ownership and history
@@ -1862,21 +1881,117 @@ function add_unkeyed_user!(unkeyed::UnkeyedSlots, state::DataDepsState, arg_w::A
 end
 
 """
-    push_copy_users_syncdeps!(state, key::CopyKey, syncdeps)
+    copy_users(state, key::CopyKey)
 
-Add to `syncdeps` every task that used the slot holding the `CopyKey` copy
-`key`, so that the copy's region-end free waits for them (see `UnkeyedSlots`).
+Return every task that used the slot holding `key`, so its region-end free
+can wait for them and inspect their results (see `UnkeyedSlots`).
 """
-function push_copy_users_syncdeps!(state::DataDepsState, key::CopyKey, syncdeps)
+function copy_users(state::DataDepsState, key::CopyKey)
     unkeyed = state.unkeyed_slots
     idx = unkeyed === nothing ? 0 : get(unkeyed.copy_slot, key.id, 0)
     # Every `CopyKey` copy is made inside `generate_slot!`, which attributes it
     # to its slot. Carrying on without one would free the copy with nothing to
     # wait for -- the use-after-free this exists to prevent.
     idx == 0 && error("No slot recorded for Datadeps copy $key; cannot determine free syncdeps")
-    for user in unkeyed.users[idx]
+    return unkeyed.users[idx]
+end
+function push_copy_users_syncdeps!(state::DataDepsState, key::CopyKey, syncdeps)
+    for user in copy_users(state, key)
         push!(syncdeps, ThunkSyncdep(user))
     end
+    return
+end
+
+const UNKEYED_RETENTION_BUDGET = 256
+
+# These handles can own values or pending work through storage that field
+# reflection cannot follow. Inspecting or waiting for them is not cleanup work.
+opaque_retention_owner(x) =
+    x isa Union{DTask,Thunk,ThunkFuture,DFuture,DRef,FileRef,Future,RemoteChannel,Task,Channel}
+@static if isdefined(MemPool, :DEvent)
+    opaque_retention_owner(::MemPool.DEvent) = true
+end
+
+function free_unkeyed_copy!(copy::Chunk, results...)
+    payload = unwrap(copy)
+    budget = UNKEYED_RETENTION_BUDGET
+    for result in results
+        budget = unkeyed_retention_budget(result, payload, 0, budget)
+        budget < 0 && return
+    end
+    unsafe_free!(payload)
+    return
+end
+
+# `NoAliasing` deliberately hides the copy's memory from dependency tracking,
+# so use object identity / Base's storage identities to inspect returned values.
+# Bound both depth and total visits: a shared DAG can expand exponentially even
+# at a shallow depth. Exhaustion conservatively leaves storage to its GC owner.
+retains_unkeyed_storage(result, payload, depth::Int=0) =
+    unkeyed_retention_budget(result, payload, depth, UNKEYED_RETENTION_BUDGET) < 0
+
+# Negative means retain; otherwise return the budget left for the next child.
+# Passing one integer through the walk avoids a visited set or mutable counter.
+function unkeyed_retention_budget(result, payload, depth::Int, budget::Int)::Int
+    if typeof(result) === typeof(payload)
+        # Equality of non-bits immutable aggregates can recursively revisit a
+        # shared DAG before the walk even starts. A matching immutable type is
+        # sufficient uncertainty to retain; mutable values use pointer identity.
+        T = typeof(payload)
+        (!ismutabletype(T) && !isbitstype(T)) && return -1
+        result === payload && return -1
+    end
+    (budget <= 0 || depth >= 128) && return -1
+    budget -= 1
+    opaque_retention_owner(result) && return -1
+    if result isa Chunk
+        is_local(current_acceleration(), processor(result)) || return -1
+        return unkeyed_retention_budget(unwrap(result), payload, depth + 1, budget)
+    elseif result isa AbstractArray
+        if payload isa AbstractArray && Base.mightalias(result, payload)
+            return -1
+        end
+        p = parent(result)
+        if p !== result
+            budget = unkeyed_retention_budget(p, payload, depth + 1, budget)
+            budget < 0 && return budget
+        end
+        isbitstype(eltype(result)) && return budget
+        if result isa Array
+            for i in eachindex(result)
+                child = isassigned(result, i) ? result[i] : nothing
+                budget = unkeyed_retention_budget(child, payload, depth + 1, budget)
+                budget < 0 && return budget
+            end
+        elseif p === result
+            # An arbitrary non-bits array may prohibit scalar indexing.
+            return -1
+        end
+    elseif !(isbits(result) || result isa Union{String,Symbol,Type,Module})
+        T = typeof(result)
+        if ismutabletype(T)
+            mod = parentmodule(T)
+            # A foreign mutable value can own Julia storage through native or
+            # pool tables even when its visible fields contain only IDs.
+            (mod === Core || mod === Base) || return -1
+        end
+        isstructtype(T) || return budget
+        for i in 1:fieldcount(T)
+            child = isdefined(result, i) ? getfield(result, i) : nothing
+            budget = unkeyed_retention_budget(child, payload, depth + 1, budget)
+            budget < 0 && return budget
+        end
+    end
+    return budget
+end
+
+function enqueue_cached_free!(state::DataDepsState, key::CopyKey, copy::Chunk, scope, syncdeps)
+    users = copy_users(state, key)
+    Dagger.@spawn scope=scope syncdeps=syncdeps meta=true tag=datadeps_task_tag() free_unkeyed_copy!(copy, users...)
+    return
+end
+function enqueue_cached_free!(state::DataDepsState, key::AbstractAliasing, copy::Chunk, scope, syncdeps)
+    Dagger.@spawn scope=scope syncdeps=syncdeps tag=datadeps_task_tag() Dagger.unsafe_free!(copy)
     return
 end
 
@@ -2172,6 +2287,19 @@ move_rewrap_parts(x) = nothing
 move_rewrap_child_types(::Type) = nothing
 move_rewrap_header_mode(::Type) = :none
 
+# Tuple aggregates share their children's storage without becoming a child's
+# cached leaf slot when both describe exactly the same memory.
+move_rewrap_parts(x::Tuple) = (x, nothing)
+move_rewrap_build(::Type{<:Tuple}, children, ::Nothing) = children
+move_rewrap_child_types(::Type{T}) where {T<:Tuple} = fieldtypes(T)
+move_rewrap_result_type(::Type{<:Tuple}, child_types, ::Nothing) = Tuple{child_types...}
+move_rewrap_parts(x::NamedTuple) = (values(x), nothing)
+move_rewrap_build(::Type{<:NamedTuple{names}}, children, ::Nothing) where names =
+    NamedTuple{names}(children)
+move_rewrap_child_types(::Type{T}) where {T<:NamedTuple} = fieldtypes(T)
+move_rewrap_result_type(::Type{<:NamedTuple{names}}, child_types, ::Nothing) where names =
+    NamedTuple{names,Tuple{child_types...}}
+
 # SubArray: parent payload + indices header
 move_rewrap_parts(x::SubArray) = ((parent(x),), parentindices(x))
 move_rewrap_build(::Type{<:SubArray}, (p,), inds) = view(p, inds...)
@@ -2245,13 +2373,14 @@ function move_rewrap(accel, cache::AliasedObjectCache, from_proc::Processor, to_
         # establishes the contents, and for a wrapper (a view, say) it copies
         # only the wrapper's own spans rather than the whole backing array.
         # See `slot_may_be_uninit` for why this is safe.
+        ainfo = aliasing(cache.accel, data, identity)
         T_dest = move_type(from_proc, to_proc, typeof(data))
-        if slot_may_be_uninit(from_space, to_space, T_dest)
-            return aliased_object!(cache, data) do data
+        if slot_may_be_uninit(from_space, to_space, T_dest) && describes_memory(ainfo)::Bool
+            return aliased_object!(cache, data; ainfo) do data
                 return remotecall_endpoint_alloc(accel, to_proc, to_space, T_dest, alloc_header(data))
             end
         end
-        return aliased_object!(cache, data) do data
+        return aliased_object!(cache, data; ainfo) do data
             return remotecall_endpoint_transfer(accel, from_proc, to_proc, from_space, to_space, data) do accel, from_proc, to_proc, from_space, to_space, data
                 return tochunk(libc_backed(move(from_proc, to_proc, data)), to_proc, to_space)
             end

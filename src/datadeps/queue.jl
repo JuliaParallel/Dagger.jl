@@ -194,6 +194,17 @@ function spawn_datadeps(f::Base.Callable; static::Bool=true,
 end
 function _spawn_datadeps(ddctx::DataDepsContext, f::Base.Callable, scheduler, launch_wait, hierarchical, sync::Bool)
     region_slots = ddctx.slots
+    # Owner-computes bypasses replica history. Flush earlier deferred work
+    # before installing any bulk/context queue that could withhold its flush.
+    if sync && OWNER_COMPUTES_REGIONS[] && !something(launch_wait, DATADEPS_LAUNCH_WAIT[], false) &&
+       owner_computes_queue_safe(get_options(:task_queue, DefaultTaskQueue()))
+        pending = @lock ddctx.lock !isempty(ddctx.inflight) ||
+                  !isempty(ddctx.pending_writeback) || !isempty(ddctx.pending_free)
+        if pending
+            _do_synchronize!(ddctx; write_back=true, free=true, gpu_sync=:fence,
+                             check_errors=true, wrap_errors=false, from_owner=true)
+        end
+    end
     # `ContextQueue` replaces `WaitAllQueue` as the region's `:task_queue`,
     # collecting into `ddctx.inflight` instead of a queue-local `Vector{DTask}`.
     queue_outer = ContextQueue(get_options(:task_queue, DefaultTaskQueue()), ddctx)
@@ -210,14 +221,6 @@ function _spawn_datadeps(ddctx::DataDepsContext, f::Base.Callable, scheduler, la
                 # MPI's uniform planning collectives even for empty regions.
                 isempty(queue.seen_tasks::Vector{DTaskPair}) &&
                     !uniform_execution() && return nothing
-                # The owner-computes path executes its own complete region and
-                # bypasses the persistent replica history. Drain carried-over
-                # work first, and keep deferred regions on the normal planner.
-                if sync && OWNER_COMPUTES_REGIONS[]
-                    _do_synchronize!(ddctx; write_back=true, free=true, gpu_sync=:fence,
-                                     check_errors=true, wrap_errors=false, from_owner=true)
-                    owner_computes_region!(queue) && return nothing
-                end
                 # One aliasing memo per region: planning asks for the same chunks'
                 # aliasing info from Phase 1, from every slot, and from the write-back
                 # epilogue, and each answer costs a round-trip to the owner.
@@ -229,6 +232,9 @@ function _spawn_datadeps(ddctx::DataDepsContext, f::Base.Callable, scheduler, la
                     # `with_datadeps_planning_token` (context.jl). A no-op
                     # wrapper otherwise.
                     with_datadeps_planning_token() do
+                        if sync && OWNER_COMPUTES_REGIONS[] && owner_computes_region!(queue)
+                            return nothing
+                        end
                         distribute_timed_region!(queue, hierarchical, ddctx)
                     end
                 end

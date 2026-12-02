@@ -201,7 +201,7 @@ function flush_pending_frees!(ddctx::DataDepsContext)
             buf_ainfo = stored_value_ainfo(obj_cache, remote_space, ainfo)
             gather_free_syncdeps!(state, remote_space, buf_ainfo, remote_arg, write_num, chunk_to_ainfos, free_syncdeps)
             ainfo isa CopyKey && push_copy_users_syncdeps!(state, ainfo, free_syncdeps)
-            Dagger.@spawn scope=free_scope syncdeps=free_syncdeps tag=datadeps_task_tag() Dagger.unsafe_free!(remote_arg)
+            enqueue_cached_free!(state, ainfo, remote_arg, free_scope, free_syncdeps)
         end
     end
     empty!(ddctx.pending_free)

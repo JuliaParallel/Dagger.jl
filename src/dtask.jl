@@ -220,7 +220,7 @@ function eager_next_id(spec)
        (uniform_execution(current_acceleration()) || local_parent)
         return UInt64(Threads.atomic_add!(LOCAL_ID_COUNTER, 1))
     end
-    return eager_next_id()
+    return eager_next_id(accel)
 end
 
 # The id of a task is allocated from a counter that belongs to its acceleration; the default
