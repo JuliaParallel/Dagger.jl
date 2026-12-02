@@ -275,6 +275,15 @@ maybe_flush_batch!(beq::BatchedEnqueueQueue) = flush_batch!(beq)
 maybe_flush_batch!(aeq::AsyncEnqueueQueue) = flush_batch!(aeq)
 maybe_flush_batch!(::AbstractTaskQueue) = nothing
 
+# Always drain accepted submissions, including when the final flush fails.
+function finish_submitter!(queue::AbstractTaskQueue)
+    try
+        @hier_phase flush maybe_flush_batch!(queue)
+    finally
+        @hier_phase close close_submitter!(queue)
+    end
+end
+
 """Maximum tasks buffered by a synchronous submitter.
 
 Keep this small enough to start short regions before planning reaches their
@@ -1084,16 +1093,36 @@ function _collect_arg_value!(all_deps::Vector{HierarchicalTaskInfo},
     return arg_chunk
 end
 
+# Dict iteration is rank-local: argument hashes can contain process-local type
+# hashes. Reconstruct first occurrence order from the uniform task/argument walk
+# before using vector indices as collective object identities.
+function ordered_aliasing_args(unique_arg_ws, task_metas)
+    ordered = Vector{ArgumentWrapper}(undef, length(unique_arg_ws))
+    seen = @reusable_dict(HierarchicalAliasOrderSeen, UInt, Nothing, zero(UInt), nothing, 128)
+    count = 0
+    for meta in task_metas, dep in meta.deps
+        arg_w = dep.arg_w
+        haskey(seen, arg_w.hash) && continue
+        seen[arg_w.hash] = nothing
+        count += 1
+        ordered[count] = unique_arg_ws[arg_w]
+    end
+    @assert count == length(ordered)
+    return ordered
+end
+
 """
-    build_aliasing_parallel(unique_arg_ws) -> (lookup, ainfos_overlaps, arg_to_ainfo)
+    build_aliasing_parallel(unique_arg_ws, task_metas=nothing) -> (lookup, ainfos_overlaps, arg_to_ainfo)
 
 Phase 1: Computes `AliasingWrapper` for every unique `ArgumentWrapper` in
 parallel. On each worker, threads are used to compute aliasing info for local
 data. Results are gathered and reduced into a single `AliasingLookup` with
-overlap information.
+overlap information. Under uniform execution, `task_metas` supplies the original
+argument encounter order used to index the collective batch.
 """
-function build_aliasing_parallel(unique_arg_ws::Dict{ArgumentWrapper, ArgumentWrapper})
-    arg_ws_vec = collect(values(unique_arg_ws))
+function build_aliasing_parallel(unique_arg_ws::Dict{ArgumentWrapper, ArgumentWrapper}, task_metas=nothing)
+    arg_ws_vec = uniform_execution() && task_metas !== nothing ?
+        ordered_aliasing_args(unique_arg_ws, task_metas) : collect(values(unique_arg_ws))
 
     by_worker = Dict{Int, Vector{ArgumentWrapper}}()
     for arg_w in arg_ws_vec
@@ -1855,10 +1884,7 @@ function schedule_partitions_sequential!(queue::DataDepsTaskQueue,
                     proc_to_scope_lfus[pid], write_num, ownership)
             end
         finally
-            # Timed as phases of the region's report: the final flush, and `close_submitter!`, which
-            # waits for the submitter to drain
-            @hier_phase flush maybe_flush_batch!(submit_queue)
-            @hier_phase close close_submitter!(submit_queue)
+            finish_submitter!(submit_queue)
         end
     end
 
@@ -1960,7 +1986,7 @@ function _distribute_tasks_hierarchical!(queue::DataDepsTaskQueue,
     # Phase 1: Collect arguments and compute aliasing in parallel
     task_metas, unique_arg_ws = @hier_phase prescan collect_aliased_args(seen_tasks)
     _lookup, ainfos_overlaps, arg_to_ainfo =
-        @hier_phase aliasing build_aliasing_parallel(unique_arg_ws)
+        @hier_phase aliasing build_aliasing_parallel(unique_arg_ws, task_metas)
 
     # Phase 2: Build dependency DAG
     dag = @hier_phase dag build_dependency_dag(task_metas, arg_to_ainfo, ainfos_overlaps)

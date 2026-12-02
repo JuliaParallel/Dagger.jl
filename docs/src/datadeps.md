@@ -229,6 +229,20 @@ end
 
 The `spawn_datadeps` function accepts an optional `scheduler` keyword argument that controls how tasks are assigned to processors. By default, `spawn_datadeps` uses `RoundRobinScheduler()`, which cycles through available processors in a round-robin fashion.
 
+Under MPI uniform execution, an unscoped task reserves CPU thread 1 on each
+rank for planning whenever another default-enabled processor is available.
+This is a fixed reservation for the whole region, including after planning
+finishes; it can reduce kernel parallelism on ranks with few CPU threads.
+An explicit task `scope` or `compute_scope` keeps the processors it names,
+including a reserved thread. If every eligible processor is a driver thread
+(for example, one CPU thread per rank), round-robin still uses every rank.
+Opt-in accelerators excluded by the default scope do not count as alternatives.
+
+The MPI policy classifies the usual main thread, rather than detecting the
+thread currently calling `spawn_datadeps`. If an interactive main thread is
+absent from the registered CPU list, there is no driver CPU to skip.
+
+
 ### Built-in Schedulers
 
 - **`RoundRobinScheduler()`** (default): Assigns tasks to processors in round-robin order. This is a simple and effective scheduler for most use cases.

@@ -2387,3 +2387,48 @@ end
         @test run_region(10, 2; force=true) == expected(10, 2)
     end
 end
+
+@testset "Collective alias arguments follow first encounter order" begin
+    A=ones(2,2)
+    B=Float32[1,2]
+    C=ComplexF64[1+im 2;3 4-im]
+    a,b,c = Dagger.tochunk(A),Dagger.tochunk(B),Dagger.tochunk(C)
+    wrappers = Dagger.ArgumentWrapper[
+        Dagger.ArgumentWrapper(a,identity),
+        Dagger.ArgumentWrapper(a,UpperTriangular),
+        Dagger.ArgumentWrapper(a,LowerTriangular),
+        Dagger.ArgumentWrapper(b,identity),
+        Dagger.ArgumentWrapper(c,identity)]
+    unique_args=Dict(w=>w for w in wrappers)
+    # Deliberately choose a task walk different from this Dict's iteration.
+    expected=reverse(collect(values(unique_args)))
+    task=Dagger.DTask(rand(UInt),Dagger.ThunkFuture(),Dagger.DTaskMetadata(Nothing))
+    pair=Dagger.DTaskPair(Dagger.DTaskSpec((Dagger.TypedArgument(1,identity),),Dagger.Options()),task)
+    dependencies(ws)=[Dagger.HierarchicalTaskInfo(w,true,false) for w in ws]
+    metas=Dagger.HierarchicalTaskMeta[
+        Dagger.HierarchicalTaskMeta(pair,nothing,true,true,dependencies(expected[1:3]),Int[]),
+        Dagger.HierarchicalTaskMeta(pair,nothing,true,true,dependencies(expected[[1,4,2,5]]),Int[])]
+    ordered=@inferred Dagger.ordered_aliasing_args(unique_args,metas)
+    @test ordered==expected
+    @test length(ordered)==length(unique_args)
+    @test ordered!=collect(values(unique_args))
+end
+
+struct FailingFinalFlushQueue <: Dagger.AbstractTaskQueue end
+Dagger.enqueue!(::FailingFinalFlushQueue, ::Vector{Dagger.DTaskPair}) = error("intentional submission failure")
+Dagger.enqueue!(::FailingFinalFlushQueue, ::Dagger.DTaskPair) = error("intentional submission failure")
+@testset "Failed asynchronous flush still closes and drains" begin
+    queue = Dagger.AsyncEnqueueQueue(FailingFinalFlushQueue(),ReentrantLock();limit=1)
+    task = Dagger.DTask(rand(UInt),Dagger.ThunkFuture(),Dagger.DTaskMetadata(Nothing))
+    pair = Dagger.DTaskPair(Dagger.DTaskSpec((Dagger.TypedArgument(1,identity),),Dagger.Options()),task)
+    try
+        Dagger.enqueue!(queue,pair)
+        @test timedwait(()->queue.failure!==nothing,10) == :ok
+        @test_throws ErrorException Dagger.finish_submitter!(queue)
+        @test !isopen(queue.chan)
+        @test istaskdone(queue.submitter)
+    finally
+        isopen(queue.chan) && close(queue.chan)
+        wait(queue.submitter)
+    end
+end

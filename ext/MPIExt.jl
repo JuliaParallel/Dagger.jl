@@ -665,6 +665,10 @@ Dagger.iscompatible_arg(::MPIProcessor, opts, ::Any) = true
 # was deterministically scheduled to; local work stealing would diverge
 Dagger.Sch.stealing_permitted(::MPIProcessor) = false
 
+# Reserve the usual main CPU thread; other processor kinds can classify themselves.
+Dagger.is_driver_thread_proc(p::MPIProcessor{Dagger.ThreadProc}) = p.innerProc.tid == 1
+Dagger.is_driver_thread_proc(p::MPIProcessor) = Dagger.is_driver_thread_proc(p.innerProc)
+
 default_enabled(proc::MPIProcessor) = default_enabled(proc.innerProc)
 
 Dagger.supports_lapack_panel(proc::MPIProcessor) = Dagger.supports_lapack_panel(proc.innerProc)
