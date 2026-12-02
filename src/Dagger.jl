@@ -102,6 +102,7 @@ include("utils/caching.jl")
 include("sch/Sch.jl"); using .Sch
 include("tochunk.jl")
 include("bulk.jl")
+include("microtask.jl")
 
 # Data dependency task queue
 include("datadeps/aliasing.jl")

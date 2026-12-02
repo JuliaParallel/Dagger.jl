@@ -81,6 +81,13 @@ end
 
 const EagerThunk = DTask
 
+# A DTask is an ownership handle, not an inline copy of its result. In
+# particular, DFuture's local cache is deliberately omitted by its serializer.
+# Following that cache with summarysize can walk an entire captured failure
+# graph when a task returns this handle as a value. Account for the handle;
+# the backing task and result retain their own MemPool accounting/lifetimes.
+MemPool.approx_size(t::DTask) = sizeof(t)
+
 Base.isready(t::DTask) = isready(t.future)
 Base.istaskdone(t::DTask) = isready(t.future)
 Base.istaskstarted(t::DTask) = isdefined(t, :thunk_ref)
