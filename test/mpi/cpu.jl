@@ -174,6 +174,7 @@ include("spawn.jl")
 include("rank_local.jl")
 include("noaliasing_args.jl")
 include("nonconcrete_fields.jl")
+include("bulk.jl")
 
 @testset "Datadeps" begin
 
