@@ -96,7 +96,7 @@ end
         partition_procs = [Dagger.Processor[proc]]
         selected = Dagger.Processor[]
         function prepare(state, dependencies)
-            metas = [Dagger.HierarchicalTaskMeta(pair, arg, true, true, dependencies, Int[])]
+            metas = [Dagger.HierarchicalTaskMeta(pair, arg, true, true, dependencies, Int[], false, false)]
             Dagger.schedule_slot_window!(state, metas, [1], selected, queues, scopes, partition_procs, [1])
         end
         empty_scratch() = isempty(Dagger.__slot_window_objects_TLV_ReusableVector[]) &&
