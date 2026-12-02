@@ -23,6 +23,7 @@ tests = [
     ("Processors", "processors.jl"),
     ("Uniform Placement", "uniform-placement.jl"),
     ("Dynamic Loop", "bulk.jl"),
+    ("Rebalance Plan", "rebalance.jl"),
     ("Processor Grids", "procgrid.jl"),
     ("Memory Spaces", "memory-spaces.jl"),
     ("Interval Tree", "interval_tree.jl"),

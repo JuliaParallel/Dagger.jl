@@ -96,3 +96,11 @@ dynamic_reduce_async
 local_scope
 loop_worker_scopes
 ```
+
+## Load Balancing Functions
+```@docs
+rebalance
+rebalance_plan
+rebalance_loads
+owner_rank
+```
