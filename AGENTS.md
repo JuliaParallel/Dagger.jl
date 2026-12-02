@@ -1380,3 +1380,10 @@ this section verbatim). Each entry is one bullet starting with `- `.
    retaining `memory_spans` as the extension fallback. Preserve its exact
    emptiness semantics: a zero-length contiguous span is still one span, but
    a strided view with an empty outer dimension has none.
+
+125. **A lowered task stub still represents transported result memory.**
+    `TileStub` marks owner-computes tasks without scheduler thunks. Owner elision
+    must conservatively retain tasks consuming such a stub: treating the marker
+    as a plain by-value input drops the source rank's send while the consumer
+    fetches its real MPI chunk. Resolve the underlying chunk consistently before
+    optimizing participation; until then, report unknown ownership and participation.

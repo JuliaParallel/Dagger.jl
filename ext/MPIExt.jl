@@ -3874,6 +3874,8 @@ end
 
 # Whether `local_rank` takes part in moving `v` to the task's rank, or cannot tell
 function mpi_arg_participates(v, local_rank::Int)
+    # A lowered task still needs ordinary result transport from its owner.
+    v isa Dagger.TileStub && return true
     if v isa Dagger.DTask
         v.stub !== nothing && return mpi_arg_participates(v.stub, local_rank)
         # `placed`: the rank a block of an array was put on (it does not make the task failure-only)
@@ -3948,6 +3950,7 @@ end
 # Rank that owns `v`, `nothing` for a plain value (the scheduler ignores those when it
 # looks for the owner), `-1` when it cannot be told at spawn time
 function mpi_arg_owner(v)
+    v isa Dagger.TileStub && return -1
     if v isa Dagger.DTask
         v.stub !== nothing && return mpi_arg_owner(v.stub)
         return v.owner >= 0 ? v.owner : v.placed
