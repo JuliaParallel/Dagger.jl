@@ -25,7 +25,10 @@
 #   change must clear before it is called a regression or an improvement
 #   (default "1.0"). See "Regression check" below; set to "0" to disable the
 #   spread gate; the five-sample and confirmation requirements still apply.
-# - BENCHMARK_CI_THREADS: Julia threads for each benchmark run (default "4").
+# - BENCHMARK_CI_THREADS: Airspeed runner thread specification (default "4").
+#   Bare counts disable its interactive pool; explicit pool specifications such
+#   as "2,1" are passed through unchanged. Workload subprocesses use the runner
+#   default-pool count with no interactive pool.
 # - BENCHMARK_OUTPUT_DIR: where JSON/plots/report are written
 #   (default "benchmark_results").
 
@@ -39,6 +42,7 @@ using AirspeedVelocity
 using JSON3
 using AirspeedVelocity.Utils: benchmark, load_results
 using AirspeedVelocity.TableUtils: create_table
+include(joinpath(@__DIR__, "threadpools.jl"))
 
 const PROJECT_DIR = abspath(joinpath(@__DIR__, ".."))
 const SCRIPT = joinpath(@__DIR__, "benchmarks.jl")
@@ -85,16 +89,18 @@ mkpath(OUTPUT_DIR)
 
 @info "Benchmarking $CUR_REV vs $BASE_REV" project = PROJECT_DIR script = SCRIPT
 
-benchmark(
-    "Dagger",
-    [BASE_REV, CUR_REV];
-    output_dir = OUTPUT_DIR,
-    script = SCRIPT,
-    path = PROJECT_DIR,
-    extra_pkgs = EXTRA_PKGS,
-    exeflags = `-t $CI_THREADS`,
-    tune = false,
-)
+with_benchmark_julia() do
+    benchmark(
+        "Dagger",
+        [BASE_REV, CUR_REV];
+        output_dir = OUTPUT_DIR,
+        script = SCRIPT,
+        path = PROJECT_DIR,
+        extra_pkgs = EXTRA_PKGS,
+        exeflags = `--threads=$(benchmark_thread_spec(CI_THREADS))`,
+        tune = false,
+    )
+end
 
 include(joinpath(@__DIR__, "compare.jl"))
 function load_sampled_results(dir)
@@ -154,9 +160,11 @@ if any(entry -> entry[2] == "time", comparison.regressions)
     confirmation_dir = joinpath(OUTPUT_DIR, "confirmation")
     mkpath(confirmation_dir)
     @info "Confirming timing regressions with a fresh comparison in reversed revision order"
-    benchmark("Dagger", [CUR_REV, BASE_REV]; output_dir=confirmation_dir,
-              script=SCRIPT, path=PROJECT_DIR, extra_pkgs=EXTRA_PKGS,
-              exeflags=`-t $CI_THREADS`, tune=false)
+    with_benchmark_julia() do
+        benchmark("Dagger", [CUR_REV, BASE_REV]; output_dir=confirmation_dir,
+                  script=SCRIPT, path=PROJECT_DIR, extra_pkgs=EXTRA_PKGS,
+                  exeflags=`--threads=$(benchmark_thread_spec(CI_THREADS))`, tune=false)
+    end
     confirmation = load_sampled_results(confirmation_dir)
     repeated = compare_benchmarks(confirmation[BASE_REV], confirmation[CUR_REV]; comparison_options...)
     comparison = confirm_timing_regressions(comparison, repeated)
