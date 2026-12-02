@@ -1071,7 +1071,7 @@ this section verbatim). Each entry is one bullet starting with `- `.
     reasoning about which arguments Datadeps touches, check `type_may_alias`,
     not `aliasing`. A single-process `spawn_datadeps` with two such values
     reproduces it; it is not MPI-specific.
-    
+
 100. **An argument's write history must stay sorted by write number.**
     `compute_remainder_for_arg!` walks `arg_history` backwards and treats each
     entry as newer than the ones before it. It uses each entry both to choose
@@ -1253,7 +1253,7 @@ this section verbatim). Each entry is one bullet starting with `- `.
     A launcher can therefore be instrumented while the extension exercised by
     every rank reports zero hits. Forward the enabled mode/path and merge the
     PID-qualified rank reports.
-    
+
 113. **Threaded test RPCs need ready peer connections.** Julia 1.11's stdlib
     `Distributed` creates its lazy peer condition on the worker's initial
     thread; the first peer RPC from another thread can throw `lock must be
@@ -1263,7 +1263,7 @@ this section verbatim). Each entry is one bullet starting with `- `.
     production transport defaults must stay unchanged. Every test worker addition
     must use the same setting: both transports reject mixing lazy and eager
     workers in one cluster.
-    
+
 114. **LU singularity is an exact zero-pivot condition, not an epsilon test.**
     The fallback pivot search marked a nonzero column maximum at or below
     `eps(T)` as singular, rejecting an invertible matrix merely because it
@@ -1279,7 +1279,7 @@ this section verbatim). Each entry is one bullet starting with `- `.
     Honor that flag before raising a positive pivot error, and retain the
     global singular-column metadata. Check the public distributed LU call
     on the older runtime: modern-runtime tests only exercise the other branch.
-    
+
 116. **A backend's generic scan and native product scan may initialize
     differently.** AMDGPU and oneAPI default generic `accumulate` to a zero
     initializer, even for multiplication; their native `cumprod` supplies the
@@ -1304,7 +1304,7 @@ this section verbatim). Each entry is one bullet starting with `- `.
     Never repair this by modifying installed package caches or disabling GPU
     validation, and keep backend-only preflight and Dagger integration in
     separate processes to isolate process-level state during diagnosis.
-    
+
 118. **Span offsets must use the backend's address domain.** An array's
     `pointer` need not convert to an integer: Metal before 1.10 returns an
     opaque `MtlPtr`, while its `data_address` method supplies the numeric
@@ -1314,7 +1314,7 @@ this section verbatim). Each entry is one bullet starting with `- `.
     serialization, hiding the original conversion error. An opaque-pointer
     CPU fixture can protect the address-hook contract; it does not replace
     native backend validation.
-    
+
 119. **Choose GPU test scalar types from the selected device's capability.**
      A backend can expose both Float64-capable and incapable devices. A
      Float32 array with a `0.0` scan initializer widens to Float64, so a test
@@ -1325,7 +1325,7 @@ this section verbatim). Each entry is one bullet starting with `- `.
      coincidence. Test those fields with different values. Keep the Float64 case on capable hardware and run the same
      behavioral assertion with a supported initializer elsewhere; a vendor-wide
      skip loses coverage on devices that support it.
- 
+
 120. **`type_may_alias(T) == false` is a promise, and a non-concrete field
    cannot make it.** Datadeps passes such values through untracked, with no
    reader/writer ordering. `type_may_alias` used to answer `false` for any
@@ -1380,3 +1380,13 @@ this section verbatim). Each entry is one bullet starting with `- `.
    retaining `memory_spans` as the extension fallback. Preserve its exact
    emptiness semantics: a zero-length contiguous span is still one span, but
    a strided view with an empty outer dimension has none.
+
+125. **MPI batch indices must follow the task walk, not a Dict's iteration.**
+    `batch_ainfos` broadcasts answers by vector index. Chunk and argument hashes
+    may include process-local type hashes, so collecting `values(unique_arg_ws)`
+    can put different owners at the same index on different ranks. A two-rank
+    copy followed by `collect` reproduced reciprocal missing-alias answers on
+    master. Reconstruct first-seen argument order from the already ordered task
+    metadata, using reusable membership scratch only for deduplication. Mixed
+    element types and several dependency modifiers for the same chunk must share
+    that ordering too.
