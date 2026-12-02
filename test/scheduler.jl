@@ -4,11 +4,11 @@ import Dagger.Sch: SchedulerOptions, SchedulerHaltedException, ComputeState, Thu
 @everywhere begin
 using Dagger
 import Dagger: sch_handle, exec!, halt!, get_dag_ids, add_thunk!
-function inc(x)
-    x+1
-end
 function metrics_probe(x)
     x + 1
+end
+function inc(x)
+    x+1
 end
 function checkwid(x...)
     @assert myid() == 1
@@ -214,7 +214,6 @@ end
             @testset "Add new workers" begin
                 ps = []
                 try
-                    ps1 = addprocs(2; lazy=false, exeflags=`--project=$(Base.active_project())`)
                     ps1 = addprocs(2, exeflags=`--project=$(Base.active_project())`)
                     append!(ps, ps1)
 
@@ -230,10 +229,6 @@ end
                     end
 
                     # Will not be added, so they should never appear in output
-                    ps2 = addprocs(2; lazy=false, exeflags=`--project=$(Base.active_project())`)
-                    append!(ps, ps2)
-
-                    ps3 = addprocs(2; lazy=false, exeflags=`--project=$(Base.active_project())`)
                     ps2 = addprocs(2, exeflags=`--project=$(Base.active_project())`)
                     append!(ps, ps2)
 
@@ -261,7 +256,6 @@ end
             #=@testset "Remove workers" begin
                 ps = []
                 try
-                    ps1 = addprocs(4; lazy=false, exeflags=`--project=$(Base.active_project())`)
                     ps1 = addprocs(4, exeflags=`--project=$(Base.active_project())`)
                     append!(ps, ps1)
 
@@ -321,7 +315,6 @@ end
             @testset "Remove all workers throws" begin
                 ps = []
                 try
-                    ps1 = addprocs(2; lazy=false, exeflags=`--project=$(Base.active_project())`)
                     ps1 = add_test_workers(Distributed, 2)
                     append!(ps, ps1)
 
