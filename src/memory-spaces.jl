@@ -638,6 +638,7 @@ function Base.iterate(finder::AliasingLookupFinder, cursor_ainfo_idx)
 end
 
 struct NoAliasing <: AbstractAliasing end
+Base.hash(::NoAliasing, h::UInt) = hash(:NoAliasing, h)
 memory_spans(::NoAliasing) = MemorySpan{CPURAMMemorySpace}[]
 equivalent_structure(::NoAliasing, ::NoAliasing) = true
 struct UnknownAliasing <: AbstractAliasing end
@@ -669,7 +670,7 @@ end
 Base.:(==)(ca1::CombinedAliasing, ca2::CombinedAliasing) =
     ca1.sub_ainfos == ca2.sub_ainfos
 Base.hash(ca1::CombinedAliasing, h::UInt) =
-    hash(ca1.sub_ainfos, hash(CombinedAliasing, h))
+    hash(ca1.sub_ainfos, hash(:CombinedAliasing, h))
 function equivalent_structure(ca1::CombinedAliasing, ca2::CombinedAliasing)
     length(ca1.sub_ainfos) == length(ca2.sub_ainfos) || return false
     @inbounds for i in eachindex(ca1.sub_ainfos)
