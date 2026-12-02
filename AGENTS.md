@@ -2263,7 +2263,16 @@ message limits.
     partial views in both directions and repeated flat/hierarchical regions;
     same-worker and CPU moves can conceal the mislabeled second transfer.
 
-190. **A lowered task stub still represents transported result memory.**
+190. **A duplicated worker fixture can break the next test, not its own.**
+    Combining two worker-setup fixes by retaining both `ps1 = addprocs(...)`
+    statements loses the first pair's handles before `finally` records them.
+    The pair stays in `procs()` without Dagger loaded. A later eager Context
+    enumerates every process and sends Dagger methods there, failing in
+    deserialization or hanging behind an unobserved remote error. Keep one
+    setup call and its matching cleanup. When a later Context stalls, check
+    whether an earlier test left workers that its cleanup list never named.
+
+191. **A lowered task stub still represents transported result memory.**
     `TileStub` marks owner-computes tasks without scheduler thunks. Owner elision
     must conservatively retain tasks consuming such a stub: treating the marker
     as a plain by-value input drops the source rank's send while the consumer

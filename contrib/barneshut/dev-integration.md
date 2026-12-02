@@ -29,6 +29,8 @@ Julia 1.12.6, four default threads, no interactive pool:
 - Package load and task fetch passed.
 - Eight combinations of hierarchical, sync and RoundRobin/Ultra scheduling passed.
 - Standalone Datadeps scheduling suite passed with two existing broken tests.
+- Distributed scheduler suite passed: 393 checks, five existing broken tests.
+- Remote deferred whole-object FullCopy writeback passed before/after-sync checks.
 - Array collect, triangular copies, reductions, cumsum and ordinary GEMM passed.
 - Shared 1D/2D stencil suite passed.
 - Infrastructure report tests: 10 Node, 7 Python, 93 Julia assertions passed.
@@ -37,7 +39,8 @@ Julia 1.12.6, four default threads, no interactive pool:
 
 A duplicate worker allocation in the merged scheduler fixture leaked unloaded
 workers into a later Context. The integration fix retains master's worker helper
-and dev's metrics assertions. Distributed suites are validated separately.
+and dev's metrics assertions. The focused scheduler and FullCopy probes use two and one remote workers,
+respectively. Broader distributed Datadeps, GPU and MPI coverage remains separate.
 
 ## Allocation observations
 
