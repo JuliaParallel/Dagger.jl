@@ -1083,13 +1083,12 @@ concurrently across threads.
     options = task.options
     Dagger.options_merge!(options, state.sch_options)
     Dagger.populate_defaults!(options, sig)
+    accel = something(options.acceleration, current_acceleration())
 
     # `accel` drives uniform (e.g. MPI) scheduling: it filters compatible
     # processors, imposes a deterministic processor order, and (under uniform
     # execution) makes selection ignore rank-local capacity/occupancy so every
     # rank picks the same processor for this task.
-    accel = something(options.acceleration, current_acceleration())
-
     # Lightweight placement for a task that certainly runs on a thread of this process
     # (fastpath.jl); anything it does not handle takes the general path below.
     scheduled = false
@@ -1112,8 +1111,8 @@ concurrently across threads.
             # Bypass scope calculation if it's been done for us already
             scope = options.exec_scope
         else
-            scope = constrain(@something(options.compute_scope, options.scope, DefaultScope()),
-                              @something(options.result_scope, AnyScope()))
+            scope = constrain(Dagger.localize_scope(accel, @something(options.compute_scope, options.scope, DefaultScope())),
+                              Dagger.localize_scope(accel, @something(options.result_scope, AnyScope())))
             if scope isa InvalidScope
                 scope_ex = SchedulingException("compute_scope and result_scope are not compatible: $(scope.x), $(scope.y)")
             else
@@ -1133,6 +1132,14 @@ concurrently across threads.
                         scope_ex = SchedulingException("Current scope and argument Chunk scope are not compatible: $(scope.x), $(scope.y)")
                     end
                 end
+            end
+        end
+
+        if scope_ex === nothing
+            preplaced = Dagger.preplaced_scope(accel, options)
+            if preplaced !== nothing
+                scope = constrain(scope, preplaced)
+                scope isa InvalidScope && (scope_ex = SchedulingException("Preplaced processor is outside the task scope"))
             end
         end
 
@@ -1729,6 +1736,20 @@ function Base.notify(db::Doorbell)
 end
 end
 
+"""
+    QueueKey(occupancy, priority)
+
+Ordering key of a processor's task queue: the smaller `occupancy` first, as before, and among equal
+occupancies the higher `priority` (`Options.priority`; `0` by default). The tie used to be left to the
+heap, i.e. an arbitrary task of equal occupancy ran next.
+"""
+struct QueueKey
+    occupancy::UInt32
+    priority::Int       # compare directly: negating typemin(Int) would overflow
+end
+Base.isless(a::QueueKey, b::QueueKey) =
+    a.occupancy < b.occupancy || (a.occupancy == b.occupancy && a.priority > b.priority)
+
 mutable struct ProcessorInternalState
     # Refreshed by `do_tasks` on every batch so the long-lived runner observes
     # log-sink toggles (`enable_logging!`/`disable_logging!`); all other fields
@@ -1736,7 +1757,7 @@ mutable struct ProcessorInternalState
     ctx::Context
     proc::Processor
     return_queue::RemoteChannel
-    queue::LockedObject{PriorityQueue{TaskSpec, UInt32, Base.Order.ForwardOrdering}}
+    queue::LockedObject{PriorityQueue{TaskSpec, QueueKey, Base.Order.ForwardOrdering}}
     reschedule::Doorbell
     tasks::Dict{Int,Task}
     task_specs::Dict{Int,TaskSpec}
@@ -1956,7 +1977,8 @@ function start_processor_runner!(istate::ProcessorInternalState, uid::UInt64, re
                     @dagdebug nothing :processor "Nothing to dequeue"
                     return (nothing, false)
                 end
-                _, occupancy = first(queue)
+                _, key = first(queue)
+                occupancy = key.occupancy
                 if !proc_has_occupancy(proc_occupancy[], occupancy)
                     @dagdebug nothing :processor "Insufficient occupancy" proc_occupancy=proc_occupancy[] task_occupancy=occupancy
                     return (nothing, false)
@@ -2038,7 +2060,8 @@ function start_processor_runner!(istate::ProcessorInternalState, uid::UInt64, re
 
             @label execute
             istate.parked[] = false
-            task, task_occupancy = task_and_occupancy
+            task, queue_key = task_and_occupancy
+            task_occupancy = queue_key.occupancy
             thunk_id = task.thunk_id
             time_util = task.est_time_util
             @logfinish ctx LogProcRunFetch LogProcRunFetchId(uid, wid, to_proc) (;thunk_id, proc_occupancy=proc_occupancy[], task_occupancy)
@@ -2298,7 +2321,7 @@ function do_tasks(to_proc, return_queue, tasks)
     start_event = nothing
     state = proc_state!(uid, to_proc) do
         # Initialize the processor state and runner
-        queue = PriorityQueue{TaskSpec, UInt32}()
+        queue = PriorityQueue{TaskSpec, QueueKey}()
         queue_locked = LockedObject(queue)
         reschedule = Doorbell()
         istate = ProcessorInternalState(ctx, to_proc, return_queue,
@@ -2377,7 +2400,8 @@ function do_tasks(to_proc, return_queue, tasks)
                 push!(kick_accels, something((task.options::Options).acceleration, Dagger.DistributedAcceleration()))
                 push!(kick_occupancies, occupancy)
             end
-            push!(queue, task => occupancy)
+            priority = something((task.options::Options).priority, 0)
+            push!(queue, task => QueueKey(occupancy, priority))
             Threads.atomic_add!(queued_counter, 1)
             @logfinish ctx LogEnqueue LogEnqueueId(uid, to_proc, thunk_id) nothing
             @dagdebug thunk_id :processor "Enqueued task"
@@ -2461,6 +2485,7 @@ struct MoveCtx{A<:Dagger.Acceleration,P<:Processor}
     to_proc::P
     thunk_id::Int
     f::Any
+    options::Options
 end
 
 """
@@ -2478,7 +2503,7 @@ function maybe_async_move!(arg, mctx::MoveCtx)
     end
     #=FIXME:REALLOC_TASKS=#
     return schedule_argument_move(mctx.accel, mctx.thunk_id,
-                                  () -> move_one_argument!(arg, mctx))
+                                  () -> move_one_argument!(arg, mctx), mctx.options, Dagger.value(arg))
 end
 
 function move_one_argument!(arg, mctx::MoveCtx)
@@ -2658,7 +2683,7 @@ Executes a single task specified by `task` on `to_proc`.
     # rank-uniform tags derived from the thunk ID; they must run sequentially
     # in argument order (FIFO tag matching), with the thunk's TID in scope
     accel = something(options.acceleration, current_acceleration())
-    mctx = MoveCtx(ctx, accel, to_proc, thunk_id, f)
+    mctx = MoveCtx(ctx, accel, to_proc, thunk_id, f, options)
     fetch_tasks = nothing
     for arg in _data
         t = maybe_async_move!(arg, mctx)

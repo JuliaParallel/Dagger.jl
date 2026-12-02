@@ -78,9 +78,19 @@ mutable struct DTask
     uid::UInt
     future::ThunkFuture
     metadata::DTaskMetadata
+    # Result placeholder of a task this process never built a `Thunk` for (see
+    # `elide_task!`); `nothing` for every ordinary task.
+    stub::Any
+    # Rank/worker known to own this task's result at spawn time, `-1` when unknown
+    owner::Int
+    # Rank/worker the placement code (`emit_chunk_tasks!`) put this task's result on, `-1` when
+    # not known at spawn time. Unlike `owner` it changes nothing about `fetch`; it only lets an
+    # acceleration decide about the *consumers* of the result (see `note_chunk_placement!`).
+    placed::Int
+    owner_elision::Any
     thunk_ref::DRef
 
-    DTask(uid, future, metadata) = new(uid, future, metadata)
+    DTask(uid, future, metadata) = new(uid, future, metadata, nothing, -1, -1, nothing)
 end
 
 const EagerThunk = DTask
@@ -94,7 +104,7 @@ MemPool.approx_size(t::DTask) = sizeof(t)
 
 Base.isready(t::DTask) = isready(t.future)
 Base.istaskdone(t::DTask) = isready(t.future)
-Base.istaskstarted(t::DTask) = isdefined(t, :thunk_ref)
+Base.istaskstarted(t::DTask) = t.stub !== nothing || isdefined(t, :thunk_ref)
 function Base.wait(t::DTask)
     if !istaskstarted(t)
         throw(ConcurrencyViolationError("Cannot `wait` on an unlaunched `DTask`"))
@@ -106,6 +116,18 @@ function Base.fetch(t::DTask; raw=false, move_value=!raw, unwrap=!raw, uniform=f
                    local_only=false)
     if !istaskstarted(t)
         throw(ConcurrencyViolationError("Cannot `fetch` an unlaunched `DTask`"))
+    end
+    if t.owner >= 0 && !local_only
+        # The owner learns of a failure from its own task, every other process from
+        # a message, and a fetch must do the same on all of them: see
+        # `fetch_failed_uniform!`
+        value = try
+            fetch(t.future; move_value=false, unwrap=false, uniform)
+        catch
+            move_value && fetch_failed_uniform!(current_acceleration())
+            rethrow()
+        end
+        return move_value ? move(OSProc(), value) : value
     end
     return fetch(t.future; move_value, unwrap, uniform, local_only)
 end
@@ -184,3 +206,9 @@ function eager_next_id(spec)
     end
     return eager_next_id()
 end
+
+# The id of a task is allocated from a counter that belongs to its acceleration; the default
+# is the one global counter. An acceleration whose tasks are not seen by every process (a
+# rank-local task graph under MPI) must not draw from the counter that the ids of the shared
+# tasks, and so their MPI tags, are derived from.
+eager_next_id(::Union{Acceleration,Nothing}) = eager_next_id()

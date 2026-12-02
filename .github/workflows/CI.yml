@@ -424,7 +424,7 @@ jobs:
           JS
 
   mpi-cpu:
-    name: MPI CPU - Julia ${{ matrix.version }} / ${{ matrix.ranks }} ranks
+    name: MPI CPU - Julia ${{ matrix.version }} / ${{ matrix.ranks }} ranks / ${{ matrix.threads || 2 }} threads
     runs-on: ubuntu-latest
     # 4 ranks has less headroom than 2: a clean local run of test/mpi/cpu.jl at 4
     # ranks takes ~12-13 minutes on an idle 12-core workstation (matching the
@@ -452,6 +452,7 @@ jobs:
           - version: '1'
             ranks: 2
             coverage: true
+            threads: 4
     steps:
       - uses: actions/checkout@v7
       - uses: julia-actions/setup-julia@v3
@@ -468,7 +469,7 @@ jobs:
       - name: Instantiate CPU MPI environment
         run: julia --project=test/mpi/env -e 'using Pkg; Pkg.develop([PackageSpec(path=pwd()), PackageSpec(path="lib/TimespanLogging")]); Pkg.instantiate()'
       - name: Run CPU MPI tests
-        run: julia ${{ matrix.coverage && '--code-coverage=user' || '' }} --project=test/mpi/env test/mpi/run.jl ${{ matrix.ranks }} 2 test/mpi/cpu.jl
+        run: julia ${{ matrix.coverage && '--code-coverage=user' || '' }} --project=test/mpi/env test/mpi/run.jl ${{ matrix.ranks }} ${{ matrix.threads || 2 }} test/mpi/cpu.jl
       - uses: julia-actions/julia-processcoverage@v1
         if: matrix.coverage
       - uses: codecov/codecov-action@v7

@@ -584,27 +584,62 @@ end
 
 mutable struct RoundRobinScheduler <: DataDepsScheduler
     proc_idx::Int
-
-    # Locality is checked against the *identity* of `all_procs`, not its
-    # contents: `distribute_tasks!`/`distribute_task!` build `all_procs` once
-    # per region and pass the very same object for every task in it, so
-    # comparing by `===` lets the (only mildly cheap) single-space probe run
-    # once per region instead of once per task, making the common
-    # single-space case free after the first task rather than merely cheap.
     locality_procs::Any
     locality_single_space::Bool
-
-    RoundRobinScheduler() = new(1, nothing, false)
+    driver_procs::Union{Nothing,AbstractVector{<:Processor}}
+    driver_uniform::Bool
+    avoid_driver::Bool
+    RoundRobinScheduler() = new(1, nothing, false, nothing, false, false)
 end
 Base.similar(::RoundRobinScheduler) = RoundRobinScheduler()
-# N.B. `state` may be `nothing`: structural AOT planners
-# (e.g. `LayeredScheduler`) reuse this to round-robin within a layer, and at
-# planning time no `DataDepsState` exists yet, so locality is skipped.
+"""
+    is_driver_thread_proc(proc::Processor) -> Bool
+
+Whether `proc` is reserved for the usual driver thread during uniform
+Datadeps planning. Unscoped round-robin work prefers enabled processors that
+are unmarked when any exist; an explicit scope keeps its requested processors.
+MPIExt marks CPU thread 1 of each rank and delegates other processor kinds to
+their inner hook. The main task normally plans on thread 1. With an interactive
+pool that thread may be absent from Dagger's CPU list, so all listed CPU
+threads remain eligible. Planning on another thread keeps this fixed policy.
+"""
+is_driver_thread_proc(::Processor) = false
+
+
+"""
+    datadeps_schedule_is_stateless(sched) -> Bool
+
+Whether `datadeps_schedule_task` depends only on `sched`'s own counter, the
+task's scope and the processor list, and never on the `DataDepsState` that
+planning the *earlier* tasks mutates. Such a scheduler may be asked about a
+task before the tasks ahead of it are planned (in order), which is what lets
+`schedule_slot_window!` batch the slot aliasing exchanges of a window of tasks.
+"""
+datadeps_schedule_is_stateless(::DataDepsScheduler) = false
+datadeps_schedule_is_stateless(::RoundRobinScheduler) = iszero(DATADEPS_LOCALITY_BIAS[])
+
+# Processor vectors are region snapshots. Recompute for a new snapshot or
+# execution mode, including a scheduler explicitly reused across regions.
+function roundrobin_avoid_driver!(sched::RoundRobinScheduler, all_procs)
+    uniform = uniform_execution()
+    if sched.driver_procs !== all_procs || sched.driver_uniform != uniform
+        sched.driver_procs = all_procs
+        sched.driver_uniform = uniform
+        avoid = false
+        if uniform
+            for proc in all_procs
+                if default_enabled(proc) && !is_driver_thread_proc(proc)
+                    avoid = true
+                    break
+                end
+            end
+        end
+        sched.avoid_driver = avoid
+    end
+    return sched.avoid_driver
+end
+
 function datadeps_schedule_task(sched::RoundRobinScheduler, state::Union{DataDepsState,Nothing}, all_procs, all_scope, task_scope, spec::DTaskSpec, task::DTask)
-    # The rotation may have been advanced over a longer processor list than
-    # this one: the AOT JIT fallback is one instance shared by every partition
-    # of the sequential hierarchical path, and a user's instance can be reused
-    # across regions with different scopes.
     proc_idx = mod1(sched.proc_idx, length(all_procs))
     our_proc = all_procs[proc_idx]
     if task_scope === all_scope
@@ -616,9 +651,16 @@ function datadeps_schedule_task(sched::RoundRobinScheduler, state::Union{DataDep
         # `InvalidScope` and the compatibility check is skippable; all that
         # remains of `proc_in_scope(proc, DefaultScope())` is its lone
         # `DefaultEnabledTaint`, i.e. `default_enabled(proc)`.
-        while !default_enabled(our_proc)
+        # Under uniform execution the driver thread is skipped as well (see
+        # `is_driver_thread_proc`), unless the list holds nothing else (one thread per
+        # rank), where skipping would funnel every task to one rank. A task with a
+        # scope of its own keeps whatever it names.
+        avoid = roundrobin_avoid_driver!(sched, all_procs)
+        skipped = 0
+        while !default_enabled(our_proc) || (avoid && skipped < length(all_procs) - 1 && is_driver_thread_proc(our_proc))
             proc_idx = mod1(proc_idx + 1, length(all_procs))
             our_proc = all_procs[proc_idx]
+            skipped += 1
         end
     else
         if isa(constrain(task_scope, all_scope), InvalidScope)

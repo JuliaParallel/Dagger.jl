@@ -378,6 +378,98 @@ hooks — `Dagger.mpi_device_direct`, `Dagger.mpi_device_sync`,
 `Dagger.mpi_library_gpu_aware`, and `Dagger.mpi_remap_space` — are overridable
 per backend for advanced setups.
 
+## Skipping tasks a rank takes no part in (owner elision)
+
+Under SPMD every rank plans every task, including tasks it neither runs nor owns
+data for. `Dagger.elide_foreign_tasks!(true)` lets such a rank skip the thunk,
+scheduling and placeholder execution of a task (it only takes the task id, so ids
+and tags stay equal on every rank). It is off by default, and every rank must set
+it to the same value at the same point of the program; changing it waits for the
+tasks already submitted.
+
+A CPU task is eligible when its result type proves host storage, its owner is
+known at submission, it has no explicit tag, and this rank owns none of its
+arguments. A rank scope supplies the owner; an unscoped task can use deterministic
+placement at submission. Placement uses the scheduler's registered processors,
+option defaults, and function/argument compatibility checks. GPU processors and
+custom result types retain the normal metadata exchange. A rank-wide CPU scope
+still permits execution on a free thread of that rank.
+
+Elision applies to root-task submissions through the ordinary queue and
+`spawn_bulk`. Tasks inside Datadeps regions and inside other tasks are never
+elided, and neither are tasks of another communicator or tasks submitted while
+`check_uniformity!(true)` is on.
+
+The consequence to be aware of: the owner of an elided task reports only
+failures. A rank that never fetches the task or consumes its result does not wait
+for it and does not notice that it finished or failed; a rank that does consume
+it sees the owner's error.
+The task and its result handles retain that failure for repeated fetches, including
+after elision is disabled. Failure state is released when its last handle dies.
+
+## Measuring elision and metadata traffic
+
+The counters are cumulative and local to each MPI process. Reset them at the
+same program point on every rank, run a phase, and inspect each rank's result:
+
+```julia
+Dagger.reset_elision_stats!()
+Dagger.reset_traffic_stats!()
+# Submit and await the phase here on every rank.
+placement = Dagger.elision_stats()
+traffic = Dagger.traffic_stats()
+if MPI.Comm_rank(MPI.COMM_WORLD) == 0
+    @show placement traffic  # Rank 0's counters; inspect other ranks as needed.
+end
+```
+
+`elision_stats()` reports `elided`, `own_task`, and the reasons submissions kept
+ordinary planning, such as `no_owner_known`, `return_type_not_concrete`,
+`syncdeps_or_restore`, and `not_applicable`. Decisions are counted during root
+preparation, preplacement, or launch while elision is enabled; the function's
+docstring lists every reason.
+
+`traffic_stats()` reports `rx_msgs`, `rx_bytes`, `tx_msgs`, and `tx_bytes` for
+serialized values, statuses, failures, and metadata, including argument readiness.
+Receive counters include point-to-point and relay messages; send counters cover
+metadata broadcasts originated or forwarded through the tree. Direct
+point-to-point sends are excluded, so send and receive totals are asymmetric.
+Raw array payload transfers are excluded from both. A single-rank communicator
+has no inter-rank traffic. These diagnostics return `nothing` for other
+accelerations.
+### Omitting foreign submissions
+
+For a task that this rank would elide, `Dagger.skip_tasks!(n)` can replace `n`
+consecutive submissions entirely. All ranks must agree on the same task positions;
+each position is either submitted or skipped on every rank. For example, run this
+at the root task on every rank:
+
+```julia
+Dagger.check_uniformity!(false)
+Dagger.elide_foreign_tasks!(true)
+for k in 1:7
+    if MPI.Comm_rank(MPI.COMM_WORLD) == 0
+        Dagger.@spawn scope=Dagger.scope(mpi_rank=0) return_type=Int identity(k)
+    else
+        Dagger.skip_tasks!(1)
+    end
+end
+Dagger.elide_foreign_tasks!(false)  # Wait for this phase before changing modes.
+Dagger.check_uniformity!(true)
+```
+
+A skipped task must have a concrete host result type and a known CPU owner, no
+explicit tag, and no argument data owned by the skipping rank. Its result must
+never be fetched or used on that rank: skipping creates no placeholder, and
+failure notifications for skipped ids are discarded. Callbacks, dependencies,
+and other options that require the rank to participate make skipping invalid.
+These task eligibility conditions are the caller's responsibility.
+
+Positive counts require enabled elision, disabled collective uniformity checks,
+the world communicator, and an ordered root-task call. Counts must fit the
+remaining MPI tag range. Invalid calls leave task ids and eager initialization
+unchanged; zero does nothing. Other accelerations treat skipping as a no-op.
+
 ## Collecting and fetching results
 
 `collect(DA)` performs a deterministic, rank-uniform gather: it returns the full
@@ -423,6 +515,30 @@ work and `speeds=[...]` (one number per rank): the plan then equalises
 `move_cost` and `horizon` make a move pay for itself: a chunk moves only if the
 time it saves over `horizon` steps exceeds the time the move takes.
 [`Dagger.rebalance_loads`](@ref) gives the per-rank times a plan predicts.
+### Collectives for the driver
+
+Do not call blocking MPI collectives (`MPI.Allgather`, `MPI.Barrier`, ...) from
+the driver while Dagger tasks may be in flight: the call parks an OS thread
+inside MPI, where it runs no relay and reaches no GC safepoint, and across nodes
+this can deadlock the whole rank. Dagger's versions post the non-blocking
+request and wait for it with `MPI.Test` and `yield`. Each is called by every
+rank, in the same order, and works without MPI as the one-process case.
+
+- [`Dagger.barrier`](@ref)`()`
+- [`Dagger.bcast`](@ref)`(x; root)`: the value of `root` on every rank
+- [`Dagger.gather`](@ref)`(x; root)` and [`Dagger.allgather`](@ref)`(x)`: the
+  contributions of all ranks, in rank order, on `root` or on every rank
+- [`Dagger.scatter`](@ref)`(xs; root)` and [`Dagger.alltoall`](@ref)`(xs)`: one
+  element per rank is sent to that rank
+- [`Dagger.reduce_to`](@ref)`(op, x; root)` and [`Dagger.allreduce`](@ref)`(op, x)`:
+  the contributions folded with `op` in rank order (identical bits everywhere)
+
+Values may be anything that serializes; sizes may differ between ranks and
+contributions may be empty. The reductions gather the (small) contributions and
+fold them locally, so `op` can be any Julia function. MPI requires every rank to
+start the collectives of a communicator in the same order, so two tasks that
+communicate at the same time need different communicators (`MPI.Comm_dup`),
+passed as `comm=`.
 
 ## Testing MPI code
 
@@ -445,6 +561,105 @@ julia --project=test/mpi/env test/mpi/run.jl 4 2 test/mpi/cpu.jl
 # CUDA GPU suite, 2 ranks
 julia --project=test/cudaenv test/mpi/run.jl 2 2 test/mpi/cuda.jl
 ```
+
+## Rank-local task graphs
+
+Rank-local graphs require an MPI tag limit of at least `2^22 - 1`.
+
+Under SPMD every rank plans every task. When a phase of a program has a
+data-dependent amount of work that differs per rank (building a local tree, say), the
+shared graph forces all ranks to plan all of it, and the task counts have to agree.
+[`Dagger.with_rank_local`](@ref) runs a block whose tasks only the calling rank plans
+and runs; the other ranks never see them:
+
+```julia
+sums = Dagger.with_rank_local() do
+    # a different number of tasks on every rank is fine here
+    fetch.([Dagger.@spawn(sum(local_pieces[i])) for i in 1:length(local_pieces)])
+end
+```
+
+[`Dagger.per_rank`](@ref)`(f, T)` hands the result over to the shared graph: every
+rank runs `f()` as a rank-local graph and gets a vector with one shared chunk per
+rank, owned by that rank. `T` is the element type of the result and must be given
+by the caller; it is checked against the actual local value. The returned chunks
+retain each owner's concrete type, domain, processor, memory space and scope.
+Every rank receives the same error if any producer fails or returns an invalid result;
+all producer reports are drained before shared planning can resume. Returning a chunk
+from another communicator directly is invalid: return a result of the rank-local graph.
+
+Rules for data crossing the two graphs:
+
+- A rank-local task may read a chunk of the shared graph that this rank owns, in place.
+  Datadeps also accepts these owned chunks and their views: its graph-local
+  metadata retains the original storage, so aliases with the original array
+  and region-end writes stay coherent without a WORLD collective.
+- A shared task cannot read a rank-local chunk; use `per_rank`. This is an error.
+- A rank-local task cannot read a chunk owned by another rank. This is an error.
+- A scope `Dagger.scope(mpi_rank=me)` inside a rank-local block means this rank's
+  processors of that graph; a scope naming another rank matches nothing.
+- The graph is selected through the task-local acceleration, so tasks started with
+  `Threads.@spawn` inside the block do not belong to it.
+
+## Group task graphs
+
+[`Dagger.with_group`](@ref)`(f, comm)` is the same idea for a communicator of `k` ranks
+(made by the application with `MPI.Comm_split` or `MPI.Comm_create_group`): only its members
+plan and run the tasks of the block, with their own task ids, so planning per rank does
+not grow with the total number of tasks. Every member runs the same program inside the block.
+The first use of a communicator is collective over its members.
+[`Dagger.per_group`](@ref)`(f, comm, T)` is `per_rank` on `comm`, and `per_rank` is
+`per_group` on the world. Data crosses between groups under the rules of rank-local graphs:
+only a process that is a member of both and owns the chunk reads it, in place.
+
+Each group runs a broadcast relay on a duplicate of its communicator. Call
+[`Dagger.free_group!`](@ref)`(comm)` (collective, after the group's tasks are done and before
+freeing `comm`) to stop it and free the duplicate; a chunk of a freed group cannot be fetched
+any more (an error). A group costs a communicator and a relay task, so a group graph is worth
+it when many ranks would otherwise plan each other's tasks, not for a few ranks. The ids of a
+group's task and generic reference ids are limited to at most `2^22 - 1` per group,
+because transmitted tags retain 22 bits. Group graphs also require an MPI tag limit
+of at least `2^22 - 1`; the counter stops below `MPI.tag_ub() - 1` to reserve the
+top two tags for framework agreement and setup. Exhaustion is an error; free the group and start a new one.
+The first use of a communicator exchanges a small message with
+every member on the tag `MPI.tag_ub() - 1` of `comm`; the application must not use that tag on it.
+Uniformity checks are off inside groups, and a task of the world cannot read a group chunk.
+
+## Task priority and the rank gate
+
+The task option `priority` (an `Int`, default 0) orders tasks that wait for the same
+processor: a higher priority runs first. It is a hint for the critical path of an algorithm, not a
+guarantee, and a running task is never preempted.
+
+Under MPI no task waits for a processor: every ready task starts at once as a Julia task and the Julia
+scheduler runs them first come first served, so a flood of long tasks delays a small urgent task
+submitted after it by the whole backlog. [`Dagger.mpi_rank_gate!`](@ref)`(true)` turns on a gate in
+front of the function of every task a rank runs: at most `cap - reserve` ordinary tasks run at once
+(`cap` defaults to the number of default threads, `reserve` to 1), tasks with `priority > 0` may also use
+the reserved slot, and waiting tasks get slots by priority, then arrival. A task holds a slot only while
+its function computes; while it waits for another task (`fetch`, `wait`) it gives the slot back. The gate
+is off by default and costs about `1/cap` of the throughput of ordinary tasks, because one slot is kept free.
+
+## Delegating tasks to idle ranks
+
+With one task per tile, a rank that owns many ready tasks queues work while other ranks idle: ranks
+move data, not ready tasks. [`Dagger.enable_delegation!`](@ref)`()` (collective, before the first lendable
+task) lets the owner of a task lend its *execution* to an idle rank when the task is spawned with
+`lend=true`. The owner keeps everything else: the result stays a chunk of the owner, ids and tags do not change,
+and an exception on the thief comes back to the owner as the task's failure.
+
+`lend=true` is a promise that the task is pure: no writes to its arguments or to globals, no `spawn`, no chunk
+creation, no collectives. The thief runs the function on serialized copies of the arguments, so function and
+arguments must serialize; this is not checked. Tasks with a scope, a compute scope or a tag (Datadeps tasks) are
+never lent. `slots` limits how many lendable tasks a rank runs at once, and `max_bytes` keeps tasks with large
+arguments at home. [`Dagger.disable_delegation!`](@ref) undoes it (collective); tasks still lent at that moment
+fail with an error.
+
+A signature default such as `Dagger.@option :lend f(Int) = true` makes the same purity
+promise; an explicit `lend=false` overrides it.
+
+`max_bytes` estimates storage of positional and keyword argument values, including
+isbits values. It excludes the function and serialization framing.
 
 ## Limitations and tips
 

@@ -883,7 +883,7 @@ function share_equal_scope(cache, scope)
     return scope
 end
 
-function distribute_task!(queue::DataDepsTaskQueue, state::DataDepsState, all_procs, all_scope, spec::DTaskSpec{typed}, task::DTask, fargs, proc_to_scope_lfu, write_num::Int; proc::Union{Processor,Nothing}=nothing, ownership=nothing) where typed
+function distribute_task!(queue::DataDepsTaskQueue, state::DataDepsState, all_procs, all_scope, spec::DTaskSpec{typed}, task::DTask, fargs, proc_to_scope_lfu, write_num::Int; proc::Union{Processor,Nothing}=nothing, ownership=nothing, pre_proc=nothing) where typed
     @specialize spec fargs
 
     if typed
@@ -896,7 +896,9 @@ function distribute_task!(queue::DataDepsTaskQueue, state::DataDepsState, all_pr
     timing = hier_timing_enabled()
     tm = timing ? time_ns() : UInt64(0)
 
-    task_scope = @something(spec.options.compute_scope, spec.options.scope, DefaultScope())
+    task_scope = localize_scope(current_acceleration(),
+        @something(spec.options.compute_scope, spec.options.scope, DefaultScope()))
+    proc = pre_proc === nothing ? proc : pre_proc
     if proc === nothing
         # No AOT placement for this task; schedule it JIT
         our_proc = datadeps_schedule_task(queue.scheduler, state, all_procs, all_scope, task_scope, spec, task)

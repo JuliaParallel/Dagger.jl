@@ -337,4 +337,5 @@ end
     end
 
     include("compat_api.jl")
+    include("category_registry.jl")
 end

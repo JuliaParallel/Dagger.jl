@@ -114,3 +114,51 @@ rebalance_plan
 rebalance_loads
 owner_rank
 ```
+
+## MPI Diagnostics
+
+```@docs
+elision_stats
+reset_elision_stats!
+traffic_stats
+reset_traffic_stats!
+```
+
+## MPI Submission Control
+
+```@docs
+elide_foreign_tasks!
+elide_task!
+skip_tasks!
+```
+
+## Collective Functions (SPMD, cooperative under MPI)
+```@docs
+barrier
+bcast
+gather
+allgather
+allgather_tasks
+scatter
+alltoall
+allreduce
+reduce_to
+```
+
+## MPI Task Graph Functions
+```@docs
+with_rank_local
+per_rank
+with_group
+per_group
+free_group!
+with_acceleration
+```
+
+## MPI Scheduling Functions
+```@docs
+mpi_rank_gate!
+enable_delegation!
+disable_delegation!
+delegation_stats
+```

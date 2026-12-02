@@ -89,7 +89,7 @@ isremotehandle_type(::Type{<:ChunkView}) = true
 # Chunk gives it a false origin space. In particular, a GPU parent can then be
 # cached as a temporary CPU copy of itself and freed at the end of the region.
 # Keep the original handle and its backing chunk's space on every acceleration.
-datadeps_arg_wrap(arg::ChunkView) = arg
+datadeps_arg_wrap(arg::ChunkView) = localize_datadeps_arg(current_acceleration(), arg)
 
 # ChunkView is a remote handle: its move_rewrap accesses the underlying chunk
 # remotely itself, so dispatch directly from the caller
