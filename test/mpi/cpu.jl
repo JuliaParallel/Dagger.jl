@@ -27,8 +27,8 @@
 #
 # GPU coverage lives in test/mpi/cuda.jl (CUDA) and test/mpi/rocm.jl (ROCm).
 #
-# Known gaps (not tested): NaiveScheduler/UltraScheduler use rank-local cost
-# measurements and are not deterministic across ranks.
+# Known gap (not tested): UltraScheduler uses rank-local cost measurements.
+# NaiveScheduler uses canonical task-ID rotation under uniform execution.
 #
 # Run: mpiexec -n 4 julia --project --threads=2 test/mpi/cpu.jl
 
@@ -54,6 +54,7 @@ const accel = Dagger.current_acceleration()
 
 include("broadcast.jl")
 include("receive.jl")
+include("naive_scheduler.jl")
 
 mpi_procs() = sort(collect(Dagger.get_processors(MPIExt.MPIClusterProc(comm)));
                    by=p->(p.rank, Dagger.short_name(p)))

@@ -1,4 +1,26 @@
+struct ViewTestMemorySpace <: Dagger.MemorySpace
+    owner::Int
+    device::Symbol
+end
+struct ViewTestArray{T} <: AbstractVector{T}
+    data::Vector{T}
+    space::ViewTestMemorySpace
+end
+Base.size(x::ViewTestArray) = size(x.data)
+Base.getindex(x::ViewTestArray, i::Int) = x.data[i]
+Dagger.memory_space(x::ViewTestArray) = x.space
+
 @testset "Memory Spaces" begin
+    @testset "SubArray memory spaces" begin
+        cpu = zeros(8)
+        @test Dagger.memory_space(view(cpu, 2:6)) == Dagger.memory_space(cpu)
+        @test Dagger.memory_space(view(view(cpu, 2:6), 2:3)) == Dagger.memory_space(cpu)
+        space = ViewTestMemorySpace(1, :test_device)
+        custom = ViewTestArray(zeros(8), space)
+        @test Dagger.memory_space(custom) === space
+        @test Dagger.memory_space(view(custom, 2:6)) === space
+        @test Dagger.memory_space(view(view(custom, 2:6), 2:3)) === space
+    end
     @testset "Object Queries" begin
         # OSProc
         x = 123

@@ -72,6 +72,7 @@ if USE_GPU
     tests = [
         ("GPU", "gpu.jl"),
         ("Array - Stencils", "array/stencil.jl"),
+        ("Array - FFT", "array/fft.jl"),
     ]
 end
 if USE_FINCH

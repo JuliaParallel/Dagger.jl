@@ -759,6 +759,7 @@ function _memory_spans(a::StridedAliasing{T,N,S}, spans, ptr, dim) where {T,N,S}
 
     return spans
 end
+memory_space(x::SubArray) = memory_space(parent(x))
 """
     data_address(x::DenseArray) -> UInt64
 

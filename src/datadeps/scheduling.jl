@@ -42,22 +42,57 @@ end
 
 struct NaiveScheduler <: DataDepsScheduler end
 Base.similar(::NaiveScheduler) = NaiveScheduler()
-function datadeps_schedule_task(sched::NaiveScheduler, state::DataDepsState, all_procs, all_scope, task_scope, spec::DTaskSpec, task::DTask)
-    raw_args = map(arg->tochunk(value(arg)), spec.fargs)
-    our_proc = remotecall_fetch(1, all_procs, raw_args) do all_procs, raw_args
-        Sch.init_eager()
-        sch_state = Sch.EAGER_STATE[]
+# Cost metadata for a dependency that has not executed yet. Its location is
+# unknown; carry its inferred result type without fetching an unlaunched task.
+struct NaiveTaskResultType
+    type::Type
+end
+chunktype(arg::NaiveTaskResultType) = arg.type
 
-        @lock sch_state.lock begin
-            # Calculate costs per processor and select the most optimal
-            # FIXME: This should consider any already-allocated slots,
-            # whether they are up-to-date, and if not, the cost of moving
-            # data to them
-            procs, costs = Sch.estimate_task_costs(sch_state, all_procs, nothing, raw_args)
-            return first(procs)
-        end
+function _naive_costed_processor(candidates, raw_args)
+    Sch.init_eager()
+    sch_state = Sch.EAGER_STATE[]
+    @lock sch_state.lock begin
+        sig = Sch.signature(first(raw_args), @view raw_args[2:end])
+        # The current estimator consumes task-shaped Argument inputs; passing
+        # bare chunks loses positions and the former four-argument API is gone.
+        ranked, _ = Sch.estimate_task_costs(sch_state, candidates, (;inputs=raw_args); sig)
+        return first(ranked)
     end
-    return our_proc
+end
+function datadeps_schedule_task(sched::NaiveScheduler, state::DataDepsState, all_procs, all_scope, task_scope, spec::DTaskSpec, task::DTask)
+    candidate = nothing
+    count = 0
+    for proc in all_procs
+        proc_in_scope(proc, task_scope) || continue
+        candidate = proc
+        count += 1
+    end
+    count == 0 && throw(Sch.SchedulingException("No processors available, try widening scope"))
+    count == 1 && return candidate
+    candidates = filter(proc -> proc_in_scope(proc, task_scope), all_procs)
+    if uniform_execution()
+        # Datadeps canonically orders all_procs before planning; filtering keeps
+        # that order. Rank-local pressure, transfer sizes, and random cost ties
+        # cannot drive an SPMD choice. Use the framework's task-id rotation.
+        return candidates[mod1(task.uid, length(candidates))]
+    end
+
+    raw_args = Argument[]
+    sizehint!(raw_args, length(spec.fargs))
+    for arg in spec.fargs
+        data, _ = unwrap_inout(value(arg))
+        metadata = if data isa DTask && !isready(data)
+            NaiveTaskResultType(data.metadata.return_type)
+        else
+            resolved = data isa DTask ? fetch(data; raw=true) : data
+            tochunk(resolved)
+        end
+        push!(raw_args, Argument(ArgPosition(arg.pos), metadata))
+    end
+    # Cost state lives on the scheduler worker; avoid a self-remotecall.
+    return myid() == 1 ? _naive_costed_processor(candidates, raw_args) :
+           remotecall_fetch(_naive_costed_processor, 1, candidates, raw_args)
 end
 
 struct UltraScheduler <: DataDepsScheduler
