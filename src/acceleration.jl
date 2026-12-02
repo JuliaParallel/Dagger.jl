@@ -2,6 +2,9 @@ const ACCELERATION = TaskLocalValue{Acceleration}(() -> DistributedAcceleration(
 
 current_acceleration() = ACCELERATION[]
 
+# Scheduler roots must not consume an SPMD graph id on only one rank.
+eager_root_id(::Acceleration) = Threads.atomic_add!(LOCAL_ID_COUNTER, 1)
+
 default_processor(::DistributedAcceleration) = OSProc(myid())
 default_processor(accel::DistributedAcceleration, x) = default_processor(accel)
 default_processor() = default_processor(current_acceleration())

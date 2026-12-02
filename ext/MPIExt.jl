@@ -4275,12 +4275,12 @@ function Dagger.skip_tasks!(accel::MPIAcceleration, n::Integer)
     accel.comm == MPI.COMM_WORLD || throw(ArgumentError("`Dagger.skip_tasks!` is only supported for the world communicator"))
     current_task() === Base.roottask && !Dagger.in_task() ||
         throw(ConcurrencyViolationError("`Dagger.skip_tasks!` requires ordered root submissions"))
-    # Validate before initialization too: the eager scheduler consumes one id.
+    # Validate before initialization too; eager roots use a disjoint local id.
     # Normalize only after bounding n, so every Integer width is accepted and
     # an oversized BigInt cannot overflow either conversion or the counter.
     initialize = Dagger.Sch.EAGER_STATE[] === nothing
     counter = Dagger.ID_COUNTER[]
-    remaining = MPI.tag_ub() - counter - Int(initialize)
+    remaining = MPI.tag_ub() - counter
     counter > 0 && n <= remaining || throw(ArgumentError("skipped task ids exceed the MPI tag range"))
     count = Int(n)
     initialize && Dagger.Sch.init_eager()
@@ -4694,6 +4694,7 @@ end
 # 2^31 - 1 (a tag is a C `int`), and the ids of a rank-local graph start at 2^31.
 const MPI_LOCAL_ID_BASE = 1 << 31
 const MPI_LOCAL_ID_COUNTER = Threads.Atomic{Int}(MPI_LOCAL_ID_BASE)
+
 
 function Dagger.eager_next_id(accel::MPIAcceleration)
     accel.comm == MPI.COMM_WORLD && return Dagger.eager_next_id()
