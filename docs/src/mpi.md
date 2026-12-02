@@ -82,7 +82,7 @@ julia --project test/mpi/run.jl 4 4 my_program.jl
 
 ## The SPMD execution model
 
-Under MPI, **all ranks execute the same code**. When you write:
+Under MPI, **all ranks execute the same code that plans MPI work**. When you write:
 
 ```julia
 Dagger.accelerate!(:mpi)
@@ -130,6 +130,25 @@ acceleration runs uniformly (e.g. MPI); otherwise it is a no-op that returns
     data uniformly (e.g. seed RNGs identically on all ranks, or generate on one
     rank and let Dagger distribute it), and let *scopes* — not `if rank == …` —
     express where work should run.
+
+### Rank-local eager tasks
+
+An eager task can opt out of MPI execution with
+`Dagger.@spawn acceleration=Dagger.DistributedAcceleration() f(args...)`.
+It runs on a local processor outside the MPI scheduling protocol, so ranks may
+submit different numbers of these tasks. The same option can be applied with
+`Dagger.with_options(; acceleration=Dagger.DistributedAcceleration()) do ... end`.
+Children spawned inside a rank-local task also use local execution and do not
+change the IDs used by later uniform MPI tasks.
+
+A rank-local task may consume an MPI result already owned by its rank. It must
+not consume an MPI result owned by another rank: moving that result would require
+matching MPI operations on ranks that did not submit the local task. MPI work
+afterwards must still be planned uniformly on every rank.
+
+This task option applies to eager tasks. It does not make an enclosing
+`spawn_datadeps` region rank-local: a region planned under MPI acceleration still
+requires uniform submission and dependency planning on every rank.
 
 ## A first example
 
@@ -198,6 +217,19 @@ with rank information:
   actually run on.
 - `MPIMemorySpace` — a rank-stamped [memory space](data-management.md)
   (CPU RAM, or device VRAM) used to track where data resides.
+
+An MPI CPU task whose scope permits every default-pool thread of its rank can
+run on any free default-pool thread when its function and arguments are also
+compatible with every CPU thread. A scope or extension compatibility predicate
+that excludes any of those threads keeps the task on the scheduler's selected
+thread. `Dagger.task_processor()`
+reports the MPI processor for the thread executing that query; a migratable task
+can observe a different thread after yielding. Interactive threads remain outside
+the CPU processor pool.
+
+MPI activation leaves process allocator settings unchanged. Applications that
+want glibc to retain freed tile buffers can explicitly call `Dagger.tune_malloc!()`;
+the setting applies to the whole process and persists after MPI deactivation.
 
 You can enumerate the processors of the cluster (useful for building scopes):
 
@@ -368,6 +400,29 @@ result = fetch(t; local_only=true)   # the value on rank 1, `nothing` elsewhere
 
 Guard rank-specific output (printing, file writes) with
 `if MPI.Comm_rank(comm) == 0`.
+
+### Rebalancing chunks between ranks
+
+A chunk's data lives on the rank that owns it, so work that is bound to a chunk
+cannot move by itself. When the cost of the chunks drifts apart over time (for
+example the partitions of a simulation), [`Dagger.rebalance`](@ref)`(chunks, costs)`
+moves chunks between ranks. It is collective: every rank passes the same chunks
+and the same `costs` (one number per chunk, equal on all ranks), computes the
+same deterministic plan ([`Dagger.rebalance_plan`](@ref), which can also be
+called on its own) and returns the chunks to use from now on. Tasks bound to a
+chunk then use `scope=Dagger.scope(mpi_rank=Dagger.owner_rank(chunk))`. A move
+copies the data, so call it only when the imbalance is worth that; `tolerance`
+(default 1.05) is how far the most loaded rank may exceed the mean before
+anything moves.
+
+Three further options cover common cases. An element of `chunks` can be a tuple
+or vector of chunks that must stay together (all of them have the same owner and
+move as a unit; one cost per group). If ranks differ in speed, pass the costs as
+work and `speeds=[...]` (one number per rank): the plan then equalises
+`work / speed`, so a rank of half the speed ends with about half the work.
+`move_cost` and `horizon` make a move pay for itself: a chunk moves only if the
+time it saves over `horizon` steps exceeds the time the move takes.
+[`Dagger.rebalance_loads`](@ref) gives the per-rank times a plan predicts.
 
 ## Testing MPI code
 

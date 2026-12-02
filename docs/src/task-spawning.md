@@ -32,6 +32,17 @@ it'll be passed as-is to the function `f` (with some exceptions).
     This default can be controlled by specifying [`Options`](@ref Dagger.Options) (more details can be found under [Task and Scheduler options](@ref)).
     The section [Changing the thread occupancy](@ref) shows a runnable example of how to achieve this.
 
+## Calls with many arguments
+
+`Dagger.@spawn` uses typed submission for calls with up to eight positional
+arguments. Wider calls use untyped submission to reduce compilation when a
+variable-length splat introduces new argument counts. Both paths preserve task
+options and dependency handling.
+
+For a wide call that benefits from typed submission after warmup, call
+`Dagger.typed_spawn(f, args...; kwargs...)` directly. To choose untyped submission
+explicitly at any argument count, call `Dagger.spawn(f, args...; kwargs...)`.
+
 ## Options
 
 The [`Options`](@ref Dagger.Options) struct in the second argument position is
@@ -332,6 +343,33 @@ In comparison, the `outer_low_occupancy` snippet should show results like this:
   0.117239 seconds (87.95 k allocations: 5.372 MiB)
 ```
 
+## Loops of many cheap iterations
+
+A task costs on the order of 100 us, so a task per iteration of a loop with
+cheap iterations spends its time in the scheduler. [`Dagger.dynamic_for`](@ref)
+runs `f(i, args...)` for `i in 1:n` as a few self-scheduling worker tasks (one
+per thread by default): each worker takes the next chunk of indices from a
+shared atomic counter until none are left, so the scheduler is entered once per
+worker however many chunks there are. `args` are ordinary task arguments, so a
+`DTask` among them is waited for before any worker starts.
+[`Dagger.dynamic_for_async`](@ref) returns the worker tasks instead of waiting.
+
+```julia
+using Dagger
+
+out = zeros(1000)
+Dagger.dynamic_for(1000, out) do i, out
+    out[i] = sqrt(i)
+end
+```
+
+All workers share the counter, so they must run in one process. The default
+scope is the current worker's processors; under MPI pass a scope inside one
+rank, e.g. `scope=Dagger.scope(mpi_rank=r)`. [`Dagger.dynamic_reduce`](@ref)
+reduces `f(i, args...)` with an operator in a fixed combination order, so a
+floating-point result does not depend on the number of workers or on timing
+for a fixed chunk size. The default chunk size depends on the worker count.
+
 ## Different ways to spawn tasks
 
 Beyond the standard function call syntax `Dagger.@spawn f(args...)`, Dagger also supports several other convenient ways to spawn tasks, mirroring Julia's own syntax variations.
@@ -479,3 +517,49 @@ nt2_task = Dagger.@spawn (;a=1, b=3)
 getprop_task_from_dtask = Dagger.@spawn nt2_task.b
 @assert fetch(getprop_task_from_dtask) == fetch(nt2_task).b
 ```
+
+## Light tasks
+
+`Dagger.@spawn` does a lot for each task: it picks a processor, applies scopes
+and options, moves data and works across workers. For many tiny tasks in one
+process (a few microseconds of work each) that overhead dominates. `Dagger.@light`
+is an additive, opt-in alternative for exactly that case. It returns a
+[`LightTask`](@ref) that is handed to Julia's own scheduler once its
+dependencies are done.
+
+```julia
+using Dagger
+
+a = Dagger.@light sum(1:10)
+b = Dagger.@light a + 1          # `a` is a dependency and is passed as its value
+c = Dagger.@light a * b
+@assert fetch(c) == 55 * 56
+
+# `DTask`s can be dependencies of light tasks
+d = Dagger.@spawn sum(1:10)
+e = Dagger.@light d + 1
+@assert fetch(e) == 56
+
+# A light task can be turned into a `DTask`
+@assert fetch(Dagger.light_to_dtask(c)) == 55 * 56
+```
+
+A light task has no scopes, options, processors, chunks, Datadeps, logging
+events or cancellation, and it does not work with MPI or multiple workers: it
+always runs in the process that created it. Use `Dagger.@spawn` whenever you
+need any of those. Keyword arguments are not supported (wrap the call in a
+closure). The arguments are evaluated when `@light` is called, so mutating an
+array argument afterwards is visible to the task, as with `Threads.@spawn`.
+
+A failure in a light task (or in a `DTask` it depends on) is rethrown by
+`fetch`, and fails the light tasks that depend on it.
+
+A light task body runs as an ordinary Julia task on the default thread pool. It
+may spawn further light tasks and may block cooperatively (`wait`, `fetch`,
+`sleep`, locks), also on one thread. It must not busy-wait for another task to
+make progress, because that keeps the thread the other task needs.
+
+A `DTask` may `wait` or `fetch` a light task: while it waits it hands its
+processor back, as `wait` on a `DTask` does, so the tasks the light task depends
+on can run on it. `Dagger.light_to_dtask` is the other direction: it waits for
+the light task in the calling task and then creates a `DTask` holding its value.

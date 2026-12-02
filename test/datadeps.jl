@@ -1,6 +1,6 @@
 import Dagger: ChunkView, Chunk, AbstractAliasing, MemorySpace, ArgumentWrapper
 import Dagger: aliasing, memory_space
-using LinearAlgebra, Graphs
+using LinearAlgebra, Graphs, Random
 using SparseArrays
 
 @testset "Dependency memo stores a single variant without a vector" begin
@@ -83,6 +83,248 @@ end
         end
     finally
         Dagger.HIER_TIMING[] = old_timing
+    end
+end
+
+@testset "Overlapping timing scopes leave session policy unchanged" begin
+    old = (Dagger.HIER_TIMING[], Dagger.HIER_TIMING_REPORT[])
+    try
+        Dagger.datadeps_timing!(false; report=true)
+        a_started = Channel{Nothing}(1); b_started = Channel{Nothing}(1)
+        a_exit = Channel{Nothing}(1); b_exit = Channel{Nothing}(1)
+        a = @async Dagger.with_datadeps_timing() do
+            put!(a_started, nothing)
+            take!(a_exit)
+        end
+        take!(a_started)
+        b = @async Dagger.with_datadeps_timing() do
+            put!(b_started, nothing)
+            take!(b_exit)
+        end
+        take!(b_started)
+        # Exit in creation order, which breaks independent save/restore pairs.
+        put!(a_exit, nothing); fetch(a)
+        put!(b_exit, nothing); fetch(b)
+        @test !Dagger.HIER_TIMING[]
+        @test Dagger.HIER_TIMING_REPORT[]
+    finally
+        Dagger.datadeps_timing!(old[1]; report=old[2])
+    end
+end
+
+let old=(Dagger.HIER_TIMING[], Dagger.HIER_TIMING_REPORT[]), tsl=Dagger.TimespanLogging
+    Dagger.datadeps_timing!(false)
+    try
+@testset "Timing regions own their events" begin
+ tsl.steal_typed(Dagger.LogHierSlot)
+ entered=Channel{Int}(2)
+ release=[Channel{Nothing}(1),Channel{Nothing}(1)]
+ tasks=map(1:2) do i
+  @async Dagger.with_datadeps_timing() do
+   region=Dagger.HierTimingRegion(;report=false)
+   Dagger.with_hier_timing_region(region) do
+    Dagger.hier_log!(Dagger.LogHierSlot,0x01,Dagger.LogHierSlotId(:total),UInt64(i*17))
+    Dagger.hier_log!(Dagger.LogHierSection,0x01,Dagger.LogHierSectionId(:schedule),UInt64(i*23))
+    put!(entered,i);take!(release[i])
+    Dagger.report_hier_stats(1,1,1;planner=:flat)
+   end
+  end
+ end
+ try
+  take!(entered);take!(entered)
+  @test isempty(tsl.steal_typed(Dagger.LogHierSlot))
+  tsl._emit(Dagger.LogHierSlot,0x01,Dagger.LogHierSlotId(:total),UInt64(99))
+  put!(release[1],nothing);a=only(fetch(tasks[1]))
+  untouched=tsl.steal_typed(Dagger.LogHierSlot)
+  @test length(untouched)==1
+  !isempty(untouched) && @test first(untouched).data==99
+  put!(release[2],nothing);b=only(fetch(tasks[2]))
+  @test a.slot_count==b.slot_count==1
+  @test a.slot_ns==17 && b.slot_ns==34
+  @test a.section_tasks==b.section_tasks==1
+  @test a.sections.schedule==23 && b.sections.schedule==46
+ finally
+  for i in 1:2
+   istaskdone(tasks[i]) || put!(release[i],nothing)
+  end
+  foreach(wait,tasks)
+ end
+end
+@testset "Concurrent phase pairs stay separate" begin
+ E=tsl.event_type(Dagger.LogHierPhase)
+ events=E[
+  E(0x00,UInt64(10),Dagger.LogHierPhaseId(:flush,UInt(1)),nothing),
+  E(0x00,UInt64(20),Dagger.LogHierPhaseId(:flush,UInt(2)),nothing),
+  E(0x01,UInt64(30),Dagger.LogHierPhaseId(:flush,UInt(1)),nothing),
+  E(0x01,UInt64(50),Dagger.LogHierPhaseId(:flush,UInt(2)),nothing)]
+ @test Dagger._hier_phase_ns(events)[:flush]==50
+end
+    finally
+        Dagger.datadeps_timing!(old[1]; report=old[2])
+    end
+end
+
+@testset "Nested and inherited region caches restore ownership" begin
+ Dagger.with_datadeps_timing() do
+  a=Dagger.HierTimingRegion(;report=false);b=Dagger.HierTimingRegion(;report=false)
+  log(n)=Dagger.hier_log!(Dagger.LogHierSlot,0x01,Dagger.LogHierSlotId(:total),UInt64(n))
+  Dagger.with_hier_timing_region(a) do
+   log(1);fetch(Threads.@spawn log(2))
+   inner=Dagger.with_hier_timing_region(b) do
+    log(3);Dagger.report_hier_stats(1,1,1;planner=:flat)
+   end
+   @test inner.slot_count==1 && inner.slot_ns==3
+   log(4)
+   outer=Dagger.report_hier_stats(1,1,1;planner=:flat)
+   @test outer.slot_count==3 && outer.slot_ns==7
+  end
+  @test Dagger.hier_timing_region()===nothing
+ end
+end
+
+@testset "Empty planners each publish a timing report" begin
+    timings = Dagger.with_datadeps_timing() do
+        for hierarchical in (false, true)
+            Dagger.spawn_datadeps(;hierarchical) do
+                nothing
+            end
+        end
+    end
+    @test length(timings) == 2
+    @test map(s -> s.planner, timings) == [:flat, :hierarchical]
+    @test all(s -> s.ntasks == 0 && s.section_tasks == 0, timings)
+end
+
+@testset "Bounded timing loss is explicit" begin
+    capture = Dagger.with_datadeps_timing() do
+        region = Dagger.HierTimingRegion(;event_limit=2, report=false)
+        Dagger.with_hier_timing_region(region) do
+            for n in 1:4
+                Dagger.hier_log!(Dagger.LogHierSlot, 0x01, Dagger.LogHierSlotId(:total), UInt64(n))
+            end
+            @test length(region.slot) == 2
+            @test_logs (:warn, r"planning timing is incomplete") begin
+                Dagger.report_hier_stats(1, 1, 1; planner=:flat)
+            end
+        end
+    end
+    stats = only(capture)
+    @test !stats.complete && stats.dropped_events == 2
+    @test stats.slot_count == 2 && stats.slot_ns == 3
+    clean = Dagger.with_datadeps_timing() do
+        Dagger.spawn_datadeps(;hierarchical=false) do
+            nothing
+        end
+    end
+    @test only(clean).complete && only(clean).dropped_events == 0
+end
+
+function escaped_timing_child(unrelated)
+    entered = Channel{Nothing}(1)
+    release = Channel{Nothing}(1)
+    child = Ref{Task}()
+    captured = Dagger.with_datadeps_timing() do
+        child[] = @async begin
+            put!(entered,nothing)
+            take!(release)
+            Dagger.spawn_datadeps(;hierarchical=false) do
+                nothing
+            end
+        end
+        take!(entered)
+    end
+    @test isempty(captured)
+    if unrelated
+        other = Dagger.with_datadeps_timing() do
+            put!(release,nothing)
+            fetch(child[])
+        end
+        @test isempty(other)
+    else
+        put!(release,nothing)
+        fetch(child[])
+    end
+    @test isempty(captured)
+end
+@testset "Escaped children cannot mutate returned captures" begin
+    escaped_timing_child(false)
+    escaped_timing_child(true)
+end
+@testset "Joined children and active outer captures still collect" begin
+    captured = Dagger.with_datadeps_timing() do
+        @sync @async Dagger.spawn_datadeps(;hierarchical=false) do
+            nothing
+        end
+    end
+    @test length(captured) == 1
+    entered = Channel{Nothing}(1); release = Channel{Nothing}(1)
+    child = Ref{Task}(); inner = Ref{Vector{NamedTuple}}()
+    outer = Dagger.with_datadeps_timing() do
+        inner[] = Dagger.with_datadeps_timing() do
+            child[] = @async begin
+                put!(entered,nothing);take!(release)
+                Dagger.spawn_datadeps(;hierarchical=false) do
+                    nothing
+                end
+            end
+            take!(entered)
+        end
+        put!(release,nothing);fetch(child[])
+    end
+    @test length(outer) == 1
+    @test isempty(inner[])
+end
+
+@testset "Datadeps planning timing" begin
+    old = (Dagger.HIER_TIMING[], Dagger.HIER_TIMING_REPORT[])
+    A = zeros(4, 4); B = ones(4, 4)
+    two_copies!(; kw...) = Dagger.spawn_datadeps(; kw...) do
+        Dagger.@spawn copyto!(InOut(A), In(B))
+        Dagger.@spawn copyto!(InOut(B), In(A))
+    end
+    try
+        # Off: nothing is recorded
+        Dagger.datadeps_timing!(false)
+        two_copies!(; hierarchical=false)
+        @test isempty(Dagger.with_datadeps_timing(() -> nothing))
+
+        # One call: every region of the call, flat and hierarchical, in order, each with its own events
+        before = (Dagger.HIER_TIMING[], Dagger.HIER_TIMING_REPORT[])
+        timings = Dagger.with_datadeps_timing() do
+            two_copies!(; hierarchical=false)
+            # Processors on several workers: the hierarchical planner partitions
+            nprocs() > 1 && two_copies!(; hierarchical=true)
+        end
+        @test (Dagger.HIER_TIMING[], Dagger.HIER_TIMING_REPORT[]) == before
+        @test length(timings) == (nprocs() > 1 ? 2 : 1)
+        flat = first(timings)
+        @test flat.planner === :flat
+        @test flat.ntasks == 2 && flat.section_tasks == 2
+        @test keys(flat.sections) == Dagger.HIER_SECTIONS
+        @test sum(values(flat.sections)) > 0
+        @test flat.schedule_ns > 0
+        if nprocs() > 1
+            hier = last(timings)
+            @test hier.planner === :hierarchical
+            @test hier.ntasks == 2 && hier.section_tasks == 2
+            @test hier.prescan_ns > 0 && hier.schedule_ns > 0
+            @test sum(values(hier.sections)) > 0
+        end
+
+        # With `report=true`, each region logs its breakdown
+        @test_logs (:info, r"datadeps plan \(flat\): 2 tasks.*per task \(2 tasks\)"s) match_mode=:any begin
+            Dagger.with_datadeps_timing(; report=true) do
+                two_copies!(; hierarchical=false)
+            end
+        end
+
+        # Session switch
+        Dagger.datadeps_timing!(true; report=false)
+        two_copies!(; hierarchical=false)
+        @test Dagger.last_datadeps_timing().planner === :flat
+        @test Dagger.last_datadeps_timing().section_tasks == 2
+    finally
+        Dagger.HIER_TIMING[], Dagger.HIER_TIMING_REPORT[] = old
     end
 end
 
@@ -452,6 +694,38 @@ function test_move_rewrap_aliasing(obj, dest_space)
         end
     end
 end
+@testset "Repeated aliased argument restores its original mapping" begin
+    array = zeros(4, 4)
+    original = Dagger.tochunk(array)
+    other = Dagger.tochunk(transpose(array))
+    state = Dagger.DataDepsState()
+    task = Dagger.DTask(UInt(0), Dagger.ThunkFuture(), Dagger.DTaskMetadata(Nothing))
+    function track!(arg, modifier)
+        Dagger._populate_arg_deps!(state, state.scratch_args, state.scratch_deps,
+                                   arg, Dagger.ArgPosition(), ((modifier, true, false),), task)
+    end
+
+    track!(original, identity)
+    track!(other, identity)
+    # Transpose rebuilds a wrapper around its shared parent; it no longer acts
+    # as a leaf that replaces the parent's reverse mapping.
+    @test state.remote_arg_to_original[original] === original
+    @test state.remote_arg_to_original[other] === other
+
+    # A shared leaf slot can last have belonged to another argument. Set up
+    # that stale-map precondition explicitly, independently of wrapper layout.
+    # Repeating identity must refresh it even on a dependency-memo hit.
+    memo = state.dep_memo[original]
+    state.remote_arg_to_original[original] = other
+    track!(original, identity)
+    @test state.dep_memo[original] === memo
+    @test state.remote_arg_to_original[original] === original
+
+    state.remote_arg_to_original[original] = other
+    track!(original, UpperTriangular)
+    @test state.remote_arg_to_original[original] === original
+end
+
 @testset "Aliased Object Copying" begin
     nw = nprocs()
     spaces = [Dagger.CPURAMMemorySpace(w) for w in 1:nw]
@@ -1153,10 +1427,12 @@ function test_datadeps(;args_chunks::Bool,
     for proc in exec_procs
         @test proc in scope_procs
     end
-    for proc in scope_procs
-        proc == Dagger.ThreadProc(1, 1) && continue
-        @test proc in exec_procs
-    end
+    # The unpinned tasks may all finish on one eligible processor. Exercise
+    # each processor in the outer scope with an explicitly placed task.
+    scoped_procs = fetch.(Dagger.spawn_datadeps() do
+        [Dagger.@spawn scope=ExactScope(proc) Dagger.task_processor() for proc in scope_procs]
+    end)
+    @test scoped_procs == scope_procs
 
     # Inner Scope
     @test_throws Dagger.Sch.SchedulingException Dagger.spawn_datadeps() do
@@ -1291,7 +1567,7 @@ end
         for nt in (1, 2)
             if nprocs() >= nw && Threads.nthreads() >= nt
                 @testset "$nw Workers, $nt Threads" begin
-                    Dagger.with_options(;scope=Dagger.scope(workers=1:nw, threads=1:nt)) do
+                    Dagger.with_options(;scope=Dagger.scope(workers=1:nw, threads=Dagger.default_pool_tids()[1:nt])) do
                         test_datadeps(;args_chunks, args_thunks, args_loc)
                     end
                 end
@@ -1611,6 +1887,138 @@ end
                                               pinned_scope, spec, probe) === pinned
             end
         end
+    end
+end
+
+@everywhere read_only_sum(X) = (sum(X); nothing)
+@testset "A copied replica is not copied again, hierarchical=$hierarchical" for hierarchical in (false, true)
+    # A copy leaves the history holding only the copy into its destination, so
+    # a reader in the *other* space used to see "the owner is over there" and
+    # copy the unchanged data back, and again forward for the next reader.
+    if nprocs() >= 2
+        w_home = myid()
+        w_other = first(workers())
+        @test w_home != w_other
+        A = rand(4, 4)
+        logs = with_logs() do
+            Dagger.spawn_datadeps(; hierarchical) do
+                for i in 1:6
+                    w = isodd(i) ? w_other : w_home
+                    Dagger.@spawn scope=Dagger.scope(worker=w) read_only_sum(In(A))
+                end
+            end
+        end
+        ncopies = 0
+        for wl in keys(logs)
+            _logs = logs[wl]
+            for idx in 1:length(_logs[:core])
+                core_log = _logs[:core][idx]
+                if core_log.category == :datadeps_copy && core_log.kind == :finish
+                    ncopies += 1
+                end
+            end
+        end
+        @test ncopies == 1
+
+        # A write invalidates the other replica: the next reader there copies again.
+        B = zeros(4, 4)
+        logs = with_logs() do
+            Dagger.spawn_datadeps(; hierarchical) do
+                Dagger.@spawn scope=Dagger.scope(worker=w_other) read_only_sum(In(B))
+                Dagger.@spawn scope=Dagger.scope(worker=w_home) mut_V!(InOut(B))
+                Dagger.@spawn scope=Dagger.scope(worker=w_other) read_only_sum(In(B))
+                Dagger.@spawn scope=Dagger.scope(worker=w_home) read_only_sum(In(B))
+            end
+        end
+        ncopies = 0
+        for wl in keys(logs)
+            _logs = logs[wl]
+            for idx in 1:length(_logs[:core])
+                core_log = _logs[:core][idx]
+                if core_log.category == :datadeps_copy && core_log.kind == :finish
+                    ncopies += 1
+                end
+            end
+        end
+        # copy out, (write at home), copy out again after the write
+        @test ncopies == 2
+        @test all(==(1), B)
+    end
+end
+
+@testset "Current replicas still prune obsolete history" begin
+    state = Dagger.DataDepsState()
+    A, B = zeros(8), zeros(8)
+    arg, replica = Dagger.tochunk(A), Dagger.tochunk(B)
+    origin = Dagger.memory_space(arg)
+    # Seed a second space's metadata directly: this fixture tests the history
+    # walk without doing any remote copies or accessing these pointer spans.
+    remote = Dagger.CPURAMMemorySpace(myid() + 1)
+    arg_w = Dagger.ArgumentWrapper(arg, identity)
+    state.arg_origin[arg] = origin
+    state.remote_arg_to_original[arg] = arg
+    local_ainfo = Dagger.populate_argument_info!(state, arg_w, origin)
+    replica_w = Dagger.ArgumentWrapper(replica, identity)
+    remote_ainfo = Dagger.AliasingWrapper(Dagger.ObjectAliasing(
+        Dagger.RemotePtr{Cvoid}(UInt(pointer(B)), remote), sizeof(B)))
+    state.remote_arg_w[arg_w][remote] = replica_w
+    state.ainfo_cache[replica_w] = remote_ainfo
+    state.ainfo_arg[remote_ainfo] = Set((replica_w,))
+    state.remote_arg_to_original[replica] = arg
+    task = Dagger.@spawn identity(1)
+    fetch(task)
+    older = Dagger.HistoryEntry(remote_ainfo, remote, 1, task)
+    # The latest event is a copy into the replica; the origin remains current.
+    latest = Dagger.HistoryEntry(remote_ainfo, remote, 2, task)
+    state.arg_history[arg_w] = fill(older, 100000)
+    push!(state.arg_history[arg_w], latest)
+    state.arg_current[arg_w] = Set{Dagger.MemorySpace}((origin,))
+    remainder, cutoff = Dagger.compute_remainder_for_arg!(state, origin, arg_w, 3)
+    @test remainder isa Dagger.NoAliasing && cutoff == 0
+    Dagger.truncate_history!(state, arg_w)
+    @test state.arg_history[arg_w] == [latest]
+    @test state.arg_current[arg_w] == Set((origin,))
+end
+
+@everywhere set_to!(Y, v) = (Y .= v; nothing)
+@everywhere collect_view(V) = collect(V)
+@testset "First seen after an overlapping write elsewhere: not current at the origin" begin
+    # An argument has no `arg_current` entry until something writes or copies
+    # it, but an overlapping write made before it was first seen is already in
+    # its history. Its origin must not be taken as current then: copies are
+    # skipped on the strength of `arg_current`, so the reader would see stale data.
+    if nprocs() >= 2
+        w_home = myid()
+        w_b = first(workers())
+        # Task-write path: W (inside V) is written at V's origin, which used to
+        # mark V current there although M's write on `w_b` overlaps V.
+        X = zeros(10)
+        M = view(X, 1:5); V = view(X, 2:4); W = view(X, 3:3)
+        r = Ref{Any}()
+        Dagger.spawn_datadeps() do
+            Dagger.@spawn scope=Dagger.scope(worker=w_b) set_to!(InOut(M), 1.0)
+            Dagger.@spawn scope=Dagger.scope(worker=w_b) collect_view(In(V))  # V first seen; no copy needed on w_b
+            Dagger.@spawn scope=Dagger.scope(worker=w_home) set_to!(InOut(W), 2.0)
+            r[] = Dagger.@spawn scope=Dagger.scope(worker=w_home) collect_view(In(V))
+        end
+        @test fetch(r[]) == [1.0, 2.0, 1.0]
+        @test X[1:6] == [1.0, 1.0, 2.0, 1.0, 1.0, 0.0]
+    end
+    if nprocs() >= 3
+        w_home = myid()
+        w_b, w_c = workers()[1], workers()[2]
+        # Copy path: V is first seen when it is copied to `w_c`, which used to
+        # list V's origin as current alongside `w_c`.
+        X = zeros(10)
+        M = view(X, 1:5); V = view(X, 2:4)
+        r = Ref{Any}()
+        Dagger.spawn_datadeps() do
+            Dagger.@spawn scope=Dagger.scope(worker=w_b) set_to!(InOut(M), 1.0)
+            Dagger.@spawn scope=Dagger.scope(worker=w_c) collect_view(In(V))  # V first seen; copied to w_c
+            r[] = Dagger.@spawn scope=Dagger.scope(worker=w_home) collect_view(In(V))
+        end
+        @test fetch(r[]) == [1.0, 1.0, 1.0]
+        @test X[1:6] == [1.0, 1.0, 1.0, 1.0, 1.0, 0.0]
     end
 end
 
@@ -2496,3 +2904,254 @@ end
 end
 
 include("datadeps/slot_metadata.jl")
+# Queues for the async-submission tests
+struct FlatFailingQueue <: Dagger.AbstractTaskQueue end
+Dagger.enqueue!(::FlatFailingQueue, ::Vector{Dagger.DTaskPair}) = error("submit failure")
+Dagger.enqueue!(::FlatFailingQueue, ::Dagger.DTaskPair) = error("submit failure")
+struct FlatCaptureQueue <: Dagger.AbstractTaskQueue
+    pairs::Vector{Dagger.DTaskPair}
+end
+Dagger.enqueue!(q::FlatCaptureQueue, p::Dagger.DTaskPair) = (push!(q.pairs, p); nothing)
+Dagger.enqueue!(q::FlatCaptureQueue, ps::Vector{Dagger.DTaskPair}) = (append!(q.pairs, ps); nothing)
+# Counts submissions made on the planning task and on other tasks, then forwards them
+struct FlatQueueRecorder <: Dagger.AbstractTaskQueue
+    caller::Task
+    lock::ReentrantLock
+    on_caller::Base.RefValue{Int}
+    off_caller::Base.RefValue{Int}
+end
+function _flat_record!(q::FlatQueueRecorder, n)
+    @lock q.lock (current_task() === q.caller ? (q.on_caller[] += n) : (q.off_caller[] += n))
+end
+Dagger.enqueue!(q::FlatQueueRecorder, p::Dagger.DTaskPair) = (_flat_record!(q, 1); Dagger.enqueue!(Dagger.DefaultTaskQueue(), p))
+Dagger.enqueue!(q::FlatQueueRecorder, ps::Vector{Dagger.DTaskPair}) = (_flat_record!(q, length(ps)); Dagger.enqueue!(Dagger.DefaultTaskQueue(), ps))
+
+struct FlatSingleOnlyQueue <: Dagger.AbstractTaskQueue
+    pairs::Vector{Dagger.DTaskPair}
+end
+Dagger.enqueue!(q::FlatSingleOnlyQueue, p::Dagger.DTaskPair) = (push!(q.pairs, p); nothing)
+
+@testset "Async submission preserves enclosing queue semantics" begin
+    cap = FlatSingleOnlyQueue(Dagger.DTaskPair[])
+    Dagger.with_options(; task_queue=cap) do
+        for i in 1:3
+            Dagger.spawn(identity, i)
+        end
+    end
+    pairs = copy(cap.pairs)
+    empty!(cap.pairs)
+    ordered = Dagger.InOrderTaskQueue(cap)
+    waited = Dagger.WaitAllQueue(ordered, Dagger.DTask[])
+    aeq = Dagger.AsyncEnqueueQueue(waited, ReentrantLock(); limit=2)
+    try
+        foreach(p -> Dagger.enqueue!(aeq, p), pairs)
+    finally
+        Dagger.close_submitter!(aeq)
+    end
+    @test cap.pairs == pairs
+    @test waited.tasks == [pair.task for pair in pairs]
+    @test Dagger.ThunkSyncdep(pairs[1].task) in pairs[2].spec.options.syncdeps
+    @test Dagger.ThunkSyncdep(pairs[2].task) in pairs[3].spec.options.syncdeps
+end
+
+@testset "Flat regions submitted asynchronously" begin
+    # Regions of DATADEPS_FLAT_ASYNC_MIN tasks and more go through the async submitter (when there
+    # is more than one thread). The FORCE switch makes the same path run for small regions and on
+    # one thread, so that it is exercised everywhere.
+    addone!(x, k) = (x .+= k; nothing)
+    function run_region(ntasks, narr; force)
+        arrs = [Dagger.tochunk(zeros(4)) for _ in 1:narr]
+        Dagger.with(Dagger.DATADEPS_FLAT_ASYNC_FORCE=>force) do
+            Dagger.spawn_datadeps(; hierarchical=false) do
+                for i in 1:ntasks
+                    Dagger.spawn(addone!, Dagger.InOut(arrs[mod1(i, narr)]), i)
+                end
+            end
+        end
+        return [fetch(a) for a in arrs]
+    end
+    expected(ntasks, narr) = [fill(float(sum(i for i in 1:ntasks if mod1(i, narr) == j; init=0)), 4) for j in 1:narr]
+
+    @testset "the async path is taken from DATADEPS_FLAT_ASYNC_MIN tasks, and only then" begin
+        @test Dagger.DATADEPS_FLAT_ASYNC_MIN == 256
+        regions(f) = (r0 = Dagger.DATADEPS_FLAT_ASYNC_REGIONS[]; f(); Dagger.DATADEPS_FLAT_ASYNC_REGIONS[] - r0)
+        multi = Threads.nthreads() > 1
+        @test regions(()->run_region(255, 5; force=false)) == 0
+        @test regions(()->run_region(256, 5; force=false)) == (multi ? 1 : 0)
+        @test regions(()->run_region(257, 5; force=false)) == (multi ? 1 : 0)
+        @test regions(()->run_region(3, 5; force=true)) == 1
+        @test regions(()->run_region(3, 5; force=false)) == 0
+        # The default planner sends a single-owner region to the flat planner, so it takes the same path
+        if nprocs() == 1
+            big = Dagger.tochunk(zeros(4))
+            @test regions() do
+                Dagger.spawn_datadeps() do
+                    for i in 1:256
+                        Dagger.spawn(addone!, Dagger.InOut(big), 1)
+                    end
+                end
+            end == (multi ? 1 : 0)
+        end
+        # Results are unchanged on both sides of the limit
+        @test run_region(255, 5; force=false) == expected(255, 5)
+        @test run_region(256, 5; force=false) == expected(256, 5)
+    end
+    @testset "copy and free tasks go through the async queue" begin
+        # Without a second worker no copy or free task exists
+        if nprocs() > 1
+            for force in (false, true)
+                rec = FlatQueueRecorder(current_task(), ReentrantLock(), Ref(0), Ref(0))
+                A = Dagger.tochunk(zeros(4), Dagger.OSProc(1))
+                Dagger.with(Dagger.DATADEPS_FLAT_ASYNC_FORCE=>force) do
+                    Dagger.with_options(; task_queue=rec) do
+                        Dagger.spawn_datadeps(; hierarchical=false) do
+                            for i in 1:8
+                                Dagger.with_options(; scope=Dagger.scope(worker=workers()[mod1(i, nworkers())])) do
+                                    Dagger.spawn(addone!, Dagger.InOut(A), 1)
+                                end
+                            end
+                        end
+                    end
+                end
+                @test fetch(A) == fill(8.0, 4)
+                # more submissions than compute tasks: copies and frees were among them
+                @test rec.on_caller[] + rec.off_caller[] > 8
+                # forced: every submission (compute, copy, free) came from the submitter; else none
+                @test (force ? rec.on_caller[] : rec.off_caller[]) == 0
+            end
+        end
+    end
+    @testset "a submitter failure reaches the planner and does not hang" begin
+        cap = FlatCaptureQueue(Dagger.DTaskPair[])
+        Dagger.with_options(; task_queue=cap) do
+            Dagger.spawn(identity, 1)
+        end
+        pair = only(cap.pairs)
+        for op in (Dagger.flush_batch!, Dagger.close_submitter!)
+            aeq = Dagger.AsyncEnqueueQueue(FlatFailingQueue(), ReentrantLock())
+            Dagger.enqueue!(aeq, pair)
+            t = Threads.@spawn try; op(aeq); :returned; catch err; err; end
+            @test timedwait(()->istaskdone(t), 30) == :ok
+            if istaskdone(t)
+                r = fetch(t)
+                @test r isa ErrorException && occursin("submit failure", r.msg)
+            end
+            try; Dagger.close_submitter!(aeq); catch; end
+        end
+    end
+    @testset "region above the threshold matches the sequential result" begin
+        n = Dagger.DATADEPS_FLAT_ASYNC_MIN + 44
+        @test run_region(n, 5; force=false) == expected(n, 5)
+        @test run_region(n, 5; force=true) == expected(n, 5)
+    end
+    @testset "forced small region matches the synchronous one" begin
+        @test run_region(12, 3; force=true) == run_region(12, 3; force=false)
+        @test run_region(12, 3; force=true) == expected(12, 3)
+    end
+    @testset "task consuming an earlier task's result" begin
+        A = Dagger.tochunk(zeros(4))
+        B = Dagger.tochunk(zeros(4))
+        t = nothing
+        Dagger.with(Dagger.DATADEPS_FLAT_ASYNC_FORCE=>true) do
+            Dagger.spawn_datadeps(; hierarchical=false) do
+                for i in 1:20
+                    Dagger.spawn(addone!, Dagger.InOut(A), 1)
+                end
+                t = Dagger.spawn(x->sum(x), Dagger.In(A))
+                Dagger.spawn((x, s)->(x .+= s; nothing), Dagger.InOut(B), t)
+            end
+        end
+        @test fetch(A) == fill(20.0, 4)
+        @test fetch(B) == fill(80.0, 4)
+    end
+    @testset "random regions match the sequential result" begin
+        # Mixed in-place updates (InOut/In on several arrays), tasks that consume an earlier task's value,
+        # and tasks with a scope of their own, at sizes around the threshold, with and without forcing.
+        rng = Random.MersenneTwister(2024)
+        mix!(dst, src, k) = (dst .= dst .* 0.5 .+ src .+ k; nothing)
+        bump!(dst, s) = (dst .+= s; nothing)
+        for ntasks in (3, Dagger.DATADEPS_FLAT_ASYNC_MIN - 1, Dagger.DATADEPS_FLAT_ASYNC_MIN,
+                       Dagger.DATADEPS_FLAT_ASYNC_MIN + 1, Dagger.DATADEPS_FLAT_ASYNC_MIN + 40),
+            force in (false, true)
+            narr = 6
+            arrs = [Dagger.tochunk(zeros(4)) for _ in 1:narr]
+            ref = [zeros(4) for _ in 1:narr]
+            plan = [(rand(rng, 1:3), rand(rng, 1:narr), rand(rng, 1:narr), rand(rng, 1:3), rand(rng, Bool)) for _ in 1:ntasks]
+            Dagger.with(Dagger.DATADEPS_FLAT_ASYNC_FORCE=>force) do
+                Dagger.spawn_datadeps(; hierarchical=false) do
+                    for (kind, a, b, k, scoped) in plan
+                        Dagger.with_options(; scope=(scoped ? Dagger.scope(worker=1) : nothing)) do
+                            if kind == 1 || a == b
+                                Dagger.spawn(bump!, Dagger.InOut(arrs[a]), k)
+                            elseif kind == 2
+                                Dagger.spawn(mix!, Dagger.InOut(arrs[a]), Dagger.In(arrs[b]), k)
+                            else
+                                v = Dagger.spawn(sum, Dagger.In(arrs[b]))
+                                Dagger.spawn(bump!, Dagger.InOut(arrs[a]), v)
+                            end
+                        end
+                    end
+                end
+            end
+            for (kind, a, b, k, _) in plan
+                if kind == 1 || a == b
+                    ref[a] .+= k
+                elseif kind == 2
+                    ref[a] .= ref[a] .* 0.5 .+ ref[b] .+ k
+                else
+                    ref[a] .+= sum(ref[b])
+                end
+            end
+            @test [fetch(a) for a in arrs] == ref
+        end
+    end
+    @testset "a planning error in the middle of a region reaches the caller" begin
+        # The failure is raised by the planner (no processor matches the scope), with earlier tasks
+        # already handed to the submitter
+        for force in (false, true)
+            A = Dagger.tochunk(zeros(4))
+            threw = false
+            try
+                Dagger.with(Dagger.DATADEPS_FLAT_ASYNC_FORCE=>force) do
+                    Dagger.spawn_datadeps(; hierarchical=false) do
+                        for i in 1:Dagger.DATADEPS_FLAT_ASYNC_MIN
+                            Dagger.spawn(addone!, Dagger.InOut(A), 1)
+                        end
+                        Dagger.with_options(scope=Dagger.ProcessScope(1000)) do
+                            Dagger.spawn(addone!, Dagger.InOut(A), 1)
+                        end
+                    end
+                end
+            catch err
+                threw = true
+            end
+            @test threw
+        end
+        @test run_region(10, 2; force=true) == expected(10, 2)
+    end
+    @testset "a failing task reaches the caller" begin
+        boom!(x) = error("boom in async region")
+        n = Dagger.DATADEPS_FLAT_ASYNC_MIN + 44
+        for force in (false, true)
+            A = Dagger.tochunk(zeros(4))
+            B = Dagger.tochunk(zeros(4))
+            threw = false
+            try
+                Dagger.with(Dagger.DATADEPS_FLAT_ASYNC_FORCE=>force) do
+                    Dagger.spawn_datadeps(; hierarchical=false) do
+                        for i in 1:n
+                            Dagger.spawn(addone!, Dagger.InOut(A), 1)
+                            i == n ÷ 2 && Dagger.spawn(boom!, Dagger.InOut(B))
+                        end
+                    end
+                end
+            catch err
+                threw = true
+                @test occursin("boom in async region", sprint(showerror, err))
+            end
+            @test threw
+        end
+        # The scheduler and the async submitter are still usable afterwards
+        @test run_region(10, 2; force=true) == expected(10, 2)
+    end
+end

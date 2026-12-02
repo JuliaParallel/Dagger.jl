@@ -16,6 +16,10 @@ struct DataDepsTaskQueue{Scheduler<:DataDepsScheduler} <: AbstractTaskQueue
         task_to_id = Dict{DTask,Int}()
         return new{typeof(scheduler)}(upper_queue, seen_tasks, g, task_to_id, scheduler)
     end
+    # The async wrapper changes submission only; the caller retains ownership
+    # of the existing task vector and graph for the duration of planning.
+    DataDepsTaskQueue(upper_queue, queue::DataDepsTaskQueue{Scheduler}) where {Scheduler} =
+        new{Scheduler}(upper_queue, queue.seen_tasks, queue.g, queue.task_to_id, queue.scheduler)
 end
 
 function enqueue!(queue::DataDepsTaskQueue, pair::DTaskPair)
@@ -217,11 +221,7 @@ function _spawn_datadeps(ddctx::DataDepsContext, f::Base.Callable, scheduler, la
                     # `with_datadeps_planning_token` (context.jl). A no-op
                     # wrapper otherwise.
                     with_datadeps_planning_token() do
-                        if hierarchical
-                            distribute_tasks_hierarchical!(queue, ddctx)
-                        else
-                            distribute_tasks!(queue, ddctx)
-                        end
+                        distribute_timed_region!(queue, hierarchical, ddctx)
                     end
                 end
             end
@@ -590,7 +590,70 @@ function _record_launch_rate!(rate::Threads.Atomic{Float64}, ntasks::Int, ns::In
     return
 end
 
+@inline function _plan_datadeps_region!(queue, hierarchical::Bool, ddctx::DataDepsContext)
+    return hierarchical ? distribute_tasks_hierarchical!(queue, ddctx) : distribute_tasks!(queue, ddctx)
+end
+"""
+    DATADEPS_FLAT_ASYNC_MIN
+
+Smallest region (in tasks) that the flat planner submits through an
+[`AsyncEnqueueQueue`](@ref), so that planning the next tasks overlaps with
+turning the previous ones into scheduler thunks. Without it the planner submits
+each task itself, one after the other: planning (~70 us/task) and submission
+(~100+ us on our cluster) then add up on one thread. Not used under
+uniform execution (see `AsyncEnqueueQueue`) or on a single thread. Regions
+below the threshold (e.g. the few-task steps of iterative solvers) stay
+synchronous, because buffered tasks cannot start before their batch is handed
+over.
+"""
+const DATADEPS_FLAT_ASYNC_MIN = 256
+# Lets a region take the async path regardless of its size and the thread count. Only the
+# precompile workload (single-threaded, tiny region) and the tests use it, to exercise the path.
+const DATADEPS_FLAT_ASYNC_FORCE = ScopedValue{Bool}(false)
+# Number of flat regions of this process that took the async path (read by the tests)
+const DATADEPS_FLAT_ASYNC_REGIONS = Threads.Atomic{Int}(0)
+
 function distribute_tasks!(queue::DataDepsTaskQueue, ddctx::DataDepsContext)
+    if !uniform_execution() && (DATADEPS_FLAT_ASYNC_FORCE[] ||
+        (length(queue.seen_tasks) >= DATADEPS_FLAT_ASYNC_MIN && Threads.nthreads() > 1))
+        Threads.atomic_add!(DATADEPS_FLAT_ASYNC_REGIONS, 1)
+        aeq = AsyncEnqueueQueue(queue.upper_queue, ReentrantLock())
+        aqueue = DataDepsTaskQueue(aeq, queue)
+        try
+            # N.B. Copy and free tasks are spawned through the *scoped* task queue; routing them through
+            # the async queue as well keeps them behind the compute tasks whose thunks they depend on
+            with_options(; task_queue=aeq) do
+                _distribute_tasks_flat!(aqueue, ddctx, aeq)
+            end
+        finally
+            close_submitter!(aeq)
+        end
+        return
+    end
+    return _distribute_tasks_flat!(queue, ddctx, nothing)
+end
+
+# N.B. Function barrier: `DTaskPair.spec` has an abstract type, so reading `spec.fargs` (a custom
+# `getproperty`) and dispatching `distribute_task!` on it from the loop are dynamic dispatches on every
+# task; with one dispatch here the body sees the concrete spec (see `eager_launch!`)
+_distribute_one!(queue, state, all_procs, all_scope, spec::DTaskSpec, task, proc_to_scope_lfu, write_num; proc=nothing) =
+    distribute_task!(queue, state, all_procs, all_scope, spec, task, spec.fargs, proc_to_scope_lfu, write_num; proc)
+
+# A task whose argument is the result of an earlier task of the region needs that task to exist
+# (`populate_task_info!` fetches it), so everything handed to the async submitter must be submitted first
+_unlaunched_dtask_arg(_arg) = (v = first(unwrap_inout(value(_arg))); v isa DTask && !istaskstarted(v))
+function _flush_for_value_deps!(aeq, spec)
+    fargs = spec.fargs
+    for idx in 1:length(fargs)
+        if _unlaunched_dtask_arg(fargs[idx])
+            flush_batch!(aeq)
+            return
+        end
+    end
+    return
+end
+
+function _distribute_tasks_flat!(queue::DataDepsTaskQueue, ddctx::DataDepsContext, aeq)
     # N.B. Named `ddctx`, not `ctx`: this file's `flush_pending_writeback!`
     # (synchronize.jl), which shares this function's former copy-from-skip
     # branch, locally rebinds `ctx = Sch.eager_context()`. `distribute_tasks!`
@@ -668,17 +731,23 @@ function distribute_tasks!(queue::DataDepsTaskQueue, ddctx::DataDepsContext)
     state = ddctx.state
     write_num = ddctx.write_num
     proc_to_scope_lfu = BasicLFUCache{Processor,AbstractScope}(1024)
+    hier_log!(LogHierPhase, 0x00, LogHierPhaseId(:schedule), nothing)
     launch_start = time_ns()
     prefill_slot_pool!(ddctx, state, queue.seen_tasks, schedule)
     for pair in queue.seen_tasks
         spec = pair.spec
         task = pair.task
         proc = get(schedule, task, nothing)
-        write_num = distribute_task!(queue, state, all_procs, all_scope, spec, task, spec.fargs, proc_to_scope_lfu, write_num; proc)
+        aeq === nothing || _flush_for_value_deps!(aeq, spec)
+        write_num = _distribute_one!(queue, state, all_procs, all_scope, spec, task, proc_to_scope_lfu, write_num; proc)
     end
     record_launch_rate!(length(queue.seen_tasks), time_ns() - launch_start)
 
+    hier_log!(LogHierPhase, 0x01, LogHierPhaseId(:schedule), nothing)
+    hier_log!(LogHierPhase, 0x00, LogHierPhaseId(:epilogue), nothing)
     defer_writeback_and_free!(ddctx, state, write_num)
+    hier_log!(LogHierPhase, 0x01, LogHierPhaseId(:epilogue), nothing)
+    report_hier_stats(length(queue.seen_tasks), length(state.arg_owner), 1; planner=:flat)
     return
 end
 
@@ -789,6 +858,31 @@ function written_positions(task_arg_ws, deps_vec)
     return something(writes, Int[])
 end
 
+# Time since `t0` as `section` of `distribute_task!` (a `LogHierSection` event, summed per region by
+# `report_hier_stats`); returns the start of the next section. Callers check `HIER_TIMING[]` first, so a
+# disabled timer never reads the clock.
+@inline function hier_section!(section::Symbol, t0::UInt64)
+    t = time_ns()
+    hier_log!(LogHierSection, 0x01, LogHierSectionId(section), t - t0)
+    return t
+end
+
+# Every processor of a memory space gets an equal union scope (the scope does not depend on `our_proc`
+# beyond its space), but `get!` builds one object per processor. The scheduler's compatible-set lookup
+# then compares up to 64 member-by-member equal scopes (22 us at 64 threads on our cluster) where one shared
+# object is a pointer comparison. Sharing is best-effort: bound the scan so a
+# new space never searches every unrelated worker/device scope in the cache.
+const SCOPE_SHARE_SCAN_LIMIT = 16
+function share_equal_scope(cache, scope)
+    checked = 0
+    for existing in values(cache.cache)
+        checked >= SCOPE_SHARE_SCAN_LIMIT && break
+        existing === scope && return existing
+        checked += 1
+    end
+    return scope
+end
+
 function distribute_task!(queue::DataDepsTaskQueue, state::DataDepsState, all_procs, all_scope, spec::DTaskSpec{typed}, task::DTask, fargs, proc_to_scope_lfu, write_num::Int; proc::Union{Processor,Nothing}=nothing, ownership=nothing) where typed
     @specialize spec fargs
 
@@ -799,6 +893,8 @@ function distribute_task!(queue::DataDepsTaskQueue, state::DataDepsState, all_pr
     end
 
     DATADEPS_CURRENT_TASK[] = task
+    timing = hier_timing_enabled()
+    tm = timing ? time_ns() : UInt64(0)
 
     task_scope = @something(spec.options.compute_scope, spec.options.scope, DefaultScope())
     if proc === nothing
@@ -812,6 +908,7 @@ function distribute_task!(queue::DataDepsTaskQueue, state::DataDepsState, all_pr
     our_space = only(memory_spaces(our_proc))
     @check_uniform(our_proc)
     @check_uniform(our_space)
+    timing && (tm = hier_section!(:schedule, tm))
 
     # Query once per task: this is also used for tags and occupancy below.
     uniform = uniform_execution()
@@ -837,7 +934,7 @@ function distribute_task!(queue::DataDepsTaskQueue, state::DataDepsState, all_pr
         # `all_procs`, both of which are fixed for this cache's lifetime.
         our_scope = get!(proc_to_scope_lfu, our_proc) do
             our_procs = filter(proc->proc in all_procs, collect(processors(our_space)))
-            return constrain(UnionScope(map(ExactScope, our_procs)...), DefaultScope())
+            return share_equal_scope(proc_to_scope_lfu, constrain(UnionScope(map(ExactScope, our_procs)...), DefaultScope()))
         end
     else
         # Use the provided scope and constrain it to the available processors
@@ -848,6 +945,7 @@ function distribute_task!(queue::DataDepsTaskQueue, state::DataDepsState, all_pr
         throw(Sch.SchedulingException("Scopes are not compatible: $(our_scope.x), $(our_scope.y)"))
     end
 
+    timing && (tm = hier_section!(:scope, tm))
     tid = task.uid
     # N.B. `with_value` returns a fresh argument rather than mutating; this is
     # required for typed specs, whose `TypedArgument`s disallow `setproperty!`.
@@ -860,6 +958,7 @@ function distribute_task!(queue::DataDepsTaskQueue, state::DataDepsState, all_pr
     # position 1.
     task_arg_ws = populate_task_info!(state, f, spec.fargs, spec, task)
     deps_vec = state.scratch_deps
+    timing && (tm = hier_section!(:populate, tm))
 
     # Truncate the history for each argument
     for arg_ws in task_arg_ws
@@ -868,6 +967,7 @@ function distribute_task!(queue::DataDepsTaskQueue, state::DataDepsState, all_pr
         end
     end
 
+    timing && (tm = hier_section!(:history, tm))
     # Hierarchical scheduling only: for shared backing chunks whose current
     # version was produced by another partition, seed this partition's state so
     # the copy-to below pulls a fresh whole-chunk copy from the true owner (and
@@ -929,6 +1029,7 @@ function distribute_task!(queue::DataDepsTaskQueue, state::DataDepsState, all_pr
         remote_args[idx] = arg_remote
     end
     write_num += 1
+    timing && (tm = hier_section!(:copy_to, tm))
 
     # Validate that we're not accidentally performing a copy
     for (idx, arg_ws) in enumerate(task_arg_ws)
@@ -970,6 +1071,7 @@ function distribute_task!(queue::DataDepsTaskQueue, state::DataDepsState, all_pr
         end
     end
     @dagdebug tid :spawn_datadeps "($(repr(value(f)))) Task has $(length(syncdeps)) syncdeps"
+    timing && (tm = hier_section!(:syncdeps, tm))
 
     # Launch user's task
     # N.B. Always as an untyped Vector{Argument} spec: the task's return type
@@ -995,14 +1097,17 @@ function distribute_task!(queue::DataDepsTaskQueue, state::DataDepsState, all_pr
     # Reclaim the syncdeps set when the (synchronous) submission above has
     # already consumed it — see `syncdeps_consumed` for the guard rationale.
     # Under deferred submission (launch_wait / batched hierarchical enqueue)
-    # the guard fails and the set stays with the spec.
+    # the set stays with the spec. Never inspect or recycle it after handing it
+    # to an async queue: the submitter can consume the last entry while the
+    # planner is testing it, and may still hold the set when it is reused.
     let sd = new_spec.options.syncdeps
-        if sd !== nothing && syncdeps_consumed(sd)
+        if !(queue.upper_queue isa AsyncEnqueueQueue) && sd !== nothing && syncdeps_consumed(sd)
             new_spec.options.syncdeps = nothing
             return_syncdeps_set!(sd)
         end
     end
 
+    timing && (tm = hier_section!(:spec_enqueue, tm))
     # Update read/write tracking for arguments
     for (idx, arg_ws) in enumerate(task_arg_ws)
         (arg_ws.may_alias && arg_ws.inplace_move) || continue
@@ -1028,6 +1133,7 @@ function distribute_task!(queue::DataDepsTaskQueue, state::DataDepsState, all_pr
     end
 
     write_num += 1
+    timing && hier_section!(:track, tm)
 
     DATADEPS_CURRENT_TASK[] = nothing
 

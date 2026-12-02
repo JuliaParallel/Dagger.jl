@@ -13,6 +13,13 @@ Pages = ["functions.md"]
 spawn
 ```
 
+## Light Task Functions/Macros
+```@docs
+@light
+light_spawn
+light_to_dtask
+```
+
 ## Task Options Functions/Macros
 ```@docs
 with_options
@@ -88,4 +95,22 @@ Base.wait
 Sch.exec!
 Sch.halt!
 Sch.get_dag_ids
+```
+
+## Loop Functions
+```@docs
+dynamic_for
+dynamic_for_async
+dynamic_reduce
+dynamic_reduce_async
+local_scope
+loop_worker_scopes
+```
+
+## Load Balancing Functions
+```@docs
+rebalance
+rebalance_plan
+rebalance_loads
+owner_rank
 ```

@@ -336,11 +336,93 @@ const MPIClusterProcChildren = Dict{MPI.Comm, Set{Processor}}()
 # processors the current scope admits (see `uniform_mpi_processors`), not just
 # on the communicator.
 const MPIUniformProcsCache = Dict{Tuple{MPI.Comm, Dagger.AbstractScope}, Vector{Processor}}()
+const MPI_LOCAL_SCOPE_CACHE = Dict{MPI.Comm,Dagger.AbstractScope}()
+const MPIThreadScopesCache = Dict{Tuple{MPI.Comm,Int},Vector{Dagger.ExactScope}}()
+
+struct MPIExactScopeMembers
+    scopes::Tuple
+    members::Dict{Dagger.AbstractScope,Nothing}
+end
+mutable struct MPIExactScopeMembersCache
+    @atomic table::Dict{UInt,MPIExactScopeMembers}
+end
+const MPI_EXACT_SCOPE_MEMBERS = MPIExactScopeMembersCache(Dict{UInt,MPIExactScopeMembers}())
+const MPI_EXACT_SCOPE_MEMBERS_LOCK = ReentrantLock()
+
+# The constructor retains an immutable content hash; collisions are checked
+# with the original scope identity. Publish the bounded table whole for
+# lock-free reads, without changing UnionScope identity or indexing its Tuple.
+# Retain the Set's backing Dict: returning a Union{Nothing,Set} boxes its
+# immutable wrapper on the hot path, whereas the Dict is already a reference.
+mpi_exact_scope_key(scope::Dagger.UnionScope) = scope.membership_hash
+function Dagger.record_union_scope_members!(scope::Dagger.UnionScope, members::Set{Dagger.AbstractScope})
+    for inner in members
+        inner isa Dagger.ExactScope || return nothing
+    end
+    record_mpi_exact_scope_members!(scope, members)
+    return nothing
+end
+function record_mpi_exact_scope_members!(scope::Dagger.UnionScope, members::Set{Dagger.AbstractScope})
+    key = mpi_exact_scope_key(scope)
+    return lock(MPI_EXACT_SCOPE_MEMBERS_LOCK) do
+        old = @atomic MPI_EXACT_SCOPE_MEMBERS.table
+        hit = get(old, key, nothing)
+        backing = members.dict
+        if hit !== nothing && length(hit.members) == length(members)
+            same_members = true
+            for inner in members
+                if !haskey(hit.members, inner)
+                    same_members = false
+                    break
+                end
+            end
+            same_members && (backing = hit.members)
+        end
+        table = hit === nothing && length(old) >= 256 ? Dict{UInt,MPIExactScopeMembers}() : copy(old)
+        # Refresh the tuple reference for this constructor. Equivalent tuples
+        # share immutable identity, but comparing distinct large tuple objects
+        # recursively on every task would restore a rank-count-dependent cost.
+        table[key] = MPIExactScopeMembers(scope.scopes, backing)
+        @atomic MPI_EXACT_SCOPE_MEMBERS.table = table
+        return backing
+    end
+end
+@inline function mpi_exact_scope_members(scope::Dagger.UnionScope)
+    key = mpi_exact_scope_key(scope)
+    hit = get((@atomic MPI_EXACT_SCOPE_MEMBERS.table), key, nothing)
+    hit !== nothing && hit.scopes === scope.scopes && return hit.members
+    return mpi_exact_scope_members_slow(scope)
+end
+@noinline function mpi_exact_scope_members_slow(scope::Dagger.UnionScope)
+    for inner in scope.scopes
+        inner isa Dagger.ExactScope || return nothing
+    end
+    members = Set{Dagger.AbstractScope}(scope.scopes)
+    return record_mpi_exact_scope_members!(scope, members)
+end
 
 # Drop every cached uniform listing for `comm`, across all scopes.
 function invalidate_uniform_cache!(comm::MPI.Comm)
+    delete!(MPI_LOCAL_SCOPE_CACHE, comm)
     for key in collect(keys(MPIUniformProcsCache))
         key[1] == comm && delete!(MPIUniformProcsCache, key)
+    end
+    for key in collect(keys(MPIThreadScopesCache))
+        key[1] == comm && delete!(MPIThreadScopesCache, key)
+    end
+    lock(MPI_EXACT_SCOPE_MEMBERS_LOCK) do
+        old = @atomic MPI_EXACT_SCOPE_MEMBERS.table
+        table = copy(old)
+        for (key, entry) in old
+            for inner in entry.scopes
+                proc = inner.processor
+                if proc isa MPIProcessor && proc.comm == comm
+                    delete!(table, key)
+                    break
+                end
+            end
+        end
+        @atomic MPI_EXACT_SCOPE_MEMBERS.table = table
     end
 end
 
@@ -705,6 +787,28 @@ partition_affinity_id(proc::MPIProcessor) = proc.rank
 partition_affinity_id(proc::MPIOSProc) = proc.rank
 
 function processors(memSpace::MPIMemorySpace)
+    # Building the sorted list of a space sorts by `short_name` strings: 1.2 us
+    # and 63 allocations per call at 4 threads, 23 us and 1086 at 16 (laptop), on
+    # paths that run several times per task (`first(processors(space))` in
+    # planning, copies and frees). So it is built once per space and processor
+    # generation (the list changes only when processor callbacks do, see
+    # `Dagger.processor_generation`); each call gets a copy, because callers may
+    # modify what they receive.
+    # N.B. The generation is read before the list is built: a list built while
+    # the callbacks change is stored under the old generation and never served.
+    gen = Dagger.processor_generation()
+    # Every table access holds the lock: a new space can then be inserted
+    # without cloning all previously cached spaces. Copy only the result, so
+    # callers cannot mutate the stored processor list.
+    cached = lock(MPI_SPACE_PROCS_LOCK) do
+        snap = @atomic MPI_SPACE_PROCS.snap
+        if snap.generation == gen
+            value = get(snap.table, memSpace, nothing)
+            value === nothing || return copy(value::Vector{Processor})
+        end
+        return nothing
+    end
+    cached === nothing || return cached
     rawProc = Processor[]
     for innerProc in processors(memSpace.innerSpace)
         push!(rawProc, MPIProcessor(innerProc, memSpace.comm, memSpace.rank))
@@ -718,8 +822,31 @@ function processors(memSpace::MPIMemorySpace)
     # rank-uniform identity (`short_name` of the inner processor) used by
     # `check_uniform`.
     sort!(rawProc; by=p->short_name(p.innerProc))
-    return rawProc
+    lock(MPI_SPACE_PROCS_LOCK) do
+        snap = @atomic MPI_SPACE_PROCS.snap
+        # A newer generation is already stored: this list is out of date
+        snap.generation > gen && return
+        if snap.generation == gen
+            snap.table[memSpace] = rawProc
+        else
+            table = Dict{MPIMemorySpace,Vector{Processor}}(memSpace => rawProc)
+            @atomic MPI_SPACE_PROCS.snap = MPISpaceProcsSnapshot(gen, table)
+        end
+    end
+    return copy(rawProc)
 end
+# The generation snapshot is replaced when callbacks change. Its table is
+# read and extended only under MPI_SPACE_PROCS_LOCK, so a cold pass through S
+# spaces stores O(S) entries instead of copying O(S²) entries for publication.
+mutable struct MPISpaceProcsSnapshot
+    const generation::UInt
+    const table::Dict{MPIMemorySpace,Vector{Processor}}
+end
+mutable struct MPISpaceProcsCache
+    @atomic snap::MPISpaceProcsSnapshot
+end
+const MPI_SPACE_PROCS = MPISpaceProcsCache(MPISpaceProcsSnapshot(UInt(0), Dict{MPIMemorySpace,Vector{Processor}}()))
+const MPI_SPACE_PROCS_LOCK = ReentrantLock()
 
 struct MPIRefID
     tid::UInt32
@@ -1565,7 +1692,7 @@ const BCAST_RELAY_HEARTBEAT_ITERS = 1000
 # forward the raw bytes to this rank's tree children, then deliver the payload.
 # Forwarding is NOT gated by datadeps task dispatch — that is what breaks the
 # forwarder wait-cycle.
-function bcast_relay_loop(state::BcastState)
+function bcast_relay_loop(state::BcastState, spin_iters::Int=BCAST_RELAY_SPIN_ITERS)
     comm = state.bcast_comm
     rank = MPI.Comm_rank(comm)
     sz = MPI.Comm_size(comm)
@@ -1579,7 +1706,7 @@ function bcast_relay_loop(state::BcastState)
             got, msg, stat = MPI.Improbe(MPI.ANY_SOURCE, MPI.ANY_TAG, comm, MPI.Status)
             if !got
                 idle += 1
-                if idle <= BCAST_RELAY_SPIN_ITERS
+                if idle <= spin_iters
                     yield()
                 else
                     mpi_poll_backoff(BCAST_RELAY_IDLE_SLEEP)
@@ -1622,8 +1749,25 @@ function start_bcast_relay!(accel_comm::MPI.Comm)
     lock(BCAST_STATES) do states
         states[accel_comm] = state
     end
-    t = Task(() -> bcast_relay_loop(state))
-    t.sticky = false
+    # The relay is a polling loop that keeps a thread busy. From 4 default threads on it is migratable: a
+    # `Task` made on a thread-bound task (the driver, once Distributed has used `@async`) starts on its
+    # creator's thread even with `sticky = false`, and a driver parked in a blocking MPI call (an
+    # `MPI.Allgather` or `Barrier` in user code) would then stop it from forwarding the broadcasts the other
+    # ranks wait for: a cross-rank cycle that hung the full MPI suite across two nodes. Below 4 threads a
+    # migratable relay competes with the tasks for the only free thread and hung the delegation test at
+    # 4 ranks x 2 threads, so there it keeps the creator's thread.
+    migratable = Threads.nthreads(:default) >= 4
+    # A migratable relay that spins on `yield()` wakes another thread with every call (the task goes back to
+    # the shared queue), which keeps most of a rank's threads out of sleep; it sleeps between probes at once.
+    # One that stays on the driver's thread shares that thread and must yield to the tasks there.
+    spin_iters = migratable ? 0 : BCAST_RELAY_SPIN_ITERS
+    t = Task(() -> bcast_relay_loop(state, spin_iters))
+    Dagger.clear_task_scope!(t)
+    if migratable
+        Dagger.set_task_migratable!(t)
+    else
+        t.sticky = false
+    end
     schedule(t)
     Dagger.Sch.errormonitor_tracked("mpi_bcast_relay", t)
     state.relay = t
@@ -2526,6 +2670,12 @@ end
 mpi_result_space(result, proc::MPIProcessor) =
     MPIMemorySpace(value_memory_space(result), proc.comm, proc.rank)
 
+# The chunk types of a task's arguments as a plain tuple. `map(chunktype, args)` is compiled anew for every
+# tuple type of `args`, i.e. for every new argument count and mix of types a rank meets (80-140 ms each, and
+# a rank sees new ones whenever the data distribution changes: AGENTS.md lesson 149); the callee only needs the
+# types as values (its lookups are `@nospecialize`), so build the tuple without specializing on `args`.
+mpi_arg_types(@nospecialize(args::Tuple)) = ntuple(i -> chunktype(args[i]), length(args))
+
 # Decide how much result metadata execute! must broadcast.
 # - need_type_bcast: return type/space unknown → full (:ok,T,space)/(:error,ex)
 # - !need_type_bcast && nothrow: concrete + proven non-throwing → zero MPI
@@ -2537,8 +2687,8 @@ mpi_result_space(result, proc::MPIProcessor) =
 # N.B. Both inference queries go through Dagger's memos: this runs per task on
 # every rank, and an uncached compiler invocation per dispatch costs far more than
 # the task bodies it is deciding about.
-function mpi_execute_bcast_plan(f, args, proc::MPIProcessor)
-    arg_types = map(chunktype, args)
+function mpi_execute_bcast_plan(f, @nospecialize(args), proc::MPIProcessor)
+    arg_types = mpi_arg_types(args)
     # One key for both memo lookups: building it splats `arg_types` into a
     # `Type` and allocates, and this runs per task on every rank.
     key = Dagger.call_signature_key(f, arg_types)
@@ -2571,6 +2721,107 @@ function Dagger.records_metrics(proc::MPIProcessor, f, args)
     local_rank == proc.rank && return true
     Dagger.is_move_task(f) || return false
     return (mpi_unwrap_arg(args[3])::MPIMemorySpace).rank == local_rank
+end
+
+# --- Running a task on a free thread of its rank --------------------------------------
+
+function Dagger.task_processor(proc::MPIProcessor{ThreadProc})
+    inner = ThreadProc(proc.innerProc.owner, Threads.threadid())
+    return MPIProcessor(inner, proc.comm, proc.rank)
+end
+#
+# `execute!(::ThreadProc)` binds the function to the processor's thread, so an MPI task
+# waits behind anything that occupies that thread without yielding (a long kernel, a
+# rank-local task), whichever thread the scheduler happened to name. A task whose scope
+# leaves every thread of its rank open did not ask for a thread: the choice is the
+# runtime's and need not be kept, so it runs on whichever eligible thread of its rank is free.
+# Custom function/argument compatibility that excludes a CPU thread also pins execution
+# to the processor selected by the scheduler.
+# A task whose scope excludes some thread of its rank (an `ExactScope`, which is what
+# Datadeps and explicit pinning use, or a union of only some threads) did ask for one:
+# it stays on the thread of the processor the scheduler picked within that scope.
+
+function mpi_thread_scopes(proc::MPIProcessor)
+    key = (proc.comm, proc.rank)
+    while true
+        @lock MPI_PROC_CACHE_LOCK begin
+            haskey(MPIThreadScopesCache, key) && return MPIThreadScopesCache[key]
+        end
+        children = ensure_children!(proc.comm)
+        scopes = Dagger.ExactScope[]
+        for inner in children
+            inner isa ThreadProc || continue
+            push!(scopes, Dagger.ExactScope(MPIProcessor(inner, proc.comm, proc.rank)))
+        end
+        @lock MPI_PROC_CACHE_LOCK begin
+            # A processor callback may have refreshed children while these
+            # scopes were built outside the registry lock. Retry that snapshot.
+            if get(MPIClusterProcChildren, proc.comm, nothing) === children
+                return get!(MPIThreadScopesCache, key, scopes)
+            end
+        end
+    end
+end
+
+# Does `scope` leave out a thread of the rank of `proc`?
+function mpi_thread_requested(proc::MPIProcessor, scope)
+    (scope === nothing || scope isa Dagger.AnyScope || scope === Dagger.DefaultScope()) && return false
+    thread_scopes = mpi_thread_scopes(proc)
+    # The scheduler has already established that this processor is eligible.
+    # On a one-thread rank there is no other CPU thread a scope could exclude.
+    length(thread_scopes) <= 1 && return false
+    members = scope isa Dagger.UnionScope ? mpi_exact_scope_members(scope) : nothing
+    if members !== nothing
+        for candidate in thread_scopes
+            haskey(members, candidate) || return true
+        end
+        return false
+    end
+    return mpi_thread_requested_slow(thread_scopes, scope)
+end
+function mpi_thread_requested_slow(thread_scopes, scope)
+    for candidate in thread_scopes
+        Dagger.proc_in_scope(candidate.processor, scope) || return true
+    end
+    return false
+end
+
+# A broad scope does not override extension compatibility constraints. A
+# custom function/argument predicate may support only some CPU threads, so
+# every physical candidate must be eligible before Julia may migrate the task.
+function mpi_task_thread_requested(proc::MPIProcessor, task::Dagger.Sch.TaskSpec, scope=task.scope)
+    mpi_thread_requested(proc, scope) && return true
+    options = task.options::Dagger.Options
+    for scope in mpi_thread_scopes(proc)
+        candidate = scope.processor::MPIProcessor{ThreadProc}
+        Dagger.iscompatible_func(candidate, options, task.Tf) || return true
+        for idx in 2:length(task.data)
+            Dagger.iscompatible_arg(candidate, options, chunktype(task.data[idx])) || return true
+        end
+    end
+    return false
+end
+
+# Start the task of an MPI processor already pinned to the thread of its inner processor.
+# Without this the task is migratable, and `execute!(::ThreadProc)` then misses its inline
+# fast path: it creates a second task pinned to the thread, schedules it and waits, which
+# measured 160-190 us per task (a dependent chain of tasks pinned to one thread: 387 us per
+# link at 4 ranks x 16 threads, of which 161 us was this hand-over). Only for processors of
+# this rank, and not for a task that asked for no particular thread. `task.scope` is the
+# scope the scheduler placed the task under (it includes Datadeps' exact scope and the scopes
+# of chunk arguments), the same one `mpi_execute_inner` looks at.
+function Dagger.Sch.task_tid_for_processor(proc::MPIProcessor{Dagger.ThreadProc}, task)
+    proc.rank == MPI.Comm_rank(proc.comm) || return nothing
+    mpi_task_thread_requested(proc, task) || return nothing
+    return Dagger.Sch.task_tid_for_processor(proc.innerProc)
+end
+
+function mpi_execute_inner(proc::MPIProcessor, f, args...; kwargs...)
+    if proc.innerProc isa ThreadProc && Dagger.in_task() &&
+       !mpi_task_thread_requested(proc, Dagger.get_tls().task_spec)
+        return Dagger.execute_thread_function(f, args...; kwargs...)
+    end
+    return execute!(proc.innerProc, f, args...; kwargs...)
 end
 
 # A task that is not part of a Datadeps region (no tag option) generates ref ids only while it
@@ -2613,12 +2864,22 @@ function mpi_execute_body(proc::MPIProcessor, f, args...; kwargs...)
         elseif local_rank == from_space.rank
             first(processors(from_space.innerSpace))
         else
-            ThreadProc(myid(), 1)
+            # The first default-pool thread; thread 1 is interactive
+            # whenever an interactive thread exists.
+            ThreadProc(myid(), Dagger.first_default_tid())
         end
         execute!(local_proc, f, raw_args...; kwargs...)
         space = memory_space(nothing, proc)::MPIMemorySpace
         dest_type = chunktype(args[4])
         return tochunk(nothing, proc, space; type=dest_type)
+    end
+
+    # A communicator of one rank (a one-rank job, or a rank-local graph): nobody to tell about the
+    # status, the type or the space of the result, so there is nothing to plan or to broadcast
+    if MPI.Comm_size(proc.comm) == 1
+        result = mpi_execute_inner(proc, f, raw_args...; kwargs...)
+        space = mpi_result_space(result, proc)
+        return tochunk(result, proc, space; type=typeof(result))
     end
 
     plan = mpi_execute_bcast_plan(f, args, proc)
@@ -2628,7 +2889,7 @@ function mpi_execute_body(proc::MPIProcessor, f, args...; kwargs...)
     # type on every rank so chunktype stays SPMD-uniform.
     if !plan.need_type_bcast && plan.nothrow
         if islocal
-            result = execute!(proc.innerProc, f, raw_args...; kwargs...)
+            result = mpi_execute_inner(proc, f, raw_args...; kwargs...)
             space = mpi_result_space(result, proc)
             return tochunk(result, proc, space; type=plan.inferred)
         else
@@ -2642,7 +2903,7 @@ function mpi_execute_body(proc::MPIProcessor, f, args...; kwargs...)
     if !plan.need_type_bcast
         if islocal
             result = try
-                execute!(proc.innerProc, f, raw_args...; kwargs...)
+                mpi_execute_inner(proc, f, raw_args...; kwargs...)
             catch err
                 @opcounter :execute_bcast_send_yield
                 bcast_meta_yield(proc.comm, proc.rank, tag, (:error, mpi_wire_exception(err)))
@@ -2665,7 +2926,7 @@ function mpi_execute_body(proc::MPIProcessor, f, args...; kwargs...)
     # Non-concrete return type: full status + type/space (or error) broadcast
     if islocal
         result = try
-            execute!(proc.innerProc, f, raw_args...; kwargs...)
+            mpi_execute_inner(proc, f, raw_args...; kwargs...)
         catch err
             @opcounter :execute_bcast_send_yield
             bcast_meta_yield(proc.comm, proc.rank, tag, (:error, mpi_wire_exception(err)))
@@ -2854,5 +3115,111 @@ accel_matches_proc(accel::MPIAcceleration, proc::MPIOSProc) = true
 accel_matches_proc(accel::MPIAcceleration, proc::MPIClusterProc) = true
 accel_matches_proc(accel::MPIAcceleration, proc::MPIProcessor) = true
 accel_matches_proc(accel::MPIAcceleration, proc) = false
+# A task with `acceleration=DistributedAcceleration()` runs only on this rank, outside
+# SPMD execution: it must not be placed on (or stolen by) an MPI processor, whose
+# execution protocol expects every rank to run the same task.
+Dagger.accel_matches_proc(::Dagger.DistributedAcceleration, ::Union{MPIProcessor,MPIOSProc,MPIClusterProc}) = false
+
+# --- Self-scheduling loops (`Dagger.dynamic_for`) under MPI --------------------------------------------------------------
+#
+# The default scope of a loop is the processors this rank owns. In a graph shared by several ranks that is ambiguous (every
+# rank plans the same tasks, so a scope that differs per rank would make them disagree about where a worker runs), so it is an
+# error there and the caller passes the same `scope=` on every rank. Built once per communicator (a union scope has one member
+# per thread).
+function Dagger.local_scope(accel::MPIAcceleration)
+    comm = accel.comm
+    MPI.Comm_size(comm) == 1 || throw(ArgumentError(
+        "the default scope of a self-scheduling loop is ambiguous in a graph shared by $(MPI.Comm_size(comm)) ranks; pass the same `scope=` on every rank, e.g. `Dagger.scope(mpi_rank=r)`"))
+    ensure_children!(comm)
+    # Build and publish under the children-cache lock: a processor refresh
+    # invalidates this scope atomically with replacing its child set.
+    @lock MPI_PROC_CACHE_LOCK begin
+        sc = get(MPI_LOCAL_SCOPE_CACHE, comm, nothing)
+        sc === nothing || return sc
+        rank = MPI.Comm_rank(comm)
+        sc = Dagger.UnionScope(Dagger.ExactScope[
+            Dagger.ExactScope(MPIProcessor(p, comm, rank)) for p in MPIClusterProcChildren[comm]])
+        MPI_LOCAL_SCOPE_CACHE[comm] = sc
+        return sc
+    end
+end
+
+# The workers of a loop under MPI. A scope over several threads of a rank does not bind a task to any of them, and the
+# scheduler's deterministic order would put every worker on the first thread; a scope that names ONE processor does bind. So a
+# scope that covers several threads of ONE rank becomes one exact scope per thread, in thread order, and thread 1 is left out
+# when the rank has three or more: it runs the driver and the broadcast relay, and a worker that holds it for the whole loop
+# blocks the tasks pinned there that other ranks wait for. Worker w then runs on its own thread and the workers cannot pile up.
+# A scope that is already a single processor, spans several ranks, or contains anything but thread processors is passed on
+# unchanged.
+function Dagger.loop_worker_scopes(accel::MPIAcceleration, scope::Dagger.AbstractScope, workers::Int)
+    procs = collect(Dagger.compatible_processors(accel, scope))
+    length(procs) >= 2 || return scope
+    all(p -> p isa MPIProcessor && p.innerProc isa Dagger.ThreadProc, procs) || return scope
+    first_p = first(procs)
+    all(p -> p.comm == first_p.comm && p.rank == first_p.rank && p.innerProc.owner == first_p.innerProc.owner, procs) || return scope
+    sort!(procs; by=p -> p.innerProc.tid)
+    if length(procs) >= 3
+        filtered = filter(p -> p.innerProc.tid != 1, procs)
+        isempty(filtered) || (procs = filtered)
+    end
+    return Dagger.AbstractScope[Dagger.ExactScope(p) for p in procs]
+end
+
+# --- Moving chunks between ranks (Dagger.rebalance) -------------------------------------------------------------------------
+# A chunk's owner is part of its handle, so "moving" one means making a NEW chunk on the destination: a task scoped to that rank that
+# returns its argument (the data is copied there by the ordinary argument move). The assignment (`Dagger.rebalance_plan`) is a pure
+# function of the chunks' owners and the costs, so every rank derives the same plan and plans the same tasks.
+Dagger.owner_rank(c::Dagger.Chunk{<:Any,<:MPIRef}) = c.handle.rank
+# An element of `chunks` is a Chunk, a DTask whose result is a Chunk (what `DArray.chunks` may hold), or a tuple / vector of those: a
+# group of chunks that must stay together. A group has one owner, one cost, and is moved as a unit.
+_rebalance_chunk(x::Dagger.Chunk) = x
+_rebalance_chunk(x::Dagger.DTask) = fetch(x; raw=true)
+_rebalance_chunk(x) = throw(ArgumentError("`Dagger.rebalance` moves Chunks (or DTasks that produce one), got $(typeof(x))"))
+_rebalance_members(x::Union{Tuple,AbstractVector}) = Dagger.Chunk[_rebalance_chunk(m) for m in x]
+_rebalance_members(x) = Dagger.Chunk[_rebalance_chunk(x)]
+_rebalance_isgroup(x) = x isa Union{Tuple,AbstractVector}
+
+function Dagger.rebalance(accel::MPIAcceleration, chunks::AbstractVector, costs::AbstractVector;
+                          tolerance::Real=1.05, max_moves::Integer=length(chunks),
+                          speeds::Union{Nothing,AbstractVector{<:Real}}=nothing,
+                          move_cost::Union{Real,AbstractVector{<:Real}}=0.0, horizon::Real=1)
+    comm = accel.comm
+    comm == MPI.COMM_WORLD || throw(ArgumentError("`Dagger.rebalance` works on the graph of the whole job, not on a rank-local or group graph"))
+    groups = [_rebalance_members(x) for x in chunks]
+    all(g -> !isempty(g) && all(c -> c isa Dagger.Chunk{<:Any,<:MPIRef}, g), groups) || throw(ArgumentError("`Dagger.rebalance` moves MPI chunks"))
+    owners = Int[Dagger.owner_rank(first(g)) for g in groups]
+    for (g, o) in zip(groups, owners)
+        all(c -> Dagger.owner_rank(c) == o, g) || throw(ArgumentError("the chunks of one group must have the same owner"))
+    end
+    # Always checked (not only under `check_uniformity!`): a rebalance is rare, and ranks that plan from different inputs would
+    # plan different moves and wait for each other forever.
+    # Compare every planning input in one unconditional handshake. In particular,
+    # tolerance/max_moves can make one rank return without launching the moves
+    # that its peers wait for; optional speeds must not change the handshake count.
+    # Equal numeric values may dispatch to different arithmetic (Float64 vs
+    # BigFloat), and MPFR's active context can change a break-even comparison.
+    float_context = if tolerance isa BigFloat || horizon isa BigFloat
+        (precision(BigFloat), rounding(BigFloat),
+         tolerance isa BigFloat ? precision(tolerance) : 0,
+         horizon isa BigFloat ? precision(horizon) : 0)
+    else
+        nothing
+    end
+    inputs = (owners, Float64[x for x in costs], typeof(tolerance), tolerance,
+              typeof(max_moves), max_moves,
+              speeds === nothing ? nothing : Float64[x for x in speeds],
+              move_cost isa Real, Float64[x for x in (move_cost isa Real ? (move_cost,) : move_cost)],
+              typeof(horizon), horizon, float_context)
+    compare_all(hash(inputs), comm) || throw(ArgumentError(
+        "`Dagger.rebalance`: owners, costs or planning options differ between ranks"))
+    plan = Dagger.rebalance_plan(owners, costs, MPI.Comm_size(comm); tolerance, max_moves, speeds, move_cost, horizon)
+    out = Any[_rebalance_isgroup(chunks[i]) ? groups[i] : only(groups[i]) for i in eachindex(chunks)]
+    moves = [(i, [Dagger.@spawn(scope=Dagger.scope(mpi_rank=dst), identity(c)) for c in groups[i]]) for (i, dst) in plan]
+    for (i, ts) in moves
+        moved = Dagger.Chunk[fetch(t; raw=true) for t in ts]   # every rank takes part, so the new chunks exist on all of them
+        out[i] = _rebalance_isgroup(chunks[i]) ? moved : only(moved)
+    end
+    return (all(x -> x isa Dagger.Chunk, out) ? Dagger.Chunk[x for x in out] : out), plan
+end
 
 end # module MPIExt

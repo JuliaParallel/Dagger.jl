@@ -85,6 +85,13 @@ end
 
 const EagerThunk = DTask
 
+# A DTask is an ownership handle, not an inline copy of its result. In
+# particular, DFuture's local cache is deliberately omitted by its serializer.
+# Following that cache with summarysize can walk an entire captured failure
+# graph when a task returns this handle as a value. Account for the handle;
+# the backing task and result retain their own MemPool accounting/lifetimes.
+MemPool.approx_size(t::DTask) = sizeof(t)
+
 Base.isready(t::DTask) = isready(t.future)
 Base.istaskdone(t::DTask) = isready(t.future)
 Base.istaskstarted(t::DTask) = isdefined(t, :thunk_ref)
@@ -156,4 +163,24 @@ function eager_next_id()
     else
         return remotecall_fetch(eager_next_id, 1)::UInt64
     end
+end
+
+# Under uniform (SPMD) execution, task IDs feed rank-uniform MPI tags, so every rank
+# must allocate the same IDs in the same order. A task that opts out of uniform
+# execution (e.g. `acceleration=DistributedAcceleration()` inside `accelerate!(:mpi)`)
+# is spawned by one rank only; it draws from a separate, disjoint range so that it
+# does not shift the IDs of later uniform tasks.
+const LOCAL_ID_START = typemax(Int) ÷ 2
+const LOCAL_ID_COUNTER = Threads.Atomic{Int}(LOCAL_ID_START)
+function eager_next_id(spec)
+    accel = spec.options.acceleration
+    # A rank-local parent's kernel runs with its Distributed acceleration.
+    # Its children must retain the local ID range even though the ambient
+    # acceleration no longer identifies the MPI context that spawned it.
+    local_parent = in_task() && task_id() >= LOCAL_ID_START
+    if accel !== nothing && !uniform_execution(accel) &&
+       (uniform_execution(current_acceleration()) || local_parent)
+        return UInt64(Threads.atomic_add!(LOCAL_ID_COUNTER, 1))
+    end
+    return eager_next_id()
 end

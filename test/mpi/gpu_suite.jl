@@ -41,6 +41,7 @@ include(joinpath(@__DIR__, "scoped_procgrid.jl"))
 include(joinpath(@__DIR__, "..", "array", "stencil_defs.jl"))
 include(joinpath(@__DIR__, "..", "array", "sparse_defs.jl"))
 include(joinpath(@__DIR__, "..", "array", "linalg", "matvec_defs.jl"))
+include(joinpath(@__DIR__, "..", "array", "linalg", "chkfinite_defs.jl"))
 
 # Broadcast-only mutation helpers (scalar indexing is illegal on GPU arrays)
 add1!(X) = (X .+= 1; nothing)
@@ -115,6 +116,13 @@ function run_mpi_gpu_suite(cfg)
         reduce(union, (scope_procs(sub) for sub in s.scopes); init=Set{Dagger.Processor}())
 
 @testset "MPI $(cfg.name) Datadeps" begin
+
+@testset "Non-finite tiles fail checked LU" begin
+    Dagger.with_options(; scope=all_gpu_scope()) do
+        assignment = reshape([gpu_proc_for_rank(r) for r in 0:nranks-1], :, 1)
+        test_checked_lu_nonfinite(elt; assignment)
+    end
+end
 
 @testset "GPU processors visible per rank" begin
     for r in 0:nranks-1

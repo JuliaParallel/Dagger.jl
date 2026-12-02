@@ -106,11 +106,15 @@ completion handler (via `schedule_dependents!`) so there is no central ready que
 # filled without the cache lock, so it is atomic: the release store publishes the
 # fully built vector to a thread that reads it with an acquire load.
 mutable struct CompatEntry
+    const generation::UInt
     const scope::Any
     const procs::Vector{Processor}
     const compat::Set{Processor}
     @atomic ordered::Union{Nothing,Vector{Processor}}
+    # The local fast path's view of this set (`missing` until first asked; see fastpath.jl)
+    @atomic fast::Any
 end
+const COMPAT_PROCS_GENERATION = Threads.Atomic{UInt}(0)
 const COMPAT_PROCS_CACHE = LockedObject(Dagger.BasicLFUCache{Tuple{UInt,UInt},CompatEntry}(256))
 # Drop all cached compatible-processor sets. Called whenever the processor
 # hierarchy changes (add/delete_processor_callback!) — a callback change alters
@@ -121,41 +125,58 @@ const COMPAT_PROCS_CACHE = LockedObject(Dagger.BasicLFUCache{Tuple{UInt,UInt},Co
 # precompile workload (both cache-key objectids are content-stable across
 # sessions): `__init__`'s per-thread callback registrations trigger it.
 function invalidate_compat_procs_cache!()
-    @safe_lock_spin1 COMPAT_PROCS_CACHE cache empty!(cache)
+    @safe_lock_spin1 COMPAT_PROCS_CACHE cache begin
+        Threads.atomic_add!(COMPAT_PROCS_GENERATION, UInt(1))
+        empty!(cache)
+    end
+    invalidate_fast_index!()
     return
 end
+# Cache key of a scope. `objectid` of a union scope hashes every member (one `ExactScope` per
+# thread for the scopes Datadeps hands out), O(threads) work per task: 40 us at 64 threads.
+# A large union is keyed by its length and its first and last member instead: still a function of
+# the *contents*, so the equal union a later Datadeps region builds finds the entry of the earlier
+# one (a key by address does not: every region would add 64 never-hit entries, and once the
+# frequency-ordered cache is full the new, frequency-1 keys are evicted at once, so every task of
+# the region misses). The hit test `entry.scope === scope` compares the members, and a collision
+# of two different unions only replaces the entry. A small union, or any other scope, keeps `objectid`.
+const SCOPE_KEY_UNION_MIN = 8
+scope_key(scope) = objectid(scope)
+function scope_key(scope::Dagger.UnionScope)
+    scopes = scope.scopes
+    n = length(scopes)
+    n > SCOPE_KEY_UNION_MIN || return objectid(scope)
+    return hash(n, hash(objectid(@inbounds(scopes[1])), UInt(objectid(@inbounds(scopes[n])))))
+end
 function compat_entry(accel, scope, procs::Vector{<:Processor})
-    key = (objectid(accel), objectid(scope))
-    cached = @safe_lock_spin1 COMPAT_PROCS_CACHE cache begin
-        entry = get(cache.cache, key, nothing)
-        if entry !== nothing && entry.scope === scope && entry.procs == procs
-            cache.freq[key] += 1
-            entry
-        else
-            nothing
+    key = (objectid(accel), scope_key(scope))
+    while true
+        generation, cached = @safe_lock_spin1 COMPAT_PROCS_CACHE cache begin
+            generation = COMPAT_PROCS_GENERATION[]
+            entry = get(cache.cache, key, nothing)
+            if entry !== nothing && entry.scope === scope && entry.procs == procs
+                cache.freq[key] += 1
+                (generation, entry)
+            else
+                (generation, nothing)
+            end
         end
+        cached !== nothing && return cached::CompatEntry
+        compat = Dagger.compatible_processors(accel, scope, procs)
+        entry = CompatEntry(generation, scope, Vector{Processor}(procs), compat, nothing, missing)
+        published = @safe_lock_spin1 COMPAT_PROCS_CACHE cache begin
+            # Invalidation may have run while compatible_processors computed.
+            # Never put its pre-invalidation answer back into either cache.
+            if generation != COMPAT_PROCS_GENERATION[]
+                nothing
+            elseif haskey(cache.cache, key)
+                cache.cache[key] = entry
+            else
+                get!(()->entry, cache, key)
+            end
+        end
+        published !== nothing && return published::CompatEntry
     end
-    cached !== nothing && return cached::CompatEntry
-    compat = Dagger.compatible_processors(accel, scope, procs)
-    # N.B. `Vector{Processor}`, not `copy(procs)`: the cache's value type is
-    # `CompatEntry`, whose `procs` field is a `Vector{Processor}`, and `copy`
-    # preserves the caller's concrete element type (`Vector{OSProc}` from a
-    # `Context`'s procs, `Vector{MPIProcessor{...}}` under MPI), which fails
-    # the field conversion. Only on a *miss*, so it stays hidden until some run
-    # happens not to have this (accel, scope) pair cached already -- see the
-    # sibling fix in generic `compatible_processors`, which had the same defect
-    # with `Set(gen)`.
-    entry = CompatEntry(scope, Vector{Processor}(procs), compat, nothing)
-    return @safe_lock_spin1 COMPAT_PROCS_CACHE cache begin
-        # N.B. `get!` would keep a *stale* entry for this key (one whose `procs` no longer
-        # matches, because the processor list changed without a cache flush) and hand it
-        # back, so every later call would miss again and recompute the set
-        if haskey(cache.cache, key)
-            cache.cache[key] = entry
-        else
-            get!(()->entry, cache, key)
-        end
-    end::CompatEntry
 end
 compatible_processors_cached(accel, scope, procs::Vector{<:Processor}) =
     compat_entry(accel, scope, procs).compat
@@ -169,7 +190,10 @@ placement sorts a given candidate set once, not once per task. The returned
 vector is shared: callers must not mutate it.
 """
 function compatible_processors_ordered(accel, scope, procs::Vector{<:Processor})
-    entry = compat_entry(accel, scope, procs)
+    # The lock-free snapshot of the local fast path (see fastpath.jl) instead of the cache behind one lock:
+    # every placing thread of every task took that lock, 12-29 us per task at 64 threads on our cluster.
+    # Same entries, same canonical order; a miss falls through to `compat_entry`.
+    entry = fast_compat_entry(accel, scope, procs)
     ordered = @atomic :acquire entry.ordered
     if ordered === nothing
         # Two threads may both get here and sort the same set; the result is
@@ -179,6 +203,8 @@ function compatible_processors_ordered(accel, scope, procs::Vector{<:Processor})
     end
     return ordered
 end
+
+include("fastpath.jl")
 
 # N.B. `mutable` (with no field ever assigned) so the 23-field struct has a
 # stable heap identity and is passed by pointer; as an immutable struct it was
@@ -376,16 +402,16 @@ end
 function _cleanup_proc(uid, log_sink)
     empty!(CHUNK_CACHE) # FIXME: Should be keyed on uid!
     states = proc_states(uid)
-    MemPool.lock_read(states.lock) do
-        for (proc, state) in states.dict
-            istate = state.state
-            istate.done[] = true
-            notify(istate.reschedule)
-        end
+    for (proc, state) in (@atomic states.snap)
+        istate = state.state
+        istate.done[] = true
+        notify(istate.reschedule)
     end
     MemPool.lock(states.lock) do
         empty!(states.dict)
+        @atomic states.snap = Dict{Processor,ProcessorState}()
         Threads.atomic_add!(states.version, 1)
+        states.retired[] = true
     end
 end
 function cleanup_proc(state, p, log_sink)
@@ -533,29 +559,32 @@ function scheduler_init(ctx, state::ComputeState, d::Thunk, options::SchedulerOp
     end
 end
 
-"""
-    handle_result!(ctx, state, pid, proc, thunk_id, res, metadata)
+function update_cost_model!(state, pid, proc, sig, metadata)
+    lock(state.signature_time_cost) do stc
+        stc[sig] = (metadata.threadtime + get(stc, sig, 0)) ÷ 2
+    end
+    lock(state.signature_alloc_cost) do sac
+        sac[sig] = (metadata.gc_allocd + get(sac, sig, 0)) ÷ 2
+    end
+    if metadata.transfer_rate !== nothing
+        lock(state.worker_transfer_rate) do wtr
+            old_rate = get(get(wtr, pid, Dict{Processor,UInt64}()), proc, UInt64(0))
+            proc_map = get!(wtr, pid) do; Dict{Processor,UInt64}(); end
+            proc_map[proc] = old_rate == 0 ? metadata.transfer_rate :
+                                             (old_rate + metadata.transfer_rate) ÷ 2
+        end
+    end
+    return
+end
 
-Handle one completed task end-to-end: release its reserved pressure, fold its
-cost-model metadata back in, store its result (single-finisher CAS), run its
-checkpoint, finish it (`finish_task!`), and schedule any newly-ready dependents
-**outside** `state.lock` (via `schedule_ready!`).
 
-This is the runner-callable finish entry point. It is invoked both:
-- from `scheduler_run` for results that travel over `state.chan` (cross-worker
-  results, cancellation signals), and
-- directly on the producing worker thread for in-process results (the local
-  fast-path in `DoTaskSpec`), so N worker threads can finish N tasks
-  concurrently.
-
-The only serialized region is the brief `state.lock` critical section; the
-dependent placement runs lock-free and in parallel. `ProcessExitedException`
-(worker death) is *not* handled here — it arrives only over the channel and is
-handled by `scheduler_run`.
-"""
-function handle_result!(ctx, state::ComputeState, pid, proc, thunk_id, res, metadata)
-    ready = Thunk[]
-    proceed = lock(state.lock) do
+# The `state.lock` critical section of `handle_result!`. Returns `nothing` when
+# the result was dropped (untracked task, lost single-finisher CAS), else the
+# task's signature (`missing` without metadata) for the cost-model update.
+# A function, not a `do` block, so nothing is captured and boxed.
+function finish_result_locked!(ctx, state::ComputeState, thunk_id, res, metadata, ready::Vector{Thunk}, pid, proc)
+    lock(state.lock)
+    try
         thunk_failed = false
         if res isa Exception
             # A non-fault task error. In allow-errors mode we propagate it to the
@@ -580,54 +609,23 @@ function handle_result!(ctx, state::ComputeState, pid, proc, thunk_id, res, meta
             #      Thunk was GC'd, and the result arrived just after.
             # Ignore it rather than crashing the scheduler.
             @dagdebug thunk_id :take "Ignoring result for untracked or GC'd task"
-            return false
+            return nothing
         end
-        # Release the reserved pressure via the captured counter ref
-        # (capture-the-ref invariant: same Atomic object as was atomic_add!'d
-        # at schedule time, stable even if the worker was removed between
-        # reserve and release).
-        entry = lock(state.running_pressure_refs) do rpr
-            pop!(rpr, thunk_id, nothing)
-        end
-        if entry !== nothing
-            counter_ref, est = entry
-            Threads.atomic_sub!(counter_ref, est)
-        end
-        if metadata !== nothing
-            #to_storage = fetch(node.options.storage)
-            #state.worker_storage_pressure[pid][to_storage] = metadata.storage_pressure
-            #state.worker_storage_capacity[pid][to_storage] = metadata.storage_capacity
-            #state.worker_loadavg[pid] = metadata.loadavg
-            # Fold the task's metrics into the global MetricsTracker cache (its
-            # own synchronization makes this safe under state.lock and from
-            # concurrent in-process finishers), tagged with the signature and
-            # processor known here rather than sent back by the worker (see
-            # `TaskMetrics`). The cost model reads them back from the
-            # `CostSummary` and via snapshots.
-            if metadata.metrics !== nothing
-                apply_task_metrics!(MT.global_metrics_cache(), thunk_id,
-                                    metadata.metrics::Dagger.TaskMetrics,
-                                    signature(state, node), proc, pid)
-            end
-        end
-        if res isa Chunk && res.handle isa DRef
-            lock(state.equiv_chunks) do ec
-                existing = get(ec, res.handle, nothing)
-                if existing === nothing || existing.value === nothing
-                    # N.B. The value is a WeakRef: a strong Chunk value would
-                    # root its own key (chunk.handle === key), making the
-                    # WeakKeyDict entry — and the result data behind the DRef —
-                    # immortal
-                    ec[res.handle] = WeakRef(res)
-                end
-            end
+        # The signature is memoized on the node, which is recycled by
+        # `finish_task!` below: read it now, fold it into the cost model after
+        # unlocking.
+        sig = metadata !== nothing ? signature(state, node) : missing
+        if metadata !== nothing && metadata.metrics !== nothing
+            apply_task_metrics!(MT.global_metrics_cache(), thunk_id,
+                                metadata.metrics::Dagger.TaskMetrics,
+                                sig, proc, pid)
         end
         won = store_result!(state, node, res; error=thunk_failed)
         if !won
             # The single-finisher CAS lost: another path (cancellation,
             # fault recovery) already stored a result. Discard this one.
             @dagdebug thunk_id :take "Ignoring duplicate result for already-finished task"
-            return false
+            return nothing
         end
         if node.options !== nothing && node.options.checkpoint !== nothing
             try
@@ -640,9 +638,67 @@ function handle_result!(ctx, state::ComputeState, pid, proc, thunk_id, res, meta
         @logstart ctx LogFinish LogFinishId(state.uid, thunk_id) (;thunk_id, result=res)
         finish_task!(ctx, state, node, thunk_failed, ready)
         @logfinish ctx LogFinish LogFinishId(state.uid, thunk_id) (;thunk_id, result=res)
-        return true
+        return sig
+    finally
+        unlock(state.lock)
     end
-    proceed || return
+end
+
+"""
+    handle_result!(ctx, state, pid, proc, thunk_id, res, metadata)
+
+Handle one completed task end-to-end: release its reserved pressure, fold its
+cost-model metadata back in, store its result (single-finisher CAS), run its
+checkpoint, finish it (`finish_task!`), and schedule any newly-ready dependents
+**outside** `state.lock` (via `schedule_ready!`).
+
+This is the runner-callable finish entry point. It is invoked both:
+- from `scheduler_run` for results that travel over `state.chan` (cross-worker
+  results, cancellation signals), and
+- directly on the producing worker thread for in-process results (the local
+  fast-path in `DoTaskSpec`), so N worker threads can finish N tasks
+  concurrently.
+
+The only serialized region is the brief `state.lock` critical section; the
+dependent placement runs lock-free and in parallel. `ProcessExitedException`
+(worker death) is *not* handled here — it arrives only over the channel and is
+handled by `scheduler_run`.
+"""
+function handle_result!(ctx, state::ComputeState, pid, proc, thunk_id, res, metadata)
+    ready = Thunk[]
+    # Work that touches only its own locked maps (not task state) runs before
+    # `state.lock` is taken, so it neither lengthens the critical section nor
+    # waits behind other finishers.
+    #
+    # Release the reserved pressure via the captured counter ref
+    # (capture-the-ref invariant: same Atomic object as was atomic_add!'d
+    # at schedule time, stable even if the worker was removed between
+    # reserve and release). `pop!` makes a double release (cancellation
+    # also releases) harmless.
+    entry = lock(state.running_pressure_refs) do rpr
+        pop!(rpr, thunk_id, nothing)
+    end
+    if entry !== nothing
+        counter_ref, est = entry
+        Threads.atomic_sub!(counter_ref, est)
+    end
+    if res isa Chunk && res.handle isa DRef
+        lock(state.equiv_chunks) do ec
+            existing = get(ec, res.handle, nothing)
+            if existing === nothing || existing.value === nothing
+                # N.B. The value is a WeakRef: a strong Chunk value would
+                # root its own key (chunk.handle === key), making the
+                # WeakKeyDict entry — and the result data behind the DRef —
+                # immortal
+                ec[res.handle] = WeakRef(res)
+            end
+        end
+    end
+    sig = finish_result_locked!(ctx, state, thunk_id, res, metadata, ready, pid, proc)
+    sig === nothing && return
+    # Cost-model feedback, before the dependents are placed (they may share
+    # the signature). Own locks only.
+    sig === missing || update_cost_model!(state, pid, proc, sig, metadata)
 
     # Schedule newly-ready dependents with NO state.lock held — concurrent
     # finishers place their freed dependents in parallel.
@@ -1028,121 +1084,132 @@ concurrently across threads.
     Dagger.options_merge!(options, state.sch_options)
     Dagger.populate_defaults!(options, sig)
 
-    # Calculate scope.  Errors are stored in `scope_ex` and applied in Phase 3.
-    local scope
-    local scope_ex = nothing
-    if options.exec_scope !== nothing
-        # Bypass scope calculation if it's been done for us already
-        scope = options.exec_scope
-    else
-        scope = constrain(@something(options.compute_scope, options.scope, DefaultScope()),
-                          @something(options.result_scope, AnyScope()))
-        if scope isa InvalidScope
-            scope_ex = SchedulingException("compute_scope and result_scope are not compatible: $(scope.x), $(scope.y)")
-        else
-            for arg in task.inputs
-                scope_ex === nothing || break
-                value = unwrap_weak_checked(Dagger.value(arg))
-                # After collect_task_inputs!, Thunk inputs are resolved to Chunks.
-                @assert !istask(value)
-                chunk = if value isa Chunk
-                    value
-                else
-                    nothing
-                end
-                chunk isa Chunk || continue
-                scope = constrain(scope, chunk.scope)
-                if scope isa InvalidScope
-                    scope_ex = SchedulingException("Current scope and argument Chunk scope are not compatible: $(scope.x), $(scope.y)")
-                end
-            end
-        end
-    end
-
-    if scope_ex !== nothing
-        # scope is invalid — fail the task under state.lock (set_failed! requires it)
-        lock(state.lock) do
-            set_failed!(state, task; ex=scope_ex)
-            # Release the `running_count` credit `task` received when it
-            # entered `ready_out` (see comment at the other `set_failed!`
-            # call sites in this function for why this is necessary).
-            Threads.atomic_sub!(state.running_count, 1)
-            @logfinish ctx LogSchedule LogScheduleId(state.uid, task.id) (;thunk_id=task.id)
-        end
-        return
-    end
-
     # `accel` drives uniform (e.g. MPI) scheduling: it filters compatible
     # processors, imposes a deterministic processor order, and (under uniform
     # execution) makes selection ignore rank-local capacity/occupancy so every
     # rank picks the same processor for this task.
     accel = something(options.acceleration, current_acceleration())
 
-    sorted_procs = @reusable_vector :schedule_one!_sorted_procs Processor OSProc() 32
-    if uniform_execution(accel)
-        # Measured costs are rank-local, so under uniform execution the
-        # candidates are ordered by a deterministic, acceleration-dispatched key
-        # instead and the cost estimate would be discarded unread. Start from
-        # the cached canonical order of the candidate set and apply only the
-        # per-task part (owner preference and rotation).
-        ordered = compatible_processors_ordered(accel, scope, procs_filt)
-        resize!(sorted_procs, length(ordered))
-        copyto!(sorted_procs, ordered)
-        Dagger.place_processors_uniform!(sorted_procs, accel, task, state)
-    else
-        input_procs = @reusable_vector :schedule_one!_input_procs Processor OSProc() 32
-        compat = compatible_processors_cached(accel, scope, procs_filt)
-        # N.B. `compat` is a `Set`: its elements are already unique
-        append!(input_procs, compat)
-        resize!(sorted_procs, length(input_procs))
-        estimate_task_costs!(sorted_procs, nothing, state, input_procs, task; sig)
-        empty!(input_procs)
-    end
-
-    # Select the best available processor and reserve time pressure optimistically.
-    # These operations use their own fine-grained locks — no state.lock needed.
+    # Lightweight placement for a task that certainly runs on a thread of this process
+    # (fastpath.jl); anything it does not handle takes the general path below.
     scheduled = false
     no_proc_diag = ""   # filled only when no processor could be chosen, to say why in the exception
     local best_loc, best_spec
-    for proc in sorted_procs
-        gproc = get_parent(proc)
-        can_use, scope = can_use_proc(state, task, gproc, proc, options, scope)
-        if can_use
-            has_cap, est_time_util, est_alloc_util, est_occupancy =
-                has_capacity(state, proc, root_worker_id(gproc), options.time_util, options.alloc_util, options.occupancy, sig)
-            # Under uniform execution capacity is rank-local; every rank must
-            # take the first usable processor in the deterministic order.
-            if has_cap || scheduling_ignore_capacity(accel)
-                # Optimistic reservation: capture-the-ref, atomic_add!
-                counter_ref = lock(state.worker_time_pressure) do wtp
-                    proc_map = get!(wtp, root_worker_id(gproc)) do
-                        Dict{Processor,Threads.Atomic{UInt64}}()
-                    end
-                    get!(proc_map, proc) do
-                        Threads.Atomic{UInt64}(UInt64(0))
-                    end
-                end
-                Threads.atomic_add!(counter_ref, est_time_util)
-                lock(state.running_pressure_refs) do rpr
-                    rpr[task.id] = (counter_ref, est_time_util)
-                end
-                @dagdebug task :schedule "Scheduling to $gproc -> $proc (pressure: $(counter_ref[]))"
-                # Uniform execution overlaps communicating tasks on a processor
-                # (rank-local shares); avoid serializing them into wait cycles.
-                est_occupancy = scheduling_task_occupancy(accel, est_occupancy)
-                best_loc = ScheduleTaskLocation(gproc, proc)
-                best_spec = ScheduleTaskSpec(task, scope, est_time_util, est_alloc_util, est_occupancy)
-                scheduled = true
-                break
-            end
+    fast_cand = local_fast_candidates(task, options, procs_filt, accel)
+    if fast_cand !== nothing
+        placed = local_fast_place!(state, task, options, sig, fast_cand[1], fast_cand[2])
+        if placed !== nothing
+            best_loc, best_spec = placed
+            scheduled = true
         end
     end
+
     if !scheduled
-        no_proc_diag = string(" for task ", task.id, " (", scheduling_function_name(task.f), "): ", length(sorted_procs),
-                              " candidate processor(s) after scope ", scheduling_scope_name(scope),
-                              ", ", length(procs_filt), " processor(s) known to this scheduler")
+        # Calculate scope.  Errors are stored in `scope_ex` and applied in Phase 3.
+        local scope
+        local scope_ex = nothing
+        if options.exec_scope !== nothing
+            # Bypass scope calculation if it's been done for us already
+            scope = options.exec_scope
+        else
+            scope = constrain(@something(options.compute_scope, options.scope, DefaultScope()),
+                              @something(options.result_scope, AnyScope()))
+            if scope isa InvalidScope
+                scope_ex = SchedulingException("compute_scope and result_scope are not compatible: $(scope.x), $(scope.y)")
+            else
+                for arg in task.inputs
+                    scope_ex === nothing || break
+                    value = unwrap_weak_checked(Dagger.value(arg))
+                    # After collect_task_inputs!, Thunk inputs are resolved to Chunks.
+                    @assert !istask(value)
+                    chunk = if value isa Chunk
+                        value
+                    else
+                        nothing
+                    end
+                    chunk isa Chunk || continue
+                    scope = constrain(scope, chunk.scope)
+                    if scope isa InvalidScope
+                        scope_ex = SchedulingException("Current scope and argument Chunk scope are not compatible: $(scope.x), $(scope.y)")
+                    end
+                end
+            end
+        end
+
+        if scope_ex !== nothing
+            # scope is invalid — fail the task under state.lock (set_failed! requires it)
+            lock(state.lock) do
+                set_failed!(state, task; ex=scope_ex)
+                # Release the `running_count` credit `task` received when it
+                # entered `ready_out` (see comment at the other `set_failed!`
+                # call sites in this function for why this is necessary).
+                Threads.atomic_sub!(state.running_count, 1)
+                @logfinish ctx LogSchedule LogScheduleId(state.uid, task.id) (;thunk_id=task.id)
+            end
+            return
+        end
+
+        sorted_procs = @reusable_vector :schedule_one!_sorted_procs Processor OSProc() 32
+        if uniform_execution(accel)
+            # Measured costs are rank-local, so under uniform execution the
+            # candidates are ordered by a deterministic, acceleration-dispatched key
+            # instead and the cost estimate would be discarded unread. Start from
+            # the cached canonical order of the candidate set and apply only the
+            # per-task part (owner preference and rotation).
+            ordered = compatible_processors_ordered(accel, scope, procs_filt)
+            resize!(sorted_procs, length(ordered))
+            copyto!(sorted_procs, ordered)
+            Dagger.place_processors_uniform!(sorted_procs, accel, task, state)
+        else
+            input_procs = @reusable_vector :schedule_one!_input_procs Processor OSProc() 32
+            compat = compatible_processors_cached(accel, scope, procs_filt)
+            # N.B. `compat` is a `Set`: its elements are already unique
+            append!(input_procs, compat)
+            resize!(sorted_procs, length(input_procs))
+            estimate_task_costs!(sorted_procs, nothing, state, input_procs, task; sig)
+            empty!(input_procs)
+        end
+
+        # Select the best available processor and reserve time pressure optimistically.
+        # These operations use their own fine-grained locks — no state.lock needed.
+        for proc in sorted_procs
+            gproc = get_parent(proc)
+            can_use, scope = can_use_proc(state, task, gproc, proc, options, scope)
+            if can_use
+                has_cap, est_time_util, est_alloc_util, est_occupancy =
+                    has_capacity(state, proc, root_worker_id(gproc), options.time_util, options.alloc_util, options.occupancy, sig)
+                # Under uniform execution capacity is rank-local; every rank must
+                # take the first usable processor in the deterministic order.
+                if has_cap || scheduling_ignore_capacity(accel)
+                    # Optimistic reservation: capture-the-ref, atomic_add!
+                    counter_ref = lock(state.worker_time_pressure) do wtp
+                        proc_map = get!(wtp, root_worker_id(gproc)) do
+                            Dict{Processor,Threads.Atomic{UInt64}}()
+                        end
+                        get!(proc_map, proc) do
+                            Threads.Atomic{UInt64}(UInt64(0))
+                        end
+                    end
+                    reserve_pressure!(state, task.id, counter_ref, est_time_util)
+                    @dagdebug task :schedule "Scheduling to $gproc -> $proc (pressure: $(counter_ref[]))"
+                    # Uniform execution overlaps communicating tasks on a processor
+                    # (rank-local shares); avoid serializing them into wait cycles.
+                    est_occupancy = scheduling_task_occupancy(accel, est_occupancy)
+                    best_loc = ScheduleTaskLocation(gproc, proc)
+                    best_spec = ScheduleTaskSpec(task, scope, est_time_util, est_alloc_util, est_occupancy)
+                    scheduled = true
+                    break
+                end
+            end
+        end
+        if !scheduled
+            no_proc_diag = string(" for task ", task.id, " (", scheduling_function_name(task.f), "): ", length(sorted_procs),
+                                 " candidate processor(s) after scope ", scheduling_scope_name(scope),
+                                 ", ", length(procs_filt), " processor(s) known to this scheduler")
+        end
+        empty!(sorted_procs)
     end
-    empty!(sorted_procs)
+
 
     # Phase 3 — brief state.lock hold: fire or fail the task.
     # `restore_ready` only becomes non-empty if a task completes synchronously
@@ -1152,6 +1219,9 @@ concurrently across threads.
     # N.B. Explicit lock/try/finally rather than a `do`-closure: the closure
     # captured `scheduled`/`best_loc`/`best_spec` (all assigned in the loop
     # above), which forced a Core.Box for each per call.
+    # Keep the thunk alive until its execution spec has copied all inputs and
+    # options. Cancellation can finish and recycle a running thunk under this
+    # same lock, so publishing `running` before releasing it is insufficient.
     lock(state.lock)
     try
         if scheduled
@@ -1375,6 +1445,7 @@ function reset_task_spec!(task::TaskSpec)
     return task
 end
 
+# The caller holds state.lock until every spec owns its inputs and options.
 @reuse_scope function fire_tasks!(ctx, task_loc::ScheduleTaskLocation, task_specs::Vector{ScheduleTaskSpec}, state, ready::Vector{Thunk})
     gproc, proc = task_loc.gproc, task_loc.proc
     to_send = @reusable_vector :fire_tasks!_to_send Union{TaskSpec,Nothing} nothing 1024
@@ -1554,6 +1625,9 @@ end
     empty!(to_send)
 end
 
+# Number of batches whose `do_tasks` threw (reported to the scheduler as a failure of the batch's first task). Read by tests.
+const FIRE_FAILURES = Threads.Atomic{Int}(0)
+
 struct FireTaskSpec
     init_proc::Processor
     return_chan::RemoteChannel
@@ -1567,6 +1641,9 @@ function (ets::FireTaskSpec)()
     ctx_vars = first_task.ctx_vars::NamedTuple
     ctx = Dagger.log_context(ctx_vars.log_sink, ctx_vars.profile)
     uid = first_task.sch_uid
+    # Read before `do_tasks` hands the specs over: afterwards the first one may already be recycled
+    # (its `thunk_id` reset to 0, or reused by another task), and a failure must be reported under the id it belongs to.
+    first_thunk_id = first_task.thunk_id
 
     proc = ets.init_proc
     chan = ets.return_chan
@@ -1581,10 +1658,10 @@ function (ets::FireTaskSpec)()
         end
     catch err
         bt = catch_backtrace()
-        # FIXME: Catch the correct task ID
-        thunk_id = first_task.thunk_id
+        # FIXME: Catch the correct task ID (this is the first of the batch, not necessarily the one that failed)
+        Threads.atomic_add!(FIRE_FAILURES, 1)
         if isopen(chan)
-            put!(chan, TaskResult(pid, proc, thunk_id, CapturedException(err, bt), nothing))
+            put!(chan, TaskResult(pid, proc, first_thunk_id, CapturedException(err, bt), nothing))
         end
     finally
         @logfinish ctx LogFire LogFireId(uid, pid) nothing
@@ -1671,16 +1748,29 @@ mutable struct ProcessorInternalState
     # Free-list of reset `TaskSpec`s (with their `data` vectors and `Argument`
     # cells) for reuse by `fire_tasks!`. Guarded by `queue`'s lock.
     spec_pool::Vector{TaskSpec}
+    # The scheduler's queued-task counter (`ProcessorStateDict.queued`, shared by all runners of
+    # one scheduler), kept here so the hot paths read a field instead of taking the
+    # states-dict lock to find it
+    queued::Threads.Atomic{Int}
+    # True from the moment the runner starts looking for work until it takes a task: `do_tasks` wakes
+    # only runners that are parked, because one that is not will look at the queues again by itself
+    parked::Threads.Atomic{Bool}
 end
 struct ProcessorState
     state::ProcessorInternalState
     runner::Task
 end
 
-const PROCESSOR_TASK_STATE_LOCK = MemPool.ReadWriteLock()
-struct ProcessorStateDict
-    lock::MemPool.ReadWriteLock
-    dict::Dict{Processor,ProcessorState}
+# Both tables below are read on every task (several times: placement, enqueue, completion) by every thread, and written
+# only when a scheduler or a processor appears or goes away. A read lock is an atomic read-modify-write on one shared
+# cache line, so with many threads the readers queued behind each other (Fulda, gemm 4096/128, 64 threads: 600 of 618
+# samples of `do_tasks` were in `maybe_proc_state`, and 64 threads were slower than 32). Readers therefore take no lock:
+# writers (under `lock`, as before) build a new immutable-by-convention Dict and publish it with one atomic store.
+const PROCESSOR_TASK_STATE_LOCK = ReentrantLock()      # writers of PROCESSOR_TASK_STATE only
+mutable struct ProcessorStateDict
+    lock::MemPool.ReadWriteLock                        # writers of `dict` / `snap` (readers use `snap`)
+    dict::Dict{Processor,ProcessorState}               # the writers' master copy
+    @atomic snap::Dict{Processor,ProcessorState}       # published copy for lock-free readers; never mutated after publishing
     # Bumped on every insert into `dict`; lets hot paths (steal/kick loops)
     # cache a values snapshot and re-collect only when membership changed
     version::Threads.Atomic{Int}
@@ -1689,29 +1779,45 @@ struct ProcessorStateDict
     # (without incrementing proc_occupancy) if the ID is present.
     pre_cancelled::Set{Int}
     pre_cancelled_lock::ReentrantLock
-    ProcessorStateDict() = new(MemPool.ReadWriteLock(), Dict{Processor,ProcessorState}(),
-                               Threads.Atomic{Int}(0), Set{Int}(), ReentrantLock())
+    # Number of tasks waiting in the processor queues of this scheduler (incremented
+    # after a push, decremented after every removal, all under the queue's lock). A
+    # runner with nothing of its own skips the steal scan while it is zero: the scan
+    # locks every other queue, O(threads) per idle wake-up.
+    queued::Threads.Atomic{Int}
+    # Retired schedulers may be omitted from the next registry snapshot.
+    retired::Threads.Atomic{Bool}
+    ProcessorStateDict() = new(MemPool.ReadWriteLock(), Dict{Processor,ProcessorState}(), Dict{Processor,ProcessorState}(),
+                               Threads.Atomic{Int}(0), Set{Int}(), ReentrantLock(),
+                               Threads.Atomic{Int}(0), Threads.Atomic{Bool}(false))
 end
-const PROCESSOR_TASK_STATE = Dict{UInt64,ProcessorStateDict}()
+mutable struct ProcessorStateTable
+    @atomic table::Dict{UInt64,ProcessorStateDict}
+end
+const PROCESSOR_TASK_STATE = ProcessorStateTable(Dict{UInt64,ProcessorStateDict}())
 
 function proc_states(uid::UInt64=Dagger.get_tls().sch_uid)
-    states = MemPool.@lock_read PROCESSOR_TASK_STATE_LOCK begin
-        get(PROCESSOR_TASK_STATE, uid, nothing)
-    end
-    if states === nothing
-        states = MemPool.lock(PROCESSOR_TASK_STATE_LOCK) do
-            dict = ProcessorStateDict()
-            PROCESSOR_TASK_STATE[uid] = dict
-            return dict
+    states = get(@atomic(PROCESSOR_TASK_STATE.table), uid, nothing)
+    states === nothing || return states
+    return lock(PROCESSOR_TASK_STATE_LOCK) do
+        cur = @atomic PROCESSOR_TASK_STATE.table
+        existing = get(cur, uid, nothing)
+        existing === nothing || return existing
+        dict = ProcessorStateDict()
+        # Retain active scheduler entries only. Without pruning, every batch
+        # startup recopies every UID ever used by this worker.
+        new = Dict{UInt64,ProcessorStateDict}()
+        sizehint!(new, length(cur) + 1)
+        for (old_uid, old_states) in cur
+            old_states.retired[] || (new[old_uid] = old_states)
         end
+        new[uid] = dict
+        @atomic PROCESSOR_TASK_STATE.table = new
+        return dict
     end
-    return states
 end
 function proc_states_values(uid::UInt64=Dagger.get_tls().sch_uid)
     states = proc_states(uid)
-    return MemPool.@lock_read states.lock begin
-        collect(values(states.dict))
-    end
+    return collect(values(@atomic states.snap))
 end
 
 """
@@ -1730,9 +1836,7 @@ StatesCache() = StatesCache(-1, ProcessorState[])
 function states_snapshot!(cache::StatesCache, states::ProcessorStateDict)
     version = states.version[]
     if cache.version != version
-        cache.values = MemPool.@lock_read states.lock begin
-            collect(values(states.dict))
-        end
+        cache.values = collect(values(@atomic states.snap))
         cache.version = version
     end
     return cache.values
@@ -1744,15 +1848,14 @@ end
 const STATES_CACHE_TLV = Dagger.TaskLocalValue{StatesCache}(()->StatesCache())
 function proc_state!(f, uid::UInt64, proc::Processor)
     states = proc_states(uid)
-    state = MemPool.@lock_read states.lock begin
-        get(states.dict, proc, nothing)
-    end
+    state = get(@atomic(states.snap), proc, nothing)
     if state === nothing
         state = MemPool.lock(states.lock) do
             existing = get(states.dict, proc, nothing)
             existing !== nothing && return existing
             new_state = f()::ProcessorState
             states.dict[proc] = new_state
+            @atomic states.snap = copy(states.dict)
             Threads.atomic_add!(states.version, 1)
             return new_state
         end
@@ -1762,9 +1865,7 @@ end
 proc_state!(f, proc::Processor) = proc_state!(f, Dagger.get_tls().sch_uid, proc)
 function maybe_proc_state(uid::UInt64, proc::Processor)
     states = proc_states(uid)
-    return MemPool.lock_read(states.lock) do
-        return get(states.dict, proc, nothing)
-    end
+    return get(@atomic(states.snap), proc, nothing)
 end
 maybe_proc_state(proc::Processor) = maybe_proc_state(Dagger.get_tls().sch_uid, proc)
 proc_state(uid::UInt64, proc::Processor) = something(maybe_proc_state(uid, proc))
@@ -1772,12 +1873,37 @@ proc_state(proc::Processor) = proc_state(Dagger.get_tls().sch_uid, proc)
 
 task_tid_for_processor(::Processor) = nothing
 task_tid_for_processor(proc::Dagger.ThreadProc) = proc.tid
+"""
+    task_tid_for_processor(proc, task)
+
+Return `nothing` for a migratable task, or the fixed thread assigned to `proc`.
+An acceleration wrapping a `ThreadProc` can opt individual tasks into that
+processor's pinned launch path. Every non-`nothing` result for a given processor
+must name the same thread: pooled tasks are pinned once and reused.
+"""
+task_tid_for_processor(proc::Processor, task) = task_tid_for_processor(proc)
 
 stealing_permitted(::Processor) = true
 stealing_permitted(proc::Dagger.ThreadProc) = proc.owner != 1 || proc.tid != 1
 
 proc_has_occupancy(proc_occupancy, task_occupancy) =
     UInt64(task_occupancy) + UInt64(proc_occupancy) <= typemax(UInt32)
+
+# The head of `queue` if `to_proc` may run it and has room for it; the caller holds the lock
+function steal_from_queue!(queue, to_proc, proc_occupancy_cached, queued_counter)
+    length(queue) == 0 && return nothing
+    task, occupancy = first(queue)
+    scope = task.scope::Dagger.AbstractScope
+    accel = something((task.options::Options).acceleration, Dagger.DistributedAcceleration())
+    if Dagger.proc_in_scope(to_proc, scope) && Dagger.accel_matches_proc(accel, to_proc) &&
+       typemax(UInt32) - proc_occupancy_cached >= occupancy
+        # Compatible, steal this task
+        result = popfirst!(queue)
+        Threads.atomic_sub!(queued_counter, 1)
+        return result
+    end
+    return nothing
+end
 
 function start_processor_runner!(istate::ProcessorInternalState, uid::UInt64, return_queue::RemoteChannel, start_event::Base.Event)
     to_proc = istate.proc
@@ -1788,6 +1914,7 @@ function start_processor_runner!(istate::ProcessorInternalState, uid::UInt64, re
         tasks = istate.tasks
         proc_occupancy = istate.proc_occupancy
         time_pressure = istate.time_pressure
+        queued_counter = istate.queued
 
         wid = root_worker_id(to_proc)
         work_to_do = false
@@ -1797,6 +1924,10 @@ function start_processor_runner!(istate::ProcessorInternalState, uid::UInt64, re
             # `enable_logging!`/`disable_logging!` instead of being frozen at
             # runner creation
             ctx = istate.ctx
+
+            # From here until a task is taken, this runner is looking for work: a task enqueued
+            # from now on is seen by the dequeue/steal attempt below or wakes the doorbell
+            istate.parked[] = true
 
             # Wait for new tasks
             if !work_to_do
@@ -1831,6 +1962,7 @@ function start_processor_runner!(istate::ProcessorInternalState, uid::UInt64, re
                     return (nothing, false)
                 end
                 queue_result = popfirst!(queue)
+                Threads.atomic_sub!(queued_counter, 1)
                 return (queue_result, length(queue) > 0)
             end
             if task_and_occupancy === nothing
@@ -1855,9 +1987,24 @@ function start_processor_runner!(istate::ProcessorInternalState, uid::UInt64, re
                 # from a random start over a version-cached snapshot: fair
                 # enough, and allocation-free per attempt)
                 # TODO: Prioritize stealing from busiest processors
+                # Nothing queued anywhere: no victim can have work, skip the scan
+                # (it locks every other queue)
+                if queued_counter[] == 0
+                    @maybelog ctx timespan_finish(ctx, :proc_steal_local, (;uid, worker=wid, processor=to_proc), nothing)
+                    continue
+                end
                 states_vec = states_snapshot!(STATES_CACHE_TLV[], proc_states(uid))
                 nstates = length(states_vec)
                 start_idx = nstates <= 1 ? 1 : rand(1:nstates)
+                # Our own occupancy, read once per scan rather than once per victim
+                # FIXME: We need to lock two queues to compare occupancies
+                lock(istate.queue)
+                proc_occupancy_cached = try
+                    proc_occupancy[]
+                finally
+                    unlock(istate.queue)
+                end
+                task_and_occupancy = nothing
                 for state_offset in 0:(nstates-1)
                     state_idx = start_idx + state_offset
                     state_idx > nstates && (state_idx -= nstates)
@@ -1866,27 +2013,16 @@ function start_processor_runner!(istate::ProcessorInternalState, uid::UInt64, re
                     if other_istate.proc === to_proc
                         continue
                     end
-                    # FIXME: We need to lock two queues to compare occupancies
-                    proc_occupancy_cached = lock(istate.queue) do _
-                        proc_occupancy[]
-                    end
-                    task_and_occupancy = lock(other_istate.queue) do queue
-                        if length(queue) == 0
-                            return nothing
-                        end
-                        task, occupancy = first(queue)
-                        scope = task.scope::Dagger.AbstractScope
-                        accel = something((task.options::Options).acceleration, Dagger.DistributedAcceleration())
-                        if Dagger.proc_in_scope(to_proc, scope) && Dagger.accel_matches_proc(accel, to_proc) &&
-                           typemax(UInt32) - proc_occupancy_cached >= occupancy
-                            # Compatible, steal this task
-                            return popfirst!(queue)
-                        end
-                        return nothing
+                    # N.B. Explicit lock/unlock: a `do` closure per victim allocated
+                    lock(other_istate.queue)
+                    task_and_occupancy = try
+                        steal_from_queue!(Dagger.payload(other_istate.queue), to_proc, proc_occupancy_cached, queued_counter)
+                    finally
+                        unlock(other_istate.queue)
                     end
                     if task_and_occupancy !== nothing
                         from_proc = other_istate.proc
-                        thunk_id = task.thunk_id
+                        thunk_id = first(task_and_occupancy).thunk_id
                         @dagdebug thunk_id :processor "Stolen from $from_proc by $to_proc"
                         @maybelog ctx timespan_finish(ctx, :proc_steal_local, (;uid, worker=wid, processor=to_proc), (;from_proc, thunk_id))
                         # TODO: Keep stealing until we hit full occupancy?
@@ -1901,6 +2037,7 @@ function start_processor_runner!(istate::ProcessorInternalState, uid::UInt64, re
             end
 
             @label execute
+            istate.parked[] = false
             task, task_occupancy = task_and_occupancy
             thunk_id = task.thunk_id
             time_util = task.est_time_util
@@ -1954,16 +2091,23 @@ function start_processor_runner!(istate::ProcessorInternalState, uid::UInt64, re
             # completes before the record exists, and DoTaskSpec's cleanup
             # loop then burned a sleep(0.1) per lost race — the dominant
             # multithreaded wall-time cost for small tasks.
-            @reusable_tasks :start_processor_runner!_task_cache 32 t->begin
-                tid = task_tid_for_processor(to_proc)
-                if tid !== nothing
-                    Dagger.set_task_tid!(t, tid)
-                else
-                    Dagger.set_task_migratable!(t)
+            # N.B. A pooled task is pinned (or made migratable) once, when its slot is created, and the
+            # slot is then reused for later tasks. The thread decision can differ per task (an
+            # acceleration that pins only the tasks that asked for a thread), so tasks that start
+            # pinned and tasks that start migratable must not share slots: a migratable task that
+            # reused a pinned slot would stay bound to that thread.
+            task_tid = task_tid_for_processor(to_proc, task)
+            if task_tid === nothing
+                @reusable_tasks :start_processor_runner!_task_cache_migratable 32 t->Dagger.set_task_migratable!(t) "thunk" DoTaskSpec(to_proc, return_queue, task, cancel_token) t->begin
+                    lock(istate.queue) do _
+                        tasks[thunk_id] = t
+                    end
                 end
-            end "thunk" DoTaskSpec(to_proc, return_queue, task, cancel_token) t->begin
-                lock(istate.queue) do _
-                    tasks[thunk_id] = t
+            else
+                @reusable_tasks :start_processor_runner!_task_cache 32 t->Dagger.set_task_tid!(t, task_tid) "thunk" DoTaskSpec(to_proc, return_queue, task, cancel_token) t->begin
+                    lock(istate.queue) do _
+                        tasks[thunk_id] = t
+                    end
                 end
             end
         end
@@ -2129,6 +2273,16 @@ function (dts::DoTaskSpec)()
     return
 end
 
+# Rotates where `do_tasks` starts looking for a runner to wake, so that the same runners are not always the thieves
+const KICK_CURSOR = Threads.Atomic{Int}(0)
+# Bound probes by a constant multiple of runners + tasks. This preserves
+# selective waking for small batches even on very large thread pools.
+const MAX_KICK_SCOPE_CHECKS = 8
+
+# Test hook: called by `do_tasks` right after it enqueued a batch, i.e. from the moment on at which another runner may take, run and
+# recycle the specs. Tests set it to a sleep to make that window wide; `nothing` (the default) costs one load and compare per batch.
+const AFTER_ENQUEUE_HOOK = Ref{Any}(nothing)
+
 """
     do_tasks(to_proc, return_queue, tasks)
 
@@ -2155,7 +2309,9 @@ function do_tasks(to_proc, return_queue, tasks)
                                         Set{Int}(),
                                         Dict{Int,Dagger.CancelToken}(),
                                         Ref(false),
-                                        TaskSpec[])
+                                        TaskSpec[],
+                                        proc_states(uid).queued,
+                                        Threads.Atomic{Bool}(false))
         start_event = Base.Event()
         runner = start_processor_runner!(istate, uid, return_queue, start_event)
         @static if VERSION < v"1.9"
@@ -2167,6 +2323,7 @@ function do_tasks(to_proc, return_queue, tasks)
         notify(start_event)
     end
     istate = state.state
+    queued_counter = istate.queued
     # Refresh the runner's logging Context: the runner re-reads `istate.ctx`
     # every loop iteration, so log-sink toggles take effect at the next
     # enqueued batch. Plain (non-atomic) store: a racing runner iteration
@@ -2175,6 +2332,14 @@ function do_tasks(to_proc, return_queue, tasks)
         istate.ctx = ctx
     end
     states = proc_states(uid)
+    # What the wake-up decision below needs is read here, while `do_tasks` still owns each spec. The
+    # moment a spec is in the queue another runner may take it, run it and recycle it
+    # (`reset_task_spec!` sets `scope` and `options` to `nothing`), so reading `tasks` again after the
+    # enqueue loop saw `nothing` and stale occupancies (a `TypeError` in the `scope` assertion, on
+    # few threads with many short tasks).
+    kick_scopes = @reusable_vector :do_tasks_kick_scopes Dagger.AbstractScope nothing 32
+    kick_accels = @reusable_vector :do_tasks_kick_accels Dagger.Acceleration nothing 32
+    kick_occupancies = @reusable_vector :do_tasks_kick_occupancies UInt32 UInt32(0) 32
     lock(istate.queue) do queue
         for task in tasks
             thunk_id = task.thunk_id
@@ -2207,27 +2372,75 @@ function do_tasks(to_proc, return_queue, tasks)
                 end
             end
             should_launch || continue
+            if !(task.scope isa Dagger.ExactScope)
+                push!(kick_scopes, task.scope::Dagger.AbstractScope)
+                push!(kick_accels, something((task.options::Options).acceleration, Dagger.DistributedAcceleration()))
+                push!(kick_occupancies, occupancy)
+            end
             push!(queue, task => occupancy)
+            Threads.atomic_add!(queued_counter, 1)
             @logfinish ctx LogEnqueue LogEnqueueId(uid, to_proc, thunk_id) nothing
             @dagdebug thunk_id :processor "Enqueued task"
         end
     end
     notify(istate.reschedule)
+    hook = AFTER_ENQUEUE_HOOK[]
+    hook === nothing || hook()
 
     # Kick other processors to make them steal
     # TODO: Alternatively, automatically balance work instead of blindly enqueueing
-    for other_state in states_snapshot!(STATES_CACHE_TLV[], proc_states(uid))
-        other_istate = other_state.state
-        if other_istate.proc === to_proc
-            continue
-        end
+    #
+    # A task whose scope is an `ExactScope` can run on that one processor only (`proc_in_scope` is
+    # `proc == scope.processor`), so nobody can steal it and a kick would be wasted. Every kick wakes
+    # a runner that then scans the queues of all the others, so with T threads each enqueued task
+    # cost O(T) wake-ups and O(T^2) queue probes: pinned tasks went from ~8000 to ~5500 tasks/s
+    # between 32 and 64 threads.
+    isempty(kick_scopes) && return nothing
+    # Wake the runners that could take one of these tasks, at most one per task. Waking every
+    # processor made each enqueued task cost T wake-ups, each followed by a scan that locks the
+    # queues of all T processors: O(T^2) lock operations per task, which collapsed the throughput
+    # of unscoped tasks at 32 threads and more. A runner that is not parked will look at the
+    # queues again by itself (see `ProcessorInternalState.parked`), and one that cannot take any
+    # of the tasks (scope, acceleration, free occupancy) would only go back to sleep.
+    # If exact eligibility would exceed a linear probe budget, wake broadly and
+    # leave compatibility checks to stealing instead.
+    states_vec = states_snapshot!(STATES_CACHE_TLV[], proc_states(uid))
+    nstates = length(states_vec)
+    nkick = 0
+    maxkick = length(kick_scopes)
+    broad_kick = nstates > div(MAX_KICK_SCOPE_CHECKS * (nstates + maxkick), maxkick)
+    start_idx = nstates <= 1 ? 1 : mod1(Threads.atomic_add!(KICK_CURSOR, 1), nstates)
+    for state_offset in 0:(nstates-1)
+        state_idx = start_idx + state_offset
+        state_idx > nstates && (state_idx -= nstates)
+        other_istate = (@inbounds states_vec[state_idx]).state
+        other_istate.proc === to_proc && continue
         # A kick only makes the runner try to steal (see `start_processor_runner!`);
         # one that may not steal wakes up to do nothing. Under MPI that is every
         # processor of every rank, so each enqueued task would otherwise wake
         # `ranks x threads` runners on every rank.
         stealing_permitted(other_istate.proc) || continue
-        notify(other_istate.reschedule)
+        other_istate.parked[] || continue
+        if broad_kick
+            notify(other_istate.reschedule)
+            continue
+        end
+        free = lock(other_istate.queue) do _
+            typemax(UInt32) - other_istate.proc_occupancy[]
+        end
+        for idx in eachindex(kick_scopes)
+            scope = @inbounds kick_scopes[idx]
+            accel = @inbounds kick_accels[idx]
+            if Dagger.proc_in_scope(other_istate.proc, scope) && Dagger.accel_matches_proc(accel, other_istate.proc) &&
+               free >= @inbounds(kick_occupancies[idx])
+                notify(other_istate.reschedule)
+                nkick += 1
+                break
+            end
+        end
+        nkick >= maxkick && break
     end
+    empty!(kick_scopes); empty!(kick_accels); empty!(kick_occupancies)
     @dagdebug nothing :processor "Kicked processors"
 end
 

@@ -18,6 +18,13 @@ include(joinpath(@__DIR__, "datadeps", "chunkview_lifetime.jl"))
     Dagger.with_options(test_chunkview_lifetime; scope)
 end
 include(joinpath(@__DIR__, "array", "linalg", "matvec_defs.jl"))
+include(joinpath(@__DIR__, "array", "linalg", "chkfinite_defs.jl"))
+
+@testset "Non-finite tiles fail checked LU ($name)" for (name, scope) in GPU_SCOPES
+    Dagger.with_options(; scope) do
+        test_checked_lu_nonfinite(Float32)
+    end
+end
 
 @testset "Dense matvec ($name)" for (name, scope) in GPU_SCOPES
     Dagger.with_options(; scope) do
@@ -211,7 +218,7 @@ end
 
         A = rand(Float64, 128)
         B = zeros(Float64, 128)
-        Dagger.with_options(scope=Dagger.scope(worker=1,thread=1)) do
+        Dagger.with_options(scope=Dagger.scope(worker=1,thread=Dagger.first_default_tid())) do
             fetch(Dagger.@spawn Kernel(copy_kernel)(B, A; ndrange=length(A)))
             Dagger.gpu_synchronize(:CPU)
         end

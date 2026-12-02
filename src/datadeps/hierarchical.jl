@@ -272,16 +272,35 @@ mutable struct AsyncEnqueueQueue <: AbstractTaskQueue
     submitter::Union{Task,Nothing}
     # Set by the submitter, re-thrown on the planning task so a submission
     # failure surfaces as the region's error rather than a silent hang.
-    failure::Any
+    @atomic failure::Any
 end
 datadeps_managed_queue(q::AsyncEnqueueQueue) = datadeps_managed_queue(q.inner)
 function AsyncEnqueueQueue(inner::AbstractTaskQueue, lock::ReentrantLock;
                            limit::Int=DATADEPS_ASYNC_BATCH_LIMIT[])
-    chan = Channel{Union{Vector{DTaskPair},Base.Event}}(Inf)
+    # At most one batch waits behind the active batch. put! deschedules the
+    # planner under backpressure, so bounded storage does not starve submission.
+    chan = Channel{Union{Vector{DTaskPair},Base.Event}}(1)
     queue = AsyncEnqueueQueue(inner, lock, DTaskPair[], limit, chan, nothing, nothing)
     queue.submitter = Threads.@spawn _async_submit_loop(queue)
     return queue
 end
+# Only the default queue promises that a vector has the same semantics as
+# consecutive individual submissions. InOrderTaskQueue deliberately treats a
+# vector as a parallel batch; custom queues may only implement the single form.
+function _enqueue_async_batch!(inner::AbstractTaskQueue, pairs::Vector{DTaskPair})
+    for pair in pairs
+        enqueue!(inner, pair)
+    end
+    return
+end
+_enqueue_async_batch!(inner::DefaultTaskQueue, pairs::Vector{DTaskPair}) = enqueue!(inner, pairs)
+function _enqueue_async_batch!(inner::WaitAllQueue, pairs::Vector{DTaskPair})
+    for pair in pairs
+        push!(inner.tasks, pair.task)
+    end
+    return _enqueue_async_batch!(inner.upper_queue, pairs)
+end
+
 function _async_submit_loop(queue::AsyncEnqueueQueue)
     for item in queue.chan
         # Nothing in here may escape: this task is the only thing that notifies
@@ -292,17 +311,21 @@ function _async_submit_loop(queue::AsyncEnqueueQueue)
             if item isa Base.Event
                 notify(item)
             else
-                @lock queue.lock enqueue!(queue.inner, item)
+                @lock queue.lock _enqueue_async_batch!(queue.inner, item)
             end
         catch err
-            queue.failure === nothing && (queue.failure = err)
+            (@atomic :monotonic queue.failure) === nothing &&
+                (@atomic :release queue.failure = err)
             item isa Base.Event && notify(item)
         end
     end
     return
 end
-_async_check_failure(queue::AsyncEnqueueQueue) =
-    queue.failure === nothing || throw(queue.failure)
+function _async_check_failure(queue::AsyncEnqueueQueue)
+    failure = @atomic :acquire queue.failure
+    failure === nothing || throw(failure)
+    return
+end
 function enqueue!(aeq::AsyncEnqueueQueue, pair::DTaskPair)
     push!(aeq.pending, pair)
     length(aeq.pending) >= aeq.limit && _async_hand_off!(aeq)
@@ -373,32 +396,141 @@ const DATADEPS_UNIFORM_DEFER = Ref(true)
 
 ### Planning instrumentation ###
 #
-# Where a region's planning time went, per phase, printed once per region when
-# `JULIA_DAGGER_HIER_TIMING=1` (or `Dagger.HIER_TIMING[] = true`). Planning cost
+# Where a region's planning time went, per phase and per section of
+# `distribute_task!`, recorded once per region (flat or hierarchical) while timing
+# is on: `Dagger.with_datadeps_timing(f)` for one call, `Dagger.datadeps_timing!`
+# for the session, or `JULIA_DAGGER_HIER_TIMING=1` at load time. Planning cost
 # is the thing that limits datadeps at scale -- especially under MPI, where every
 # rank replays the whole plan -- and it is hard to attribute from a profile,
 # because the expensive parts are blocking waits inside communication rather than
 # hot loops.
 #
 # Built on TimespanLogging's typed categories (`LogHierPhase`/`LogHierSlot`/
-# `LogHierAinfo` in `logging-categories.jl`) for their lock-free per-thread
-# storage, which is what makes leaving this on cheap -- but gated by
-# `HIER_TIMING` rather than the shared `enable!`/`enable_logging!` bits:
-# planning cost is a standing question independent of whatever else logging is
-# on for, and `Dagger.disable_logging!()` should not silently turn it off.
-# `TimespanLogging.steal_typed` drains exactly the events produced since the
-# last steal, which is exactly this region's as long as one region plans at a
-# time (true today -- `distribute_tasks_hierarchical!` runs synchronously on
-# its caller); concurrent regions would interleave into one report.
+# `LogHierAinfo` in `logging-categories.jl`) with bounded, region-owned storage.
+# Captures are independent of scheduler logging: ordinary log collection cannot
+# consume a planner's events, and `disable_logging!` does not disable timings.
+# Planning tasks inherit their region's buffer through ScopedValues.
 
 const HIER_TIMING = Ref(false)
 "Whether `HIER_TIMING` also logs each region's report (vs. only recording it)."
 const HIER_TIMING_REPORT = Ref(true)
+# Captures inherit dynamically but collect only while their invocation is active.
+# Overlapping callers never save/restore each
+# other's process-wide policy. The counter avoids a scope lookup while off.
+mutable struct HierTimingCapture
+    const stats::Vector{NamedTuple}
+    @atomic active::Bool
+    const report::Bool
+end
+function has_active_hier_capture(scopes)
+    for capture in scopes
+        (@atomic capture.active) && return true
+    end
+    return false
+end
+const HIER_TIMING_SCOPES = ScopedValue{Tuple}(())
+const HIER_TIMING_SCOPE_COUNT = Threads.Atomic{Int}(0)
+const HierPhaseEvents = Vector{TimespanLogging.event_type(LogHierPhase)}
+const HierSlotEvents = Vector{TimespanLogging.event_type(LogHierSlot)}
+const HierAinfoEvents = Vector{TimespanLogging.event_type(LogHierAinfo)}
+const HierSectionEvents = Vector{TimespanLogging.event_type(LogHierSection)}
+
+# A planner owns its typed event buffers, including events emitted by its child
+# planning tasks. Ordinary log consumers cannot steal these events, and a failed
+# planner simply drops its own buffers instead of contaminating the next report.
+mutable struct HierTimingRegion
+    const lock::ReentrantLock
+    const phase::HierPhaseEvents
+    const slot::HierSlotEvents
+    const ainfo::HierAinfoEvents
+    const section::HierSectionEvents
+    const limits::NamedTuple{(:phase, :slot, :ainfo, :section),NTuple{4,Int}}
+    dropped_events::Int
+    const report::Bool
+    const captures::Tuple
+end
+function HierTimingRegion(; event_limit::Union{Int,Nothing}=nothing, report::Bool=hier_timing_report())
+    limit(C) = event_limit === nothing ?
+        TimespanLogging.CHUNK_CAPACITY * (TimespanLogging.max_chunks(C) + 1) : event_limit
+    limits = (;phase=limit(LogHierPhase), slot=limit(LogHierSlot),
+              ainfo=limit(LogHierAinfo), section=limit(LogHierSection))
+    return HierTimingRegion(ReentrantLock(), HierPhaseEvents(), HierSlotEvents(),
+                            HierAinfoEvents(), HierSectionEvents(), limits, 0, report, HIER_TIMING_SCOPES[])
+end
+const HIER_TIMING_REGION = ScopedValue{Union{HierTimingRegion,Nothing}}(nothing)
+# ScopedValue lookup boxes a wrapper on current Julia. Cache it once per
+# planning task; explicit region entry/restoration also covers reused tasks.
+const HIER_TIMING_REGION_CACHE = TaskLocalValue{Union{HierTimingRegion,Nothing}}(() -> HIER_TIMING_REGION[])
+@inline hier_timing_region() = HIER_TIMING_REGION_CACHE[]::Union{HierTimingRegion,Nothing}
+function with_hier_timing_region(f::F, region::HierTimingRegion) where F
+    previous = hier_timing_region()
+    HIER_TIMING_REGION_CACHE[] = region
+    try
+        return with(f, HIER_TIMING_REGION => region)
+    finally
+        HIER_TIMING_REGION_CACHE[] = previous
+    end
+end
+const HIER_TIMING_REGION_COUNT = Threads.Atomic{Int}(0)
+
+@inline hier_timing_enabled() = HIER_TIMING[] ||
+    ((HIER_TIMING_SCOPE_COUNT[] > 0 || HIER_TIMING_REGION_COUNT[] > 0) &&
+     (hier_timing_region() !== nothing || has_active_hier_capture(HIER_TIMING_SCOPES[])))
+
+for (C, field) in ((LogHierPhase, :phase), (LogHierSlot, :slot),
+                   (LogHierAinfo, :ainfo), (LogHierSection, :section))
+    @eval hier_buffer(region::HierTimingRegion, ::Type{$C}) = getfield(region, $(QuoteNode(field)))
+    @eval hier_limit(region::HierTimingRegion, ::Type{$C}) = getfield(region.limits, $(QuoteNode(field)))
+end
+function record_hier_event!(region::HierTimingRegion, ::Type{C}, phase::UInt8, id, data) where C
+    buffer = hier_buffer(region, C)
+    @lock region.lock begin
+        if length(buffer) >= hier_limit(region, C)
+            region.dropped_events += 1
+            return nothing
+        end
+        E = eltype(buffer)
+        push!(buffer, E(phase, time_ns(), id, data))
+    end
+    return nothing
+end
+function hier_events(::Type{C}) where C
+    region = hier_timing_region()
+    region === nothing && return TimespanLogging.steal_typed(C)
+    # Planning children have joined before the report is built.
+    return sort!(hier_buffer(region, C); by=ev -> ev.timestamp)
+end
+
+@inline function distribute_timed_region!(queue, hierarchical::Bool, ddctx::DataDepsContext)
+    hier_timing_enabled() || return _plan_datadeps_region!(queue, hierarchical, ddctx)
+    region = HierTimingRegion()
+    Threads.atomic_add!(HIER_TIMING_REGION_COUNT, 1)
+    try
+        return with_hier_timing_region(region) do
+            _plan_datadeps_region!(queue, hierarchical, ddctx)
+        end
+    finally
+        Threads.atomic_sub!(HIER_TIMING_REGION_COUNT, 1)
+    end
+end
+function hier_timing_report()
+    scopes = HIER_TIMING_SCOPES[]
+    for idx in length(scopes):-1:1
+        capture = scopes[idx]
+        (@atomic capture.active) && return capture.report
+    end
+    return HIER_TIMING_REPORT[]
+end
 
 "Record `id`/`data` under category `C` when `HIER_TIMING[]` is set."
 @inline function hier_log!(::Type{C}, phase::UInt8, id, data) where C <: TimespanLogging.LogCategory
-    HIER_TIMING[] || return nothing
-    TimespanLogging._emit(C, phase, id, data)
+    (HIER_TIMING[] || HIER_TIMING_SCOPE_COUNT[] > 0 || HIER_TIMING_REGION_COUNT[] > 0) || return nothing
+    region = hier_timing_region()
+    if region !== nothing
+        record_hier_event!(region, C, phase, id, data)
+    elseif HIER_TIMING[] || has_active_hier_capture(HIER_TIMING_SCOPES[])
+        TimespanLogging._emit(C, phase, id, data)
+    end
     return nothing
 end
 
@@ -413,16 +545,17 @@ macro hier_phase(field, ex)
     end
 end
 
-"Pair up `LogHierPhase` start/finish events (one region, single-threaded) into total ns per phase."
+"Pair phase events by planning task, including interleaved partition phases, into total ns per phase."
 function _hier_phase_ns(events)
-    open = Dict{Symbol,UInt64}()
+    open = Dict{Tuple{Symbol,UInt},UInt64}()
     ns = Dict{Symbol,UInt64}()
     for ev in events
         phase = ev.id.phase
+        key = (phase, ev.id.task)
         if ev.phase == 0x00
-            open[phase] = ev.timestamp
+            open[key] = ev.timestamp
         else
-            ns[phase] = get(ns, phase, UInt64(0)) + (ev.timestamp - get(open, phase, ev.timestamp))
+            ns[phase] = get(ns, phase, UInt64(0)) + (ev.timestamp - pop!(open, key, ev.timestamp))
         end
     end
     return ns
@@ -430,18 +563,26 @@ end
 
 "Stats for the most recently planned region, for programmatic inspection."
 const LAST_HIER_STATS = Ref{Union{NamedTuple,Nothing}}(nothing)
+const HIER_STATS_LOCK = ReentrantLock()
+
+# The sections of `distribute_task!` timed by `hier_section!`, in order
+const HIER_SECTIONS = (:schedule, :scope, :populate, :history, :copy_to, :syncdeps, :spec_enqueue, :track)
 
 """
-    report_hier_stats(ntasks, nargs, npartitions)
+    report_hier_stats(ntasks, nargs, npartitions; planner=:hierarchical)
 
-Steal this region's `LogHier*` events (recorded only when `HIER_TIMING[]`),
+Read this region's private typed `LogHier*` events,
 print a breakdown (unless `HIER_TIMING_REPORT[]` is false), and record it in
-`LAST_HIER_STATS[]` for programmatic inspection. No-op unless `HIER_TIMING[]`.
+`LAST_HIER_STATS[]` (and in every `with_datadeps_timing` call in progress) for
+programmatic inspection. No-op unless timing is enabled in the current scope
+or session. Called at the end of every
+region, flat (`planner=:flat`) or hierarchical, so a region's events never end up
+in the next region's report.
 """
-function report_hier_stats(ntasks::Int, nargs::Int, npartitions::Int)
-    HIER_TIMING[] || return nothing
+function report_hier_stats(ntasks::Int, nargs::Int, npartitions::Int; planner::Symbol=:hierarchical)
+    hier_timing_enabled() || return nothing
 
-    phase_ns = _hier_phase_ns(TimespanLogging.steal_typed(LogHierPhase))
+    phase_ns = _hier_phase_ns(hier_events(LogHierPhase))
     ns(phase) = get(phase_ns, phase, UInt64(0))
 
     slot_ns = UInt64(0); slot_count = 0
@@ -450,7 +591,7 @@ function report_hier_stats(ntasks::Int, nargs::Int, npartitions::Int)
     reused_ns = UInt64(0); reused_count = 0
     # Per-event durations (ns), for distribution rather than just totals.
     slot_samples = Dict{Symbol,Vector{UInt64}}()
-    for ev in TimespanLogging.steal_typed(LogHierSlot)
+    for ev in hier_events(LogHierSlot)
         kind, d = ev.id.kind, ev.data
         push!(get!(Vector{UInt64}, slot_samples, kind), d)
         if kind === :total
@@ -466,37 +607,142 @@ function report_hier_stats(ntasks::Int, nargs::Int, npartitions::Int)
 
     ainfo_ns = UInt64(0); ainfo_count = 0
     ainfo_samples = UInt64[]
-    for ev in TimespanLogging.steal_typed(LogHierAinfo)
+    for ev in hier_events(LogHierAinfo)
         this_ns, this_count = ev.data
         ainfo_ns += this_ns; ainfo_count += this_count
         push!(ainfo_samples, this_ns)
     end
     slot_samples[:ainfo] = ainfo_samples
 
-    stats = (;ntasks, nargs, npartitions,
+    # Per-section totals of `distribute_task!`; one `:schedule` event per planned task
+    section_ns = Dict{Symbol,UInt64}()
+    section_tasks = 0
+    for ev in hier_events(LogHierSection)
+        section = ev.id.section
+        section_ns[section] = get(section_ns, section, UInt64(0)) + ev.data
+        section === :schedule && (section_tasks += 1)
+    end
+    sections = NamedTuple{HIER_SECTIONS}(map(s -> get(section_ns, s, UInt64(0)), HIER_SECTIONS))
+
+    region = hier_timing_region()
+    dropped_events = region === nothing ? 0 : region.dropped_events
+    complete = iszero(dropped_events)
+    stats = (;planner, ntasks, nargs, npartitions, complete, dropped_events,
              prescan_ns=ns(:prescan), aliasing_ns=ns(:aliasing), dag_ns=ns(:dag),
              partition_ns=ns(:partition), schedule_ns=ns(:schedule), epilogue_ns=ns(:epilogue),
+             flush_ns=ns(:flush), close_ns=ns(:close), sections, section_tasks,
              slot_ns, slot_count, moved_ns, moved_count, samespace_ns, samespace_count,
              reused_ns, reused_count,
              ainfo_ns, ainfo_count, samples=slot_samples)
-    LAST_HIER_STATS[] = stats
-    HIER_TIMING_REPORT[] && _print_hier_stats(stats)
+    lock(HIER_STATS_LOCK) do
+        LAST_HIER_STATS[] = stats
+        for capture in (region === nothing ? HIER_TIMING_SCOPES[] : region.captures)
+            (@atomic capture.active) && push!(capture.stats, stats)
+        end
+    end
+    complete || @warn "Datadeps planning timing is incomplete: event buffers reached their limits" dropped_events
+    (region === nothing ? hier_timing_report() : region.report) && _print_hier_stats(stats)
     return stats
 end
 
 function _print_hier_stats(stats)
-    total = stats.prescan_ns + stats.aliasing_ns + stats.dag_ns +
-            stats.partition_ns + stats.schedule_ns + stats.epilogue_ns
     ms(x) = round(x / 1e6; digits=2)
-    @info """
-    datadeps plan: $(stats.ntasks) tasks, $(stats.nargs) args, $(stats.npartitions) partitions, $(ms(total)) ms total
-      phase 1 prescan   $(ms(stats.prescan_ns)) ms
-      phase 1 aliasing  $(ms(stats.aliasing_ns)) ms  ($(stats.ainfo_count) ainfos, $(ms(stats.ainfo_ns)) ms in aliasing())
-      phase 2 dag       $(ms(stats.dag_ns)) ms
-      phase 3 partition $(ms(stats.partition_ns)) ms
-      phase 4 schedule  $(ms(stats.schedule_ns)) ms  ($(stats.slot_count) slots, $(ms(stats.slot_ns)) ms, of which $(stats.moved_count) moved data in $(ms(stats.moved_ns)) ms, $(stats.samespace_count) of those within one space in $(ms(stats.samespace_ns)) ms; $(stats.reused_count) reused in $(ms(stats.reused_ns)) ms)
-      epilogue          $(ms(stats.epilogue_ns)) ms"""
+    us(x) = round(x / 1e3; digits=1)
+    if stats.planner === :flat
+        total = stats.schedule_ns + stats.epilogue_ns
+        head = """
+        datadeps plan (flat): $(stats.ntasks) tasks, $(stats.nargs) args, $(ms(total)) ms total
+          schedule          $(ms(stats.schedule_ns)) ms  ($(stats.slot_count) slots, $(ms(stats.slot_ns)) ms, of which $(stats.moved_count) moved data in $(ms(stats.moved_ns)) ms)
+          epilogue          $(ms(stats.epilogue_ns)) ms"""
+    else
+        total = stats.prescan_ns + stats.aliasing_ns + stats.dag_ns +
+                stats.partition_ns + stats.schedule_ns + stats.epilogue_ns
+        head = """
+        datadeps plan: $(stats.ntasks) tasks, $(stats.nargs) args, $(stats.npartitions) partitions, $(ms(total)) ms total
+          phase 1 prescan   $(ms(stats.prescan_ns)) ms
+          phase 1 aliasing  $(ms(stats.aliasing_ns)) ms  ($(stats.ainfo_count) ainfos, $(ms(stats.ainfo_ns)) ms in aliasing())
+          phase 2 dag       $(ms(stats.dag_ns)) ms
+          phase 3 partition $(ms(stats.partition_ns)) ms
+          phase 4 schedule  $(ms(stats.schedule_ns)) ms  ($(stats.slot_count) slots, $(ms(stats.slot_ns)) ms, of which $(stats.moved_count) moved data in $(ms(stats.moved_ns)) ms, $(stats.samespace_count) of those within one space in $(ms(stats.samespace_ns)) ms; $(stats.reused_count) reused in $(ms(stats.reused_ns)) ms)
+          epilogue          $(ms(stats.epilogue_ns)) ms"""
+    end
+    n = max(stats.section_tasks, 1)
+    per_task = join(("$(s) $(us(getfield(stats.sections, s) / n)) us" for s in HIER_SECTIONS), ", ")
+    tail = "\n  per task ($(stats.section_tasks) tasks): " * per_task
+    if stats.flush_ns + stats.close_ns > 0
+        tail *= "\n  final flush $(ms(stats.flush_ns)) ms, close_submitter! (waits for the submitter) $(ms(stats.close_ns)) ms"
+    end
+    stats.complete || (tail *= "\n  incomplete: $(stats.dropped_events) timing events dropped")
+    @info head * tail
     return nothing
+end
+
+"""
+    Dagger.datadeps_timing!(on::Bool=true; report::Bool=true) -> Bool
+
+Turn the timing of Datadeps planning on or off for this process. While it is on,
+every region records where its planning time went (per phase, and per section of
+the per-task planning step; see [`Dagger.last_datadeps_timing`](@ref)) and, with
+`report=true`, logs a breakdown once per region. Off by default; for a single call,
+see [`Dagger.with_datadeps_timing`](@ref). The switch is process-wide, so regions
+planned concurrently by other tasks are timed too. Each region owns its events,
+independently of scheduler log collection.
+"""
+function datadeps_timing!(on::Bool=true; report::Bool=true)
+    lock(HIER_STATS_LOCK) do
+        HIER_TIMING_REPORT[] = report
+        HIER_TIMING[] = on
+    end
+    return on
+end
+
+"""
+    Dagger.last_datadeps_timing() -> Union{NamedTuple,Nothing}
+
+The planning timings of the most recently planned Datadeps region, recorded while
+timing was on (see [`Dagger.datadeps_timing!`](@ref)), or `nothing`. Times are in
+nanoseconds; `sections` holds the per-section totals of the per-task planning step
+over `section_tasks` tasks. `complete` is false if the bounded event buffers
+overflowed; `dropped_events` counts omitted events. An incomplete report always
+emits a warning, including when `report=false`.
+"""
+last_datadeps_timing() = lock(() -> LAST_HIER_STATS[], HIER_STATS_LOCK)
+
+"""
+    Dagger.with_datadeps_timing(f; report::Bool=false) -> Vector{NamedTuple}
+
+Call `f()` with Datadeps planning timing on and return the timings of every region
+planned during the call, in order (one `NamedTuple` per region, as described for
+[`Dagger.last_datadeps_timing`](@ref)). The process-wide setting is left unchanged. Nested captures also receive their inner regions; independent concurrent captures collect their own regions.
+Only reports published before `f()` returns enter the capture; escaped user tasks
+cannot append to the returned vector. With `report=true`, each region's
+breakdown is also logged.
+
+```julia
+timings = Dagger.with_datadeps_timing() do
+    Dagger.spawn_datadeps() do
+        Dagger.@spawn copyto!(InOut(A), In(B))
+    end
+end
+timings[1].sections.copy_to   # ns spent preparing copies, summed over the region's tasks
+```
+"""
+function with_datadeps_timing(f; report::Bool=false)
+    collected = NamedTuple[]
+    capture = HierTimingCapture(collected, true, report)
+    captures = (HIER_TIMING_SCOPES[]..., capture)
+    Threads.atomic_add!(HIER_TIMING_SCOPE_COUNT, 1)
+    try
+        with(f, HIER_TIMING_SCOPES => captures)
+    finally
+        # Serialize closing with publication: the returned vector never changes
+        # after this call returns, even if user tasks escape its dynamic scope.
+        lock(HIER_STATS_LOCK) do
+            @atomic capture.active = false
+        end
+        Threads.atomic_sub!(HIER_TIMING_SCOPE_COUNT, 1)
+    end
+    return collected
 end
 
 struct HierarchicalTaskMeta
@@ -1136,7 +1382,7 @@ function _compute_aliasing_batch(arg_ws::Vector{ArgumentWrapper})
     else
         for i in 1:n
             arg_w = arg_ws[i]
-            timing = HIER_TIMING[]
+            timing = hier_timing_enabled()
             t0 = timing ? time_ns() : UInt64(0)
             ainfo = AliasingWrapper(aliasing(accel, arg_w.arg, arg_w.dep_mod))
             timing && hier_log!(LogHierAinfo, 0x01, LogHierAinfoId(), (time_ns() - t0, 1))
@@ -1920,8 +2166,10 @@ function schedule_partitions_sequential!(queue::DataDepsTaskQueue,
                     proc_to_scope_lfus[pid], write_num, ownership)
             end
         finally
-            maybe_flush_batch!(submit_queue)
-            close_submitter!(submit_queue)
+            # Timed as phases of the region's report: the final flush, and `close_submitter!`, which
+            # waits for the submitter to drain
+            @hier_phase flush maybe_flush_batch!(submit_queue)
+            @hier_phase close close_submitter!(submit_queue)
         end
     end
 
@@ -2043,6 +2291,7 @@ SPMD tag / `MPIRefID` allocation stays deterministic across ranks.
 function distribute_tasks_hierarchical!(queue::DataDepsTaskQueue, ddctx::DataDepsContext)
     seen_tasks = queue.seen_tasks
     if isempty(seen_tasks)
+        report_hier_stats(0, 0, 0)
         return
     end
 
@@ -2381,9 +2630,8 @@ function _hierarchical_copy_from!(state::DataDepsState, arg_w::ArgumentWrapper, 
     origin_space = state.arg_origin[arg_w.arg]
     # Mirror flat `distribute_tasks!`: when the origin still holds a fully-current
     # replica -- the argument was only read, or copies merely propagated it back --
-    # the write-back is pure overhead, so elide it. Safe only here at region end;
-    # mid-region the copy tasks also serialize readers against later writers and
-    # must not be skipped.
+    # the write-back is pure overhead, so elide it. `compute_remainder_for_arg!`
+    # makes the same check, mid-region too; it is repeated here only to skip the call.
     #
     # N.B. `arg_current` is per-partition state. A partition only records a space
     # as current for an argument it actually planned, so this cannot elide a
