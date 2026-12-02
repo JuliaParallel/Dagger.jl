@@ -1218,7 +1218,115 @@ this section verbatim). Each entry is one bullet starting with `- `.
     *and* a remote writer, in both orders: in one process every slot is the
     argument itself, so none of this is visible.
 
-109. **`type_may_alias(T) == false` is a promise, and a non-concrete field
+109. **Disabling interactive threads needs version-specific Julia CLI flags.**
+    Julia 1.10 and 1.11 reject `-t N,0`; their `-t N` already creates only
+    default-pool threads. On Julia 1.12 and later, `-t N` adds an interactive
+    thread, so use `-t N,0` when a subprocess requires no interactive pool.
+    Test the old parser as well as modern pool placement.
+
+110. **Report upstream failures without surviving workflow cancellation.** A
+     job guarded by `always()` remains eligible after cancellation. Superseded
+     PR runs were left queued on the combined benchmark summary and held their
+     per-ref concurrency slots; normal cancellation left that summary queued.
+     Use `!cancelled()` with the event condition for failure-reporting jobs.
+     This explicit status check still permits reports after ordinary upstream
+     failures, while allowing cancelled workflows to finish. Workflow-level
+     policy about which refs cancel older runs is a separate decision.
+
+111. **Specify both thread pools for benchmark subprocesses.** On Julia 1.13,
+    `--threads=2` starts two default threads plus an interactive thread. A
+    benchmark that records only `Threads.nthreads()` can therefore report two
+    threads while Dagger revisions that register physical IDs `1:2` include the
+    interactive thread and omit a default thread. Launch benchmark and
+    Distributed worker subprocesses with `--threads=N,0` so the requested
+    compute count also describes their physical default-thread IDs. Julia
+    1.10/1.11 reject the explicit zero, so retain their bare `N` spelling,
+    which already disables the interactive pool. Preserve deliberately supplied
+    pool specifications. This is a benchmark topology control, separate from
+    production interactive-thread placement policy. AirspeedVelocity resolves
+    bare `julia` through `PATH`, so select the driver's executable directory
+    around its calls before choosing version-dependent flags. Check actual
+    Distributed worker versions rather than assuming a remote path matches.
+
+112. **Enable coverage in MPI ranks, not only in their launcher.** Selecting
+    `Base.julia_cmd().exec[1]` keeps the executable but drops coverage options.
+    A launcher can therefore be instrumented while the extension exercised by
+    every rank reports zero hits. Forward the enabled mode/path and merge the
+    PID-qualified rank reports.
+    
+113. **Threaded test RPCs need ready peer connections.** Julia 1.11's stdlib
+    `Distributed` creates its lazy peer condition on the worker's initial
+    thread; the first peer RPC from another thread can throw `lock must be
+    held`. Start test workers with the supported `lazy=false` option and
+    exercise their first peer RPC before other tests warm it. This configures
+    the fixture; the cold lazy path remains an upstream stdlib issue, and
+    production transport defaults must stay unchanged. Every test worker addition
+    must use the same setting: both transports reject mixing lazy and eager
+    workers in one cluster.
+    
+114. **LU singularity is an exact zero-pivot condition, not an epsilon test.**
+    The fallback pivot search marked a nonzero column maximum at or below
+    `eps(T)` as singular, rejecting an invertible matrix merely because it
+    was scaled down. The CPU LAPACK panel path already uses exact zeros and
+    therefore hides this error in ordinary CPU factorization tests. Exercise
+    the fallback search directly with tiny nonzero and true-zero pivots,
+    including off-diagonal candidates and later panels; retain the first
+    global zero column once it has been recorded.
+
+115. **A version fallback must preserve Dagger's keyword contract.**
+    Julia 1.9/1.10 lack LinearAlgebra's `_check_lu_success`, but replacing it
+    with unconditional `checknonsingular` also discards `allowsingular=true`.
+    Honor that flag before raising a positive pivot error, and retain the
+    global singular-column metadata. Check the public distributed LU call
+    on the older runtime: modern-runtime tests only exercise the other branch.
+    
+116. **A backend's generic scan and native product scan may initialize
+    differently.** AMDGPU and oneAPI default generic `accumulate` to a zero
+    initializer, even for multiplication; their native `cumprod` supplies the
+    product initialization. Lowering every product partition to generic
+    `accumulate(Base.mul_prod, ...)` therefore turns it into zeros. Use the
+    native product operation for partitions without an explicit initializer,
+    retaining the explicit initializer only on the first partition and the
+    existing carry combination afterwards. Preserve small-integer promotion
+    when choosing the native operation: generic `*` and `Base.mul_prod` are
+    different contracts. This does not supply a generic scan initializer:
+    without one, every independent scan lane starts from its own first value.
+
+117. **Validate the private GPU compilation cache before blaming a change.**
+    With an incomplete private cache, `--compiled-modules=existing` produced
+    `LLVM.Interop.pointerset` InvalidIR errors even for a tiny broadcast in a
+    pinned Julia 1.11.9 / AMDGPU 2.1.0 environment. Allowing normal precompilation
+    into that private depot made the unchanged scan probe run: three controls
+    passed and three genuine numerical scan failures became visible. Package
+    sources and versions were unchanged. This does not make existing-only mode
+    universally invalid; it means a clean backend copy/kernel preflight and a
+    coherent private cache are prerequisites for interpreting a compiler error.
+    Never repair this by modifying installed package caches or disabling GPU
+    validation, and keep backend-only preflight and Dagger integration in
+    separate processes to isolate process-level state during diagnosis.
+    
+118. **Span offsets must use the backend's address domain.** An array's
+    `pointer` need not convert to an integer: Metal before 1.10 returns an
+    opaque `MtlPtr`, while its `data_address` method supplies the numeric
+    address already used by aliasing. Use that same hook for span descriptor,
+    gather and scatter base addresses. A remote `MethodError` can retain the
+    opaque handle in its arguments and then fail again during exception
+    serialization, hiding the original conversion error. An opaque-pointer
+    CPU fixture can protect the address-hook contract; it does not replace
+    native backend validation.
+    
+119. **Choose GPU test scalar types from the selected device's capability.**
+     A backend can expose both Float64-capable and incapable devices. A
+     Float32 array with a `0.0` scan initializer widens to Float64, so a test
+     can fail before reaching its intended value assertion. Query the actual
+     device inside the task's GPU scope. Level Zero's module capability bits
+     belong to `module_properties(device).flags`; `fp64flags` instead holds
+     arithmetic properties, so applying a module mask there can pass by
+     coincidence. Test those fields with different values. Keep the Float64 case on capable hardware and run the same
+     behavioral assertion with a supported initializer elsewhere; a vendor-wide
+     skip loses coverage on devices that support it.
+ 
+120. **`type_may_alias(T) == false` is a promise, and a non-concrete field
    cannot make it.** Datadeps passes such values through untracked, with no
    reader/writer ordering. `type_may_alias` used to answer `false` for any
    abstract, `Union`, or untyped field type, so `struct Box; v::AbstractVector;
@@ -1234,7 +1342,7 @@ this section verbatim). Each entry is one bullet starting with `- `.
    rather than giving them slots. The ordering bug reproduces with threads in
    one process; the slot collision reproduced only under MPI.
 
-110. **Equal memory spans can belong to different argument values.** With
+121. **Equal memory spans can belong to different argument values.** With
    default aliasing, `Part(1, v)` and `Part(2, v)` of
    `struct Part; id::Int; data::Vector{Float64}; end` have the same spans.
    An `In(Part(2, v))` reader correctly waited for an `InOut(Part(1, v))`
@@ -1245,7 +1353,7 @@ this section verbatim). Each entry is one bullet starting with `- `.
    address this case, and it cannot restore dependencies for buffers hidden
    by an `aliasing` override that returns `NoAliasing()`.
 
-111. **An untracked argument needs an empty dependency range.** A placeholder
+122. **An untracked argument needs an empty dependency range.** A placeholder
    `DataDepsTaskDependency` with both flags false still constructs an
    `ArgumentWrapper` and checks its identity hash across MPI ranks. Two ranks
    can hold equivalent `Part` values with vector fields and produce different
@@ -1255,7 +1363,7 @@ this section verbatim). Each entry is one bullet starting with `- `.
    argument through. Both planners passed a two-rank probe with plain values
    and upstream task results produced on the opposite rank.
 
-112. **Julia's internal mutability does not identify Datadeps metadata.**
+123. **Julia's internal mutability does not identify Datadeps metadata.**
    `DataType` is mutable internally, but `Type` values are read-only, by-value
    Datadeps arguments. Treating every mutable field as interchangeable backing
    storage therefore lets `Box(Float64, v)` reuse `Box(Int, v)`'s header. Compare
@@ -1263,7 +1371,7 @@ this section verbatim). Each entry is one bullet starting with `- `.
    value before skipping mutable payload contents. Register storage-sharing
    wrapper headers through the existing `move_rewrap` protocol.
 
-113. **A span-presence question must not materialize span vectors.**
+124. **A span-presence question must not materialize span vectors.**
    `memory_spans` constructs vectors for core aliasing shapes, and combined
    aliasing also copies child lists and concatenates their spans. Calling it
    solely for `isempty` on every dynamic-field argument doubled a measured

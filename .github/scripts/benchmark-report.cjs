@@ -67,8 +67,8 @@ function sortChanges(entries, improvement = false) {
 
 function renderReport(results, runUrl, limit) {
   const parts = [marker, '## Dagger benchmarks: `dirty` vs `master`', '',
-    'Counts are benchmark metrics (time, allocations, bytes). Timing changes require non-overlapping median ± IQR bands; both revisions need at least five timed samples, and timing regressions need an independent confirmation run.', '',
-    '| Backend | Regressions | Improvements | Within noise | Inconclusive time | Suites |',
+    'Counts are benchmark metrics (time, allocations, bytes). Timing changes require non-overlapping median ± IQR bands; both revisions need at least five timed samples, and timing regressions need an independent confirmation run. Allocation changes explicitly contradicted by that existing repeat are inconclusive; missing or neutral repeats retain the original allocation gate.', '',
+    '| Backend | Regressions | Improvements | Within noise | Inconclusive metrics | Suites |',
     '|:---|---:|---:|---:|---:|:---|'];
   for (const backend of results) {
     parts.push(`| ${backend.label} | ${countCells(backend.available ? backend : null)} | ${backend.available}/${suites.length} |`);
@@ -92,13 +92,13 @@ function renderReport(results, runUrl, limit) {
 
   for (const backend of results) {
     parts.push('', '<details>', `<summary>${backend.label} (${backend.topology}) — ${backend.available ? `${backend.regressions.length} regressions, ${backend.improvements.length} improvements` : 'results unavailable'}</summary>`, '',
-      '| Suite | Regressions | Improvements | Within noise | Inconclusive time |',
+      '| Suite | Regressions | Improvements | Within noise | Inconclusive metrics |',
       '|:---|---:|---:|---:|---:|');
     for (const shard of backend.shards) {
       parts.push(`| ${shard.suite}${shard.error ? ` (${shard.error})` : ''} | ${countCells(shard.data)} |`);
     }
     for (const [key, title] of [['regressions', 'Regressions'], ['improvements', 'Improvements'],
-                               ['within_noise', 'Within noise'], ['insufficient', 'Inconclusive timing changes']]) {
+                               ['within_noise', 'Within noise'], ['insufficient', 'Inconclusive metric changes']]) {
       if (!backend[key].length) continue;
       parts.push('', `#### ${title}`, '', changesTable(sortChanges(backend[key], key === 'improvements'), limit, false));
     }

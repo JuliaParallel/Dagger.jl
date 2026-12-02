@@ -48,8 +48,8 @@ def render(root, url, commit, section, limit=100):
             if shards or vendor in expected:
                 groups.append((f"{label} {topology}", shards, vendor_suites))
     lines = [f"<!-- dagger-gpu-benchmarks:{section}:{commit} -->", "## GPU benchmarks", "",
-             "Timing regressions require five samples per revision and independent confirmation.", "",
-             "| Backend | Regressions | Improvements | Within noise | Inconclusive time | Suites |",
+             "Timing regressions require five samples per revision and independent confirmation. Allocation changes explicitly contradicted by that existing repeat are inconclusive; missing or neutral repeats retain the original allocation gate.", "",
+             "| Backend | Regressions | Improvements | Within noise | Inconclusive metrics | Suites |",
              "|:---|---:|---:|---:|---:|:---|"]
     totals = {key: [] for key in CATEGORIES}
     for label, shards, vendor_suites in groups:
@@ -74,7 +74,7 @@ def render(root, url, commit, section, limit=100):
         lines.extend(["", f"### GPU {category} across all backends", "", *changes(totals[category])])
     for label, shards, vendor_suites in groups:
         lines.extend(["", "<details>", f"<summary>{label}</summary>", "",
-                      "| Suite | Regressions | Improvements | Within noise | Inconclusive time |",
+                      "| Suite | Regressions | Improvements | Within noise | Inconclusive metrics |",
                       "|:---|---:|---:|---:|---:|"])
         by_suite = dict(shards)
         for suite in vendor_suites:
@@ -83,10 +83,10 @@ def render(root, url, commit, section, limit=100):
                 lines.append(f"| {suite} (missing or invalid report) | — | — | — | — |")
             else:
                 lines.append(f"| {suite} | " + " | ".join(str(len(data[key])) for key in CATEGORIES) + " |")
-        for category in ("regressions", "improvements"):
+        for category in ("regressions", "improvements", "insufficient"):
             entries = [(label, entry) for _, data in shards if "error" not in data for entry in data[category]]
             if entries:
-                lines.extend(["", f"#### {category.capitalize()}", "", *changes(entries)])
+                lines.extend(["", f"#### {'Inconclusive metric changes' if category == 'insufficient' else category.capitalize()}", "", *changes(entries)])
         lines.extend(["", "</details>"])
     lines.extend(["", f"[GPU results and plots on Buildkite]({url})", f"<!-- /dagger-gpu-benchmarks:{section} -->"])
     return "\n".join(lines)

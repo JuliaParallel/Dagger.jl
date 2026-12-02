@@ -70,18 +70,27 @@ end
     end
 
     @testset "Modify workers in Context" begin
-        ps = addprocs(4, exeflags=`--project=$(Base.active_project())`)
-        @everywhere ps using Dagger
+        ps = add_test_workers(Distributed, 4; threads=2)
+        try
+            # The first worker-to-worker RPC must be safe from another thread,
+            # before Dagger loading or an earlier call can warm that connection.
+            @everywhere ps include($(joinpath(@__DIR__, "worker_setup.jl")))
+            first_peer = remotecall_fetch(threaded_test_peer, ps[1], Distributed, ps[2])
+            @test first_peer.value == 7
+            @test first_peer.rpc_tid == last(first_peer.default_tids)
+            @test first_peer.rpc_tid != first_peer.entry_tid
+            @everywhere ps using Dagger
 
-        ctx = Context(ps[1:2])
+            ctx = Context(ps[1:2])
 
-        Dagger.addprocs!(ctx, ps[3:end])
-        @test map(p -> p.pid, procs(ctx)) == ps
+            Dagger.addprocs!(ctx, ps[3:end])
+            @test map(p -> p.pid, procs(ctx)) == ps
 
-        Dagger.rmprocs!(ctx, ps[3:end])
-        @test map(p -> p.pid, procs(ctx)) == ps[1:2]
-
-        wait(rmprocs(ps))
+            Dagger.rmprocs!(ctx, ps[3:end])
+            @test map(p -> p.pid, procs(ctx)) == ps[1:2]
+        finally
+            wait(rmprocs(ps))
+        end
     end
 
     @testset "Callable as Thunk function" begin

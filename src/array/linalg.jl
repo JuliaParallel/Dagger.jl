@@ -382,7 +382,7 @@ function LinearAlgebra.inv(A::DMatrix{T}) where T
     S = typeof(zero(T)/one(T))      # dimensionful
     S0 = typeof(zero(T)/oneunit(T)) # dimensionless
     dest = DMatrix{S0}(I, n, n, A.partitioning)
-    F = LinearAlgebra.factorize(convert(AbstractMatrix{S}, A))
+    F = LinearAlgebra.lu(convert(AbstractMatrix{S}, A))
     LinearAlgebra.ldiv!(F, dest)
     unsafe_free!(F.factors)
     unsafe_free!(F.ipiv)
