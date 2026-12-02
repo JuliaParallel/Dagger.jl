@@ -54,6 +54,14 @@ import Serialization
 
 using MPI
 
+# DataType object hashes are rank-local when core or user code loads from source.
+# This is diagnostic-only: preserve fully qualified modules and type parameters,
+# without changing Julia's hashing or any normal execution identity.
+function check_uniform(T::Type, original=T)
+    CHECK_UNIFORMITY[] && uniform_execution() || return true
+    return check_uniform(hash(sprint(show, T; context=:module=>nothing)), original)
+end
+
 function check_uniform(value::Integer, original=value)
     CHECK_UNIFORMITY[] && uniform_execution() || return true
     # A rank-local graph is not a world-wide collective
@@ -2452,7 +2460,7 @@ function check_uniform(w::MPIWireValue{T}, original=w) where T
     # Compare logical metadata only: the value itself is rank-local. The origin
     # key gates a collective (see `MPIWireValue`), so a rank disagreeing on it
     # would hang in `aliasing` rather than fail loudly.
-    return check_uniform(hash(T), original) &&
+    return check_uniform(T, original) &&
            check_uniform(w.space, original) &&
            check_uniform(w.origin_key, original)
 end

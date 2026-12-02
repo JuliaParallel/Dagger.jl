@@ -18,3 +18,31 @@
         @test_throws ArgumentError Dagger.check_uniform(different)
     end
 end
+
+module MPIIdentityTypeA
+    struct SameName{T} end
+end
+module MPIIdentityTypeB
+    struct SameName{T} end
+end
+
+@testset "MPI type diagnostics preserve modules and parameters" begin
+    @test Dagger.check_uniform(MPIIdentityTypeA.SameName{Int})
+    @test Dagger.check_uniform(MPIIdentityTypeB.SameName{Int})
+    if nranks > 1
+        different_module = rank == 0 ? MPIIdentityTypeA.SameName{Int} : MPIIdentityTypeB.SameName{Int}
+        @test_throws ArgumentError Dagger.check_uniform(different_module)
+        different_parameter = rank == 0 ? MPIIdentityTypeA.SameName{Int} : MPIIdentityTypeA.SameName{Float64}
+        @test_throws ArgumentError Dagger.check_uniform(different_parameter)
+    end
+end
+
+@testset "MPI memoryless aliasing keys are stable" begin
+    empty_ainfo = Dagger.CombinedAliasing(Dagger.AbstractAliasing[])
+    nested = Dagger.CombinedAliasing(Dagger.AbstractAliasing[Dagger.NoAliasing(), empty_ainfo])
+    for x in (Dagger.NoAliasing(), empty_ainfo, nested, Dagger.AliasingWrapper(nested)), seed in (UInt(0), UInt(0x1234))
+        hashes = MPI.Allgather(hash(x, seed), comm)
+        @test all(==(first(hashes)), hashes)
+    end
+    @test hash(Dagger.NoAliasing()) != hash(Dagger.UnknownAliasing())
+end
