@@ -2262,3 +2262,10 @@ message limits.
     Unwrap the destination-local children while rebuilding the wrapper. Test
     partial views in both directions and repeated flat/hierarchical regions;
     same-worker and CPU moves can conceal the mislabeled second transfer.
+
+190. **A lowered task stub still represents transported result memory.**
+    `TileStub` marks owner-computes tasks without scheduler thunks. Owner elision
+    must conservatively retain tasks consuming such a stub: treating the marker
+    as a plain by-value input drops the source rank's send while the consumer
+    fetches its real MPI chunk. Resolve the underlying chunk consistently before
+    optimizing participation; until then, report unknown ownership and participation.
