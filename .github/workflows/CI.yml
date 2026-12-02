@@ -166,6 +166,39 @@ jobs:
       - name: Test TimespanLogging
         run: julia --project=. -e 'using Pkg; Pkg.develop(;path="lib/TimespanLogging"); Pkg.instantiate(); Pkg.test("TimespanLogging")'
 
+  daggerimguidash:
+    name: Julia ${{ matrix.julia-version }} - DaggerImGuiDash (CImGui ${{ matrix.cimgui-version }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {julia-version: '1.11', cimgui-version: '1.89'}
+          - {julia-version: '1', cimgui-version: '10'}
+    if: ${{ !contains(github.event.head_commit.message, '[skip tests]') }}
+    env:
+      JULIA_NUM_THREADS: '2'
+      JULIA_PKG_PRECOMPILE_AUTO: '0'
+      DAGGER_IMGUI_NATIVE_TEST: 'true'
+      CI_CIMGUI_VERSION: ${{ matrix.cimgui-version }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: julia-actions/setup-julia@v3
+        with:
+          version: ${{ matrix.julia-version }}
+          arch: x64
+      - uses: julia-actions/cache@v3
+      - name: Install virtual display
+        run: sudo apt-get update && sudo apt-get install -y xvfb libgl1-mesa-dri
+      - name: Test helpers and native dashboard
+        run: >-
+          xvfb-run -a julia --color=yes -e 'using Pkg;
+          Pkg.activate(;temp=true);
+          Pkg.develop([PackageSpec(path="lib/TimespanLogging"), PackageSpec(path="lib/DaggerImGuiDash")]);
+          Pkg.add(PackageSpec(name="CImGui", version=ENV["CI_CIMGUI_VERSION"]));
+          Pkg.test("DaggerImGuiDash")'
+
   daggerwebdash:
     name: Julia 1 - DaggerWebDash
     runs-on: ubuntu-latest
