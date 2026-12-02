@@ -2278,3 +2278,13 @@ message limits.
     as a plain by-value input drops the source rank's send while the consumer
     fetches its real MPI chunk. Resolve the underlying chunk consistently before
     optimizing participation; until then, report unknown ownership and participation.
+
+192. **MPI wire identity cannot use an extension-local type object's hash.**
+    When MPIExt loads from source on each rank, `hash(MPIProcessor)`,
+    `hash(MPIRefID)` and other local type hashes can differ even though their
+    logical values agree. This breaks structural uniformity checks and the
+    Chunk/ArgumentWrapper hashes used to order cross-rank copies. Use fixed
+    wrapper discriminators in checks and stable symbol salts in the MPI
+    memory-space/ref hashes. Exercise hashes with a nonzero seed as well as
+    the default seed, and retain a control that rejects different logical
+    processors. A precompiled extension can hide the problem.
