@@ -3,41 +3,49 @@ name: Custom Commands
 on:
   pull_request:
 
+permissions:
+  contents: read
+  pull-requests: read
+
 jobs:
   custom_actions:
     runs-on: ubuntu-latest
     steps:
-      - name: Wait for commands
+      - name: Read requested actions
         id: read_commands
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
-          ci_commands=$(curl -sH "Authorization: token ${{ secrets.GITHUB_TOKEN }}" -X GET "${{ github.event.pull_request.comments_url }}" | jq -r ".[] | select(.body | startswith(\"/run-actions\")) | .body")
-          if [ ! -z "$ci_commands" ]; then
-            echo "Read commands $ci_commands"
-            echo "ci_commands=$ci_commands" >> $GITHUB_OUTPUT
-            break
-          fi
+          commands=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" |
+            jq -cs '[ .[][] | .body | split("\n")[0] | [splits("[[:space:]]+")] |
+              select(first == "/run-actions") | .[1:][] ]')
+          for action in benchmark premerge; do
+            enabled=$(jq -r --arg action "$action" 'index($action) != null' <<< "$commands")
+            printf '%s=%s\n' "$action" "$enabled" >> "$GITHUB_OUTPUT"
+          done
 
       - uses: actions/checkout@v7
+        if: steps.read_commands.outputs.benchmark == 'true' || steps.read_commands.outputs.premerge == 'true'
+        with:
+          persist-credentials: false
       - uses: julia-actions/setup-julia@v3
+        if: steps.read_commands.outputs.benchmark == 'true' || steps.read_commands.outputs.premerge == 'true'
         with:
           version: '1.10'
           arch: 'x64'
 
-      - name: Run provided commands
+      - name: Run benchmarks
+        if: steps.read_commands.outputs.benchmark == 'true'
         run: |
-          echo "Got custom commands:"
-          ci_commands="${{ steps.read_commands.outputs.ci_commands }}"
-          echo $ci_commands
-          if echo "$ci_commands" | grep -q benchmark; then
-            echo "Running benchmarks..."
-            julia -e 'using Pkg; Pkg.add("BenchmarkTools"); Pkg.develop(;path=pwd())'
-            JULIA_PROJECT=$PWD julia --project benchmarks/benchmark.jl
-          fi
-          if echo "$ci_commands" | grep -q premerge; then
-            echo "Running pre-merge checks..."
-            julia -e 'using Pkg; Pkg.add("Aqua"); Pkg.develop(;path=pwd())'
-            JULIA_PROJECT=$PWD julia --project -e 'using Aqua, Dagger; Aqua.test_all(Dagger)'
-          fi
+          julia -e 'using Pkg; Pkg.add("BenchmarkTools"); Pkg.develop(;path=pwd())'
+          JULIA_PROJECT=$PWD julia --project benchmarks/benchmark.jl
         env:
           BENCHMARK: "nmf:raw,dagger"
           BENCHMARK_SCALE: "5:5:10"
+
+      - name: Run pre-merge checks
+        if: steps.read_commands.outputs.premerge == 'true'
+        run: |
+          julia -e 'using Pkg; Pkg.add("Aqua"); Pkg.develop(;path=pwd())'
+          JULIA_PROJECT=$PWD julia --project -e 'using Aqua, Dagger; Aqua.test_all(Dagger)'
