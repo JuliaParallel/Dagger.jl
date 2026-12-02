@@ -209,6 +209,7 @@ include("failure_tag.jl")
 include("collectives.jl")
 include("comm_self.jl")
 include("rank_local_scope.jl")
+include("groups.jl")
 
 @testset "Datadeps" begin
 

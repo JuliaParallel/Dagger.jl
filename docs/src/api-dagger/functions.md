@@ -146,5 +146,8 @@ reduce_to
 ```@docs
 with_rank_local
 per_rank
+with_group
+per_group
+free_group!
 with_acceleration
 ```
