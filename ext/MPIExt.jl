@@ -3533,7 +3533,7 @@ function Dagger.prepare_owner_elision!(accel::MPIAcceleration, spec, task)
         OWNER_ELISION_REGISTERED[] = task.uid
         eligible = Dagger.ELIDE_FOREIGN_TASKS[]
         if eligible
-            if CHECK_UNIFORMITY[] || !(0 < task.uid < MPI.tag_ub())
+            if CHECK_UNIFORMITY[] || !(0 < task.uid < MPI.tag_ub()) || mpi_failure_tag(task.uid) === nothing
                 elide_no(E_NOT_APPLICABLE)
                 eligible = false
             elseif spec.options.tag !== nothing
@@ -3593,6 +3593,13 @@ function mpi_arg_participates(v, local_rank::Int)
     return false
 end
 
+# The tag a failure is broadcast under, or `nothing` when the id cannot be one: MPI only guarantees tags up
+# to `MPI.tag_ub()` (32767 at the least), and Open MPI's is 8388607.
+function mpi_failure_tag(id::Integer)
+    0 <= id < MPI.tag_ub() || return nothing
+    return UInt32(id)
+end
+
 # The owner tells everyone when a failure-only task fails, whatever the cause: an
 # error in the task, in moving its arguments, or an upstream failure. This runs
 # under the scheduler lock, so the send is handed to another task.
@@ -3607,7 +3614,14 @@ function Dagger.Sch.task_failed!(::MPIAcceleration, thunk, value)
     ex = mpi_wire_exception(value isa Dagger.DTaskFailedException ? value.ex : value)
     state = opts._owner_elision::OwnerElisionState
     @atomic state.error = ex
-    tag = state.tid
+    tag = mpi_failure_tag(state.tid)
+    if tag === nothing
+        # Captured state normally comes from validated root submission. Keep
+        # failures visible even if an invalid state reaches this boundary.
+        id = state.tid
+        @error "Task failed; not broadcast (id $id is not a valid MPI tag)" exception=value
+        return
+    end
     Dagger.Sch.errormonitor_tracked("mpi_task_failed", Threads.@spawn begin
         bcast_meta_yield(proc.comm, reporter, tag, OwnerFailure(ex))
     end)

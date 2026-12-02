@@ -205,6 +205,7 @@ include("relay.jl")
 include("struct_transport.jl")
 include("elide.jl")
 include("skip_tasks.jl")
+include("failure_tag.jl")
 
 @testset "Datadeps" begin
 
