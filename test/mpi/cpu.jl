@@ -203,6 +203,7 @@ include("rebalance.jl")
 include("free_threads.jl")
 include("relay.jl")
 include("struct_transport.jl")
+include("elide.jl")
 
 @testset "Datadeps" begin
 

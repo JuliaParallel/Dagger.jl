@@ -1084,13 +1084,12 @@ concurrently across threads.
     options = task.options
     Dagger.options_merge!(options, state.sch_options)
     Dagger.populate_defaults!(options, sig)
+    accel = something(options.acceleration, current_acceleration())
 
     # `accel` drives uniform (e.g. MPI) scheduling: it filters compatible
     # processors, imposes a deterministic processor order, and (under uniform
     # execution) makes selection ignore rank-local capacity/occupancy so every
     # rank picks the same processor for this task.
-    accel = something(options.acceleration, current_acceleration())
-
     # Lightweight placement for a task that certainly runs on a thread of this process
     # (fastpath.jl); anything it does not handle takes the general path below.
     scheduled = false
@@ -1134,6 +1133,14 @@ concurrently across threads.
                         scope_ex = SchedulingException("Current scope and argument Chunk scope are not compatible: $(scope.x), $(scope.y)")
                     end
                 end
+            end
+        end
+
+        if scope_ex === nothing
+            preplaced = Dagger.preplaced_scope(accel, options)
+            if preplaced !== nothing
+                scope = constrain(scope, preplaced)
+                scope isa InvalidScope && (scope_ex = SchedulingException("Preplaced processor is outside the task scope"))
             end
         end
 
@@ -2463,6 +2470,7 @@ struct MoveCtx{A<:Dagger.Acceleration,P<:Processor}
     to_proc::P
     thunk_id::Int
     f::Any
+    options::Options
 end
 
 """
@@ -2480,7 +2488,7 @@ function maybe_async_move!(arg, mctx::MoveCtx)
     end
     #=FIXME:REALLOC_TASKS=#
     return schedule_argument_move(mctx.accel, mctx.thunk_id,
-                                  () -> move_one_argument!(arg, mctx))
+                                  () -> move_one_argument!(arg, mctx), mctx.options, Dagger.value(arg))
 end
 
 function move_one_argument!(arg, mctx::MoveCtx)
@@ -2654,7 +2662,7 @@ Executes a single task specified by `task` on `to_proc`.
     # rank-uniform tags derived from the thunk ID; they must run sequentially
     # in argument order (FIFO tag matching), with the thunk's TID in scope
     accel = something(options.acceleration, current_acceleration())
-    mctx = MoveCtx(ctx, accel, to_proc, thunk_id, f)
+    mctx = MoveCtx(ctx, accel, to_proc, thunk_id, f, options)
     fetch_tasks = nothing
     for arg in _data
         t = maybe_async_move!(arg, mctx)
