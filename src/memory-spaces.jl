@@ -762,7 +762,7 @@ end
 """
     data_address(x::DenseArray) -> UInt64
 
-The address of `x`'s first element, for aliasing analysis. Defaults to
+The address of `x`'s first element, for aliasing and copy-span offsets. Defaults to
 `pointer(x)`; GPU extensions override it where `pointer` has side effects
 (CUDA.jl's and AMDGPU.jl's take stream ownership for the *active* stream, and
 CUDA.jl's throws when that device cannot reach `x` without peer access), or
