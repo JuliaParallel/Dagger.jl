@@ -1394,6 +1394,6 @@ this section verbatim). Each entry is one bullet starting with `- `.
     logical values agree. This breaks structural uniformity checks and the
     Chunk/ArgumentWrapper hashes used to order cross-rank copies. Use fixed
     wrapper discriminators in checks and stable symbol salts in the MPI
-    memory-space/ref hashes. Exercise hashes with a nonzero seed as well as
+    memory-space/ref and alias/remainder hashes. Element-type distinctions in strided, triangular, and diagonal descriptors need stable specialization-time tags, because AliasingWrapper uses their hash as its equality key. Exercise hashes with a nonzero seed as well as
     the default seed, and retain a control that rejects different logical
     processors. A precompiled extension can hide the problem.
