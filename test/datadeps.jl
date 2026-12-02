@@ -1685,3 +1685,206 @@ end
         end
     end
 end
+
+@testset "Recursive move!" begin
+    mutable struct SimpleMutable
+        a::Int
+        b::String
+    end
+
+    struct SimpleImmutable
+        a::Int
+        b::String
+    end
+
+    mutable struct NestedMutable
+        x::Int
+        sm::SimpleMutable
+        arr::Vector{Float64}
+        imm::SimpleImmutable
+    end
+
+    struct NestedImmutable
+        x::Int
+        sm::SimpleMutable
+        arr::Vector{Float64}
+        imm::SimpleImmutable
+        other_imm::SimpleImmutable
+    end
+
+    @testset "Simple Types and Structs" begin
+        sm1_from = SimpleMutable(1, "hello")
+        sm1_to = SimpleMutable(0, "")
+        Dagger.move!(sm1_to, sm1_from)
+        @test sm1_to.a == 1
+        @test sm1_to.b == "hello"
+
+        sm_identical = SimpleMutable(10, "identical")
+        Dagger.move!(sm_identical, sm_identical)
+        @test sm_identical.a == 10
+        @test sm_identical.b == "identical"
+    end
+
+    @testset "AbstractArray Types" begin
+
+        mutable struct StructWithArray
+            id::Int
+            data::Vector{Float64}
+        end
+
+        swa_from = StructWithArray(1, [10.0, 20.0])
+        swa_to = StructWithArray(0, [0.0, 0.0])
+        Dagger.move!(swa_to, swa_from)
+        @test swa_to.id == 1
+        @test swa_to.data == [10.0, 20.0]
+        @test swa_to.data !== swa_from.data
+
+        swa_from_diff_size = StructWithArray(2, [1.0, 2.0, 3.0])
+        swa_to_small_arr = StructWithArray(0, [0.0])
+        Dagger.move!(swa_to_small_arr, swa_from_diff_size)
+        @test swa_to_small_arr.id == 2
+        @test swa_to_small_arr.data == [0.0]
+    end
+
+    @testset "Nested Structs" begin
+        nm_from = NestedMutable(
+            10,
+            SimpleMutable(100, "nested_from"),
+            [1.1, 2.2],
+            SimpleImmutable(1000, "immutable_from")
+        )
+        nm_to = NestedMutable(
+            0,
+            SimpleMutable(0, ""),
+            [0.0, 0.0],
+            SimpleImmutable(0, "")
+        )
+        Dagger.move!(nm_to, nm_from)
+        @test nm_to.x == 10
+        @test nm_to.sm.a == 100
+        @test nm_to.sm.b == "nested_from"
+        @test nm_to.arr == [1.1, 2.2]
+        @test nm_to.imm.a == 1000
+        @test nm_to.imm.b == "immutable_from"
+        @test nm_to.imm === nm_from.imm
+
+        @test nm_to.sm !== nm_from.sm
+        @test nm_to.arr !== nm_from.arr
+    end
+
+    @testset "Immutable Structs and Skip Condition" begin
+        ni_from = NestedImmutable(
+            1,
+            SimpleMutable(10, "mutable_field_from"),
+            [1.0, 2.0],
+            SimpleImmutable(100, "immutable_field_from"),
+            SimpleImmutable(200, "ptr_free_val_from")
+        )
+        ni_to = NestedImmutable(
+            0,
+            SimpleMutable(0, "original_to_mutable"),
+            [0.0, 0.0],
+            SimpleImmutable(0, "original_to_immutable"),
+            SimpleImmutable(0, "second_original")
+        )
+
+        @test_logs Dagger.move!(ni_to, ni_from)
+
+        @test ni_to.x == 0
+
+        @test ni_to.sm.a == 10
+        @test ni_to.sm.b == "mutable_field_from"
+        @test ni_to.sm !== ni_from.sm
+
+        @test ni_to.arr == [1.0, 2.0]
+        @test ni_to.arr !== ni_from.arr
+
+        @test ni_to.x == 0
+
+        @test ni_to.sm.a == 10
+        @test ni_to.sm.b == "mutable_field_from"
+
+        @test ni_to.arr == [1.0, 2.0]
+
+        @test ni_to.imm.a == 0
+        @test ni_to.imm.b == "original_to_immutable"
+
+        @test ni_to.other_imm.a == 0
+        @test ni_to.other_imm.b == "second_original"
+    end
+
+    @testset "LU Factorization Objects" begin
+        using LinearAlgebra
+
+        A_from_data = rand(Float64, 3, 3)
+
+        F_from = lu(A_from_data)
+
+        A_to_init_data = Matrix{Float64}(I, size(A_from_data)) * 2.0
+        A_to_init_data[1,2] = 0.5
+        F_to = lu(A_to_init_data)
+
+        original_F_to_info = F_to.info
+        @test original_F_to_info == 0
+
+        @test F_to.factors != F_from.factors
+
+        Dagger.move!(F_to, F_from)
+
+        @test F_to.factors == F_from.factors
+        @test F_to.factors !== F_from.factors
+
+        @test F_to.ipiv == F_from.ipiv
+        @test F_to.ipiv !== F_from.ipiv
+
+        @test F_to.info == original_F_to_info
+        @test F_to.info == F_from.info
+
+        L_to = UnitLowerTriangular(F_to.factors)
+        U_to = UpperTriangular(F_to.factors)
+        @test L_to * U_to ≈ A_from_data[F_to.p, :]
+
+        b = rand(Float64, 3)
+        x_from = F_from \ b
+        x_to = F_to \ b
+        @test x_to ≈ x_from
+
+    end
+
+    @testset "Declared limits and immutable header replacement" begin
+        mutable struct RuntimeField
+            value::Any
+        end
+        target = RuntimeField("keep")
+        @test_logs (:warn, r"Type mismatch for field 'value'") Dagger.move!(target, RuntimeField(1))
+        @test target.value == "keep"
+
+        mutable struct NeedsInitialization
+            values::Vector{Int}
+            NeedsInitialization() = new()
+            NeedsInitialization(values) = new(values)
+        end
+        @test_throws UndefRefError Dagger.move!(NeedsInitialization(), NeedsInitialization([1]))
+        @test_throws UndefRefError Dagger.move!(NeedsInitialization([0]), NeedsInitialization())
+
+        struct ImmutableHeader
+            values::Vector{Int}
+        end
+        mutable struct HeaderContainer
+            header::ImmutableHeader
+        end
+        source = HeaderContainer(ImmutableHeader([1, 2]))
+        destination = HeaderContainer(ImmutableHeader([0, 0]))
+        Dagger.move!(destination, source)
+        @test destination.header.values === source.header.values
+        @test destination.header.values == [1, 2]
+
+        mutable struct SelfReference
+            next::Any
+        end
+        self = SelfReference(nothing)
+        self.next = self
+        @test Dagger.move!(self, self) === self
+    end
+
+end
