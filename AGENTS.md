@@ -1263,3 +1263,19 @@ this section verbatim). Each entry is one bullet starting with `- `.
     production transport defaults must stay unchanged. Every test worker addition
     must use the same setting: both transports reject mixing lazy and eager
     workers in one cluster.
+    
+114. **LU singularity is an exact zero-pivot condition, not an epsilon test.**
+    The fallback pivot search marked a nonzero column maximum at or below
+    `eps(T)` as singular, rejecting an invertible matrix merely because it
+    was scaled down. The CPU LAPACK panel path already uses exact zeros and
+    therefore hides this error in ordinary CPU factorization tests. Exercise
+    the fallback search directly with tiny nonzero and true-zero pivots,
+    including off-diagonal candidates and later panels; retain the first
+    global zero column once it has been recorded.
+
+115. **A version fallback must preserve Dagger's keyword contract.**
+    Julia 1.9/1.10 lack LinearAlgebra's `_check_lu_success`, but replacing it
+    with unconditional `checknonsingular` also discards `allowsingular=true`.
+    Honor that flag before raising a positive pivot error, and retain the
+    global singular-column metadata. Check the public distributed LU call
+    on the older runtime: modern-runtime tests only exercise the other branch.
