@@ -1388,7 +1388,7 @@ this section verbatim). Each entry is one bullet starting with `- `.
     fetches its real MPI chunk. Resolve the underlying chunk consistently before
     optimizing participation; until then, report unknown ownership and participation.
 
-192. **MPI wire identity cannot use an extension-local type object's hash.**
+126. **MPI wire identity cannot use an extension-local type object's hash.**
     When MPIExt loads from source on each rank, `hash(MPIProcessor)`,
     `hash(MPIRefID)` and other local type hashes can differ even though their
     logical values agree. This breaks structural uniformity checks and the
