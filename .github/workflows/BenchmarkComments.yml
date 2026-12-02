@@ -1,6 +1,15 @@
 name: Benchmark comments
 
 on:
+  schedule:
+    # Bounded recovery for CI runs whose benchmark matrix finished first.
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: CI run whose benchmark jobs have finished
+        required: true
+        type: string
   workflow_run:
     workflows: [CI]
     types: [completed]
@@ -8,12 +17,48 @@ on:
 permissions: {}
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.workflow_run.head_sha }}
+  group: ${{ github.workflow }}-${{ github.event.workflow_run.id || inputs.run_id || 'recovery' }}
   cancel-in-progress: false
 
 jobs:
+  resolve:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.path == '.github/workflows/CI.yml' && github.event.workflow_run.conclusion != 'cancelled')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    outputs:
+      run_id: ${{ steps.run.outputs.run_id }}
+      head: ${{ steps.run.outputs.head }}
+      attempt: ${{ steps.run.outputs.attempt }}
+      url: ${{ steps.run.outputs.url }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - name: Validate benchmark readiness and current PR
+        id: run
+        uses: actions/github-script@v9
+        env:
+          CI_RUN_ID: ${{ github.event.workflow_run.id || inputs.run_id }}
+        with:
+          script: |
+            const { resolveBenchmarkRun, discoverBenchmarkRun } = require('./.github/scripts/benchmark-run.cjs');
+            const run = context.eventName === 'schedule'
+              ? await discoverBenchmarkRun(github, context.repo)
+              : await resolveBenchmarkRun(github, context.repo, process.env.CI_RUN_ID);
+            if (!run) return core.info('No ready benchmark report for an open current-head PR.');
+            core.setOutput('run_id', String(run.id));
+            core.setOutput('head', run.head_sha);
+            core.setOutput('attempt', String(run.run_attempt));
+            core.setOutput('url', run.html_url);
+
   render:
-    if: github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.path == '.github/workflows/CI.yml' && github.event.workflow_run.conclusion != 'cancelled'
+    needs: resolve
+    if: needs.resolve.outputs.run_id != ''
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -22,48 +67,62 @@ jobs:
     outputs:
       body: ${{ steps.report.outputs.body }}
     steps:
-      # workflow_run's SHA belongs to the default branch. Run only its renderer.
+      # Never check out the PR, including for a manually selected CI run.
       - uses: actions/checkout@v7
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
           github-token: ${{ github.token }}
-          run-id: ${{ github.event.workflow_run.id }}
+          run-id: ${{ needs.resolve.outputs.run_id }}
           pattern: benchmark-results-*
           path: ${{ runner.temp }}/dagger-benchmark-results
       - name: Render benchmark JSON
         id: report
         uses: actions/github-script@v9
+        env:
+          CI_RUN_URL: ${{ needs.resolve.outputs.url }}
         with:
           script: |
             const { buildReport } = require('./.github/scripts/benchmark-report.cjs');
             const root = require('node:path').join(process.env.RUNNER_TEMP, 'dagger-benchmark-results');
-            const body = buildReport(root, context.payload.workflow_run.html_url, { requireResults: true });
+            const body = buildReport(root, process.env.CI_RUN_URL, { requireResults: true });
             if (body) core.setOutput('body', body);
 
   publish:
-    needs: render
+    needs: [resolve, render]
     if: needs.render.outputs.body != ''
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    concurrency:
+      group: benchmark-comment-${{ needs.resolve.outputs.head }}
+      cancel-in-progress: false
     permissions:
+      actions: read
       contents: read
       pull-requests: write
     steps:
       # The write-token job receives rendered text and runs default-branch code.
       - uses: actions/checkout@v7
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
       - name: Update PR benchmark comment
         uses: actions/github-script@v9
         env:
+          CI_RUN_ID: ${{ needs.resolve.outputs.run_id }}
+          CI_RUN_ATTEMPT: ${{ needs.resolve.outputs.attempt }}
           BENCHMARK_REPORT: ${{ needs.render.outputs.body }}
         with:
           script: |
             const { publishCPUReport } = require('./.github/scripts/benchmark-comment.cjs');
+            const { data: run } = await github.rest.actions.getWorkflowRun({
+              ...context.repo, run_id: Number(process.env.CI_RUN_ID),
+            });
+            if (run.conclusion === 'cancelled' || String(run.run_attempt) !== process.env.CI_RUN_ATTEMPT) {
+              return core.info('CI run was cancelled or restarted while rendering.');
+            }
             const published = await publishCPUReport(
-              github, context.repo, context.payload.workflow_run, process.env.BENCHMARK_REPORT);
+              github, context.repo, run, process.env.BENCHMARK_REPORT);
             if (!published) core.info('No open PR matches the benchmark run.');

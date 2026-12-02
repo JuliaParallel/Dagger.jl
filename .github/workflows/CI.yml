@@ -407,7 +407,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Test benchmark report rendering
-        run: node --test .github/scripts/benchmark-report.test.cjs .github/scripts/benchmark-comment.test.cjs
+        run: node --test .github/scripts/benchmark-report.test.cjs .github/scripts/benchmark-comment.test.cjs .github/scripts/benchmark-run.test.cjs
       - name: Download benchmark results
         if: always()
         continue-on-error: true
