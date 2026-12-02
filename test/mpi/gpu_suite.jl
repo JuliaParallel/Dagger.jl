@@ -42,6 +42,7 @@ include(joinpath(@__DIR__, "..", "array", "sparse_defs.jl"))
 include(joinpath(@__DIR__, "..", "array", "linalg", "matvec_defs.jl"))
 include(joinpath(@__DIR__, "..", "array", "linalg", "chkfinite_defs.jl"))
 include("elide_gpu.jl")
+include(joinpath(@__DIR__, "..", "noaliasing_gpu_defs.jl"))
 
 # Broadcast-only mutation helpers (scalar indexing is illegal on GPU arrays)
 add1!(X) = (X .+= 1; nothing)
@@ -101,6 +102,10 @@ function run_mpi_gpu_suite(cfg)
     # must opt in via an outer scope that includes both kinds
     mixed_scope() = Dagger.UnionScope(vcat([cpu_scope(r) for r in 0:nranks-1],
                                            [gpu_scope(r) for r in 0:nranks-1])...)
+
+    @testset "NoAliasing host-to-device arguments ($(cfg.name))" begin
+        test_noaliasing_gpu(; src_scope=cpu_scope(0), dst_scope=gpu_scope(min(1, nranks-1)))
+    end
 
     # `Dagger.scope(; <gpu_key>=1)` composed with `mpi_rank`/`worker` (or, with
     # neither, dispatched via the active `:mpi` acceleration) should reproduce

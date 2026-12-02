@@ -201,6 +201,23 @@ for writing memory-efficient, generic algorithms in Julia).
 - `Diagonal`/`Bidiagonal`/`Tridiagonal`/`SymTridiagonal` (via `Deps`, e.g. to read from the diagonal of `X`: `Dagger.@spawn sum(Deps(X, In(Diagonal)))`)
 - `Symbol` for field access (via `Deps`, e.g. to write to `X.value`: `Dagger.@spawn setindex!(Deps(X, InOut(:value)), :value, 42)`
 
+A field dependency covers different memory depending on the field:
+
+- An isbits field of a mutable struct (an `Int`, a `Float64`, an isbits struct,
+  ...) is stored inside the struct, so the dependency covers exactly that field.
+  It may be written from any memory space: Datadeps copies just that field to
+  where the task runs, and back afterwards.
+- A non-isbits field of a mutable struct includes the field's own storage too.
+  Scalar writes to fields declared as `Any`, an abstract type, a `Union`,
+  `String` or `Symbol` are copied back just like isbits fields. Julia values are
+  serialized; process-local GC pointers are never copied as bytes.
+- A field referring to another memory-bearing object (an array, say) also
+  covers that object. Writing *into* it (e.g. `X.v .= 0`) is tracked while its
+  backing storage remains fixed; replacing or resizing that storage is not.
+- A field of an immutable struct cannot be rebound. Writes into a memory-bearing
+  field value remain supported. An isbits field describes no memory, so it may
+  only be read (`In`).
+
 ## In-place data movement rules
 
 Datadeps uses a specialized 5-argument function, `Dagger.move!(dep_mod, from_space::Dagger.MemorySpace, to_space::Dagger.MemorySpace, from, to)`, for managing in-place data movement. This function is an in-place variant of the more general `move` function (see [Data movement rules](@ref)) and is exclusively used within the Datadeps system. The `dep_mod` argument is usually just `identity`, but it can also be an access modifier function like `UpperTriangular`, which limits what portion of the data should be read from and written to.

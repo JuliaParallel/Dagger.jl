@@ -1,23 +1,45 @@
-# Datadeps arguments whose aliasing is `NoAliasing` share one aliasing identity; each must still reach its own task
-# (app entry 45: with several in flight, writer i received the value of another partition).
-struct NoAliasVal; part::Int; v::Vector{Float64}; end
-Dagger.aliasing(::NoAliasVal) = Dagger.NoAliasing()
-mk_noalias(part::Int) = NoAliasVal(part, fill(Float64(part), 10 + part))
-check_noalias!(buf::Vector{Float64}, x::NoAliasVal, expect::Int) = (buf[1] = x.part == expect ? 0.0 : 1.0; buf[2] = x.part; nothing)
+# Datadeps arguments whose aliasing describes no memory must each reach their
+# task with their own value, both on the rank that created them and on another
+# rank. The bodies are shared with test/datadeps.jl; see test/noaliasing_defs.jl.
 
-@testset "NoAliasing arguments of one Datadeps region keep their own value" begin
-    nr = MPI.Comm_size(comm)
-    P = 2 * nr
-    owner_of(i) = (i - 1) ÷ 2
-    procs_by_rank = Dict(r => first(filter(p -> p.rank == r, mpi_procs())) for r in 0:nr-1)
-    bufs = [Dagger.tochunk(zeros(2), procs_by_rank[owner_of(i)], Dagger.memory_space(procs_by_rank[owner_of(i)])) for i in 1:P]
-    vals = [Dagger.@spawn(scope=Dagger.scope(mpi_rank=owner_of(i)), mk_noalias(i)) for i in 1:P]
-    Dagger.spawn_datadeps() do
-        for i in 1:P
-            Dagger.@spawn scope=Dagger.scope(mpi_rank=owner_of(i)) check_noalias!(Dagger.InOut(bufs[i]), vals[i], i)
+include(joinpath(@__DIR__, "..", "noaliasing_defs.jl"))
+@testset "Bounded escaped-storage inspection" test_noaliasing_retention_budget()
+@testset "Pending handles retain escaped storage" test_noaliasing_pending_handles()
+
+@testset "NoAliasing Arguments" begin
+    # Two values per rank, so that distinct values meet in one memory space.
+    owner(i) = (i - 1) % nranks
+    on(r) = Dagger.scope(mpi_rank=r)
+    nvals = 2 * nranks
+    @testset "$(nameof(mk)), hierarchical=$hierarchical" for mk in (noalias_val, noalias_wrap), hierarchical in (false, true)
+        @testset "write access is rejected" begin
+            test_noaliasing_write_rejected(; mk, hierarchical, scope=on(0))
+        end
+        mk === noalias_val && @testset "write access to an immutable isbits field is rejected" begin
+            test_immutable_field_write_rejected(; hierarchical, scope=on(0))
+        end
+        @testset "in place" begin
+            test_noaliasing_args(; mk, hierarchical, nvals,
+                                 src_scope=i->on(owner(i)),
+                                 dst_scope=i->on(owner(i)))
+        end
+        if nranks > 1
+            @testset "across ranks" begin
+                test_noaliasing_args(; mk, hierarchical, nvals,
+                                     src_scope=i->on(owner(i)),
+                                     dst_scope=i->on((owner(i) + 1) % nranks))
+            end
         end
     end
-    seen = [fetch(Dagger.@spawn(scope=Dagger.scope(mpi_rank=owner_of(i)), copy(bufs[i]))) for i in 1:P]
-    @test all(s -> s[1] == 0.0, seen)
-    @test [Int(s[2]) for s in seen] == collect(1:P)
+    if nranks > 1
+        @testset "passed by value across ranks, hierarchical=$hierarchical" for hierarchical in (false, true)
+            test_noaliasing_by_value(; hierarchical, src_scope=on(0), dst_scope=on(1))
+        end
+        @testset "unkeyed copies are freed, hierarchical=$hierarchical" for hierarchical in (false, true)
+            test_noaliasing_copy_freed(; hierarchical, src_scope=on(0), dst_scope=on(1))
+            test_noaliasing_copy_freed(; hierarchical, src_scope=on(0), dst_scope=on(1),
+                                      mk=noalias_view_tiles, reader=noalias_view_keep!)
+            test_noaliasing_returns(; hierarchical, src_scope=on(0), dst_scope=on(1))
+        end
+    end
 end

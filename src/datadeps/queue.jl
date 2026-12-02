@@ -311,7 +311,7 @@ function _distribute_tasks_flat!(queue::DataDepsTaskQueue, aeq)
             # wait for every task that used its slot instead.
             ainfo isa CopyKey && push_copy_users_syncdeps!(state, ainfo, free_syncdeps)
             # `tag` keeps the free task rank-uniform under MPI/uniform execution.
-            Dagger.@spawn scope=free_scope syncdeps=free_syncdeps tag=datadeps_task_tag() Dagger.unsafe_free!(remote_arg)
+            enqueue_cached_free!(state, ainfo, remote_arg, free_scope, free_syncdeps)
         end
     end
     hier_log!(LogHierPhase, 0x01, LogHierPhaseId(:epilogue), nothing)
