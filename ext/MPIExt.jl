@@ -4582,6 +4582,10 @@ end
 # 2^31 - 1 (a tag is a C `int`), and the ids of a rank-local graph start at 2^31.
 const MPI_LOCAL_ID_BASE = 1 << 31
 const MPI_LOCAL_ID_COUNTER = Threads.Atomic{Int}(MPI_LOCAL_ID_BASE)
+# A lazy eager scheduler may first be needed by only one rank's local graph.
+# Its internal root must leave the world task/tag counter untouched.
+Dagger.eager_root_id(::MPIAcceleration) = Threads.atomic_add!(Dagger.LOCAL_ID_COUNTER, 1)
+
 
 function Dagger.eager_next_id(accel::MPIAcceleration)
     accel.comm == MPI.COMM_WORLD && return Dagger.eager_next_id()

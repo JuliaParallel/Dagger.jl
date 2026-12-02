@@ -43,6 +43,7 @@ function init_eager()
     # is likely submitting work, as otherwise the scheduler task might sleep
     # while holding the scheduler lock and prevent work submission until it
     # wakes up. Further testing is needed.
+    root_id = Dagger.eager_root_id(Dagger.current_acceleration())
     sched_task = @task try
         sopts = SchedulerOptions(;allow_errors=true)
         # The first default-pool thread, not thread 1: when an interactive
@@ -50,7 +51,7 @@ function init_eager()
         opts = Dagger.Options((;scope=Dagger.ExactScope(Dagger.ThreadProc(1, Dagger.first_default_tid())),
                                 occupancy=Dict(Dagger.ThreadProc=>0),
                                 time_util=Dict(Dagger.ThreadProc=>0)))
-        Dagger.compute(ctx, Dagger._delayed(eager_thunk, opts)();
+        Dagger.compute(ctx, Dagger.Thunk(eager_thunk; options=opts, id=root_id);
                        options=sopts)
     catch err
         # Scheduler halting is considered normal
