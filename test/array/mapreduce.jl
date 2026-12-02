@@ -125,6 +125,18 @@ end
     w8 = fill(Int8(100), 10, 4)
     @test collect(accumulate(+, distribute(w8, Blocks(3, 2)); dims=1, init=0)) == accumulate(+, w8; dims=1, init=0)
     @test collect(accumulate(+, distribute(w8[:, 1], Blocks(3)); init=0)) == accumulate(+, w8[:, 1]; init=0)
+    p8 = fill(Int8(2), 10, 4)
+    Dp = distribute(p8, Blocks(3, 2))
+    for dims in (1, 2)
+        expected = cumprod(p8; dims)
+        R = cumprod(Dp; dims)
+        @test eltype(R) == eltype(expected)
+        @test collect(R) == expected
+        expected_init = accumulate(Base.mul_prod, p8; dims, init=Int16(2))
+        Rinit = accumulate(Base.mul_prod, Dp; dims, init=Int16(2))
+        @test eltype(Rinit) == eltype(expected_init)
+        @test collect(Rinit) == expected_init
+    end
     @test_throws ArgumentError cumsum(Dv; dims=0)
     @test_throws ArgumentError accumulate(+, Dv; foo=1)
 end
