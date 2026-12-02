@@ -684,7 +684,7 @@ function mpi_lend_run(st::LendState, proc::MPIProcessor, f, raw_args::Tuple, kwa
     end
     Threads.atomic_add!(st.n_local, 1)
     try
-        return mpi_gated_execute!(proc.innerProc, f, raw_args...; kwargs...)
+        return mpi_gated_execute!(proc, f, raw_args...; kwargs...)
     finally
         lend_pool_release!(pool)
     end
