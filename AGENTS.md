@@ -1232,3 +1232,18 @@ this section verbatim). Each entry is one bullet starting with `- `.
      This explicit status check still permits reports after ordinary upstream
      failures, while allowing cancelled workflows to finish. Workflow-level
      policy about which refs cancel older runs is a separate decision.
+
+111. **Specify both thread pools for benchmark subprocesses.** On Julia 1.13,
+    `--threads=2` starts two default threads plus an interactive thread. A
+    benchmark that records only `Threads.nthreads()` can therefore report two
+    threads while Dagger revisions that register physical IDs `1:2` include the
+    interactive thread and omit a default thread. Launch benchmark and
+    Distributed worker subprocesses with `--threads=N,0` so the requested
+    compute count also describes their physical default-thread IDs. Julia
+    1.10/1.11 reject the explicit zero, so retain their bare `N` spelling,
+    which already disables the interactive pool. Preserve deliberately supplied
+    pool specifications. This is a benchmark topology control, separate from
+    production interactive-thread placement policy. AirspeedVelocity resolves
+    bare `julia` through `PATH`, so select the driver's executable directory
+    around its calls before choosing version-dependent flags. Check actual
+    Distributed worker versions rather than assuming a remote path matches.
