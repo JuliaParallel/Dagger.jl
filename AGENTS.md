@@ -1218,7 +1218,53 @@ this section verbatim). Each entry is one bullet starting with `- `.
     *and* a remote writer, in both orders: in one process every slot is the
     argument itself, so none of this is visible.
 
-109. **LU singularity is an exact zero-pivot condition, not an epsilon test.**
+109. **Disabling interactive threads needs version-specific Julia CLI flags.**
+    Julia 1.10 and 1.11 reject `-t N,0`; their `-t N` already creates only
+    default-pool threads. On Julia 1.12 and later, `-t N` adds an interactive
+    thread, so use `-t N,0` when a subprocess requires no interactive pool.
+    Test the old parser as well as modern pool placement.
+
+110. **Report upstream failures without surviving workflow cancellation.** A
+     job guarded by `always()` remains eligible after cancellation. Superseded
+     PR runs were left queued on the combined benchmark summary and held their
+     per-ref concurrency slots; normal cancellation left that summary queued.
+     Use `!cancelled()` with the event condition for failure-reporting jobs.
+     This explicit status check still permits reports after ordinary upstream
+     failures, while allowing cancelled workflows to finish. Workflow-level
+     policy about which refs cancel older runs is a separate decision.
+
+111. **Specify both thread pools for benchmark subprocesses.** On Julia 1.13,
+    `--threads=2` starts two default threads plus an interactive thread. A
+    benchmark that records only `Threads.nthreads()` can therefore report two
+    threads while Dagger revisions that register physical IDs `1:2` include the
+    interactive thread and omit a default thread. Launch benchmark and
+    Distributed worker subprocesses with `--threads=N,0` so the requested
+    compute count also describes their physical default-thread IDs. Julia
+    1.10/1.11 reject the explicit zero, so retain their bare `N` spelling,
+    which already disables the interactive pool. Preserve deliberately supplied
+    pool specifications. This is a benchmark topology control, separate from
+    production interactive-thread placement policy. AirspeedVelocity resolves
+    bare `julia` through `PATH`, so select the driver's executable directory
+    around its calls before choosing version-dependent flags. Check actual
+    Distributed worker versions rather than assuming a remote path matches.
+
+112. **Enable coverage in MPI ranks, not only in their launcher.** Selecting
+    `Base.julia_cmd().exec[1]` keeps the executable but drops coverage options.
+    A launcher can therefore be instrumented while the extension exercised by
+    every rank reports zero hits. Forward the enabled mode/path and merge the
+    PID-qualified rank reports.
+    
+113. **Threaded test RPCs need ready peer connections.** Julia 1.11's stdlib
+    `Distributed` creates its lazy peer condition on the worker's initial
+    thread; the first peer RPC from another thread can throw `lock must be
+    held`. Start test workers with the supported `lazy=false` option and
+    exercise their first peer RPC before other tests warm it. This configures
+    the fixture; the cold lazy path remains an upstream stdlib issue, and
+    production transport defaults must stay unchanged. Every test worker addition
+    must use the same setting: both transports reject mixing lazy and eager
+    workers in one cluster.
+    
+114. **LU singularity is an exact zero-pivot condition, not an epsilon test.**
     The fallback pivot search marked a nonzero column maximum at or below
     `eps(T)` as singular, rejecting an invertible matrix merely because it
     was scaled down. The CPU LAPACK panel path already uses exact zeros and
@@ -1227,7 +1273,7 @@ this section verbatim). Each entry is one bullet starting with `- `.
     including off-diagonal candidates and later panels; retain the first
     global zero column once it has been recorded.
 
-110. **A version fallback must preserve Dagger's keyword contract.**
+115. **A version fallback must preserve Dagger's keyword contract.**
     Julia 1.9/1.10 lack LinearAlgebra's `_check_lu_success`, but replacing it
     with unconditional `checknonsingular` also discards `allowsingular=true`.
     Honor that flag before raising a positive pivot error, and retain the
