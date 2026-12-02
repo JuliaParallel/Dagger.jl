@@ -46,3 +46,9 @@ end
         end
     end
 end
+
+include(joinpath(@__DIR__, "..", "array", "linalg", "chkfinite_defs.jl"))
+@testset "Non-finite tiles fail checked LU across MPI ranks" begin
+    assignment = reshape([proc_for_rank(r) for r in 0:nranks-1], :, 1)
+    test_checked_lu_nonfinite(; assignment)
+end

@@ -14,6 +14,13 @@ end
 include(joinpath(@__DIR__, "array", "sparse_defs.jl"))
 include(joinpath(@__DIR__, "array", "linalg", "matvec_defs.jl"))
 include(joinpath(@__DIR__, "gpu_distributed.jl"))
+include(joinpath(@__DIR__, "array", "linalg", "chkfinite_defs.jl"))
+
+@testset "Non-finite tiles fail checked LU ($name)" for (name, scope) in GPU_SCOPES
+    Dagger.with_options(; scope) do
+        test_checked_lu_nonfinite(Float32)
+    end
+end
 
 @testset "Dense matvec ($name)" for (name, scope) in GPU_SCOPES
     Dagger.with_options(; scope) do
