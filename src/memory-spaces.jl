@@ -561,6 +561,12 @@ end
     raw_collect!(parts, vals, sizes, checks, T, :x)
     n = length(parts)
     ok = isempty(checks) ? true : foldr((c, r) -> :($c && $r), checks)
+    shape_checks = Expr(:block)
+    for i in 1:n
+        # Preserve each concrete dimensions-tuple type; iterating mixed ranks
+        # at runtime boxes the tuples before their codec lookup.
+        push!(shape_checks.args, :(raw_header_known(sizes[$i]) || return nothing))
+    end
     return quote
         $ok || return nothing
         parts = ($(parts...),)
@@ -576,7 +582,15 @@ end
         # Ref, non-isbits array or another struct. Serializing the header
         # separately would sever that sharing, including cyclic graphs.
         raw_headers_disjoint(vals, parts) || return nothing
-        (parts, (vals, ($(sizes...),)))
+        sizes = ($(sizes...),)
+        header = (vals, sizes)
+        # Header assembly introduces tuple containers and moves dimensions
+        # out of the original array stream. Keep nonstandard tuple codecs
+        # (including type metadata) on the original serialization path.
+        raw_header_known(header) && raw_header_known(vals) &&
+            raw_header_known(sizes) || return nothing
+        $shape_checks
+        (parts, header)
     end
 end
 # Allocate the receive buffers for `T` from `header` (host-resident; the sender

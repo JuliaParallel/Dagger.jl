@@ -1243,6 +1243,16 @@ this section verbatim). Each entry is one bullet starting with `- `.
     must keep the whole object in one stream. Invalidate both header and outer
     eligibility answers after later Serialization method definitions.
 
+    Transport also creates containers the original stream never serialized:
+    the tuple of retained fields, the tuple of shapes, and the complete header
+    tuple. A custom codec for any such tuple can run
+    unexpectedly even when every original field uses standard serialization.
+    Validate these synthetic containers and their exact type-value metadata
+    before taking the raw path. Preserve the dimensions tuples' codecs too:
+    ordinary multidimensional array serialization already calls them. Compare
+    ordinary struct serialization with the transport round trip; checking only
+    the original fields misses this case.
+
 110. **Reflect type-value dispatch with `Core.Typeof`, not `Type{T}`.**
     Julia 1.14's closed type values have exact egality dispatch keys. A
     `which(deserialize, Tuple{Serializer{IOBuffer}, Type{T}})` query can fail

@@ -243,3 +243,5 @@ end
 include("struct_transport_empty.jl")
 
 include("struct_transport_custom_headers.jl")
+
+include("struct_transport_synthetic_headers.jl")
