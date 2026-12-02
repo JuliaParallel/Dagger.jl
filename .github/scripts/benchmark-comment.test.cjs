@@ -77,3 +77,10 @@ test('skips stale, closed and ambiguous PRs', async () => {
     assert.deepEqual(writes, []);
   }
 });
+
+test('identical CPU results do not rewrite the bot comment', async () => {
+  const body = mergeCPUReport(report, null, 'abc');
+  const { github, writes } = mockGitHub({ comments: [{ id: 9, user: { login: 'github-actions[bot]' }, body }] });
+  assert.equal(await publishCPUReport(github, repo, run, report), true);
+  assert.deepEqual(writes, []);
+});

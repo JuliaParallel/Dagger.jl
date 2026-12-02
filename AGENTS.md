@@ -1325,3 +1325,12 @@ this section verbatim). Each entry is one bullet starting with `- `.
      coincidence. Test those fields with different values. Keep the Float64 case on capable hardware and run the same
      behavioral assertion with a supported initializer elsewhere; a vendor-wide
      skip loses coverage on devices that support it.
+
+120. **A workflow-completion trigger waits for unrelated jobs too.**
+    Benchmark artifacts and their combined summary can be complete while CI
+    still waits for a macOS runner. A `workflow_run: completed` comment job
+    cannot publish them yet. Recovery should validate the CI run and completed
+    benchmark summary, render artifacts with default-branch code and a read
+    token, then recheck the open PR's exact repository/branch/head before the
+    separate write-token job posts. Keep artifact contents out of executable
+    code, skip cancelled runs, and do not rewrite identical bot comments.
