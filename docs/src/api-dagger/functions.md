@@ -151,3 +151,8 @@ per_group
 free_group!
 with_acceleration
 ```
+
+## MPI Scheduling Functions
+```@docs
+mpi_rank_gate!
+```

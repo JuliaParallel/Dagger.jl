@@ -212,6 +212,8 @@ include("comm_self.jl")
 include("rank_local_scope.jl")
 include("groups.jl")
 
+include("rank_gate.jl")
+
 @testset "Datadeps" begin
 
 include("threads.jl")

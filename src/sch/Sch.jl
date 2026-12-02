@@ -1738,6 +1738,20 @@ function Base.notify(db::Doorbell)
 end
 end
 
+"""
+    QueueKey(occupancy, priority)
+
+Ordering key of a processor's task queue: the smaller `occupancy` first, as before, and among equal
+occupancies the higher `priority` (`Options.priority`; `0` by default). The tie used to be left to the
+heap, i.e. an arbitrary task of equal occupancy ran next.
+"""
+struct QueueKey
+    occupancy::UInt32
+    priority::Int       # compare directly: negating typemin(Int) would overflow
+end
+Base.isless(a::QueueKey, b::QueueKey) =
+    a.occupancy < b.occupancy || (a.occupancy == b.occupancy && a.priority > b.priority)
+
 mutable struct ProcessorInternalState
     # Refreshed by `do_tasks` on every batch so the long-lived runner observes
     # log-sink toggles (`enable_logging!`/`disable_logging!`); all other fields
@@ -1745,7 +1759,7 @@ mutable struct ProcessorInternalState
     ctx::Context
     proc::Processor
     return_queue::RemoteChannel
-    queue::LockedObject{PriorityQueue{TaskSpec, UInt32, Base.Order.ForwardOrdering}}
+    queue::LockedObject{PriorityQueue{TaskSpec, QueueKey, Base.Order.ForwardOrdering}}
     reschedule::Doorbell
     tasks::Dict{Int,Task}
     task_specs::Dict{Int,TaskSpec}
@@ -1965,7 +1979,8 @@ function start_processor_runner!(istate::ProcessorInternalState, uid::UInt64, re
                     @dagdebug nothing :processor "Nothing to dequeue"
                     return (nothing, false)
                 end
-                _, occupancy = first(queue)
+                _, key = first(queue)
+                occupancy = key.occupancy
                 if !proc_has_occupancy(proc_occupancy[], occupancy)
                     @dagdebug nothing :processor "Insufficient occupancy" proc_occupancy=proc_occupancy[] task_occupancy=occupancy
                     return (nothing, false)
@@ -2047,7 +2062,8 @@ function start_processor_runner!(istate::ProcessorInternalState, uid::UInt64, re
 
             @label execute
             istate.parked[] = false
-            task, task_occupancy = task_and_occupancy
+            task, queue_key = task_and_occupancy
+            task_occupancy = queue_key.occupancy
             thunk_id = task.thunk_id
             time_util = task.est_time_util
             @logfinish ctx LogProcRunFetch LogProcRunFetchId(uid, wid, to_proc) (;thunk_id, proc_occupancy=proc_occupancy[], task_occupancy)
@@ -2307,7 +2323,7 @@ function do_tasks(to_proc, return_queue, tasks)
     start_event = nothing
     state = proc_state!(uid, to_proc) do
         # Initialize the processor state and runner
-        queue = PriorityQueue{TaskSpec, UInt32}()
+        queue = PriorityQueue{TaskSpec, QueueKey}()
         queue_locked = LockedObject(queue)
         reschedule = Doorbell()
         istate = ProcessorInternalState(ctx, to_proc, return_queue,
@@ -2386,7 +2402,8 @@ function do_tasks(to_proc, return_queue, tasks)
                 push!(kick_accels, something((task.options::Options).acceleration, Dagger.DistributedAcceleration()))
                 push!(kick_occupancies, occupancy)
             end
-            push!(queue, task => occupancy)
+            priority = something((task.options::Options).priority, 0)
+            push!(queue, task => QueueKey(occupancy, priority))
             Threads.atomic_add!(queued_counter, 1)
             @logfinish ctx LogEnqueue LogEnqueueId(uid, to_proc, thunk_id) nothing
             @dagdebug thunk_id :processor "Enqueued task"
