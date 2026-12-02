@@ -4,6 +4,8 @@ struct RemotePtr{T,S<:MemorySpace} <: Ref{T}
     addr::UInt
     space::S
 end
+Base.hash(ptr::RemotePtr{Cvoid}, h::UInt) =
+    hash(ptr.addr, hash(ptr.space, hash(:RemotePtr, h)))
 RemotePtr{T}(addr::UInt, space::S) where {T,S} = RemotePtr{T,S}(addr, space)
 RemotePtr{T}(ptr::Ptr{V}, space::S) where {T,V,S} = RemotePtr{T,S}(UInt(ptr), space)
 RemotePtr{T}(ptr::Ptr{V}) where {T,V} = RemotePtr{T}(UInt(ptr), CPURAMMemorySpace(myid()))
@@ -28,6 +30,7 @@ struct MemorySpan{S}
     ptr::RemotePtr{Cvoid,S}
     len::UInt
 end
+Base.hash(span::MemorySpan, h::UInt) = hash(span.len, hash(span.ptr, hash(:MemorySpan, h)))
 MemorySpan(ptr::RemotePtr{Cvoid,S}, len::Integer) where S =
     MemorySpan{S}(ptr, UInt(len))
 MemorySpan{S}(addr::UInt, len::Integer) where S =

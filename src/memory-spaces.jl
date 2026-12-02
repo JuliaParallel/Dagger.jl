@@ -847,6 +847,7 @@ end
 struct ContiguousAliasing{S} <: AbstractAliasing
     span::MemorySpan{S}
 end
+Base.hash(ainfo::ContiguousAliasing, h::UInt) = hash(ainfo.span, hash(:ContiguousAliasing, h))
 memory_spans(a::ContiguousAliasing{S}) where S = MemorySpan{S}[a.span]
 will_alias(x::ContiguousAliasing{S}, y::ContiguousAliasing{S}) where S =
     will_alias(x.span, y.span)
