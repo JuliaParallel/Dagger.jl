@@ -814,6 +814,10 @@ function _collect_arg_value!(all_deps::Vector{HierarchicalTaskInfo},
     inplace_move = may_alias && _cached_get!(supports_cache, cache_lock, arg) do
         supports_inplace_move(arg)
     end
+    # Match `_populate_arg_deps!` for values whose fields may hold no memory.
+    if inplace_move && type_alias_depends_on_value(typeof(arg))
+        may_alias = inplace_move = value_may_alias(arg)
+    end
 
     if !may_alias || !inplace_move
         return nothing

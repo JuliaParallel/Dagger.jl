@@ -2160,6 +2160,29 @@ function mpi_endpoint_alloc(accel::MPIAcceleration, to_proc, to_space, ::Type{T_
     end
 end
 
+# Wire types carry only owner-local payloads. Check an ambiguous immutable leaf
+# on that owner, then share the answer so every rank takes the same error path.
+Dagger.slot_metadata_needs_check(::Type{<:MPIWireValue{T}}) where T =
+    Dagger.slot_metadata_needs_check(T)
+function Dagger.check_aliased_leaf_metadata!(accel::MPIAcceleration,
+                                            cache::AliasedObjectCache,
+                                            w::MPIWireValue{T}, ainfo::AbstractAliasing,
+                                            x_space::MemorySpace) where T
+    source_cache = AliasedObjectCache(accel, x_space, cache.chunk)
+    original = Dagger.get_stored(source_cache, ainfo)
+    tag = to_tag()
+    matches = if has_value(w)
+        value = wire_value(w)
+        answer = !Dagger.slot_metadata_needs_check(typeof(value)) ||
+                 Dagger.leaf_metadata_equal(value, unwrap(original))
+        bcast_meta_yield(accel.comm, w.space.rank, tag, answer)
+    else
+        bcast_meta_yield(accel.comm, w.space.rank, tag)
+    end
+    matches || Dagger.reject_aliased_leaf_metadata(T)
+    return
+end
+
 # Generic / wrapper MPIWireValue: leaf transfer, or header+children rebuild
 function move_rewrap(accel::MPIAcceleration, cache::AliasedObjectCache, from_proc::Processor, to_proc::Processor, from_space::MemorySpace, to_space::MemorySpace, w::MPIWireValue{T}) where T
     child_types = move_rewrap_child_types(T)
