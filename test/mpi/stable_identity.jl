@@ -60,3 +60,43 @@ end
     @test hash(ptr) != hash(Dagger.RemotePtr{Cvoid}(ptr.addr, Dagger.CPURAMMemorySpace(1)))
     @test hash(span) != hash(Dagger.MemorySpan(ptr, 65))
 end
+
+@testset "MPI built-in alias and remainder identities are stable" begin
+    space = Dagger.CPURAMMemorySpace(0)
+    ptr = Dagger.RemotePtr{Cvoid}(UInt(0x1234), space)
+    span = Dagger.MemorySpan(ptr, 64)
+    local_span = Dagger.LocalMemorySpan(span)
+    object = Dagger.ObjectAliasing(ptr, 64)
+    field = Dagger.FieldAliasing(Dagger.CombinedAliasing(Dagger.AbstractAliasing[object]))
+    strided(::Type{T}) where T = Dagger.StridedAliasing{T,1,typeof(space)}(ptr, ptr, (1:4,), (4,), (2,))
+    triangular(::Type{T}) where T = Dagger.TriangularAliasing{T,typeof(space)}(ptr, 4, true, true)
+    diagonal(::Type{T}) where T = Dagger.DiagonalAliasing{T,typeof(space)}(ptr, 4)
+    pairs = [(local_span, local_span)]
+    remainder = Dagger.RemainderAliasing(space, pairs, Dagger.AliasingWrapper[], Set{Dagger.ThunkSyncdep}())
+    shapes = (Dagger.UnknownAliasing(), object, field, strided(Float32), triangular(Float32),
+              diagonal(Float32), strided(MPIIdentityTypeA.SameName{Int}),
+              Dagger.CopyKey(1), local_span, Dagger.ManyMemorySpan((local_span, local_span)),
+              remainder, Dagger.MultiRemainderAliasing([remainder]))
+    for x in shapes, seed in (UInt(0), UInt(0x1234))
+        hashes = MPI.Allgather(hash(x, seed), comm)
+        @test all(==(first(hashes)), hashes)
+        if x isa Dagger.AbstractAliasing
+            wrapped_hashes = MPI.Allgather(hash(Dagger.AliasingWrapper(x), seed), comm)
+            @test all(==(first(wrapped_hashes)), wrapped_hashes)
+        end
+    end
+    for shape in (strided, triangular, diagonal)
+        @test hash(shape(Int32)) != hash(shape(Float32))
+        @test Dagger.AliasingWrapper(shape(Int32)) != Dagger.AliasingWrapper(shape(Float32))
+        @test hash(shape(MPIIdentityTypeA.SameName{Int})) != hash(shape(MPIIdentityTypeB.SameName{Int}))
+        @test hash(shape(MPIIdentityTypeA.SameName{Int})) != hash(shape(MPIIdentityTypeA.SameName{Float64}))
+    end
+    # Remainder equality intentionally compares spans alone.
+    other_metadata = Dagger.RemainderAliasing(Dagger.CPURAMMemorySpace(1), copy(pairs),
+                                             Dagger.AliasingWrapper[], Set{Dagger.ThunkSyncdep}())
+    @test remainder == other_metadata
+    @test hash(remainder) == hash(other_metadata)
+    Dagger.aliasing_element_tag(Float32)
+    @test (@inferred Dagger.aliasing_element_tag(Float32)) isa UInt
+    @test (@allocated Dagger.aliasing_element_tag(Float32)) == 0
+end

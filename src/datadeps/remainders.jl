@@ -17,7 +17,7 @@ RemainderAliasing(space::S, spans::Vector{Tuple{LocalMemorySpan,LocalMemorySpan}
 
 memory_spans(ra::RemainderAliasing) = ra.spans
 
-Base.hash(ra::RemainderAliasing, h::UInt) = hash(ra.spans, hash(RemainderAliasing, h))
+Base.hash(ra::RemainderAliasing, h::UInt) = hash(ra.spans, hash(:RemainderAliasing, h))
 Base.:(==)(ra1::RemainderAliasing, ra2::RemainderAliasing) = ra1.spans == ra2.spans
 
 # Add will_alias support for RemainderAliasing
@@ -40,7 +40,7 @@ MultiRemainderAliasing() = MultiRemainderAliasing(RemainderAliasing[])
 
 memory_spans(mra::MultiRemainderAliasing) = vcat(memory_spans.(mra.remainders)...)
 
-Base.hash(mra::MultiRemainderAliasing, h::UInt) = hash(mra.remainders, hash(MultiRemainderAliasing, h))
+Base.hash(mra::MultiRemainderAliasing, h::UInt) = hash(mra.remainders, hash(:MultiRemainderAliasing, h))
 Base.:(==)(mra1::MultiRemainderAliasing, mra2::MultiRemainderAliasing) = mra1.remainders == mra2.remainders
 
 # An ordinary full copy uses the argument's direct owner and dependency

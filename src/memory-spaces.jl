@@ -989,6 +989,7 @@ struct NoAliasing <: AbstractAliasing end
 Base.hash(::NoAliasing, h::UInt) = hash(:NoAliasing, h)
 memory_spans(::NoAliasing) = MemorySpan{CPURAMMemorySpace}[]
 struct UnknownAliasing <: AbstractAliasing end
+Base.hash(::UnknownAliasing, h::UInt) = hash(:UnknownAliasing, h)
 memory_spans(::UnknownAliasing) = [MemorySpan{CPURAMMemorySpace}(C_NULL, typemax(UInt))]
 
 error_unknown_aliasing(T) =
@@ -1054,6 +1055,7 @@ struct ObjectAliasing{S<:MemorySpace} <: AbstractAliasing
     ptr::RemotePtr{Cvoid,S}
     sz::UInt
 end
+Base.hash(a::ObjectAliasing, h::UInt) = hash(a.sz, hash(a.ptr, hash(:ObjectAliasing, h)))
 ObjectAliasing(ptr::RemotePtr{Cvoid,S}, sz::Integer) where {S<:MemorySpace} =
     ObjectAliasing{S}(ptr, UInt(sz))
 function ObjectAliasing(x::T) where T
@@ -1073,7 +1075,7 @@ struct FieldAliasing{A<:AbstractAliasing} <: AbstractAliasing
 end
 memory_spans(fa::FieldAliasing) = memory_spans(fa.storage)
 Base.:(==)(a::FieldAliasing, b::FieldAliasing) = a.storage == b.storage
-Base.hash(a::FieldAliasing, h::UInt) = hash(a.storage, hash(FieldAliasing, h))
+Base.hash(a::FieldAliasing, h::UInt) = hash(a.storage, hash(:FieldAliasing, h))
 
 # Acceleration entry point used by Datadeps. Unwrap whole-object containers
 # (e.g. views of `DSparseArray`) before computing aliasing. SPMD backends
@@ -1276,12 +1278,27 @@ end
 aliasing(x::Transpose) = aliasing(parent(x))
 aliasing(x::Adjoint) = aliasing(parent(x))
 
+# Element types are semantic parts of strided/triangular/diagonal descriptors.
+# A source-loaded DataType's object hash is rank-local; resolve its qualified
+# identity once during specialization, leaving a literal UInt on the hot path.
+@generated function aliasing_element_tag(::Type{T}) where T
+    return :($(hash(sprint(show, T; context=:module=>nothing))))
+end
+
 struct StridedAliasing{T,N,S} <: AbstractAliasing
     base_ptr::RemotePtr{Cvoid,S}
     ptr::RemotePtr{Cvoid,S}
     base_inds::NTuple{N,UnitRange{Int}}
     lengths::NTuple{N,Int}
     strides::NTuple{N,Int}
+end
+function Base.hash(a::StridedAliasing{T}, h::UInt) where T
+    h = hash(aliasing_element_tag(T), hash(:StridedAliasing, h))
+    h = hash(a.base_ptr, h)
+    h = hash(a.ptr, h)
+    h = hash(a.base_inds, h)
+    h = hash(a.lengths, h)
+    return hash(a.strides, h)
 end
 function memory_spans(a::StridedAliasing{T,N,S}) where {T,N,S}
     spans = MemorySpan{S}[]
@@ -1373,6 +1390,10 @@ struct TriangularAliasing{T,S} <: AbstractAliasing
     isupper::Bool
     diagonal::Bool
 end
+function Base.hash(a::TriangularAliasing{T}, h::UInt) where T
+    h = hash(aliasing_element_tag(T), hash(:TriangularAliasing, h))
+    return hash(a.diagonal, hash(a.isupper, hash(a.stride, hash(a.ptr, h))))
+end
 function memory_spans(a::TriangularAliasing{T,S}) where {T,S}
     spans = MemorySpan{S}[]
     ptr = a.ptr
@@ -1415,6 +1436,8 @@ struct DiagonalAliasing{T,S} <: AbstractAliasing
     ptr::RemotePtr{Cvoid,S}
     stride::Int
 end
+Base.hash(a::DiagonalAliasing{T}, h::UInt) where T =
+    hash(a.stride, hash(a.ptr, hash(aliasing_element_tag(T), hash(:DiagonalAliasing, h))))
 function memory_spans(a::DiagonalAliasing{T,S}) where {T,S}
     spans = MemorySpan{S}[]
     ptr = a.ptr
