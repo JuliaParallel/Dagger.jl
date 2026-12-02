@@ -2271,3 +2271,13 @@ message limits.
     deserialization or hanging behind an unobserved remote error. Keep one
     setup call and its matching cleanup. When a later Context stalls, check
     whether an earlier test left workers that its cleanup list never named.
+
+191. **MPI wire identity cannot use an extension-local type object's hash.**
+    When MPIExt loads from source on each rank, `hash(MPIProcessor)`,
+    `hash(MPIRefID)` and other local type hashes can differ even though their
+    logical values agree. This breaks structural uniformity checks and the
+    Chunk/ArgumentWrapper hashes used to order cross-rank copies. Use fixed
+    wrapper discriminators in checks and stable symbol salts in the MPI
+    memory-space/ref hashes. Exercise hashes with a nonzero seed as well as
+    the default seed, and retain a control that rejects different logical
+    processors. A precompiled extension can hide the problem.
