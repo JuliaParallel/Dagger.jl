@@ -129,7 +129,7 @@ function flush_pending_writeback!(ddctx::DataDepsContext;
             enqueue_remainder_copy_from!(state, origin_space, arg_w, remainder, origin_scope, write_num)
         elseif remainder isa FullCopy
             origin_scope = UnionScope(map(ExactScope, collect(processors(origin_space)))...)
-            enqueue_copy_from!(state, origin_space, arg_w, origin_scope, write_num)
+            enqueue_copy_from!(state, origin_space, arg_w, remainder, origin_scope, write_num)
         else
             @assert remainder isa NoAliasing "Expected NoAliasing, got $(typeof(remainder))"
             @dagdebug nothing :spawn_datadeps "Skipped copy-from (up-to-date): $origin_space"
