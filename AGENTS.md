@@ -2262,3 +2262,12 @@ message limits.
     Unwrap the destination-local children while rebuilding the wrapper. Test
     partial views in both directions and repeated flat/hierarchical regions;
     same-worker and CPU moves can conceal the mislabeled second transfer.
+
+190. **A duplicated worker fixture can break the next test, not its own.**
+    Combining two worker-setup fixes by retaining both `ps1 = addprocs(...)`
+    statements loses the first pair's handles before `finally` records them.
+    The pair stays in `procs()` without Dagger loaded. A later eager Context
+    enumerates every process and sends Dagger methods there, failing in
+    deserialization or hanging behind an unobserved remote error. Keep one
+    setup call and its matching cleanup. When a later Context stalls, check
+    whether an earlier test left workers that its cleanup list never named.
