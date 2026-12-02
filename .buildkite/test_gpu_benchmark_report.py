@@ -33,6 +33,21 @@ class ReportTests(unittest.TestCase):
             body = report.render(root, "build", "abc", "pipeline")
             self.assertIn("| CUDA GPU+MPI | — | — | — | — | 0/4 |", body)
 
+    def test_inconclusive_allocation_is_visible(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"BENCHMARK_GPU_VENDORS": "cuda"}):
+            root = Path(directory)
+            shard = root / "benchmark-results-cuda-gpu-array"
+            shard.mkdir()
+            data = {"schema_version": 1, "jobs": [{}], "regressions": [],
+                    "improvements": [], "within_noise": [],
+                    "insufficient": [{"name": "svd", "ratio": 1.3715477533805658, "metric": "allocs"}]}
+            (shard / "summary.json").write_text(json.dumps(data))
+            body = report.render(root, "build", "abc", "pipeline")
+            self.assertIn("Inconclusive metrics", body)
+            self.assertIn("Inconclusive metric changes", body)
+            self.assertIn("| CUDA GPU | 0 | 0 | 0 | 1 | 1/4 |", body)
+            self.assertIn("| CUDA GPU | `svd` | allocs | +37.2% |", body)
+
     def test_preserves_current_cpu_and_other_pipeline(self):
         cpu = "<!-- dagger-benchmarks -->\n<!-- dagger-benchmark-head:abc -->\nCPU results"
         other = "<!-- dagger-gpu-benchmarks:other:abc -->\nOther GPU\n<!-- /dagger-gpu-benchmarks:other -->"

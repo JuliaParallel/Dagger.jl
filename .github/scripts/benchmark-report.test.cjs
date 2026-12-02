@@ -85,3 +85,14 @@ test('escapes benchmark names and bounds oversized comments without losing total
   assert.equal(body.match(/<details>/g).length, backends.length);
   assert.equal(body.match(/<\/details>/g).length, backends.length);
 });
+
+test('contradictory allocation metrics stay visible as inconclusive', t => {
+  const root = fixture(t);
+  write(root, 'default', 'linalg', { insufficient: [entry('linalg/dagger/svd', 1.3715477533805658, 'allocs')] });
+  const body = buildReport(root, 'https://example.com/run');
+  assert.match(body, /Inconclusive metrics/);
+  assert.match(body, /Inconclusive metric changes/);
+  assert.match(body, /Allocation changes explicitly contradicted/);
+  assert.match(body, /\| `linalg\/dagger\/svd` \| allocs \| \+37\.2% \|/);
+  assert.match(body, /\| Threads \| 0 \| 0 \| 0 \| 1 \| 1\/4 \|/);
+});

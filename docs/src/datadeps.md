@@ -322,6 +322,35 @@ Hierarchical scheduling does not yet parallelize everything it could. These are 
 
 - **Phases 2 and 3 are single-threaded.** Building the DAG and computing aliasing overlaps are incremental, order-dependent algorithms. They are cheap relative to phases 1 and 4 today, but will become the bottleneck as those scale.
 
+## Wrappers that share storage
+
+For a custom non-array container, a `move!` implementation describes how to copy
+its data. A wrapper that shares a buffer with other argument values also needs
+the header/children protocol below. Aliasing identifies shared memory, so it
+cannot distinguish two wrappers such as `Part(1, data)` and `Part(2, data)` by
+their labels. Reusing one entire wrapper as the other's slot would lose that
+metadata. Datadeps rejects such cross-space leaf reuse with an `ArgumentError`
+instead of substituting one wrapper's immutable metadata for another's.
+
+Register these methods to keep one shared payload and rebuild each wrapper:
+
+- `Dagger.move_rewrap_parts(value)` returns `(children::Tuple, header)`.
+- `Dagger.move_rewrap_build(T, children, header)` reconstructs the wrapper.
+- `Dagger.move_rewrap_child_types(T)` returns the child types, consistently on
+  every MPI rank.
+- `Dagger.move_rewrap_header_mode(T)` returns `:none` for a `nothing` header or
+  `:broadcast` for owner-held metadata such as a label or shape.
+- `Dagger.move_rewrap_result_type(T, child_types, header)` returns the rebuilt
+  value's type, consistently on every MPI rank.
+
+The children are transferred or shared through their own movement methods; the
+header preserves each argument's non-buffer metadata. Rebuilding calls the
+registered method and never bypasses the wrapper's constructors. Existing array
+wrappers such as views, transposes, and triangular wrappers already implement
+this protocol. Custom containers must also provide the movement and remainder
+copy hooks needed for the storage they expose. Defining `move!` alone does not
+register a storage-sharing wrapper.
+
 ## Chunk and DTask slicing with `view`
 
 The `view` function allows you to efficiently create a "view" of a `Chunk` or `DTask` that contains an array. This enables operations on specific parts of your distributed data using standard Julia array slicing, without needing to materialize the entire array.
