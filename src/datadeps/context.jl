@@ -185,6 +185,9 @@ mutable struct DataDepsContext
     # A foreign drain must not reclaim slots while the owner is preparing or
     # submitting tasks. The condition is allocated only on actual contention;
     # waiting releases lock, so ContextQueue's asynchronous enqueuer can run.
+    # A planner that failed after submitting a prefix left partial argument
+    # metadata. Drain its published work before planning another region.
+    planning_failed::Bool
     planning_task::Union{Task,Nothing}
     planning_regions::Union{Vector{SlotReuseRegion},Nothing}
     planning_done::Union{Threads.Condition,Nothing}
@@ -209,6 +212,7 @@ mutable struct DataDepsContext
         ctx.lock = ReentrantLock()
         ctx.owner = owner
         ctx.drain_watcher_started = false
+        ctx.planning_failed = false
         ctx.planning_task = nothing
         ctx.planning_regions = nothing
         ctx.planning_done = nothing
@@ -455,6 +459,15 @@ function finish_context_planning!(ctx::DataDepsContext, region::SlotReuseRegion)
         end
     end
     return nothing
+end
+
+# Publish slot retirement before a foreign drain can acquire the context.
+function retire_context_region!(ctx::DataDepsContext, region::SlotReuseRegion)
+    @lock ctx.lock begin
+        push!(ctx.retiring_slots, region)
+        finish_context_planning!(ctx, region)
+    end
+    return
 end
 
 """

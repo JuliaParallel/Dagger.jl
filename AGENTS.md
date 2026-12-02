@@ -2298,3 +2298,12 @@ message limits.
     Build that map first; asking each argument again can add owner RPCs or
     unordered MPI collectives. Check actual payload contents, escaped results
     and region-end frees, not just whether a slot was allocated.
+
+194. **Recover published writes when Datadeps planning fails mid-region.**
+    Argument discovery registers an argument at its origin before validating
+    its destination slot. Including every discovered argument in a failed
+    region's write-back retries the rejected metadata and can break later,
+    unrelated regions. Flush the accepted submission batch, publish actual
+    remote owners and protect borrowed slots, then retire the epoch before
+    planning resumes. The regression checks the original error, the contents
+    of earlier and accepted writes, and the next successful region.
