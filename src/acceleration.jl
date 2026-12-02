@@ -339,6 +339,44 @@ the default does nothing.
 """
 note_chunk_placement!(::Acceleration, task, scope) = nothing
 
+"""
+    elision_stats() -> NamedTuple or nothing
+
+How many of the tasks this process planned were elided, run here, or planned in full and why
+(`:elided`, `:own_task`, `:no_owner_known`, `:not_failure_only`, `:syncdeps_or_restore`,
+`:return_type_not_concrete`, `:function_not_plain`, `:argument_not_positional`,
+`:argument_participates`, `:scope_conflict`, `:not_applicable`), cumulative since the start or the
+last [`reset_elision_stats!`](@ref). Decisions are counted at root preparation,
+preplacement, or launch for submissions created while elision is enabled.
+`:no_owner_known` includes cases without a complete safe preplacement proof;
+`:not_applicable` includes unsupported result backends and callbacks requiring
+participation. Only the accelerations that elide tasks (MPI) return anything.
+"""
+elision_stats() = elision_stats(current_acceleration())
+elision_stats(::Acceleration) = nothing
+
+"Reset the counters of [`elision_stats`](@ref)."
+reset_elision_stats!() = reset_elision_stats!(current_acceleration())
+reset_elision_stats!(::Acceleration) = nothing
+
+"""
+    traffic_stats() -> NamedTuple or nothing
+
+(MPI) Serialized messages and bytes this process received (`rx_*`: task values, statuses, failures and metadata,
+whether they arrive point to point or at the broadcast relay, including argument readiness) and the messages it forwarded as a tree node or sent
+as the root of a metadata broadcast (`tx_*`), cumulative since the start or the last
+[`reset_traffic_stats!`](@ref). Raw array payloads (tile moves of Datadeps copies) are not counted, and neither are
+direct point-to-point sends (only their receives, including readiness, are counted), so `tx_*` is smaller than the traffic this
+process caused. Read it before and after a phase to see whether a result reaches ranks that do not need it. Other
+accelerations return `nothing`.
+"""
+traffic_stats() = traffic_stats(current_acceleration())
+traffic_stats(::Acceleration) = nothing
+
+"Reset the counters of [`traffic_stats`](@ref)."
+reset_traffic_stats!() = reset_traffic_stats!(current_acceleration())
+reset_traffic_stats!(::Acceleration) = nothing
+
 default_processor(space::CPURAMMemorySpace) = OSProc(space.owner)
 default_memory_space(accel::DistributedAcceleration) = CPURAMMemorySpace(myid())
 # Chunk records must be labeled with the space the value actually resides in

@@ -1437,6 +1437,7 @@ function recv_yield_serialized(comm, my_rank, their_rank, tag)
                 error("recv_yield failed with error $(MPI.Get_error(stat))")
             end
             count = MPI.Get_count(stat, UInt8)
+            Threads.atomic_add!(BCAST_RX_MSGS, 1); Threads.atomic_add!(BCAST_RX_BYTES, count)
             buf = Array{UInt8}(undef, count)
             req = MPI.Imrecv!(MPI.Buffer(buf), msg)
             __wait_for_request(req, comm, my_rank, their_rank, tag, "recv_yield", "recv")
@@ -1845,6 +1846,19 @@ const BCAST_RELAY_IDLE_SLEEP = 1e-4
 # for a 10s warn / 120s error timer and costs nothing when nobody is waiting.
 const BCAST_RELAY_HEARTBEAT_ITERS = 1000
 
+# Message traffic of this process (see `Dagger.traffic_stats`): serialized messages and bytes received (point to point or by the relay), and sent by the relay or forwarded
+const BCAST_RX_MSGS = Threads.Atomic{Int}(0)
+const BCAST_RX_BYTES = Threads.Atomic{Int}(0)
+const BCAST_TX_MSGS = Threads.Atomic{Int}(0)
+const BCAST_TX_BYTES = Threads.Atomic{Int}(0)
+Dagger.traffic_stats(::MPIAcceleration) = (rx_msgs=BCAST_RX_MSGS[], rx_bytes=BCAST_RX_BYTES[], tx_msgs=BCAST_TX_MSGS[], tx_bytes=BCAST_TX_BYTES[])
+function Dagger.reset_traffic_stats!(::MPIAcceleration)
+    for c in (BCAST_RX_MSGS, BCAST_RX_BYTES, BCAST_TX_MSGS, BCAST_TX_BYTES)
+        Threads.atomic_xchg!(c, 0)
+    end
+    return nothing
+end
+
 # Always-running per-rank progress engine: receive a broadcast on `bcast_comm`,
 # forward the raw bytes to this rank's tree children, then deliver the payload.
 # Forwarding is NOT gated by datadeps task dispatch — that is what breaks the
@@ -1891,6 +1905,7 @@ function bcast_relay_loop(state::BcastState, spin_iters::Int=BCAST_RELAY_SPIN_IT
             src = MPI.Get_source(stat)
             tag = UInt32(MPI.Get_tag(stat))
             count = MPI.Get_count(stat, UInt8)
+            Threads.atomic_add!(BCAST_RX_MSGS, 1); Threads.atomic_add!(BCAST_RX_BYTES, count)
             buf = Array{UInt8}(undef, count)
             req = MPI.Imrecv!(MPI.Buffer(buf), msg)
             __wait_for_request(req, comm, rank, src, tag, "bcast_relay", "recv")
@@ -1900,6 +1915,7 @@ function bcast_relay_loop(state::BcastState, spin_iters::Int=BCAST_RELAY_SPIN_IT
                 continue
             end
             for child in bcast_tree_children(rank, Int(root), sz)
+                Threads.atomic_add!(BCAST_TX_MSGS, 1); Threads.atomic_add!(BCAST_TX_BYTES, length(buf))
                 sreq = MPI.Isend(buf, comm; dest=child, tag=tag)
                 __wait_for_request(sreq, comm, rank, child, tag, "bcast_relay", "send")
             end
@@ -1998,6 +2014,7 @@ function bcast_meta_yield(comm::MPI.Comm, root::Integer, tag, value=nothing)
         buf = bcast_serialize((Int(root), value))
         bcomm = state.bcast_comm
         for child in bcast_tree_children(rank, Int(root), sz)
+            Threads.atomic_add!(BCAST_TX_MSGS, 1); Threads.atomic_add!(BCAST_TX_BYTES, length(buf))
             req = MPI.Isend(buf, bcomm; dest=child, tag=utag)
             __wait_for_request(req, bcomm, rank, child, utag, "bcast_meta", "send")
         end
@@ -3500,10 +3517,13 @@ function mpi_failure_only(opts::Options, proc::Union{Nothing,MPIProcessor})
 end
 
 function Dagger.prepare_owner_elision!(accel::MPIAcceleration, spec, task)
-    accel.comm == MPI.COMM_WORLD || return
     # Root submissions are rank-uniform and ordered. Other producers use the
     # ordinary status protocol; their interleaving cannot define a watermark.
     current_task() === Base.roottask && !Dagger.in_task() || return
+    if accel.comm != MPI.COMM_WORLD
+        Dagger.ELIDE_FOREIGN_TASKS[] && elide_no(E_NOT_APPLICABLE)
+        return
+    end
     @lock OWNER_ELISION_LOCK begin
         if Threads.atomic_xchg!(OWNER_ELISION_DIRTY, false)
             for (tid, ref) in OWNER_ELISION_STATES
@@ -3511,12 +3531,33 @@ function Dagger.prepare_owner_elision!(accel::MPIAcceleration, spec, task)
             end
         end
         OWNER_ELISION_REGISTERED[] = task.uid
-        eligible = Dagger.ELIDE_FOREIGN_TASKS[] && !CHECK_UNIFORMITY[] &&
-                   spec.options.tag === nothing && 0 < task.uid < MPI.tag_ub() &&
-                   mpi_elision_host_type(task.metadata.return_type)
+        eligible = Dagger.ELIDE_FOREIGN_TASKS[]
         if eligible
-            queue = Dagger.get_options(:task_queue, Dagger.DefaultTaskQueue())
-            eligible = queue isa Union{Dagger.DefaultTaskQueue,Dagger.LazyTaskQueue}
+            if CHECK_UNIFORMITY[] || !(0 < task.uid < MPI.tag_ub())
+                elide_no(E_NOT_APPLICABLE)
+                eligible = false
+            elseif spec.options.tag !== nothing
+                elide_no(E_NOT_FAILURE_ONLY)
+                eligible = false
+            elseif !mpi_elision_host_type(task.metadata.return_type)
+                # A scoped owner still owns the task when its type requires
+                # ordinary metadata exchange. No speculative placement needed.
+                proc = mpi_scope_processor(spec.options)
+                if proc !== nothing && proc.rank == MPI.Comm_rank(accel.comm)
+                    elide_no(E_OWN_TASK)
+                elseif !isconcretetype(task.metadata.return_type) || task.metadata.return_type === Union{}
+                    elide_no(E_RETURN_TYPE_NOT_CONCRETE)
+                else
+                    elide_no(E_NOT_APPLICABLE)
+                end
+                eligible = false
+            else
+                queue = Dagger.get_options(:task_queue, Dagger.DefaultTaskQueue())
+                if !(queue isa Union{Dagger.DefaultTaskQueue,Dagger.LazyTaskQueue})
+                    elide_no(E_NOT_APPLICABLE)
+                    eligible = false
+                end
+            end
         end
         early = eligible ? pop!(OWNER_ELISION_EARLY, UInt32(task.uid), nothing) : nothing
         if eligible
@@ -3611,58 +3652,59 @@ end
 function mpi_preplace!(accel::MPIAcceleration, spec, task)
     opts = spec.options
     state = Dagger.Sch.EAGER_STATE[]
-    state === nothing && return false
+    state === nothing && return elide_no(E_NO_OWNER_KNOWN)
     # Match the scheduler's option defaults before proving eligibility. Defaults
     # may restrict processors even when the caller supplied only a rank scope.
     Dagger.options_merge!(opts, state.sch_options)
     fargs = spec.fargs
     for arg in fargs
-        Dagger.ispositional(arg) || return false
+        Dagger.ispositional(arg) || return elide_no(E_ARGUMENT_NOT_POSITIONAL)
     end
     sig = Dagger.Signature(Any[chunktype(Dagger.value(arg)) for arg in fargs])
     Base.invokelatest(Dagger.populate_defaults!, opts, sig)
+    opts.restore === nothing || return elide_no(E_SYNCDEPS_OR_RESTORE)
     opts.exec_scope === nothing && opts.result_scope === nothing && opts.proclist === nothing &&
-        (opts.single === nothing || opts.single == 0) && opts.restore === nothing &&
-        opts.tag === nothing || return false
-    opts.checkpoint === nothing || return false
-    opts.get_result === true && return false
-    opts.meta === true && return false
-    (opts.syncdeps === nothing || isempty(opts.syncdeps)) || return false
+        (opts.single === nothing || opts.single == 0) &&
+        opts.tag === nothing || return elide_no(E_NO_OWNER_KNOWN)
+    opts.checkpoint === nothing || return elide_no(E_NOT_APPLICABLE)
+    opts.get_result === true && return elide_no(E_NOT_APPLICABLE)
+    opts.meta === true && return elide_no(E_NOT_APPLICABLE)
+    (opts.syncdeps === nothing || isempty(opts.syncdeps)) || return elide_no(E_SYNCDEPS_OR_RESTORE)
     scope = if opts.compute_scope === nothing
         opts.scope
     elseif opts.scope === nothing || opts.scope === opts.compute_scope || opts.scope == opts.compute_scope
         opts.compute_scope
     else
-        return false
+        return elide_no(E_SCOPE_CONFLICT)
     end
     scope === nothing && (scope = Dagger.DefaultScope())
     f = Dagger.value(fargs[1])
-    (f isa Function || f isa Type) || return false
+    (f isa Function || f isa Type) || return elide_no(E_FUNCTION_NOT_PLAIN)
     pref = nothing
     for i in 2:length(fargs)
         arg = fargs[i]
-        Dagger.ispositional(arg) || return false
+        Dagger.ispositional(arg) || return elide_no(E_ARGUMENT_NOT_POSITIONAL)
         owner = mpi_arg_owner(Dagger.value(arg))
         owner === nothing && continue
-        owner < 0 && return false
+        owner < 0 && return elide_no(E_NO_OWNER_KNOWN)
         pref === nothing && (pref = owner)
     end
     for i in 2:length(fargs)
         val = Dagger.value(fargs[i])
         val isa Chunk || continue
         scope = Dagger.constrain(scope, val.scope)
-        scope isa Dagger.InvalidScope && return false
+        scope isa Dagger.InvalidScope && return elide_no(E_SCOPE_CONFLICT)
     end
     ctx = Dagger.Sch.eager_context()
     procs = Dagger.@reusable_vector :mpi_elision_procs Processor OSProc() 32
     for candidate in Dagger.Sch.procs_to_use(ctx, state.sch_options)
         haskey(state.worker_chans, root_worker_id(candidate)) && push!(procs, candidate)
     end
-    isempty(procs) && return false
+    isempty(procs) && return elide_no(E_NO_OWNER_KNOWN)
     # The scheduler's own rule (`schedule_one!`): the compatible processors, re-ordered under uniform
     # execution by the canonical key with the owner of the first MPI argument in front, then rotated by the id
     candidates = Dagger.Sch.compatible_processors_ordered(accel, scope, procs)
-    isempty(candidates) && return false
+    isempty(candidates) && return elide_no(E_NO_OWNER_KNOWN)
     # Only the first candidate is needed. Select the same preferred rank/ring
     # offset as place_processors_uniform!, without copying or rotating the cache.
     lo, hi = 1, length(candidates)
@@ -3673,16 +3715,16 @@ function mpi_preplace!(accel::MPIAcceleration, spec, task)
         end
     end
     proc = candidates[lo + mod(Int(task.uid) - 1, hi - lo + 1)]
-    proc isa MPIProcessor || return false
-    proc.innerProc isa ThreadProc || return false
+    proc isa MPIProcessor || return elide_no(E_NOT_APPLICABLE)
+    proc.innerProc isa ThreadProc || return elide_no(E_NOT_APPLICABLE)
     # What `can_use_proc` would check of the processor the scheduler picks first
-    Dagger.proc_in_scope(proc, scope) || return false
-    Base.invokelatest(Dagger.iscompatible_func, proc, opts, typeof(f)) || return false
+    Dagger.proc_in_scope(proc, scope) || return elide_no(E_SCOPE_CONFLICT)
+    Base.invokelatest(Dagger.iscompatible_func, proc, opts, typeof(f)) || return elide_no(E_NO_OWNER_KNOWN)
     for i in 2:length(fargs)
-        Base.invokelatest(Dagger.iscompatible_arg, proc, opts, chunktype(Dagger.value(fargs[i]))) || return false
+        Base.invokelatest(Dagger.iscompatible_arg, proc, opts, chunktype(Dagger.value(fargs[i]))) || return elide_no(E_NO_OWNER_KNOWN)
         # The scheduler also constrains the task's scope by that of every chunk argument
         val = Dagger.value(fargs[i])
-        val isa Chunk && !Dagger.proc_in_scope(proc, val.scope) && return false
+        val isa Chunk && !Dagger.proc_in_scope(proc, val.scope) && return elide_no(E_SCOPE_CONFLICT)
     end
     pinned = Dagger.ExactScope(proc)
     opts._owner_elision.requested_scope = scope
@@ -3708,6 +3750,26 @@ function mpi_chunk_scopes_fit(opts::Options, fargs)
     return true
 end
 
+# Why a task was or was not elided on this rank (read with `Dagger.elision_stats()`), counted where the
+# decision is made: root preparation, preplacement or final launch. One atomic
+# increment per root submission created while elision is enabled.
+const E_ELIDED, E_OWN_TASK, E_NO_OWNER_KNOWN, E_NOT_FAILURE_ONLY, E_SYNCDEPS_OR_RESTORE,
+      E_RETURN_TYPE_NOT_CONCRETE, E_FUNCTION_NOT_PLAIN, E_ARGUMENT_NOT_POSITIONAL,
+      E_ARGUMENT_PARTICIPATES, E_SCOPE_CONFLICT, E_NOT_APPLICABLE = 1:11
+const ELISION_REASONS = (:elided, :own_task, :no_owner_known, :not_failure_only, :syncdeps_or_restore,
+                         :return_type_not_concrete, :function_not_plain, :argument_not_positional,
+                         :argument_participates, :scope_conflict, :not_applicable)
+const ELISION_COUNTS = [Threads.Atomic{Int}(0) for _ in ELISION_REASONS]
+elide_no(reason::Int) = (Threads.atomic_add!(ELISION_COUNTS[reason], 1); false)
+
+function Dagger.elision_stats(::MPIAcceleration)
+    return NamedTuple{ELISION_REASONS}(ntuple(i -> ELISION_COUNTS[i][], length(ELISION_REASONS)))
+end
+function Dagger.reset_elision_stats!(::MPIAcceleration)
+    foreach(c -> Threads.atomic_xchg!(c, 0), ELISION_COUNTS)
+    return
+end
+
 function Dagger.elide_task!(accel::MPIAcceleration, spec, task)
     try
         return mpi_elide_task!(accel, spec, task)
@@ -3729,12 +3791,12 @@ mpi_elision_host_type(T) = isconcretetype(T) && T !== Union{} &&
 
 function mpi_elide_task!(accel::MPIAcceleration, spec, task)
     # Placement, ids and failure tags here are those of the world communicator only
-    accel.comm == MPI.COMM_WORLD || return false
+    accel.comm == MPI.COMM_WORLD || return elide_no(E_NOT_APPLICABLE)
     opts = spec.options
     T = task.metadata.return_type
     mpi_elision_host_type(T) || return false
     # An explicit scope that permits several ranks stays a scheduler decision.
-    mpi_task_scope(opts) === nothing || mpi_scope_processor(opts) !== nothing || return false
+    mpi_task_scope(opts) === nothing || mpi_scope_processor(opts) !== nothing || return elide_no(E_NO_OWNER_KNOWN)
     # Use the scheduler's registered candidate set and compatibility predicates
     # for every scope, then pin the proven decision. A union's syntactic members
     # alone do not account for disabled/custom/incompatible processors.
@@ -3748,18 +3810,18 @@ function mpi_elide_task!(accel::MPIAcceleration, spec, task)
     opts._owner_elision.owner = proc.rank
     task.owner = proc.rank
     local_rank = MPI.Comm_rank(proc.comm)
-    proc.rank == local_rank && return false
+    proc.rank == local_rank && return elide_no(E_OWN_TASK)
     (opts.syncdeps === nothing || isempty(opts.syncdeps)) || return false
     opts.restore === nothing || return false
     fargs = spec.fargs
     f = Dagger.value(fargs[1])
-    (f isa Function || f isa Type) || return false
+    (f isa Function || f isa Type) || return elide_no(E_FUNCTION_NOT_PLAIN)
     for i in 2:length(fargs)
         arg = fargs[i]
-        Dagger.ispositional(arg) || return false
-        mpi_arg_participates(Dagger.value(arg), local_rank) && return false
+        Dagger.ispositional(arg) || return elide_no(E_ARGUMENT_NOT_POSITIONAL)
+        mpi_arg_participates(Dagger.value(arg), local_rank) && return elide_no(E_ARGUMENT_PARTICIPATES)
     end
-    mpi_chunk_scopes_fit(opts, fargs) || return false
+    mpi_chunk_scopes_fit(opts, fargs) || return elide_no(E_SCOPE_CONFLICT)
     # The placeholder `execute!` stamps on a non-owner, with the id it would get, on the
     # processor the owner will run it on
     space = memory_space(nothing, proc)::MPIMemorySpace
@@ -3773,6 +3835,7 @@ function mpi_elide_task!(accel::MPIAcceleration, spec, task)
     mpi_cleanup_tid(task.uid)
     task.stub = stub
     put!(task.future, stub)
+    Threads.atomic_add!(ELISION_COUNTS[E_ELIDED], 1)
     return true
 end
 

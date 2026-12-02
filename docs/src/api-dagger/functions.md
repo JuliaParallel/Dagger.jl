@@ -111,3 +111,12 @@ rebalance_plan
 rebalance_loads
 owner_rank
 ```
+
+## MPI Diagnostics
+
+```@docs
+elision_stats
+reset_elision_stats!
+traffic_stats
+reset_traffic_stats!
+```

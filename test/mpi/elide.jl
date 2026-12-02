@@ -5,6 +5,7 @@ elide_inc(x::Int) = x + 1                 # concrete, cannot throw: elidable
 elide_add(a::Int, b::Int) = a + b
 elide_throws(x::Int) = x > 0 ? error("elide_throws") : x   # may throw, concrete Int
 elide_len(x::Vector{Int}) = length(x)    # concrete, cannot throw
+elide_untyped(x::Int) = x > 0 ? 1 : "a"   # the return type is not concrete
 elide_blocksum(x::Matrix{Float64}) = sum(x)
 elide_slow_throws(x::Int) = (sleep(0.5); x > 0 ? error("elide_slow_throws") : x)
 elide_rank() = MPI.Comm_rank(MPI.COMM_WORLD)
@@ -249,6 +250,31 @@ end
             end
         end
 
+        @testset "elision statistics say why a task was or was not elided" begin
+            target = nranks - 1
+            Dagger.reset_elision_stats!()
+            @test all(==(0), values(Dagger.elision_stats()))
+            wait(Dagger.@spawn scope=pinned(target) elide_inc(1))                 # elidable
+            st = Dagger.elision_stats()
+            @test (rank == target ? st.own_task : st.elided) == 1
+            wait(Dagger.@spawn scope=pinned(target) elide_untyped(1))             # result type is not concrete
+            st = Dagger.elision_stats()
+            rank != target && @test st.return_type_not_concrete == 1
+            rank == target && @test st.own_task == 2
+            ntasks = 2
+            if nranks >= 2
+                # a task that reads a chunk this rank owns, run on another rank: rank 0 has to take part
+                ch = Dagger.tochunk(fill(1, 4), proc_for_rank(0), space_for_rank(0))
+                wait(Dagger.@spawn scope=pinned(target) elide_len(ch))
+                st = Dagger.elision_stats()
+                rank == 0 && target != 0 && @test st.argument_participates == 1
+                ntasks += 1
+            end
+            @test sum(values(Dagger.elision_stats())) == ntasks                   # every task counted exactly once
+            Dagger.reset_elision_stats!()
+            @test sum(values(Dagger.elision_stats())) == 0
+        end
+
         @testset "dependent chains" begin
             # a chain on one rank, then a consumer on another
             a = Dagger.@spawn scope=pinned(0) elide_inc(1)
@@ -273,6 +299,22 @@ end
             v = Dagger.@spawn scope=pinned(0) tag=UInt32(12345) elide_inc(1)
             @test v.stub === nothing
             @test fetch(v) == 2
+        end
+
+        @testset "traffic statistics count the broadcast messages of a fetch" begin
+            MPI.Barrier(comm)
+            Dagger.reset_traffic_stats!()
+            MPI.Barrier(comm)
+            @test fetch(Dagger.@spawn scope=pinned(0) elide_inc(1)) == 2     # the owner broadcasts the value to every rank
+            MPI.Barrier(comm)
+            st = Dagger.traffic_stats()
+            @test keys(st) == (:rx_msgs, :rx_bytes, :tx_msgs, :tx_bytes)
+            # every rank but the owner received the value; summed over the ranks at least one message per receiver
+            totals = MPI.Allgather([st.rx_msgs + st.tx_msgs, st.rx_bytes + st.tx_bytes], comm)
+            @test sum(totals[1:2:end]) >= nranks - 1
+            @test nranks == 1 ? sum(totals[2:2:end]) == 0 : sum(totals[2:2:end]) > 0
+            rank != 0 && @test st.rx_msgs >= 1
+            Dagger.reset_traffic_stats!()
         end
 
         @testset "checkpoint callbacks still run on every rank" begin
