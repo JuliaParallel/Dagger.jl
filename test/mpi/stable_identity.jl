@@ -46,3 +46,17 @@ end
     end
     @test hash(Dagger.NoAliasing()) != hash(Dagger.UnknownAliasing())
 end
+
+@testset "MPI contiguous span identities are stable" begin
+    space = Dagger.CPURAMMemorySpace(0)
+    ptr = Dagger.RemotePtr{Cvoid}(UInt(0x1234), space)
+    span = Dagger.MemorySpan(ptr, 64)
+    ainfo = Dagger.ContiguousAliasing(span)
+    for x in (ptr, span, ainfo, Dagger.AliasingWrapper(ainfo)), seed in (UInt(0), UInt(0x1234))
+        hashes = MPI.Allgather(hash(x, seed), comm)
+        @test all(==(first(hashes)), hashes)
+    end
+    @test hash(ptr) != hash(ptr + 1)
+    @test hash(ptr) != hash(Dagger.RemotePtr{Cvoid}(ptr.addr, Dagger.CPURAMMemorySpace(1)))
+    @test hash(span) != hash(Dagger.MemorySpan(ptr, 65))
+end
