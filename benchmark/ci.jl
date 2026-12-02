@@ -25,7 +25,10 @@
 #   change must clear before it is called a regression or an improvement
 #   (default "1.0"). See "Regression check" below; set to "0" to disable the
 #   spread gate; the five-sample and confirmation requirements still apply.
-# - BENCHMARK_CI_THREADS: Julia threads for each benchmark run (default "4").
+# - BENCHMARK_CI_THREADS: Airspeed runner thread specification (default "4").
+#   Bare counts disable its interactive pool; explicit pool specifications such
+#   as "2,1" are passed through unchanged. Workload subprocesses use the runner
+#   default-pool count with no interactive pool.
 # - BENCHMARK_OUTPUT_DIR: where JSON/plots/report are written
 #   (default "benchmark_results").
 
@@ -39,6 +42,7 @@ using AirspeedVelocity
 using JSON3
 using AirspeedVelocity.Utils: benchmark, load_results
 using AirspeedVelocity.TableUtils: create_table
+include(joinpath(@__DIR__, "threadpools.jl"))
 
 const PROJECT_DIR = abspath(joinpath(@__DIR__, ".."))
 const SCRIPT = joinpath(@__DIR__, "benchmarks.jl")
@@ -85,16 +89,18 @@ mkpath(OUTPUT_DIR)
 
 @info "Benchmarking $CUR_REV vs $BASE_REV" project = PROJECT_DIR script = SCRIPT
 
-benchmark(
-    "Dagger",
-    [BASE_REV, CUR_REV];
-    output_dir = OUTPUT_DIR,
-    script = SCRIPT,
-    path = PROJECT_DIR,
-    extra_pkgs = EXTRA_PKGS,
-    exeflags = `-t $CI_THREADS`,
-    tune = false,
-)
+with_benchmark_julia() do
+    benchmark(
+        "Dagger",
+        [BASE_REV, CUR_REV];
+        output_dir = OUTPUT_DIR,
+        script = SCRIPT,
+        path = PROJECT_DIR,
+        extra_pkgs = EXTRA_PKGS,
+        exeflags = `--threads=$(benchmark_thread_spec(CI_THREADS))`,
+        tune = false,
+    )
+end
 
 include(joinpath(@__DIR__, "compare.jl"))
 function load_sampled_results(dir)
@@ -154,9 +160,11 @@ if any(entry -> entry[2] == "time", comparison.regressions)
     confirmation_dir = joinpath(OUTPUT_DIR, "confirmation")
     mkpath(confirmation_dir)
     @info "Confirming timing regressions with a fresh comparison in reversed revision order"
-    benchmark("Dagger", [CUR_REV, BASE_REV]; output_dir=confirmation_dir,
-              script=SCRIPT, path=PROJECT_DIR, extra_pkgs=EXTRA_PKGS,
-              exeflags=`-t $CI_THREADS`, tune=false)
+    with_benchmark_julia() do
+        benchmark("Dagger", [CUR_REV, BASE_REV]; output_dir=confirmation_dir,
+                  script=SCRIPT, path=PROJECT_DIR, extra_pkgs=EXTRA_PKGS,
+                  exeflags=`--threads=$(benchmark_thread_spec(CI_THREADS))`, tune=false)
+    end
     confirmation = load_sampled_results(confirmation_dir)
     repeated = compare_benchmarks(confirmation[BASE_REV], confirmation[CUR_REV]; comparison_options...)
     comparison = confirm_timing_regressions(comparison, repeated)
@@ -201,7 +209,7 @@ job_summary_rows = [(j, get(job_regression_counts, j, 0), get(job_improvement_co
 sort!(job_summary_rows; by = r -> (-r[2], -r[3], r[1]))
 
 function job_summary_table(io, rows)
-    println(io, "| Job | Regressions | Improvements | Within noise | Inconclusive time | Advisory allocations |")
+    println(io, "| Job | Regressions | Improvements | Within noise | Inconclusive metrics | Advisory allocations |")
     println(io, "|:---|---:|---:|---:|---:|---:|")
     for (job, nreg, nimp, nnoise, ninsufficient, nadvisory) in rows
         marker = nreg > 0 ? " ⚠️" : (nimp > 0 ? " ✅" : "")
@@ -281,9 +289,9 @@ open(joinpath(OUTPUT_DIR, "report.md"), "w") do io
     end
     println(io)
     if !isempty(insufficient)
-        println(io, "#### Inconclusive timing changes")
+        println(io, "#### Inconclusive metric changes")
         println(io)
-        println(io, "These changes had fewer than five timed samples in at least one revision, lacked a measured spread, or were not confirmed by the independent run; they are not counted as improvements or regressions.")
+        println(io, "Timing changes lacked five samples, a measured spread, or independent confirmation. Allocation changes listed here crossed opposite thresholds in the original and existing reversed-order comparisons. They are not counted as improvements or regressions.")
         println(io)
         for (name, metric, r) in insufficient
             println(io, "- `", name, "` (", metric, "): ", pct(r))
@@ -293,9 +301,13 @@ open(joinpath(OUTPUT_DIR, "report.md"), "w") do io
     if confirmation !== nothing
         println(io, "#### Independent confirmation (reversed revision order)")
         println(io)
-        println(io, "Timing regressions are counted only when both comparisons agree, with at least five samples per revision.")
+        println(io, "Timing regressions are counted only when both comparisons agree, with at least five samples per revision. Explicitly opposite allocation/memory classifications are inconclusive; missing or neutral repeat data leaves the original allocation gate unchanged.")
         println(io)
         println(io, create_table(confirmation; key="median", add_ratio_col=true))
+        println(io)
+        println(io, "Reversed-order allocations / memory:")
+        println(io)
+        println(io, create_table(confirmation; key="memory", add_ratio_col=true))
         println(io)
     end
     println(io, "#### Median time")
@@ -330,7 +342,7 @@ if !isempty(within_noise)
 end
 
 if !isempty(insufficient)
-    println("\n$(length(insufficient)) timing change(s) are inconclusive: fewer than five samples, missing spread, or no independent confirmation.")
+    println("\n$(length(insufficient)) metric change(s) are inconclusive: timing lacks samples/spread/confirmation, or allocation comparisons disagree.")
 end
 
 if !isempty(advisory_allocations)

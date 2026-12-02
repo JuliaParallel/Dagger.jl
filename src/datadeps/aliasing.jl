@@ -692,6 +692,55 @@ function set_key_stored!(accel::DistributedAcceleration, cache::AliasedObjectCac
     set_key_stored!(cache_raw, space, ainfo, value)
 end
 
+# Concrete arrays and registered wrappers retain their existing cache path.
+# Unknown declared types are checked on their owner, where their value is known.
+function slot_metadata_needs_check(::Type{T}) where T
+    type_may_alias(T) || return false
+    isconcretetype(T) || return true
+    return isstructtype(T) && !ismutabletype(T) && !isbitstype(T) &&
+           !(T <: AbstractArray) && move_rewrap_child_types(T) === nothing
+end
+slot_metadata_needs_check(::Type{C}) where {T,C<:Chunk{T}} = slot_metadata_needs_check(T)
+
+# Aliasing already identifies the mutable payload. Only immutable metadata must
+# match; payload contents may have changed since the source was registered.
+leaf_metadata_equal(x, y) = false
+leaf_metadata_equal(x::String, y::String) = isequal(x, y)
+leaf_metadata_equal(x::Type, y::Type) = x === y
+leaf_metadata_equal(x::Symbol, y::Symbol) = x === y
+function leaf_metadata_equal(x::T, y::T) where T
+    type_may_alias(T) || return isequal(x, y)
+    ismutabletype(T) && return true
+    isbitstype(T) && return x === y
+    isstructtype(T) || return x === y
+    for i in 1:fieldcount(T)
+        isdefined(x, i) == isdefined(y, i) || return false
+        isdefined(x, i) || continue
+        leaf_metadata_equal(getfield(x, i), getfield(y, i)) || return false
+    end
+    return true
+end
+function leaf_metadata_matches_chunk(x, original::Chunk)
+    value = x isa Chunk ? unwrap(x) : x
+    return !slot_metadata_needs_check(typeof(value)) || leaf_metadata_equal(value, unwrap(original))
+end
+function reject_aliased_leaf_metadata(::Type{T}) where T
+    throw(ArgumentError("Aliased leaf values of type $T have different metadata. " *
+                        "Define Dagger.move_rewrap_parts and Dagger.move_rewrap_build " *
+                        "(plus the MPI metadata hooks when using MPI) to rebuild " *
+                        "each wrapper around the shared storage."))
+end
+function check_aliased_leaf_metadata!(accel::Acceleration, cache::AliasedObjectCache,
+                                      x, ainfo::AbstractAliasing, x_space::MemorySpace)
+    source_cache = AliasedObjectCache(accel, x_space, cache.chunk)
+    original = get_stored(source_cache, ainfo)
+    owner = root_worker_id(original)
+    matches = owner == myid() ? leaf_metadata_matches_chunk(x, original) :
+              remotecall_fetch(leaf_metadata_matches_chunk, owner, x, original)
+    matches || reject_aliased_leaf_metadata(typeof(x))
+    return
+end
+
 function aliased_object!(f, cache::AliasedObjectCache, x; ainfo=aliasing(cache.accel, x, identity))
     # An aliasing without identity (`NoAliasing`, an empty `CombinedAliasing`,
     # ...) is equal for every value that has it, so it cannot be the cache key:
@@ -708,6 +757,11 @@ function aliased_object!(f, cache::AliasedObjectCache, x; ainfo=aliasing(cache.a
         set_key_stored!(cache.accel, cache, x_space, ainfo, x_chunk)
     end
     if is_stored(cache, ainfo)
+        # In-place slots return the requested object in `generate_slot!`.
+        # Cross-space leaf reuse must not substitute another wrapper's header.
+        if slot_metadata_needs_check(typeof(x)) && x_space != cache.space
+            check_aliased_leaf_metadata!(cache.accel, cache, x, ainfo, x_space)
+        end
         return get_stored(cache, ainfo)
     else
         y = f(x)
@@ -1097,6 +1151,9 @@ function _populate_arg_deps!(state::DataDepsState, infos::Vector{TaskArgInfo},
     # Skip non-aliasing arguments or arguments that don't support in-place move
     may_alias = type_may_alias(typeof(arg))
     inplace_move = may_alias && supports_inplace_move(state, arg)
+    if inplace_move && type_alias_depends_on_value(typeof(arg))
+        may_alias = inplace_move = value_may_alias(arg)
+    end
     dep_start = length(deps_vec) + 1
     if !may_alias || !inplace_move
         arg_w = ArgumentWrapper(arg, identity)
@@ -1343,6 +1400,56 @@ supports_inplace_move(t::DTask) = supports_inplace_move(chunktype(t))
 supports_inplace_move(c::Chunk) = supports_inplace_move(chunktype(c))
 supports_inplace_move(::Type) = true
 supports_inplace_move(::Type{<:Function}) = false
+
+# Ask whether spans exist without constructing their vectors. Preserve the
+# memory_spans extension contract for custom aliasing representations.
+aliasing_has_memory(a::AbstractAliasing) = !isempty(memory_spans(a))
+aliasing_has_memory(::NoAliasing) = false
+aliasing_has_memory(::UnknownAliasing) = true
+aliasing_has_memory(::ObjectAliasing) = true
+aliasing_has_memory(::ContiguousAliasing) = true
+aliasing_has_memory(::CopyKey) = false
+aliasing_has_memory(a::AliasingWrapper) = aliasing_has_memory(a.inner)
+function aliasing_has_memory(a::CombinedAliasing)
+    for child in a.sub_ainfos
+        aliasing_has_memory(child) && return true
+    end
+    return false
+end
+function aliasing_has_memory(a::StridedAliasing{T,N}) where {T,N}
+    N == 0 && return !isempty(memory_spans(a))
+    for i in 2:N
+        a.lengths[i] > 0 || return false
+    end
+    return true
+end
+aliasing_has_memory(a::TriangularAliasing{T}) where T =
+    sizeof(T) > 0 && a.stride > (a.diagonal ? 0 : 1)
+aliasing_has_memory(a::DiagonalAliasing) = a.stride > 0
+
+"""
+    value_may_alias(arg) -> Bool
+
+Whether `arg`, whose type `type_alias_depends_on_value`, actually holds mutable
+memory, i.e. whether its aliasing has any memory spans.
+
+Datadeps tracks only values that do. Besides being pointless, tracking a value
+with no spans would be wrong: its aliasing carries no address, so every such
+value has the *same* aliasing (e.g. an empty `CombinedAliasing`), and the
+aliased-object cache, which is keyed by aliasing, would hand one argument's
+slot to another (`S(1)` and `S(2)` of `struct S; x::Any; end` would share a
+slot, and one task would see the other's value). Such a value is instead passed
+through untracked, exactly like an `isbits` value.
+
+Under MPI, `aliasing` of a `Chunk` is computed by its owner and broadcast (and
+memoized for the region), so every rank reaches the same answer.
+"""
+function value_may_alias(arg)
+    ainfo = aliasing(current_acceleration(), arg, identity)
+    may_alias = aliasing_has_memory(ainfo)
+    @check_uniform(may_alias)
+    return may_alias
+end
 
 # Read/write dependency management
 function get_write_deps!(state::DataDepsState, dest_space::MemorySpace, ainfo::AbstractAliasing, write_num, syncdeps)

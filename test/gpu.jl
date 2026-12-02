@@ -94,6 +94,26 @@ end
     end
 end
 
+@everywhere begin
+    gpu_accumulate_init(properties, mask) = (properties.flags & mask) == mask ? 0.0 : 0f0
+    function gpu_accumulate_init(name::Symbol)
+        if name == :oneAPI
+            # This runs in the selected GPU scope, so query that task's device.
+            properties = oneAPI.oneL0.module_properties(oneAPI.device())
+            return gpu_accumulate_init(properties, oneAPI.oneL0.ZE_DEVICE_MODULE_FLAG_FP64)
+        end
+        return 0.0
+    end
+end
+
+@testset "GPU accumulate init capability" begin
+    # Module support flags and floating-point arithmetic flags are distinct.
+    @test gpu_accumulate_init((flags=UInt32(0), fp64flags=UInt32(2)), UInt32(2)) === 0f0
+    @test gpu_accumulate_init((flags=UInt32(1), fp64flags=UInt32(0x7f)), UInt32(2)) === 0f0
+    @test gpu_accumulate_init((flags=UInt32(2), fp64flags=UInt32(0)), UInt32(2)) === 0.0
+    @test gpu_accumulate_init((flags=UInt32(3), fp64flags=UInt32(0)), UInt32(2)) === 0.0
+end
+
 @testset "DArray accumulate ($name)" for (name, scope) in GPU_SCOPES
     Dagger.with_options(; scope) do
         DA = rand(Blocks(4, 4), Float32, 16, 16)
@@ -104,12 +124,15 @@ end
             return
         end
         @test collect(cumsum(DA; dims=1)) ≈ cumsum(A; dims=1)
+        @test collect(cumprod(DA; dims=1)) ≈ cumprod(A; dims=1)
         @test collect(cumprod(DA; dims=2)) ≈ cumprod(A; dims=2)
+        @test collect(accumulate(Base.mul_prod, DA; dims=2, init=2f0)) ≈ accumulate(Base.mul_prod, A; dims=2, init=2f0)
         @test collect(accumulate(max, DA; dims=1)) == accumulate(max, A; dims=1)
         @test collect(accumulate(+, DA; dims=2, init=1f0)) ≈ accumulate(+, A; dims=2, init=1f0)
         # Metal has no Float64
         if name != :Metal
-            @test collect(accumulate(+, DA; dims=1, init=0.0)) ≈ accumulate(+, A; dims=1, init=0.0)
+            init = fetch(Dagger.@spawn gpu_accumulate_init(name))
+            @test collect(accumulate(+, DA; dims=1, init)) ≈ accumulate(+, A; dims=1, init)
         end
         DV = rand(Blocks(4), Float32, 16)
         @test collect(cumsum(DV)) ≈ cumsum(collect(DV))
