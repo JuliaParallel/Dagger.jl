@@ -2,6 +2,7 @@ struct CPURAMMemorySpace <: MemorySpace
     owner::Int
 end
 CPURAMMemorySpace() = CPURAMMemorySpace(myid())
+Base.hash(space::CPURAMMemorySpace, h::UInt) = hash(space.owner, hash(:CPURAMMemorySpace, h))
 root_worker_id(space::CPURAMMemorySpace) = space.owner
 
 # Stable textual key for deterministic space ordering

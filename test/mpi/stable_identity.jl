@@ -5,10 +5,13 @@
     @test Dagger.check_uniform(p)
     @test Dagger.check_uniform(MPIExt.MPIOSProc(comm, 0))
     chunk = Dagger.tochunk(zeros(2))
-    for x in (chunk.handle, chunk.handle.id, Dagger.memory_space(chunk)), seed in (UInt(0), UInt(0x1234))
+    for x in (chunk.handle, chunk.handle.id, Dagger.memory_space(chunk), chunk,
+              Dagger.ArgumentWrapper(chunk, identity)), seed in (UInt(0), UInt(0x1234))
         hashes = MPI.Allgather(hash(x, seed), comm)
         @test all(==(first(hashes)), hashes)
     end
+    @test hash(Dagger.CPURAMMemorySpace(1), UInt(0x1234)) !=
+          hash(Dagger.CPURAMMemorySpace(2), UInt(0x1234))
     if nranks > 1
         # A logical difference must still fail on every rank.
         different = MPIExt.MPIProcessor(Dagger.ThreadProc(1, Dagger.first_default_tid() + rank), comm, 0)
