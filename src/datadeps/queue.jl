@@ -210,6 +210,14 @@ function _spawn_datadeps(ddctx::DataDepsContext, f::Base.Callable, scheduler, la
                 # MPI's uniform planning collectives even for empty regions.
                 isempty(queue.seen_tasks::Vector{DTaskPair}) &&
                     !uniform_execution() && return nothing
+                # The owner-computes path executes its own complete region and
+                # bypasses the persistent replica history. Drain carried-over
+                # work first, and keep deferred regions on the normal planner.
+                if sync && OWNER_COMPUTES_REGIONS[]
+                    _do_synchronize!(ddctx; write_back=true, free=true, gpu_sync=:fence,
+                                     check_errors=true, wrap_errors=false, from_owner=true)
+                    owner_computes_region!(queue) && return nothing
+                end
                 # One aliasing memo per region: planning asks for the same chunks'
                 # aliasing info from Phase 1, from every slot, and from the write-back
                 # epilogue, and each answer costs a round-trip to the owner.

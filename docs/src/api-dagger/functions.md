@@ -162,3 +162,8 @@ enable_delegation!
 disable_delegation!
 delegation_stats
 ```
+
+## Owner-computes kernel eligibility
+```@docs
+owner_computes_kernel_safe
+```

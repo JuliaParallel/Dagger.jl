@@ -559,23 +559,6 @@ function scheduler_init(ctx, state::ComputeState, d::Thunk, options::SchedulerOp
     end
 end
 
-function update_cost_model!(state, pid, proc, sig, metadata)
-    lock(state.signature_time_cost) do stc
-        stc[sig] = (metadata.threadtime + get(stc, sig, 0)) ÷ 2
-    end
-    lock(state.signature_alloc_cost) do sac
-        sac[sig] = (metadata.gc_allocd + get(sac, sig, 0)) ÷ 2
-    end
-    if metadata.transfer_rate !== nothing
-        lock(state.worker_transfer_rate) do wtr
-            old_rate = get(get(wtr, pid, Dict{Processor,UInt64}()), proc, UInt64(0))
-            proc_map = get!(wtr, pid) do; Dict{Processor,UInt64}(); end
-            proc_map[proc] = old_rate == 0 ? metadata.transfer_rate :
-                                             (old_rate + metadata.transfer_rate) ÷ 2
-        end
-    end
-    return
-end
 
 
 # The `state.lock` critical section of `handle_result!`. Returns `nothing` when
@@ -698,7 +681,7 @@ function handle_result!(ctx, state::ComputeState, pid, proc, thunk_id, res, meta
     sig === nothing && return
     # Cost-model feedback, before the dependents are placed (they may share
     # the signature). Own locks only.
-    sig === missing || update_cost_model!(state, pid, proc, sig, metadata)
+    # MetricsTracker feedback was captured before recycling the task node.
 
     # Schedule newly-ready dependents with NO state.lock held — concurrent
     # finishers place their freed dependents in parallel.

@@ -3552,6 +3552,9 @@ end
 
 function finalize_acceleration!(a::MPIAcceleration)
     stop_bcast_relay!(a.comm)
+    lock(TILE_TRANSPORTS_LOCK) do
+        delete!(TILE_TRANSPORTS, a.comm.val)
+    end
     lock(MPI_INITIALIZED_COMMS) do comms
         delete!(comms, a.comm)
     end
@@ -4998,5 +5001,284 @@ function Dagger.localize_datadeps_arg(accel::MPIAcceleration, v::ChunkView)
     chunk = Dagger.localize_datadeps_arg(accel, v.chunk)
     return chunk === v.chunk ? v : ChunkView(chunk, v.slices)
 end
+
+# Precompile workload: run one small Datadeps region on a single MPI rank, so that the first MPI region of
+# a process does not compile the concrete-MPI planner (its methods are specialized on the MPI types, which
+# the package's own workload cannot reach). The workload initializes MPI in the precompilation process and
+# shuts the scheduler down again afterwards; it is skipped if that fails.
+using PrecompileTools: @compile_workload
+function mpi_precompile_workload()
+    accel = MPIAcceleration(MPI.COMM_WORLD)
+    try
+        Dagger.accelerate!(accel)
+        c1 = Dagger.tochunk(zeros(4, 4))
+        c2 = Dagger.tochunk(zeros(4, 4))
+        Dagger.spawn_datadeps() do
+            Dagger.spawn(copyto!, Dagger.InOut(c1), Dagger.In(c2))
+            Dagger.spawn(copyto!, Dagger.InOut(c2), Dagger.In(c1))
+        end
+        fetch(c1); fetch(c2)
+    finally
+        # Initialization may fail after starting the relay but before
+        # accelerate! installs the acceleration in task-local state.
+        try
+            finalize_acceleration!(accel)
+        finally
+            Dagger.set_task_acceleration!(Dagger.DistributedAcceleration())
+            # Cached processors describe the one-thread precompile child,
+            # not the process that will later load the extension image.
+            lock(MPI_PROC_CACHE_LOCK) do
+                empty!(MPIClusterProcChildren)
+                empty!(MPIUniformProcsCache)
+            end
+            lock(MPI_INITIALIZED_COMMS) do comms; empty!(comms); end
+            lock(MPI_NODE_UUIDS) do m; empty!(m); end
+        end
+    end
+    return nothing
+end
+# `MPI_Init` aborts in a process that an MPI launcher started as a rank but that is not meant to be one (this is
+# the case when the extension is precompiled inside `mpiexec`/`prterun`): skip the workload there.
+function mpi_launched(env=ENV)
+    # Precompile children inherit launcher state even when they are not ranks.
+    # Recognize launcher families, including scheduler/PMI size-only variants,
+    # rather than relying on one vendor-specific rank variable being present.
+    prefixes = ("PMI_", "PMIX_", "OMPI_", "MPI_LOCAL", "PALS_", "ALPS_", "SLURM_", "I_MPI_")
+    return any(k -> any(prefix -> startswith(k, prefix), prefixes), keys(env))
+end
+@compile_workload begin
+    if mpi_launched()
+        @warn "MPIExt precompile workload skipped: precompiling under an MPI launcher"
+    else
+        try
+            try
+                mpi_precompile_workload()
+            finally
+                # A failed region can leave the scheduler running too.
+                if Dagger.Sch.EAGER_STATE[] !== nothing
+                    Dagger.shutdown_precompile_workload!()
+                end
+            end
+        catch err
+            @warn "MPIExt precompile workload skipped" exception=err
+        end
+    end
+end
+
+# ------------------------------------------------------------------------------------------------------------------------------------------
+# Owner-computes transport (src/owner_computes.jl).  One progress task polls every outstanding tile request; a sender or receiver only waits on an Event.
+# (A poll loop per request would put a `yield()` spinner on the queue for each message.)
+struct MPITileTransport <: Dagger.TileTransport
+    source_comm::MPI.Comm
+    comm::MPI.Comm
+    collective_seq::Threads.Atomic{Int}
+end
+MPITileTransport(source::MPI.Comm, comm::MPI.Comm) =
+    MPITileTransport(source, comm, Threads.Atomic{Int}(0))
+Dagger.tile_next_collective!(tr::MPITileTransport) = Threads.atomic_add!(tr.collective_seq, 1)
+# Cache by the MPI handle and retain its source wrapper. Neither wrapper identity
+# nor rank-local garbage collection may decide entry into collective duplication.
+const TILE_TRANSPORTS_LOCK = ReentrantLock()
+const TILE_TRANSPORTS = Dict{typeof(MPI.COMM_WORLD.val),MPITileTransport}()
+
+function tile_duplicate_comm(comm::MPI.Comm)
+    duplicate = MPI.Comm()
+    request = MPI.Request()
+    MPI.API.MPI_Comm_idup(comm, duplicate, request)
+    GC.@preserve comm duplicate begin
+        tile_wait_request!(request)
+    end
+    # MPI.jl's normal owned communicator finalizer checks MPI.Finalized().
+    finalizer(MPI.free, duplicate)
+    return duplicate
+end
+function MPITileTransport(source::MPI.Comm)
+    MPI.tag_ub() >= Dagger.TAG_MOD + 4999 ||
+        throw(ArgumentError("MPI tag upper bound is too small for owner-computes control tags"))
+    lock(TILE_TRANSPORTS_LOCK)
+    try
+        transport = get(TILE_TRANSPORTS, source.val, nothing)
+        if transport !== nothing
+            original = transport.source_comm
+            original == source && return transport
+        end
+        # Cold communicator registration only; never iterate the shared registry
+        # across the cooperative wait in tile_duplicate_comm below.
+        for key in collect(keys(TILE_TRANSPORTS))
+            original = TILE_TRANSPORTS[key].source_comm
+            (original == MPI.COMM_NULL) && delete!(TILE_TRANSPORTS, key)
+        end
+        transport = MPITileTransport(source, tile_duplicate_comm(source))
+        TILE_TRANSPORTS[source.val] = transport
+        return transport
+    finally
+        unlock(TILE_TRANSPORTS_LOCK)
+    end
+end
+Dagger.tile_transport(accel::MPIAcceleration) = MPITileTransport(accel.comm)
+# Distinct spaces may be live at once. Their per-pair tag sequences must never
+# share a matching context, even though control operations share a cached one.
+Dagger.tile_space_transport(transport::MPITileTransport) =
+    MPITileTransport(transport.source_comm, tile_duplicate_comm(transport.comm))
+Dagger.tile_rank(t::MPITileTransport) = MPI.Comm_rank(t.comm)
+Dagger.tile_nranks(t::MPITileTransport) = MPI.Comm_size(t.comm)
+
+mutable struct TileRequestState
+    request::MPI.Request
+    event::Base.Event
+    # Published before event notification; wait(event) provides synchronization.
+    failure::Any
+    keepalive::MPI.Comm
+end
+function Base.wait(state::TileRequestState)
+    wait(state.event)
+    state.failure === nothing || throw(state.failure)
+    return nothing
+end
+Dagger.tile_wait_type(::MPITileTransport) = TileRequestState
+
+const TILE_PENDING = TileRequestState[]
+const TILE_LOCK = ReentrantLock()
+const TILE_PROGRESS = Ref{Union{Nothing,Task}}(nothing)
+
+function tile_progress_loop()
+    polls = 0
+    while true
+        lock(TILE_LOCK)
+        try
+            i = 1
+            while i <= length(TILE_PENDING)
+                state = TILE_PENDING[i]
+                completed = try
+                    MPI.Test(state.request)
+                catch err
+                    state.failure = CapturedException(err, catch_backtrace())
+                    true
+                end
+                if completed
+                    notify(state.event)
+                    TILE_PENDING[i] = TILE_PENDING[end]
+                    pop!(TILE_PENDING)
+                else
+                    i += 1
+                end
+            end
+            if isempty(TILE_PENDING)
+                # Retire under the same lock used for registration. A new
+                # request either belongs to this loop or starts its successor.
+                TILE_PROGRESS[] = nothing
+                return
+            end
+        finally
+            unlock(TILE_LOCK)
+        end
+        polls += 1
+        if polls < 32
+            yield()
+        else
+            sleep(0.0001)
+            polls = 0
+        end
+    end
+end
+
+# Caller holds TILE_LOCK and has already published at least one request.
+function tile_start_progress_locked!()
+    task = TILE_PROGRESS[]
+    (task === nothing || istaskdone(task)) || return
+    task = Task(tile_progress_loop)
+    Dagger.set_task_migratable!(task)
+    if Dagger.TILE_COMM_POOL === :interactive && Threads.threadpoolsize(:interactive) > 0
+        @static if isdefined(Base.Threads, :_spawn_set_thrpool)
+            Base.Threads._spawn_set_thrpool(task, :interactive)
+        end
+    end
+    Dagger.clear_task_scope!(task)
+    TILE_PROGRESS[] = task
+    Dagger.Sch.errormonitor_tracked("MPI tile progress", schedule(task))
+    return
+end
+function tile_register!(request, comm)
+    state = TileRequestState(request, Base.Event(), nothing, comm)
+    lock(TILE_LOCK)
+    try
+        push!(TILE_PENDING, state)
+        tile_start_progress_locked!()
+    finally
+        unlock(TILE_LOCK)
+    end
+    return state
+end
+Dagger.tile_post_send(t::MPITileTransport, arr, dest, tag) = tile_register!(MPI.Isend(arr, t.comm; dest, tag), t.comm)
+Dagger.tile_post_recv(t::MPITileTransport, arr, source, tag) = tile_register!(MPI.Irecv!(arr, t.comm; source, tag), t.comm)
+Dagger.tile_chunk_owner(c::Dagger.Chunk{<:Any,<:MPIRef}) = c.handle.rank
+Dagger.tile_chunk_array(c::Dagger.Chunk{<:Any,<:MPIRef}) = c.handle.rank == MPI.Comm_rank(c.handle.comm) ? unwrap(c.handle) : nothing
+function Dagger.tile_chunk_transport_ok(t::MPITileTransport, c::Dagger.Chunk{<:Any,<:MPIRef})
+    return c.handle.comm == t.source_comm
+end
+# Ordinary MPIRef storage currently supports COMM_WORLD only. Preserve the
+# ordinary planner on other communicators instead of exposing partial results.
+Dagger.owner_computes_results_supported(accel::MPIAcceleration) = accel.comm == MPI.COMM_WORLD
+function Dagger.owner_computes_result(accel::MPIAcceleration, rank, value, metadata, uid)
+    T, dom = metadata
+    proc = MPIProcessor(ThreadProc(myid(), Threads.threadpoolsize(:interactive) + 1), accel.comm, rank)
+    space = MPIMemorySpace(CPURAMMemorySpace(myid()), accel.comm, rank)
+    result = Dagger.with(Dagger.DATADEPS_THUNK_ID => Int64(uid)) do
+        tochunk(value, proc, space; type=T)
+    end
+    result.domain = dom
+    return result
+end
+# An exact processor restriction cannot be represented by a migratable light
+# task. Rank-only scopes are safe only when they admit the entire default CPU
+# pool; a thread subset or any device restriction retains ordinary scheduling.
+Dagger.tile_scope_rank(::Dagger.ExactScope) = nothing
+function Dagger.tile_scope_rank(scope::MPIProcessScope)
+    accel = Dagger.current_acceleration()
+    return accel isa MPIAcceleration && scope.comm == accel.comm ? scope.rank : nothing
+end
+function Dagger.tile_scope_rank(scope::Dagger.UnionScope)
+    accel = Dagger.current_acceleration()
+    accel isa MPIAcceleration || return nothing
+    rank = nothing
+    for member in scope.scopes
+        member isa Dagger.ExactScope || return nothing
+        proc = member.processor
+        (proc isa MPIProcessor && proc.innerProc isa Dagger.ThreadProc && proc.comm == accel.comm) || return nothing
+        (rank === nothing || rank == proc.rank) || return nothing
+        rank = proc.rank
+    end
+    rank === nothing && return nothing
+    offset = Threads.threadpoolsize(:interactive)
+    for tid in (offset + 1):(offset + Threads.threadpoolsize(:default))
+        admitted = false
+        for member in scope.scopes
+            proc = member.processor::MPIProcessor
+            if proc.innerProc.tid == tid
+                admitted = true
+                break
+            end
+        end
+        admitted || return nothing
+    end
+    return rank
+end
+# MPI waits may become sticky after transport/library activity. Bounded yields
+# are cheap, but a real deschedule is required to let spawned work run again.
+function tile_wait_request!(req)
+    polls = 0
+    while !MPI.Test(req)
+        polls += 1
+        if polls < 32
+            yield()
+        else
+            sleep(0.0001)
+        end
+    end
+    return
+end
+Dagger.tile_barrier(t::MPITileTransport) = tile_wait_request!(MPI.Ibarrier(t.comm))
+
+
 
 end # module MPIExt

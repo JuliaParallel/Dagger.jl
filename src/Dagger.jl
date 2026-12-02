@@ -110,6 +110,7 @@ include("sch/Sch.jl"); using .Sch
 include("tochunk.jl")
 include("bulk.jl")
 include("microtask.jl")
+include("owner_computes.jl")
 
 # Data dependency task queue
 include("datadeps/types.jl")
@@ -123,6 +124,7 @@ include("datadeps/slotarenas.jl")
 include("datadeps/queue.jl")
 include("datadeps/synchronize.jl")
 include("datadeps/interop.jl")
+include("datadeps/owner_computes.jl")
 include("datadeps/hierarchical.jl")
 
 # Stencils
@@ -153,6 +155,7 @@ include("array/sort.jl")
 include("array/permute.jl")
 include("array/linalg.jl")
 include("array/mul.jl")
+include("array/owner_computes.jl")
 include("array/cholesky.jl")
 include("array/trsm.jl")
 include("array/lu.jl")

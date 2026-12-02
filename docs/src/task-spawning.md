@@ -563,3 +563,30 @@ A `DTask` may `wait` or `fetch` a light task: while it waits it hands its
 processor back, as `wait` on a `DTask` does, so the tasks the light task depends
 on can run on it. `Dagger.light_to_dtask` is the other direction: it waits for
 the light task in the calling task and then creates a `DTask` holding its value.
+
+## Owner-computes regions
+
+`Dagger.owner_computes_regions!(true)` enables an optional execution path for
+regions of supported whole dense CPU tiles. It is off by default. Views,
+unsupported options, overlapping tile descriptors and unknown kernels use the
+ordinary Datadeps planner.
+
+An inner `spawn_datadeps` called directly while recording an outer region is
+unsupported: the inner call cannot wait for tasks still deferred in the outer
+queue. Enabling owner-computes does not bypass that queue or its earlier writes.
+A regular Dagger task may execute a nested region once the outer planner has
+launched it; kernels that submit such work must keep
+`owner_computes_kernel_safe` false.
+
+Under MPI, every rank must set the switch and issue regions in the same order.
+Region lowering currently requires `MPI.COMM_WORLD`, matching ordinary MPI
+result storage support. Lowered tasks publish ordinary result Chunks, so raw
+fetches and later task arguments retain type, domain and owner metadata.
+
+A trailing `!` in a function name is not sufficient to lower an application
+kernel. `Dagger.owner_computes_kernel_safe(f)` defaults to `false`. Built-in tile
+kernels opt in; an application may extend the hook for a kernel that needs no
+scheduler task identity, nested Dagger submission, cancellation or scheduler
+handle. Leave the hook false for kernels using those services so they retain
+ordinary task execution. `Dagger.owner_computes_linalg!(true)` separately enables
+the supported dense Cholesky implementation, with other layouts falling back.
