@@ -16,4 +16,5 @@ end
 @test allequal(MPI.Allgather(Int(Dagger.ID_COUNTER[]), comm))
 Dagger.barrier()
 @test fetch(Dagger.@spawn +(2, 3)) == 5
+Dagger.barrier()
 println("COLD_LOCAL_OK rank=", rank)
