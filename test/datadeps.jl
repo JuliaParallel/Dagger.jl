@@ -3115,28 +3115,36 @@ end
         @test run_region(255, 5; force=false) == expected(255, 5)
         @test run_region(256, 5; force=false) == expected(256, 5)
     end
-    @testset "copy and free tasks go through the async queue" begin
+    @testset "planning copies use the async queue before the deferred epilogue" begin
         # Without a second worker no copy or free task exists
         if nprocs() > 1
             for force in (false, true)
                 rec = FlatQueueRecorder(current_task(), ReentrantLock(), Ref(0), Ref(0))
                 A = Dagger.tochunk(zeros(4), Dagger.OSProc(1))
+                planned_counts = Ref{Tuple{Int,Int}}()
                 Dagger.with(Dagger.DATADEPS_FLAT_ASYNC_FORCE=>force) do
                     Dagger.with_options(; task_queue=rec) do
-                        Dagger.spawn_datadeps(; hierarchical=false) do
+                        Dagger.spawn_datadeps(; hierarchical=false, sync=false) do
                             for i in 1:8
                                 Dagger.with_options(; scope=Dagger.scope(worker=workers()[mod1(i, nworkers())])) do
                                     Dagger.spawn(addone!, Dagger.InOut(A), 1)
                                 end
                             end
                         end
+                        # Planning and its submitter have finished. The
+                        # persistent context emits writeback/free at its drain.
+                        planned_counts[] = (rec.on_caller[], rec.off_caller[])
+                        Dagger.synchronize()
                     end
                 end
                 @test fetch(A) == fill(8.0, 4)
                 # more submissions than compute tasks: copies and frees were among them
                 @test rec.on_caller[] + rec.off_caller[] > 8
-                # forced: every submission (compute, copy, free) came from the submitter; else none
-                @test (force ? rec.on_caller[] : rec.off_caller[]) == 0
+                # Compute and required planning copies use the submitter when
+                # forced. Deferred epilogue submissions may come from the caller.
+                on_caller, off_caller = planned_counts[]
+                @test on_caller + off_caller > 8
+                @test (force ? on_caller : off_caller) == 0
             end
         end
     end
