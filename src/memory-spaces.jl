@@ -986,6 +986,7 @@ function Base.iterate(finder::AliasingLookupFinder, cursor_ainfo_idx)
 end
 
 struct NoAliasing <: AbstractAliasing end
+Base.hash(::NoAliasing, h::UInt) = hash(:NoAliasing, h)
 memory_spans(::NoAliasing) = MemorySpan{CPURAMMemorySpace}[]
 struct UnknownAliasing <: AbstractAliasing end
 memory_spans(::UnknownAliasing) = [MemorySpan{CPURAMMemorySpace}(C_NULL, typemax(UInt))]
@@ -1012,7 +1013,7 @@ end
 Base.:(==)(ca1::CombinedAliasing, ca2::CombinedAliasing) =
     ca1.sub_ainfos == ca2.sub_ainfos
 Base.hash(ca1::CombinedAliasing, h::UInt) =
-    hash(ca1.sub_ainfos, hash(CombinedAliasing, h))
+    hash(ca1.sub_ainfos, hash(:CombinedAliasing, h))
 
 """
     describes_memory(ainfo::AbstractAliasing) -> Bool
