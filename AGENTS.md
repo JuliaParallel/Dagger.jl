@@ -1334,3 +1334,5 @@ this section verbatim). Each entry is one bullet starting with `- `.
     token, then recheck the open PR's exact repository/branch/head before the
     separate write-token job posts. Keep artifact contents out of executable
     code, skip cancelled runs, and do not rewrite identical bot comments.
+    A rerun retains its run ID and head: track the run attempt as well when
+    deciding whether that report was already published.

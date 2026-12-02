@@ -40,7 +40,10 @@ async function publishCPUReport(github, repo, run, report) {
   const { data: current } = await github.rest.pulls.get({ ...repo, pull_number: issue_number });
   if (!matchesHead(current)) return false;
 
-  const body = mergeCPUReport(report, existing?.body, sha);
+  let body = mergeCPUReport(report, existing?.body, sha);
+  if (Number.isSafeInteger(run.id) && run.id > 0 && Number.isSafeInteger(run.run_attempt) && run.run_attempt > 0) {
+    body = body.replace(marker, `${marker}\n<!-- dagger-benchmark-run:${run.id}:${run.run_attempt} -->`);
+  }
   if (existing?.body === body) return true;
   if (existing) {
     await github.rest.issues.updateComment({ ...repo, comment_id: existing.id, body });

@@ -84,3 +84,14 @@ test('identical CPU results do not rewrite the bot comment', async () => {
   assert.equal(await publishCPUReport(github, repo, run, report), true);
   assert.deepEqual(writes, []);
 });
+
+test('published reports identify the run attempt and remain idempotent', async () => {
+  const identified = { ...run, id: 123, run_attempt: 2 };
+  const first = mockGitHub();
+  assert.equal(await publishCPUReport(first.github, repo, identified, report), true);
+  const body = first.writes[0][1].body;
+  assert.ok(body.includes('<!-- dagger-benchmark-run:123:2 -->'));
+  const second = mockGitHub({ comments: [{ id: 9, user: { login: 'github-actions[bot]' }, body }] });
+  assert.equal(await publishCPUReport(second.github, repo, identified, report), true);
+  assert.deepEqual(second.writes, []);
+});

@@ -1,6 +1,9 @@
 name: Benchmark comments
 
 on:
+  schedule:
+    # Bounded recovery for CI runs whose benchmark matrix finished first.
+    - cron: '*/5 * * * *'
   workflow_dispatch:
     inputs:
       run_id:
@@ -14,12 +17,12 @@ on:
 permissions: {}
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.workflow_run.id || inputs.run_id }}
+  group: ${{ github.workflow }}-${{ github.event.workflow_run.id || inputs.run_id || 'recovery' }}
   cancel-in-progress: false
 
 jobs:
   resolve:
-    if: github.event_name == 'workflow_dispatch' || (github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.path == '.github/workflows/CI.yml' && github.event.workflow_run.conclusion != 'cancelled')
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.path == '.github/workflows/CI.yml' && github.event.workflow_run.conclusion != 'cancelled')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -43,8 +46,10 @@ jobs:
           CI_RUN_ID: ${{ github.event.workflow_run.id || inputs.run_id }}
         with:
           script: |
-            const { resolveBenchmarkRun } = require('./.github/scripts/benchmark-run.cjs');
-            const run = await resolveBenchmarkRun(github, context.repo, process.env.CI_RUN_ID);
+            const { resolveBenchmarkRun, discoverBenchmarkRun } = require('./.github/scripts/benchmark-run.cjs');
+            const run = context.eventName === 'schedule'
+              ? await discoverBenchmarkRun(github, context.repo)
+              : await resolveBenchmarkRun(github, context.repo, process.env.CI_RUN_ID);
             if (!run) return core.info('No ready benchmark report for an open current-head PR.');
             core.setOutput('run_id', String(run.id));
             core.setOutput('head', run.head_sha);
