@@ -34,6 +34,10 @@ end
 # (counted by the `:slot_window_ainfos` operation counter), and a scheduler that is not stateless never
 # takes that path.
 @testset "Slot window is taken, and only for stateless schedulers" begin
+    old_bias = Dagger.DATADEPS_LOCALITY_BIAS[]
+    # The combined branch's locality-aware RoundRobin reads evolving replica
+    # state. Only its pure round-robin configuration may place a window early.
+    Dagger.DATADEPS_LOCALITY_BIAS[] = 0.0
     push!(Dagger.OPCOUNTER_CATEGORIES, :slot_window_ainfos)
     try
         count() = Dagger.OPCOUNTER_slot_window_ainfos.value[]
@@ -57,7 +61,10 @@ end
         struct_free = Dagger.datadeps_schedule_is_stateless(Dagger.RoundRobinScheduler())
         @test struct_free
         @test !Dagger.datadeps_schedule_is_stateless(Dagger.NaiveScheduler())
+        Dagger.DATADEPS_LOCALITY_BIAS[] = 0.5
+        @test !Dagger.datadeps_schedule_is_stateless(Dagger.RoundRobinScheduler())
     finally
+        Dagger.DATADEPS_LOCALITY_BIAS[] = old_bias
         filter!(!=(:slot_window_ainfos), Dagger.OPCOUNTER_CATEGORIES)
     end
 end
