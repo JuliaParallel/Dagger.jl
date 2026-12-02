@@ -12,7 +12,6 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
 
 permissions:
-  actions: write
   contents: read
 
 jobs:
@@ -46,6 +45,8 @@ jobs:
           version: ${{ matrix.version }}
           arch: ${{ matrix.arch }}
       - uses: julia-actions/cache@v3
+        with:
+          delete-old-caches: 'false'
       - name: Develop local TimespanLogging
         run: julia --project=. -e 'using Pkg; Pkg.develop(path="lib/TimespanLogging")'
       - name: Instantiate
@@ -56,7 +57,7 @@ jobs:
       - uses: codecov/codecov-action@v7
         with:
           files: lcov.info
-          token: ${{ secrets.CODECOV_TOKEN }}
+          token: ${{ github.event_name == 'push' && secrets.CODECOV_TOKEN || '' }}
           fail_ci_if_error: false
 
   test-multithreaded:
@@ -83,6 +84,8 @@ jobs:
           version: ${{ matrix.version }}
           arch: ${{ matrix.arch }}
       - uses: julia-actions/cache@v3
+        with:
+          delete-old-caches: 'false'
       - name: Develop local TimespanLogging
         run: julia --project=. -e 'using Pkg; Pkg.develop(path="lib/TimespanLogging")'
       - name: Instantiate
@@ -93,7 +96,7 @@ jobs:
       - uses: codecov/codecov-action@v7
         with:
           files: lcov.info
-          token: ${{ secrets.CODECOV_TOKEN }}
+          token: ${{ github.event_name == 'push' && secrets.CODECOV_TOKEN || '' }}
           fail_ci_if_error: false
 
   finch:
@@ -111,6 +114,8 @@ jobs:
           version: '1.11'
           arch: x64
       - uses: julia-actions/cache@v3
+        with:
+          delete-old-caches: 'false'
       - name: Develop local TimespanLogging
         run: julia --project=. -e 'using Pkg; Pkg.develop(path="lib/TimespanLogging")'
       - name: Instantiate
@@ -121,7 +126,7 @@ jobs:
       - uses: codecov/codecov-action@v7
         with:
           files: lcov.info
-          token: ${{ secrets.CODECOV_TOKEN }}
+          token: ${{ github.event_name == 'push' && secrets.CODECOV_TOKEN || '' }}
           fail_ci_if_error: false
 
   opencl:
@@ -140,6 +145,8 @@ jobs:
           version: '1.11'
           arch: x64
       - uses: julia-actions/cache@v3
+        with:
+          delete-old-caches: 'false'
       - name: Develop local TimespanLogging
         run: julia --project=. -e 'using Pkg; Pkg.develop(path="lib/TimespanLogging")'
       - uses: julia-actions/julia-buildpkg@v1
@@ -148,7 +155,7 @@ jobs:
       - uses: codecov/codecov-action@v7
         with:
           files: lcov.info
-          token: ${{ secrets.CODECOV_TOKEN }}
+          token: ${{ github.event_name == 'push' && secrets.CODECOV_TOKEN || '' }}
           fail_ci_if_error: false
 
   timespanlogging:
@@ -163,6 +170,8 @@ jobs:
           version: '1'
           arch: x64
       - uses: julia-actions/cache@v3
+        with:
+          delete-old-caches: 'false'
       - name: Test TimespanLogging
         run: julia --project=. -e 'using Pkg; Pkg.develop(;path="lib/TimespanLogging"); Pkg.instantiate(); Pkg.test("TimespanLogging")'
 
@@ -178,6 +187,8 @@ jobs:
           version: '1'
           arch: x64
       - uses: julia-actions/cache@v3
+        with:
+          delete-old-caches: 'false'
       - name: Test DaggerWebDash
         run: julia -e 'using Pkg; Pkg.develop([PackageSpec(path=pwd()), PackageSpec(path="lib/TimespanLogging"), PackageSpec(path="lib/DaggerWebDash")]); include("lib/DaggerWebDash/test/runtests.jl")'
 
@@ -247,6 +258,8 @@ jobs:
           version: '1'
           arch: x64
       - uses: julia-actions/cache@v3
+        with:
+          delete-old-caches: 'false'
       - name: Test benchmark comparison
         run: julia --startup-file=no benchmark/compare_tests.jl
       - name: Run benchmarks (current vs master)
@@ -315,6 +328,8 @@ jobs:
           version: '1'
           arch: x64
       - uses: julia-actions/cache@v3
+        with:
+          delete-old-caches: 'false'
       - name: Run benchmarks (current vs master, Distributed)
         run: julia --color=yes benchmark/ci.jl
       - name: Write job summary
@@ -376,6 +391,8 @@ jobs:
           version: '1'
           arch: x64
       - uses: julia-actions/cache@v3
+        with:
+          delete-old-caches: 'false'
       - name: Run benchmarks (current vs master, MPI)
         run: julia --color=yes benchmark/ci.jl
       - name: Write job summary
@@ -460,6 +477,8 @@ jobs:
           include-all-prereleases: ${{ matrix.version == '1.14' }}
           arch: x64
       - uses: julia-actions/cache@v3
+        with:
+          delete-old-caches: 'false'
       # test/mpi/env pulls MPI (MPICH_jll by default) plus the checked-out Dagger;
       # no system MPI installation is required. We `develop` the checkout rather
       # than relying on the `[sources]` entry because `[sources]` is a Julia 1.11+
@@ -475,7 +494,7 @@ jobs:
         if: matrix.coverage
         with:
           files: lcov.info
-          token: ${{ secrets.CODECOV_TOKEN }}
+          token: ${{ github.event_name == 'push' && secrets.CODECOV_TOKEN || '' }}
           fail_ci_if_error: false
 
   mpi-opencl:
@@ -498,6 +517,8 @@ jobs:
           version: '1.11'
           arch: x64
       - uses: julia-actions/cache@v3
+        with:
+          delete-old-caches: 'false'
       - name: Instantiate OpenCL MPI environment
         run: julia --project=test/openclenv -e 'using Pkg; Pkg.develop([PackageSpec(path=pwd()), PackageSpec(path="lib/TimespanLogging")]); Pkg.instantiate()'
       - name: Run OpenCL MPI tests

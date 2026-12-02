@@ -8,7 +8,6 @@ on:
   pull_request:
 
 permissions:
-  actions: write
   contents: read
 
 jobs:
@@ -16,14 +15,18 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: julia-actions/setup-julia@latest
         with:
           version: '1'
       - uses: julia-actions/cache@v3
+        with:
+          delete-old-caches: 'false'
       - name: Install dependencies
         run: julia --project=docs/ -e 'using Pkg; Pkg.instantiate()'
       - name: Build and deploy
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }} # For authentication with GitHub Actions token
-          DOCUMENTER_KEY: ${{ secrets.DOCUMENTER_KEY }} # For authentication with SSH deploy key
+          DOCUMENTER_KEY: ${{ github.event_name == 'push' && secrets.DOCUMENTER_KEY || '' }}
         run: julia --threads=auto --project=docs/ docs/make.jl
