@@ -195,6 +195,16 @@ end
     MPI.Barrier(comm)
 end
 
+@testset "Every rank sees every thread of every rank (nothing baked in by precompilation)" begin
+    mpi_procs_seen = filter(p -> p isa MPIExt.MPIProcessor, collect(Dagger.compatible_processors()))
+    @test length(mpi_procs_seen) == nranks * Threads.nthreads(:default)
+    @test !MPIExt.mpi_launched(Dict{String,String}())
+    for key in ("PMI_SIZE", "PMIX_NAMESPACE", "OMPI_COMM_WORLD_SIZE", "MPI_LOCALNRANKS",
+                "PALS_RANKID", "ALPS_APP_PE", "SLURM_PROCID", "I_MPI_HYDRA_BOOTSTRAP")
+        @test MPIExt.mpi_launched(Dict(key => "1"))
+    end
+end
+
 include("spawn.jl")
 include("rank_local.jl")
 include("noaliasing_args.jl")
