@@ -73,3 +73,20 @@ four checks over flat/hierarchical scheduling with one Distributed worker, and
 four checks per rank with two MPI ranks. The same deeply warmed flat-region
 allocation probe measured 1013 allocations / 58288 bytes (previous dev 1017 /
 58144), minimum of five runs after ten warmups and GC.
+
+## Final MPI key validation
+
+Source-loaded core and extension descriptors now hash their logical fields with
+stable layer salts. Generated element-type tags preserve distinctions without
+allocating on the runtime path. The final focused probe passed 94 identity/key
+checks per rank and dense deferred copyback under both flat and hierarchical
+scheduling (six checks on the owner rank, four on the peer). The dev inventory
+omits Anna's FieldAliasing type, which this branch does not introduce.
+
+A controlled comparison of the same deeply warmed flat-region microprobe with
+compiled modules disabled on both revisions measured 1026 allocations / 58704
+bytes at `0760b485` and 1019 / 58512 after the structural hash changes (ten
+warmups, GC, minimum five runs). An earlier existing-cache run reported
+2989 / 171816 and did not reproduce under matched loading conditions; it is not
+evidence of a hash regression. Barnes-Hut timing results remain tied to their
+recorded commit and loading configuration.

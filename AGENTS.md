@@ -2302,3 +2302,14 @@ message limits.
     remote owners and protect borrowed slots, then retire the epoch before
     planning resumes. The regression checks the original error, the contents
     of earlier and accepted writes, and the next successful region.
+
+194. **AliasingWrapper treats its cached hash as equality, so type tags are semantic.**
+    Stable MPI hashes must cover the descriptor's fields and preserve element-type
+    distinctions. Dropping a strided/triangular/diagonal descriptor's element type
+    would deliberately collide same-width types and make their wrappers equal.
+    Hash stable fully qualified type identities once during specialization, not
+    through rank-local DataType object hashes or repeated formatting on the hot
+    path. Source-loaded MPI tests must cover local/many spans and remainder keys,
+    not just Chunk and reference handles: those nested keys also reach copy-order
+    diagnostics and dependency bookkeeping. Check nonzero hash seeds and different
+    modules, parameters, and same-width element types.
