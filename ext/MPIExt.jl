@@ -4973,24 +4973,6 @@ function mpi_launched(env=ENV)
     prefixes = ("PMI_", "PMIX_", "OMPI_", "MPI_LOCAL", "PALS_", "ALPS_", "SLURM_", "I_MPI_")
     return any(k -> any(prefix -> startswith(k, prefix), prefixes), keys(env))
 end
-@compile_workload begin
-    if mpi_launched()
-        @warn "MPIExt precompile workload skipped: precompiling under an MPI launcher"
-    else
-        try
-            try
-                mpi_precompile_workload()
-            finally
-                # A failed region can leave the scheduler running too.
-                if Dagger.Sch.EAGER_STATE[] !== nothing
-                    Dagger.shutdown_precompile_workload!()
-                end
-            end
-        catch err
-            @warn "MPIExt precompile workload skipped" exception=err
-        end
-    end
-end
 
 # ------------------------------------------------------------------------------------------------------------------------------------------
 # Owner-computes transport (src/owner_computes.jl).  One progress task polls every outstanding tile request; a sender or receiver only waits on an Event.
@@ -5207,5 +5189,25 @@ end
 Dagger.tile_barrier(t::MPITileTransport) = tile_wait_request!(MPI.Ibarrier(t.comm))
 
 
+
+# Run only after transport registries and methods used by finalization exist.
+@compile_workload begin
+    if mpi_launched()
+        @warn "MPIExt precompile workload skipped: precompiling under an MPI launcher"
+    else
+        try
+            try
+                mpi_precompile_workload()
+            finally
+                # A failed region can leave the scheduler running too.
+                if Dagger.Sch.EAGER_STATE[] !== nothing
+                    Dagger.shutdown_precompile_workload!()
+                end
+            end
+        catch err
+            @warn "MPIExt precompile workload skipped" exception=err
+        end
+    end
+end
 
 end # module MPIExt
