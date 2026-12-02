@@ -201,6 +201,7 @@ include("nonconcrete_fields.jl")
 include("bulk.jl")
 include("rebalance.jl")
 include("free_threads.jl")
+include("relay.jl")
 
 @testset "Datadeps" begin
 

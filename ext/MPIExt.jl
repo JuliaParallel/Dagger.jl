@@ -1667,7 +1667,7 @@ const BCAST_RELAY_HEARTBEAT_ITERS = 1000
 # forward the raw bytes to this rank's tree children, then deliver the payload.
 # Forwarding is NOT gated by datadeps task dispatch — that is what breaks the
 # forwarder wait-cycle.
-function bcast_relay_loop(state::BcastState)
+function bcast_relay_loop(state::BcastState, spin_iters::Int=BCAST_RELAY_SPIN_ITERS)
     comm = state.bcast_comm
     rank = MPI.Comm_rank(comm)
     sz = MPI.Comm_size(comm)
@@ -1683,7 +1683,7 @@ function bcast_relay_loop(state::BcastState)
             got, msg, stat = MPI.Improbe(MPI.ANY_SOURCE, MPI.ANY_TAG, comm, MPI.Status)
             if !got
                 idle += 1
-                if idle <= BCAST_RELAY_SPIN_ITERS || !may_backoff
+                if idle <= spin_iters || !may_backoff
                     yield()
                 else
                     # N.B. `Libc.systemsleep`, not `sleep`: `sleep` parks the
@@ -1735,8 +1735,25 @@ function start_bcast_relay!(accel_comm::MPI.Comm)
     lock(BCAST_STATES) do states
         states[accel_comm] = state
     end
-    t = Task(() -> bcast_relay_loop(state))
-    t.sticky = false
+    # The relay is a polling loop that keeps a thread busy. From 4 default threads on it is migratable: a
+    # `Task` made on a thread-bound task (the driver, once Distributed has used `@async`) starts on its
+    # creator's thread even with `sticky = false`, and a driver parked in a blocking MPI call (an
+    # `MPI.Allgather` or `Barrier` in user code) would then stop it from forwarding the broadcasts the other
+    # ranks wait for: a cross-rank cycle that hung the full MPI suite across two nodes. Below 4 threads a
+    # migratable relay competes with the tasks for the only free thread and hung the delegation test at
+    # 4 ranks x 2 threads, so there it keeps the creator's thread.
+    migratable = Threads.nthreads(:default) >= 4
+    # A migratable relay that spins on `yield()` wakes another thread with every call (the task goes back to
+    # the shared queue), which keeps most of a rank's threads out of sleep; it sleeps between probes at once.
+    # One that stays on the driver's thread shares that thread and must yield to the tasks there.
+    spin_iters = migratable ? 0 : BCAST_RELAY_SPIN_ITERS
+    t = Task(() -> bcast_relay_loop(state, spin_iters))
+    Dagger.clear_task_scope!(t)
+    if migratable
+        Dagger.set_task_migratable!(t)
+    else
+        t.sticky = false
+    end
     schedule(t)
     Dagger.Sch.errormonitor_tracked("mpi_bcast_relay", t)
     state.relay = t
