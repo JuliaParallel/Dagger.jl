@@ -31,6 +31,7 @@ tests = [
     ("Mutation", "mutation.jl"),
     ("Task Queues", "task-queues.jl"),
     ("Task Affinity", "task-affinity.jl"),
+    ("Thread Pinning", "threadpinning.jl"),
     ("Datadeps", "datadeps.jl"),
     ("Streaming", "streaming.jl"),
     ("Domain Utilities", "domain.jl"),
@@ -242,12 +243,13 @@ end
 using Dagger
 const Distributed = parentmodule(Dagger.myid)
 using .Distributed
+include("worker_setup.jl")
 if additional_workers > 0
     # We put this inside a branch because addprocs() takes a minimum of 1s to
     # complete even if doing nothing, which is annoying.
     # Pkg.test runs in a temporary project containing the test-only backends.
     # Workers must use that same resolution, rather than the repository project.
-    addprocs(additional_workers; exeflags=`--project=$(Base.active_project()) -t $worker_threads`)
+    add_test_workers(Distributed, additional_workers; threads=worker_threads)
 end
 
 include("imports.jl")
