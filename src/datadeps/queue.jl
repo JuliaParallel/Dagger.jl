@@ -92,6 +92,7 @@ function spawn_datadeps(f::Base.Callable; static::Bool=true,
             # aliasing info from Phase 1, from every slot, and from the write-back
             # epilogue, and each answer costs a round-trip to the owner.
             with(CHUNK_AINFO_MEMO => ChunkAinfoMemo()) do
+                owner_computes_region!(queue) && return
                 distribute_timed_region!(queue, hierarchical)
             end
         end

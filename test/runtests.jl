@@ -28,6 +28,8 @@ tests = [
     ("Two-choices Placement", "two-choices.jl"),
     ("Local Fast Path", "local-fastpath.jl"),
     ("Collectives", "collectives.jl"),
+    ("Owner-Computes", "owner_computes.jl"),
+    ("Owner-Computes Regions", "datadeps_owner_computes.jl"),
     ("Processor Grids", "procgrid.jl"),
     ("Memory Spaces", "memory-spaces.jl"),
     ("Interval Tree", "interval_tree.jl"),

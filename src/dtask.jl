@@ -89,6 +89,10 @@ mutable struct DTask
     DTask(uid, future, metadata) = new(uid, future, metadata, nothing, -1, -1, nothing)
 end
 
+"The `stub` of a task that ran on the owner-computes path (a lowered `spawn_datadeps` region): there is no Thunk, and the result lives on rank `rank`."
+struct TileStub
+    rank::Int
+end
 const EagerThunk = DTask
 
 # A DTask is an ownership handle, not an inline copy of its result. In
@@ -169,7 +173,19 @@ function Base.show(io::IO, t::DTask)
     print(io, "DTask ($status)")
 end
 istask(t::DTask) = true
+_tile_rethrow_syncdep(error) = throw(error)
 function Base.convert(::Type{ThunkSyncdep}, task::Dagger.DTask)
+    if task.stub isa TileStub
+        # Lowered tasks have completed futures but no scheduler thunk. Success
+        # needs no edge. A failed ordinary proxy preserves normal syncdep
+        # semantics: construction succeeds and the later dependent fails.
+        try
+            fetch(task; move_value=false, unwrap=false)
+        catch error
+            return ThunkSyncdep(spawn(_tile_rethrow_syncdep, error))
+        end
+        return ThunkSyncdep()
+    end
     return ThunkSyncdep(ThunkID(task.uid, isdefined(task, :thunk_ref) ? task.thunk_ref : nothing))
 end
 ThunkSyncdep(task::DTask) = convert(ThunkSyncdep, task)
