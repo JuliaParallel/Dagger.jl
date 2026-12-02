@@ -2838,12 +2838,18 @@ end
             # Built on the driver so every value has to cross to the worker.
             vals = [Dagger.@spawn(scope=Dagger.scope(worker=1), mkv(i)) for i in 1:P]
             outs = [zeros(2) for _ in 1:P]
-            logs = with_logs() do
-                Dagger.spawn_datadeps() do
-                    for i in 1:P
-                        Dagger.@spawn scope=Dagger.scope(worker=w) idless_check!(Dagger.InOut(outs[i]), vals[i], i)
+            old_reuse = Dagger.DATADEPS_SLOT_REUSE[]
+            Dagger.DATADEPS_SLOT_REUSE[] = false
+            logs = try
+                with_logs() do
+                    Dagger.spawn_datadeps() do
+                        for i in 1:P
+                            Dagger.@spawn scope=Dagger.scope(worker=w) idless_check!(Dagger.InOut(outs[i]), vals[i], i)
+                        end
                     end
                 end
+            finally
+                Dagger.DATADEPS_SLOT_REUSE[] = old_reuse
             end
             @test all(o -> o[1] == 0.0, outs)
             @test [Int(o[2]) for o in outs] == collect(1:P)
@@ -3289,8 +3295,8 @@ end
         Dagger.DTaskSpec((Dagger.TypedArgument(1, identity),), Dagger.Options()), task)
     dependencies(ws) = [Dagger.HierarchicalTaskInfo(w, true, false) for w in ws]
     metas = Dagger.HierarchicalTaskMeta[
-        Dagger.HierarchicalTaskMeta(pair, nothing, true, true, dependencies(expected[1:3]), Int[]),
-        Dagger.HierarchicalTaskMeta(pair, nothing, true, true, dependencies(expected[[1, 4, 2, 5]]), Int[]),
+        Dagger.HierarchicalTaskMeta(pair, nothing, true, true, dependencies(expected[1:3]), Int[], false, false),
+        Dagger.HierarchicalTaskMeta(pair, nothing, true, true, dependencies(expected[[1, 4, 2, 5]]), Int[], false, false),
     ]
     ordered = @inferred Dagger.ordered_aliasing_args(unique_args, metas)
     @test ordered == expected
