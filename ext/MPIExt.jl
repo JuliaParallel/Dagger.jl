@@ -3047,7 +3047,7 @@ function gate_release!(g::RankGate)
 end
 
 # `execute!` of the rank's own processor, through the gate when it is on
-@inline function mpi_gated_mpi_execute_inner(proc, f, args...; kwargs...)
+@inline function mpi_gated_execute!(proc, f, args...; kwargs...)
     gate = MPI_RANK_GATE[]
     gate === nothing && return mpi_execute_inner(proc, f, args...; kwargs...)
     return mpi_gated_execute!(gate, proc, f, args...; kwargs...)

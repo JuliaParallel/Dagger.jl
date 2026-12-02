@@ -1915,7 +1915,8 @@ proc_has_occupancy(proc_occupancy, task_occupancy) =
 # The head of `queue` if `to_proc` may run it and has room for it; the caller holds the lock
 function steal_from_queue!(queue, to_proc, proc_occupancy_cached, queued_counter)
     length(queue) == 0 && return nothing
-    task, occupancy = first(queue)
+    task, key = first(queue)
+    occupancy = key.occupancy
     scope = task.scope::Dagger.AbstractScope
     accel = something((task.options::Options).acceleration, Dagger.DistributedAcceleration())
     if Dagger.proc_in_scope(to_proc, scope) && Dagger.accel_matches_proc(accel, to_proc) &&
