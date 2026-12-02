@@ -1,6 +1,14 @@
-using .Mux
+module DaggerMuxExt
 
-function serve_gantt(svg_path, prof_path; port=8000, delay=5)
+@static if isdefined(Base, :get_extension)
+    using Mux
+else
+    using ..Mux
+end
+
+using Dagger
+
+function Dagger.serve_gantt(svg_path, prof_path; port=8000, delay=5)
     # Setup Mux app
     @app gantt_app = (
         Mux.defaults,
@@ -65,3 +73,5 @@ function serve_gantt(svg_path, prof_path; port=8000, delay=5)
         end
     end
 end
+
+end # module DaggerMuxExt

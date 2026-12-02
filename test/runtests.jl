@@ -25,6 +25,7 @@ tests = [
     ("Processor Grids", "procgrid.jl"),
     ("Memory Spaces", "memory-spaces.jl"),
     ("Logging", "logging.jl"),
+    ("Optional Gantt Entry Points", "optional-gantt.jl"),
     ("Checkpointing", "checkpoint.jl"),
     ("Scopes", "scopes.jl"),
     ("Options", "options.jl"),

@@ -29,6 +29,10 @@ TimespanLogging = "a526e669-04d3-4846-9525-c66122c55f63"
 UUIDs = "cf7118a7-6976-5b1a-9a39-7adc72f591a4"
 
 [weakdeps]
+FFMPEG = "c87230d0-a227-11e9-1b43-d7ebe4e7570a"
+Luxor = "ae8d54c2-7ccd-5906-9d76-62fc9837b5bc"
+Mux = "a975b10e-0019-58db-a62f-e48ff68538c9"
+ProfileSVG = "132c30aa-f267-4189-9183-c8a63c7e05e6"
 AMDGPU = "21141c5a-9bdb-4563-92ae-f87d6854732e"
 AbstractFFTs = "621f4979-c628-5d54-868e-fcf4e3e8185c"
 AlgebraicMultigrid = "2169fc97-5a83-5252-b627-83903c6c433c"
@@ -54,6 +58,10 @@ SparseArrays = "2f01184e-e22b-5df5-ae63-d93ebab69eaf"
 oneAPI = "8f75cd03-7ff8-4ecb-9b8f-daf728133b1b"
 
 [extensions]
+DaggerFFMPEGExt = "FFMPEG"
+DaggerLuxorExt = ["Colors", "Luxor"]
+DaggerMuxExt = "Mux"
+DaggerProfileSVGExt = "ProfileSVG"
 AbstractFFTsExt = "AbstractFFTs"
 AlgebraicMultigridExt = ["AlgebraicMultigrid", "SparseArrays"]
 CUDAExt = "CUDA"
@@ -84,6 +92,10 @@ ROCSparseArraysExt = ["AMDGPU", "SparseArrays"]
 SparseArraysExt = "SparseArrays"
 
 [compat]
+FFMPEG = "0.4"
+Luxor = "3"
+Mux = "1"
+ProfileSVG = "0.2"
 AMDGPU = "1, 2"
 AbstractFFTs = "1.5.0"
 Adapt = "4"
