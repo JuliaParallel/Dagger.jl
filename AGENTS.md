@@ -1253,3 +1253,13 @@ this section verbatim). Each entry is one bullet starting with `- `.
     A launcher can therefore be instrumented while the extension exercised by
     every rank reports zero hits. Forward the enabled mode/path and merge the
     PID-qualified rank reports.
+    
+113. **Threaded test RPCs need ready peer connections.** Julia 1.11's stdlib
+    `Distributed` creates its lazy peer condition on the worker's initial
+    thread; the first peer RPC from another thread can throw `lock must be
+    held`. Start test workers with the supported `lazy=false` option and
+    exercise their first peer RPC before other tests warm it. This configures
+    the fixture; the cold lazy path remains an upstream stdlib issue, and
+    production transport defaults must stay unchanged. Every test worker addition
+    must use the same setting: both transports reject mixing lazy and eager
+    workers in one cluster.

@@ -35,7 +35,7 @@
         d = delayed(kill_func)(b, c)
         @test collect(d) == 6
 
-        addprocs(2)
+        add_test_workers(Distributed, 2)
         using Dagger
         setup_funcs(workers() |> last)
 
@@ -44,7 +44,7 @@
         c = delayed(kill_func)(a, b)
         @test collect(c) == 6
 
-        addprocs(2)
+        add_test_workers(Distributed, 2)
         using Dagger
         setup_funcs(workers() |> last)
 
@@ -56,7 +56,7 @@
         c = delayed(kill_func)(b1, b2)
         @test collect(c) == 8
 
-        addprocs(2)
+        add_test_workers(Distributed, 2)
         using Dagger
         setup_funcs(workers() |> last)
 
@@ -66,7 +66,7 @@
         d = delayed(kill_func)(b, c)
         @test_throws AssertionError collect(d; options=Dagger.Sch.SchedulerOptions(single=first(workers())))
 
-        addprocs(1)
+        add_test_workers(Distributed, 1)
         using Dagger
         setup_funcs(workers() |> last)
     end
