@@ -1158,12 +1158,12 @@ end
     # nothing to keep them there and spreads the two tasks over both processes.
     if nprocs() > 1
         w = last(workers())
-        tiles = [Dagger.@spawn scope=Dagger.ExactScope(Dagger.ThreadProc(w, 1)) zeros(1024, 1024)
+        tiles = [Dagger.@spawn scope=Dagger.ExactScope(Dagger.first_thread_proc(w)) zeros(1024, 1024)
                  for _ in 1:2]
         foreach(wait, tiles)
         # An explicit scope: with workers present the driver's processors are
         # not in the default scope, and both processes must be candidates.
-        procs2 = Dagger.Processor[Dagger.ThreadProc(1, 1), Dagger.ThreadProc(w, 1)]
+        procs2 = Dagger.Processor[Dagger.first_thread_proc(1), Dagger.first_thread_proc(w)]
         both = Dagger.UnionScope(map(Dagger.ExactScope, procs2))
         dag_spec, _, snap = _capture_dag(() -> Dagger.spawn_datadeps() do
             for t in tiles
