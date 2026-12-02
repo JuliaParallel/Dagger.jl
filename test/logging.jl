@@ -1,6 +1,56 @@
 import TimespanLogging
 import TimespanLogging: Timespan, Event, Events, LocalEventLog, MultiEventLog
 import Colors, GraphViz, DataFrames, Plots, JSON3
+
+@testset "GraphViz simple DOT delimiters" begin
+    logs = Timespan[]
+    upstream = Thunk(identity, Dagger.Argument(1, [1, 2]))
+    task = Thunk(identity, Dagger.Argument(1, upstream))
+    for args in ((logs,), (task,), (task, logs))
+        io = IOBuffer()
+        Dagger.show_logs(io, args..., :graphviz_simple)
+        output = String(take!(io))
+        @test startswith(output, "strict digraph {")
+        @test endswith(output, "}\n")
+    end
+    io = IOBuffer()
+    Dagger.show_logs(io, task, :graphviz_simple)
+    output = String(take!(io))
+    @test occursin("n_$(upstream.id) [label=", output)
+    @test occursin("n_$(task.id) [label=", output)
+    @test occursin("n_$(upstream.id) -> n_$(task.id)", output)
+
+    chunk_task = Thunk(identity, Dagger.Argument(1, Dagger.tochunk([1, 2])))
+    io = IOBuffer()
+    Dagger.show_logs(io, chunk_task, :graphviz_simple)
+    output = String(take!(io))
+    @test occursin("n_arg_1_to_$(chunk_task.id) [label=", output)
+    @test occursin("n_arg_1_to_$(chunk_task.id) -> n_$(chunk_task.id)", output)
+end
+@testset "GraphViz simple legacy and typed move events" begin
+    tsl = Dagger.TimespanLogging
+    proc = Dagger.ThreadProc(1, 1)
+    gc = Base.gc_num()
+    gc_diff = Base.GC_Diff(gc, gc)
+    prof = tsl.ProfilerResult(UInt[], Dict{UInt64,Vector{Base.StackTraces.StackFrame}}(), UInt[])
+    compute = Timespan(:compute, (;thunk_id=1, processor=proc), (;f=identity),
+                       UInt64(10), UInt64(20), gc_diff, prof)
+    legacy = Timespan(:move, (;thunk_id=1, id=-1), (;f=identity, arg=[1,2]),
+                      UInt64(1), UInt64(2), gc_diff, prof)
+    current = Timespan(:move, (;thunk_id=1, id=nothing, position=Dagger.ArgPosition(true, 1, :NULL)),
+                       (;data=[1,2]), UInt64(1), UInt64(2), gc_diff, prof)
+    keyword = Timespan(:move, (;thunk_id=1, id=nothing, position=Dagger.ArgPosition(false, 0, :kw)),
+                       (;data=nothing), UInt64(3), UInt64(4), gc_diff, prof)
+    task = Thunk(identity, Dagger.Argument(1, [1,2]), Dagger.Argument(:kw, nothing); id=1)
+    for move in (legacy, current, keyword), args in ((Timespan[compute, move],), (task, Timespan[compute, move]))
+        io = IOBuffer()
+        Dagger.show_logs(io, args..., :graphviz_simple)
+        output = String(take!(io))
+        @test endswith(output, "}\n")
+        @test occursin("Move:", output)
+    end
+end
+
 #=
 if Sys.islinux()
     import LinuxPerf

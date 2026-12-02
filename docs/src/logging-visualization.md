@@ -27,6 +27,30 @@ Built-in rendering support exists for:
 - `render_logs(logs, :graphviz)` to generate a graph diagram of executed tasks and their dependencies (requires `GraphViz.jl` to be loaded)
 - `render_logs(logs, :plots_gantt)` to generate a Gantt chart of task execution across all processors (requires `Plots.jl` and `DataFrames.jl` to be loaded)
 
+### DOT graphs from captured spans
+
+The `:graphviz_simple` renderer accepts a `Vector{TimespanLogging.Timespan}`
+from a `LocalEventLog`. Load `Colors` to enable it, and set `times_digits` to
+choose the number of decimal places shown in task and transfer durations:
+
+```julia
+using Dagger, Colors, TimespanLogging
+
+sink = TimespanLogging.LocalEventLog()
+ctx = Dagger.Context()
+ctx.log_sink = sink
+Dagger.collect(ctx, Dagger.delayed(sum)([1, 2, 3]))
+spans = TimespanLogging.get_logs!(sink)
+open("tasks.dot", "w") do io
+    Dagger.show_logs(io, spans, :graphviz_simple; times_digits=2)
+end
+```
+
+This renderer also accepts a legacy `Thunk` plan. A `DTask` alone is rejected,
+since upstream task references can disappear after execution; capture spans
+instead. The consumer dictionary from `Dagger.fetch_logs!` is accepted by the
+separate `:graphviz` renderer described above.
+
 ### Text summaries with show_logs(..., :summary)
 
 The `:summary` mode prints, for every event category (`:compute`, `:move`,
