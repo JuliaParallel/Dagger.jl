@@ -1657,6 +1657,16 @@ include("field_deps_defs.jl")
 end
 
 include("noaliasing_defs.jl")
+@testset "Private by-value slots cannot be reused" begin
+    private = Dagger.ArgumentWrapper(Dagger.tochunk(noalias_tiles(8)), identity)
+    ordinary = Dagger.ArgumentWrapper(Dagger.tochunk(zeros(8)), identity)
+    infos = Dict(private => Dagger.AliasingWrapper(Dagger.NoAliasing()),
+                 ordinary => Dagger.AliasingWrapper(Dagger.aliasing(ordinary.arg)))
+    @test isempty(Dagger.slot_reuse_eligible_args((private,)))
+    eligible = Dagger.slot_reuse_eligible_args((private, ordinary), infos)
+    @test !(Dagger._identity_hash(private.arg) in eligible)
+    @test Dagger._identity_hash(ordinary.arg) in eligible
+end
 @testset "Bounded escaped-storage inspection" test_noaliasing_retention_budget()
 @testset "Pending handles retain escaped storage" test_noaliasing_pending_handles()
 

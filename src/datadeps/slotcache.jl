@@ -123,12 +123,18 @@ The result is keyed by `_identity_hash` rather than by object identity because
 the same argument reaches slot generation as a re-derived `Chunk`, and because
 these hashes are what the cache itself is keyed on.
 """
-function slot_reuse_eligible_args(arg_ws)
+function slot_reuse_eligible_args(arg_ws, arg_to_ainfo=nothing)
     eligible = Set{UInt}()
     partial = Set{UInt}()
     for arg_w in arg_ws
         h = _identity_hash(arg_w.arg)
-        push!(arg_w.dep_mod === identity ? eligible : partial, h)
+        if arg_w.dep_mod === identity
+            ainfo = arg_to_ainfo === nothing ? aliasing(arg_w.arg, identity) : arg_to_ainfo[arg_w].inner
+            # Private by-value copies have no dependency-ordered refresh.
+            describes_memory(ainfo)::Bool && push!(eligible, h)
+        else
+            push!(partial, h)
+        end
     end
     setdiff!(eligible, partial)
     return eligible

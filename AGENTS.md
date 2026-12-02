@@ -2288,3 +2288,13 @@ message limits.
     memory-space/ref hashes. Exercise hashes with a nonzero seed as well as
     the default seed, and retain a control that rejects different logical
     processors. A precompiled extension can hide the problem.
+
+193. **Metadata-only slot shortcuts still need the aliasing contract.** A dense
+    isbits array can override `aliasing` to describe no memory. It is then a
+    read-only by-value input: direct uninitialized allocation leaves bytes
+    nobody will fill, and cross-region slot reuse leaves stale bytes nobody
+    will refresh. Match `move_rewrap`'s `describes_memory` check on the direct
+    path and derive reuse eligibility from the already-computed aliasing map.
+    Build that map first; asking each argument again can add owner RPCs or
+    unordered MPI collectives. Check actual payload contents, escaped results
+    and region-end frees, not just whether a slot was allocated.

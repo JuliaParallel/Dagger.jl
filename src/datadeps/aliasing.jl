@@ -2214,6 +2214,9 @@ function direct_uninit_slot(::DistributedAcceleration, data::Chunk, from_proc, t
     dom isa ArrayDomain || return nothing
     header = map(length, dom.indexes)
     header isa alloc_header_type(T_dest) || return nothing
+    # A memoryless argument is passed by value, with no later copy task to
+    # fill an uninitialized slot. Match move_rewrap's allocation contract.
+    describes_memory(aliasing(data, identity))::Bool || return nothing
     return T_dest, header
 end
 

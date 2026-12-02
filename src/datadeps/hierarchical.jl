@@ -2498,12 +2498,12 @@ function _distribute_tasks_hierarchical!(queue::DataDepsTaskQueue,
                                          ddctx::DataDepsContext)
     # Phase 1: Collect arguments and compute aliasing in parallel
     task_metas, unique_arg_ws = @hier_phase prescan collect_aliased_args(seen_tasks)
-    slot_region = SLOT_REUSE_REGION[]
-    if slot_region !== nothing
-        union!(slot_region.eligible, slot_reuse_eligible_args(keys(unique_arg_ws)))
-    end
     _lookup, ainfos_overlaps, arg_to_ainfo =
         @hier_phase aliasing build_aliasing_parallel(unique_arg_ws, task_metas)
+    slot_region = SLOT_REUSE_REGION[]
+    if slot_region !== nothing
+        union!(slot_region.eligible, slot_reuse_eligible_args(keys(unique_arg_ws), arg_to_ainfo))
+    end
 
     # Phase 2: Build dependency DAG
     dag = @hier_phase dag build_dependency_dag(task_metas, arg_to_ainfo, ainfos_overlaps)
