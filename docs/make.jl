@@ -4,6 +4,9 @@ const PlotsExt = something(Base.get_extension(Dagger, :PlotsExt))
 using Documenter
 import Documenter.Remotes: GitHub
 
+include("literate.jl")
+literate_examples()
+
 makedocs(;
     modules = [Dagger, TimespanLogging, DaggerWebDash, GraphVizExt, PlotsExt],
     authors = "JuliaParallel and contributors",
@@ -49,6 +52,7 @@ makedocs(;
         "Benchmarking" => "benchmarking.md",
         "Dynamic Scheduler Control" => "dynamic.md",
         "Scheduler Internals" => "scheduler-internals.md",
+        "Examples" => example_pages(),
         "Dagger API" => [
             "Types" => "api-dagger/types.md",
             "Functions and Macros" => "api-dagger/functions.md",
