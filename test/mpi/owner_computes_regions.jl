@@ -85,6 +85,25 @@ Dagger.owner_computes_kernel_safe(::typeof(mpi_region_copy!)) = true
         vals = [fetch(t) for t in ts]
         @test all(==(2.0 * 16 * 16), vals)                                  # the same value on every rank, whichever rank ran the task
         @test fetch(Dagger.@spawn (x -> x + 1)(ts[end])) == 2.0 * 16 * 16 + 1
+        # A lowered result is still transported from its owner when elision is enabled.
+        old_checks = MPIExt.CHECK_UNIFORMITY[]
+        old_elide = Dagger.ELIDE_FOREIGN_TASKS[]
+        try
+            Dagger.check_uniformity!(false)
+            Dagger.elide_foreign_tasks!(true)
+            producer = ts[end]
+            target = mod(producer.stub.rank + 1, nranks)
+            consumer = Dagger.@spawn scope=Dagger.scope(mpi_rank=target) return_type=Float64 identity(producer)
+            # Catch a dropped source send before entering the collective fetch.
+            may_fetch = MPI.Allreduce(Int(rank != producer.stub.rank || consumer.stub === nothing), MPI.MIN, comm)
+            @test may_fetch == 1
+            if may_fetch == 1
+                @test fetch(consumer) == 512.0
+            end
+        finally
+            Dagger.elide_foreign_tasks!(old_elide)
+            Dagger.check_uniformity!(old_checks)
+        end
         Dagger.owner_computes_regions!(false)
         # a failing kernel inside a lowered region reaches the caller on EVERY rank, and nobody hangs
         Dagger.owner_computes_regions!(true)
