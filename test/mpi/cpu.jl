@@ -55,6 +55,7 @@ const rank = MPI.Comm_rank(comm)
 const nranks = MPI.Comm_size(comm)
 const accel = Dagger.current_acceleration()
 
+include("stable_identity.jl")
 include("broadcast.jl")
 include("receive.jl")
 

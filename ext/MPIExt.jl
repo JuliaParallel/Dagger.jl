@@ -532,7 +532,7 @@ end
 ProcessScope(p::MPIOSProc) = ProcessScope(myid())
 
 function check_uniform(proc::MPIOSProc, original=proc)
-    return check_uniform(hash(MPIOSProc), original) &&
+    return check_uniform(UInt(1), original) &&
            check_uniform(proc.rank, original)
 end
 
@@ -652,7 +652,7 @@ proc_in_scope(proc::MPIProcessor, scope::MPIProcessScope) =
     proc.comm == scope.comm && proc.rank == scope.rank
 
 function check_uniform(proc::MPIProcessor, original=proc)
-    return check_uniform(hash(MPIProcessor), original) &&
+    return check_uniform(UInt(2), original) &&
            check_uniform(proc.rank, original) &&
            # Compare the logical identity (kind + ordinal), not the raw struct:
            # device handles/UUIDs of GPU processors are rank-local
@@ -757,7 +757,7 @@ end
 # uniformity check on a collection of spaces (hash of a Vector{MemorySpace}) report
 # divergence between ranks that agree. `==` still distinguishes communicators.
 Base.hash(space::MPIMemorySpace, h::UInt=UInt(0)) =
-    hash(space.innerSpace, hash(space.rank, hash(MPIMemorySpace, h)))
+    hash(space.innerSpace, hash(space.rank, hash(:MPIMemorySpace, h)))
 
 function check_uniform(space::MPIMemorySpace, original=space)
     return check_uniform(space.rank, original) &&
@@ -875,7 +875,7 @@ struct MPIRefID
     end
 end
 Base.hash(id::MPIRefID, h::UInt=UInt(0)) =
-    hash(id.tid, hash(id.generic, hash(id.id, hash(MPIRefID, h))))
+    hash(id.tid, hash(id.generic, hash(id.id, hash(:MPIRefID, h))))
 
 function check_uniform(ref::MPIRefID, original=ref)
     return check_uniform(ref.tid, original) &&
@@ -1067,7 +1067,7 @@ mutable struct MPIRef
     owner_elision::Union{OwnerElisionState,Nothing}
 end
 MPIRef(comm, rank, size, innerRef, id) = MPIRef(comm, rank, size, innerRef, id, nothing)
-Base.hash(ref::MPIRef, h::UInt=UInt(0)) = hash(ref.rank, hash(ref.id, hash(MPIRef, h)))
+Base.hash(ref::MPIRef, h::UInt=UInt(0)) = hash(ref.rank, hash(ref.id, hash(:MPIRef, h)))
 root_worker_id(ref::MPIRef) = myid()
 
 function check_uniform(ref::MPIRef, original=ref)
