@@ -155,4 +155,7 @@ with_acceleration
 ## MPI Scheduling Functions
 ```@docs
 mpi_rank_gate!
+enable_delegation!
+disable_delegation!
+delegation_stats
 ```

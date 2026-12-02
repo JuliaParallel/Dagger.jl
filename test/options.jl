@@ -101,7 +101,7 @@ Dagger.default_option(::Val{:priority}, ::Type{typeof(priority_default_target)},
         @test Dagger.populate_defaults!(Dagger.Options(), sig).priority === expected
         @test Dagger.populate_defaults!(Dagger.Options(; priority=7), sig).priority === 7
         memo = Dagger.memo_for(Dagger.SIGNATURE_DEFAULT_MEMO[], sig)
-        @test length(memo.vals) == 25 && memo.vals[25] === expected
+        @test length(memo.vals) == 26 && memo.vals[25] === expected
     end
     # Defaults belong to each call's signature, including after an Options reset.
     pooled = Dagger.take_options!(; priority=7)
@@ -122,6 +122,48 @@ Dagger.default_option(::Val{:priority}, ::Type{typeof(priority_default_target)},
     @test fetch(Dagger.@spawn scope=sc priority_default_target("none")) === nothing
     @test Dagger.with_options(; priority=-2) do
         fetch(Dagger.@spawn scope=sc priority_default_target(1)) === -2
+    end
+end
+
+lend_default_target(x; ignored=nothing) = Dagger.get_tls().task_spec.options.lend
+Dagger.@option :lend lend_default_target(Integer) = true
+Dagger.default_option(::Val{:lend}, ::Type{typeof(lend_default_target)},
+                      ::Type{T}) where {T<:AbstractFloat} = false
+
+@testset "Lend signature defaults" begin
+    @test Dagger.default_option(Val(:lend), typeof(lend_default_target), Int) === true
+    @test Dagger.default_option(Val(:lend), typeof(lend_default_target), Float64) === false
+    integer = Dagger.Signature(Any[typeof(lend_default_target), Int])
+    keyword = Dagger.Signature(Any[typeof(Core.kwcall), @NamedTuple{ignored::String},
+                                  typeof(lend_default_target), Int])
+    floating = Dagger.Signature(Any[typeof(lend_default_target), Float64])
+    for _ in 1:3, (sig, expected) in ((integer, true), (keyword, true), (floating, false))
+        @test Dagger.populate_defaults!(Dagger.Options(), sig).lend === expected
+        @test Dagger.populate_defaults!(Dagger.Options(; lend=!expected), sig).lend === !expected
+        memo = Dagger.memo_for(Dagger.SIGNATURE_DEFAULT_MEMO[], sig)
+        @test length(memo.vals) == 26 && memo.vals[26] === expected
+    end
+    pooled = Dagger.take_options!(; lend=true)
+    Dagger.recycle_options!(pooled)
+    @test pooled.lend === nothing
+    reused = Dagger.take_options!()
+    try
+        @test reused.lend === nothing
+        @test Dagger.populate_defaults!(reused, integer).lend === true
+    finally
+        Dagger.recycle_options!(reused)
+    end
+    # Delegation is disabled here: inspect the filled options in real tasks
+    # without promising that this introspection function is lendable.
+    sc = Dagger.scope(worker=1)
+    @test fetch(Dagger.@spawn scope=sc lend_default_target(1)) === true
+    @test fetch(Dagger.@spawn scope=sc lend_default_target(1; ignored="kw")) === true
+    @test fetch(Dagger.@spawn scope=sc lend_default_target(1.0)) === false
+    @test fetch(Dagger.@spawn scope=sc lend=false lend_default_target(1)) === false
+    @test fetch(Dagger.@spawn scope=sc lend=true lend_default_target(1.0)) === true
+    @test fetch(Dagger.@spawn scope=sc lend_default_target("none")) === nothing
+    @test Dagger.with_options(; lend=false) do
+        fetch(Dagger.@spawn scope=sc lend_default_target(1)) === false
     end
 end
 
@@ -255,6 +297,17 @@ end
     @test PRIORITY_LOG[end] == 9
     @test Dagger.Sch.QueueKey(UInt32(1), 9) < Dagger.Sch.QueueKey(UInt32(1), 0) < Dagger.Sch.QueueKey(UInt32(1), -5)
     @test Dagger.Sch.QueueKey(UInt32(1), 9) < Dagger.Sch.QueueKey(UInt32(2), 100)     # occupancy still comes first
+end
+
+# Delegation is an MPI feature: everywhere else the option does nothing and the functions say so
+@testset "Task delegation without MPI" begin
+    @test Dagger.Options().lend === nothing
+    @test Dagger.Options(lend=true).lend === true
+    @test fetch(Dagger.@spawn lend=true 1 + 1) == 2               # ignored without delegation
+    @test Dagger.delegation_stats() === nothing
+    @test Dagger.disable_delegation!() === nothing
+    @test_throws ErrorException Dagger.enable_delegation!()
+    @test Dagger.delegation_stats() === nothing
 end
 
 @testset "Task priority preserves the entire Int range" begin

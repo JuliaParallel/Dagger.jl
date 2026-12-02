@@ -213,6 +213,7 @@ include("rank_local_scope.jl")
 include("groups.jl")
 
 include("rank_gate.jl")
+include("delegation.jl")
 
 @testset "Datadeps" begin
 
