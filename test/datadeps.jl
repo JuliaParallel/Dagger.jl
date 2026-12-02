@@ -80,6 +80,248 @@ end
     end
 end
 
+@testset "Overlapping timing scopes leave session policy unchanged" begin
+    old = (Dagger.HIER_TIMING[], Dagger.HIER_TIMING_REPORT[])
+    try
+        Dagger.datadeps_timing!(false; report=true)
+        a_started = Channel{Nothing}(1); b_started = Channel{Nothing}(1)
+        a_exit = Channel{Nothing}(1); b_exit = Channel{Nothing}(1)
+        a = @async Dagger.with_datadeps_timing() do
+            put!(a_started, nothing)
+            take!(a_exit)
+        end
+        take!(a_started)
+        b = @async Dagger.with_datadeps_timing() do
+            put!(b_started, nothing)
+            take!(b_exit)
+        end
+        take!(b_started)
+        # Exit in creation order, which breaks independent save/restore pairs.
+        put!(a_exit, nothing); fetch(a)
+        put!(b_exit, nothing); fetch(b)
+        @test !Dagger.HIER_TIMING[]
+        @test Dagger.HIER_TIMING_REPORT[]
+    finally
+        Dagger.datadeps_timing!(old[1]; report=old[2])
+    end
+end
+
+let old=(Dagger.HIER_TIMING[], Dagger.HIER_TIMING_REPORT[]), tsl=Dagger.TimespanLogging
+    Dagger.datadeps_timing!(false)
+    try
+@testset "Timing regions own their events" begin
+ tsl.steal_typed(Dagger.LogHierSlot)
+ entered=Channel{Int}(2)
+ release=[Channel{Nothing}(1),Channel{Nothing}(1)]
+ tasks=map(1:2) do i
+  @async Dagger.with_datadeps_timing() do
+   region=Dagger.HierTimingRegion(;report=false)
+   Dagger.with_hier_timing_region(region) do
+    Dagger.hier_log!(Dagger.LogHierSlot,0x01,Dagger.LogHierSlotId(:total),UInt64(i*17))
+    Dagger.hier_log!(Dagger.LogHierSection,0x01,Dagger.LogHierSectionId(:schedule),UInt64(i*23))
+    put!(entered,i);take!(release[i])
+    Dagger.report_hier_stats(1,1,1;planner=:flat)
+   end
+  end
+ end
+ try
+  take!(entered);take!(entered)
+  @test isempty(tsl.steal_typed(Dagger.LogHierSlot))
+  tsl._emit(Dagger.LogHierSlot,0x01,Dagger.LogHierSlotId(:total),UInt64(99))
+  put!(release[1],nothing);a=only(fetch(tasks[1]))
+  untouched=tsl.steal_typed(Dagger.LogHierSlot)
+  @test length(untouched)==1
+  !isempty(untouched) && @test first(untouched).data==99
+  put!(release[2],nothing);b=only(fetch(tasks[2]))
+  @test a.slot_count==b.slot_count==1
+  @test a.slot_ns==17 && b.slot_ns==34
+  @test a.section_tasks==b.section_tasks==1
+  @test a.sections.schedule==23 && b.sections.schedule==46
+ finally
+  for i in 1:2
+   istaskdone(tasks[i]) || put!(release[i],nothing)
+  end
+  foreach(wait,tasks)
+ end
+end
+@testset "Concurrent phase pairs stay separate" begin
+ E=tsl.event_type(Dagger.LogHierPhase)
+ events=E[
+  E(0x00,UInt64(10),Dagger.LogHierPhaseId(:flush,UInt(1)),nothing),
+  E(0x00,UInt64(20),Dagger.LogHierPhaseId(:flush,UInt(2)),nothing),
+  E(0x01,UInt64(30),Dagger.LogHierPhaseId(:flush,UInt(1)),nothing),
+  E(0x01,UInt64(50),Dagger.LogHierPhaseId(:flush,UInt(2)),nothing)]
+ @test Dagger._hier_phase_ns(events)[:flush]==50
+end
+    finally
+        Dagger.datadeps_timing!(old[1]; report=old[2])
+    end
+end
+
+@testset "Nested and inherited region caches restore ownership" begin
+ Dagger.with_datadeps_timing() do
+  a=Dagger.HierTimingRegion(;report=false);b=Dagger.HierTimingRegion(;report=false)
+  log(n)=Dagger.hier_log!(Dagger.LogHierSlot,0x01,Dagger.LogHierSlotId(:total),UInt64(n))
+  Dagger.with_hier_timing_region(a) do
+   log(1);fetch(Threads.@spawn log(2))
+   inner=Dagger.with_hier_timing_region(b) do
+    log(3);Dagger.report_hier_stats(1,1,1;planner=:flat)
+   end
+   @test inner.slot_count==1 && inner.slot_ns==3
+   log(4)
+   outer=Dagger.report_hier_stats(1,1,1;planner=:flat)
+   @test outer.slot_count==3 && outer.slot_ns==7
+  end
+  @test Dagger.hier_timing_region()===nothing
+ end
+end
+
+@testset "Empty planners each publish a timing report" begin
+    timings = Dagger.with_datadeps_timing() do
+        for hierarchical in (false, true)
+            Dagger.spawn_datadeps(;hierarchical) do
+                nothing
+            end
+        end
+    end
+    @test length(timings) == 2
+    @test map(s -> s.planner, timings) == [:flat, :hierarchical]
+    @test all(s -> s.ntasks == 0 && s.section_tasks == 0, timings)
+end
+
+@testset "Bounded timing loss is explicit" begin
+    capture = Dagger.with_datadeps_timing() do
+        region = Dagger.HierTimingRegion(;event_limit=2, report=false)
+        Dagger.with_hier_timing_region(region) do
+            for n in 1:4
+                Dagger.hier_log!(Dagger.LogHierSlot, 0x01, Dagger.LogHierSlotId(:total), UInt64(n))
+            end
+            @test length(region.slot) == 2
+            @test_logs (:warn, r"planning timing is incomplete") begin
+                Dagger.report_hier_stats(1, 1, 1; planner=:flat)
+            end
+        end
+    end
+    stats = only(capture)
+    @test !stats.complete && stats.dropped_events == 2
+    @test stats.slot_count == 2 && stats.slot_ns == 3
+    clean = Dagger.with_datadeps_timing() do
+        Dagger.spawn_datadeps(;hierarchical=false) do
+            nothing
+        end
+    end
+    @test only(clean).complete && only(clean).dropped_events == 0
+end
+
+function escaped_timing_child(unrelated)
+    entered = Channel{Nothing}(1)
+    release = Channel{Nothing}(1)
+    child = Ref{Task}()
+    captured = Dagger.with_datadeps_timing() do
+        child[] = @async begin
+            put!(entered,nothing)
+            take!(release)
+            Dagger.spawn_datadeps(;hierarchical=false) do
+                nothing
+            end
+        end
+        take!(entered)
+    end
+    @test isempty(captured)
+    if unrelated
+        other = Dagger.with_datadeps_timing() do
+            put!(release,nothing)
+            fetch(child[])
+        end
+        @test isempty(other)
+    else
+        put!(release,nothing)
+        fetch(child[])
+    end
+    @test isempty(captured)
+end
+@testset "Escaped children cannot mutate returned captures" begin
+    escaped_timing_child(false)
+    escaped_timing_child(true)
+end
+@testset "Joined children and active outer captures still collect" begin
+    captured = Dagger.with_datadeps_timing() do
+        @sync @async Dagger.spawn_datadeps(;hierarchical=false) do
+            nothing
+        end
+    end
+    @test length(captured) == 1
+    entered = Channel{Nothing}(1); release = Channel{Nothing}(1)
+    child = Ref{Task}(); inner = Ref{Vector{NamedTuple}}()
+    outer = Dagger.with_datadeps_timing() do
+        inner[] = Dagger.with_datadeps_timing() do
+            child[] = @async begin
+                put!(entered,nothing);take!(release)
+                Dagger.spawn_datadeps(;hierarchical=false) do
+                    nothing
+                end
+            end
+            take!(entered)
+        end
+        put!(release,nothing);fetch(child[])
+    end
+    @test length(outer) == 1
+    @test isempty(inner[])
+end
+
+@testset "Datadeps planning timing" begin
+    old = (Dagger.HIER_TIMING[], Dagger.HIER_TIMING_REPORT[])
+    A = zeros(4, 4); B = ones(4, 4)
+    two_copies!(; kw...) = Dagger.spawn_datadeps(; kw...) do
+        Dagger.@spawn copyto!(InOut(A), In(B))
+        Dagger.@spawn copyto!(InOut(B), In(A))
+    end
+    try
+        # Off: nothing is recorded
+        Dagger.datadeps_timing!(false)
+        two_copies!(; hierarchical=false)
+        @test isempty(Dagger.with_datadeps_timing(() -> nothing))
+
+        # One call: every region of the call, flat and hierarchical, in order, each with its own events
+        before = (Dagger.HIER_TIMING[], Dagger.HIER_TIMING_REPORT[])
+        timings = Dagger.with_datadeps_timing() do
+            two_copies!(; hierarchical=false)
+            # Processors on several workers: the hierarchical planner partitions
+            nprocs() > 1 && two_copies!(; hierarchical=true)
+        end
+        @test (Dagger.HIER_TIMING[], Dagger.HIER_TIMING_REPORT[]) == before
+        @test length(timings) == (nprocs() > 1 ? 2 : 1)
+        flat = first(timings)
+        @test flat.planner === :flat
+        @test flat.ntasks == 2 && flat.section_tasks == 2
+        @test keys(flat.sections) == Dagger.HIER_SECTIONS
+        @test sum(values(flat.sections)) > 0
+        @test flat.schedule_ns > 0
+        if nprocs() > 1
+            hier = last(timings)
+            @test hier.planner === :hierarchical
+            @test hier.ntasks == 2 && hier.section_tasks == 2
+            @test hier.prescan_ns > 0 && hier.schedule_ns > 0
+            @test sum(values(hier.sections)) > 0
+        end
+
+        # With `report=true`, each region logs its breakdown
+        @test_logs (:info, r"datadeps plan \(flat\): 2 tasks.*per task \(2 tasks\)"s) match_mode=:any begin
+            Dagger.with_datadeps_timing(; report=true) do
+                two_copies!(; hierarchical=false)
+            end
+        end
+
+        # Session switch
+        Dagger.datadeps_timing!(true; report=false)
+        two_copies!(; hierarchical=false)
+        @test Dagger.last_datadeps_timing().planner === :flat
+        @test Dagger.last_datadeps_timing().section_tasks == 2
+    finally
+        Dagger.HIER_TIMING[], Dagger.HIER_TIMING_REPORT[] = old
+    end
+end
+
 @testset "Distributed aliasing batch memo" begin
     chunks = Chunk[wid == myid() ? Dagger.tochunk(zeros(4,4)) :
                                   remotecall_fetch(Dagger.tochunk, wid, zeros(4,4))
