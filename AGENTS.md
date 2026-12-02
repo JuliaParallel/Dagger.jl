@@ -1247,3 +1247,9 @@ this section verbatim). Each entry is one bullet starting with `- `.
     bare `julia` through `PATH`, so select the driver's executable directory
     around its calls before choosing version-dependent flags. Check actual
     Distributed worker versions rather than assuming a remote path matches.
+
+112. **Enable coverage in MPI ranks, not only in their launcher.** Selecting
+    `Base.julia_cmd().exec[1]` keeps the executable but drops coverage options.
+    A launcher can therefore be instrumented while the extension exercised by
+    every rank reports zero hits. Forward the enabled mode/path and merge the
+    PID-qualified rank reports.
