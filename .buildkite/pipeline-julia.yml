@@ -1,3 +1,7 @@
+# Pull requests from forks are built from a `ci/pr-<N>` branch once a maintainer has approved
+# their commit (see .github/workflows/BuildkiteRelay.yml); those builds count as pull
+# requests below.
+#
 # CPU tests and benchmarks run in .github/workflows/CI.yml.
 # This pipeline contains the OpenCL GPU tests, benchmarks, and their report.
 .gputest: &gputest
@@ -46,7 +50,7 @@ steps:
     # GPU timings must not compete with sibling benchmark shards.
     concurrency: 1
     concurrency_group: "dagger-gpu-benchmarks-opencl"
-    if: build.message !~ /\[skip tests\]/ && build.message !~ /\[skip benchmarks\]/ && (build.pull_request.id != null || build.message =~ /\[run benchmarks\]/)
+    if: build.message !~ /\[skip tests\]/ && build.message !~ /\[skip benchmarks\]/ && ((build.pull_request.id != null || build.branch =~ /^ci\/pr-/) || build.message =~ /\[run benchmarks\]/)
     depends_on: [test-opencl]
     timeout_in_minutes: 120
     matrix: [array, linalg, sparse, stencil]
@@ -78,7 +82,7 @@ steps:
     # GPU timings must not compete with sibling benchmark shards.
     concurrency: 1
     concurrency_group: "dagger-gpu-benchmarks-opencl"
-    if: build.message !~ /\[skip tests\]/ && build.message !~ /\[skip benchmarks\]/ && (build.pull_request.id != null || build.message =~ /\[run benchmarks\]/)
+    if: build.message !~ /\[skip tests\]/ && build.message !~ /\[skip benchmarks\]/ && ((build.pull_request.id != null || build.branch =~ /^ci\/pr-/) || build.message =~ /\[run benchmarks\]/)
     depends_on: [test-opencl]
     timeout_in_minutes: 120
     matrix: [array, linalg, sparse, stencil]
@@ -111,7 +115,7 @@ steps:
     # GPU timings must not compete with sibling benchmark shards.
     concurrency: 1
     concurrency_group: "dagger-gpu-benchmarks-opencl"
-    if: build.message !~ /\[skip tests\]/ && build.message !~ /\[skip benchmarks\]/ && (build.pull_request.id != null || build.message =~ /\[run benchmarks\]/)
+    if: build.message !~ /\[skip tests\]/ && build.message !~ /\[skip benchmarks\]/ && ((build.pull_request.id != null || build.branch =~ /^ci\/pr-/) || build.message =~ /\[run benchmarks\]/)
     depends_on: [test-opencl, test-opencl-mpi]
     timeout_in_minutes: 120
     matrix: [array, linalg, sparse, stencil]
@@ -141,7 +145,7 @@ steps:
 
   - label: "GPU benchmark summary"
     key: opencl-benchmark-report
-    if: build.message !~ /\[skip tests\]/ && build.message !~ /\[skip benchmarks\]/ && (build.pull_request.id != null || build.message =~ /\[run benchmarks\]/)
+    if: build.message !~ /\[skip tests\]/ && build.message !~ /\[skip benchmarks\]/ && ((build.pull_request.id != null || build.branch =~ /^ci\/pr-/) || build.message =~ /\[run benchmarks\]/)
     depends_on: [bench-opencl-gpu, bench-opencl-gpu-distributed, bench-opencl-gpu-mpi]
     allow_dependency_failure: true
     timeout_in_minutes: 10
