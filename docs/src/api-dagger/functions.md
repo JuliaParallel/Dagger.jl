@@ -128,3 +128,16 @@ elide_foreign_tasks!
 elide_task!
 skip_tasks!
 ```
+
+## Collective Functions (SPMD, cooperative under MPI)
+```@docs
+barrier
+bcast
+gather
+allgather
+allgather_tasks
+scatter
+alltoall
+allreduce
+reduce_to
+```

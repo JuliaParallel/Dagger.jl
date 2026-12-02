@@ -206,6 +206,7 @@ include("struct_transport.jl")
 include("elide.jl")
 include("skip_tasks.jl")
 include("failure_tag.jl")
+include("collectives.jl")
 
 @testset "Datadeps" begin
 

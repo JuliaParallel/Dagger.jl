@@ -27,6 +27,7 @@ tests = [
     ("Light Tasks", "microtask.jl"),
     ("Two-choices Placement", "two-choices.jl"),
     ("Local Fast Path", "local-fastpath.jl"),
+    ("Collectives", "collectives.jl"),
     ("Processor Grids", "procgrid.jl"),
     ("Memory Spaces", "memory-spaces.jl"),
     ("Interval Tree", "interval_tree.jl"),
