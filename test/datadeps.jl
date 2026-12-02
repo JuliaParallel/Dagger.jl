@@ -1482,7 +1482,7 @@ end
         for nt in (1, 2)
             if nprocs() >= nw && Threads.nthreads() >= nt
                 @testset "$nw Workers, $nt Threads" begin
-                    Dagger.with_options(;scope=Dagger.scope(workers=1:nw, threads=1:nt)) do
+                    Dagger.with_options(;scope=Dagger.scope(workers=1:nw, threads=Dagger.default_pool_tids()[1:nt])) do
                         test_datadeps(;args_chunks, args_thunks, args_loc)
                     end
                 end

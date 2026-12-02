@@ -412,12 +412,13 @@ Base.take!(b::ParkSignalBuffer) = take!(b.inner)
 end
 
 all_scopes = [Dagger.ExactScope(proc) for proc in Dagger.all_processors()]
+# Each worker's first thread is not thread 1 when it has an interactive thread
 for idx in 1:5
     if idx == 1
-        scopes = [Dagger.scope(worker = 1, thread = 1)]
+        scopes = [Dagger.ExactScope(Dagger.first_thread_proc(1))]
         scope_str = "Worker 1"
     elseif idx == 2 && nprocs() > 1
-        scopes = [Dagger.scope(worker = 2, thread = 1)]
+        scopes = [Dagger.ExactScope(Dagger.first_thread_proc(2))]
         scope_str = "Worker 2"
     else
         scopes = all_scopes
