@@ -26,6 +26,19 @@ threads remain eligible. Planning on another thread keeps this fixed policy.
 """
 is_driver_thread_proc(::Processor) = false
 
+
+"""
+    datadeps_schedule_is_stateless(sched) -> Bool
+
+Whether `datadeps_schedule_task` depends only on `sched`'s own counter, the
+task's scope and the processor list, and never on the `DataDepsState` that
+planning the *earlier* tasks mutates. Such a scheduler may be asked about a
+task before the tasks ahead of it are planned (in order), which is what lets
+`schedule_slot_window!` batch the slot aliasing exchanges of a window of tasks.
+"""
+datadeps_schedule_is_stateless(::DataDepsScheduler) = false
+datadeps_schedule_is_stateless(::RoundRobinScheduler) = true
+
 # Processor vectors are region snapshots. Recompute for a new snapshot or
 # execution mode, including a scheduler explicitly reused across regions.
 function roundrobin_avoid_driver!(sched::RoundRobinScheduler, all_procs)
