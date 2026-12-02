@@ -441,6 +441,43 @@ function _gpu_sync_spaces!(state::DataDepsState, gpu_sync::Symbol)
     return
 end
 
+# A planner can throw between two task submissions, before its normal
+# epilogue publishes the writes. Recover only destinations actually installed
+# by add_writer!: populate_argument_info! registers even the rejected argument
+# at its origin, but its header may be impossible to reconstruct remotely.
+function publish_failed_region!(ddctx::DataDepsContext)
+    isdefined(ddctx, :state) || return
+    @lock ddctx.lock begin
+        state = ddctx.state
+        ddctx.planning_failed = true
+        for (arg_w, owner) in state.arg_owner
+            if owner != state.arg_origin[arg_w.arg]
+                push!(ddctx.pending_writeback, arg_w)
+            end
+        end
+        # Copies and readers can already be in flight when a later argument
+        # fails. Give cleanup a fresh sequence number so it waits for them.
+        for writer in values(state.ainfos_owner)
+            writer === nothing && continue
+            ddctx.write_num = max(ddctx.write_num, last(writer) + 1)
+        end
+        for readers in values(state.ainfos_readers), reader in readers
+            ddctx.write_num = max(ddctx.write_num, last(reader) + 1)
+        end
+        ddctx.pending_free[state] = nothing
+        # A borrowed cached buffer is still owned by its cache on failure.
+        region = ddctx.slots
+        lock(SLOT_CACHE) do cache
+            for key in region.checked_out
+                entry = get(cache.entries, key, nothing)
+                entry === nothing || push!(ddctx.pending_retained_slots, entry.slot.handle)
+            end
+        end
+        union!(ddctx.pending_retained_slots, region.retained)
+    end
+    return
+end
+
 """
     _do_synchronize!(ddctx; write_back, free, gpu_sync, check_errors, wrap_errors, from_owner) -> Nothing
 
@@ -592,6 +629,7 @@ function _do_synchronize!(ddctx::DataDepsContext;
             end
             empty!(ddctx.pending_free)
             empty!(ddctx.pending_retained_slots)
+            ddctx.planning_failed = false
         end
         # `pending_writeback` is already empty when `write_back` was true
         # (the flush above cleared it); if the caller asked to skip

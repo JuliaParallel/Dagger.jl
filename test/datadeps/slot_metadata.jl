@@ -82,3 +82,46 @@ end
         @test_skip false
     end
 end
+
+@testset "Planning failure publishes the accepted prefix" begin
+    if length(procs()) > 1
+        worker_scope = Dagger.scope(worker=first(workers()))
+        for hierarchical in (false, true), launch_wait in (false, true), sync in (false, true)
+            earlier = zeros(3)
+            data = zeros(4)
+            accepted = LeafMetadataBox(1, data)
+            rejected = LeafMetadataBox(2, data)
+            Dagger.spawn_datadeps(; hierarchical=false, sync=false) do
+                Dagger.@spawn scope=worker_scope fill!(InOut(earlier), 7)
+            end
+            err = try
+                Dagger.spawn_datadeps(; hierarchical, launch_wait, sync) do
+                    Dagger.@spawn scope=worker_scope metadata_box_write!(InOut(accepted))
+                    Dagger.@spawn scope=worker_scope metadata_box_read(In(rejected))
+                end
+                nothing
+            catch ex
+                ex
+            end
+            @test err !== nothing && occursin("move_rewrap_parts", sprint(showerror, err))
+            @test !(err isa CompositeException)
+            if !sync
+                if launch_wait
+                    Dagger.synchronize()
+                else
+                    # An intervening planner must start with a clean epoch.
+                    Dagger.spawn_datadeps(() -> nothing)
+                end
+            end
+            @test earlier == fill(7, 3)
+            @test data == ones(4)
+            @test Dagger.issynchronized()
+            Dagger.spawn_datadeps(; hierarchical) do
+                Dagger.@spawn scope=worker_scope fill!(InOut(data), 3)
+            end
+            @test data == fill(3, 4)
+        end
+    else
+        @test_skip false
+    end
+end

@@ -101,11 +101,15 @@ function spawn_datadeps(f::Base.Callable; static::Bool=true,
     # always drain (and thereby observe-and-clear) trailing every region, so
     # a caller using defaults never sees this -- see `_do_synchronize!`'s N.B.
     # on when `err`/`err_region` clears.
-    poisoned = @lock ddctx.lock begin
-        ddctx.err === nothing ? nothing :
-            DataDepsPoisonedError(ddctx.err_region, ddctx.err, _resolve_region_bt(ddctx, ddctx.err_region))
+    needs_recovery = @lock ddctx.lock begin
+        ddctx.err === nothing || throw(DataDepsPoisonedError(
+            ddctx.err_region, ddctx.err, _resolve_region_bt(ddctx, ddctx.err_region)))
+        ddctx.planning_failed
     end
-    poisoned === nothing || throw(poisoned)
+    if needs_recovery
+        _do_synchronize!(ddctx; write_back=true, free=true, gpu_sync=:fence,
+                         check_errors=true, wrap_errors=true, from_owner=true)
+    end
 
     # Bound how large a carried-over `state` may get before we insist on a
     # drain. See `DATADEPS_STATE_LIMIT` (context.jl) for the measurements and
@@ -226,11 +230,18 @@ function _spawn_datadeps(ddctx::DataDepsContext, f::Base.Callable, scheduler, la
                 end
             end
             if launch_wait
-                result = spawn_bulk() do
-                    queue = DataDepsTaskQueue(get_options(:task_queue); scheduler)
-                    body_result = with_options(f; task_queue=queue)
-                    run_distribute(queue)
-                    body_result
+                bulk = LazyTaskQueue()
+                try
+                    result = with_options(; task_queue=bulk) do
+                        queue = DataDepsTaskQueue(bulk; scheduler)
+                        body_result = with_options(f; task_queue=queue)
+                        run_distribute(queue)
+                        body_result
+                    end
+                finally
+                    # Even a failed plan may have accepted a prefix. Its
+                    # dependency records refer to tasks in this batch.
+                    isempty(bulk.tasks) || enqueue!(bulk.tasks)
                 end
             else
                 queue = DataDepsTaskQueue(get_options(:task_queue); scheduler)
@@ -239,32 +250,29 @@ function _spawn_datadeps(ddctx::DataDepsContext, f::Base.Callable, scheduler, la
             end
             return result
         end
-    finally
-        # This region's `SlotReuseRegion` cannot be released until its
-        # (possibly still in-flight, under `sync=false`) copy/free tasks are
-        # known done -- see `retiring_slots`'s field comment in context.jl --
-        # so it is handed off for later release rather than released inline.
-        # Done unconditionally, including on a planning failure below.
-        #
-        # N.B. Unlike the old `wait_all`-based epilogue (and Phase 3, which
-        # matched it), a planning failure here does *not* `empty!(ddctx.inflight)`.
-        # Whatever this region -- or an earlier, healthy one sharing this
-        # context -- already launched is doing real work the user's data
-        # depends on; it stays tracked and gets drained by whichever
-        # `synchronize`-family call runs next (including the task-exit drain
-        # / finalizer backstop, if nothing else ever does). A pure planning
-        # failure (a bad scheduler, an invalid scope) does not poison the
-        # context for *future* regions either: any tasks it already launched
-        # remain individually consistent, and the exception below propagates
-        # to the caller immediately, exactly as it always has -- nothing is
-        # silently lost, and nothing is silently blocked either.
-        @lock ddctx.lock begin
-            push!(ddctx.retiring_slots, region_slots)
-            # Publish retirement before waking a foreign drain. Otherwise it
-            # can finish and miss this region's checked-out cache leases.
-            finish_context_planning!(ddctx, region_slots)
+    catch planning_error
+        # distribute_task! normally releases this reference after enqueueing.
+        DATADEPS_CURRENT_TASK[] = nothing
+        if !(planning_error isa DataDepsConcurrentPlanningError)
+            try
+                try
+                    publish_failed_region!(ddctx)
+                finally
+                    retire_context_region!(ddctx, region_slots)
+                end
+                if sync
+                    _do_synchronize!(ddctx; write_back=true, free=true, gpu_sync=:fence,
+                                     check_errors=true, wrap_errors=false, from_owner=true)
+                end
+            catch cleanup_error
+                throw(CompositeException(Any[planning_error, cleanup_error]))
+            end
+        else
+            retire_context_region!(ddctx, region_slots)
         end
+        rethrow()
     end
+    retire_context_region!(ddctx, region_slots)
     if sync
         _do_synchronize!(ddctx; write_back=true, free=true, gpu_sync=:fence,
                           check_errors=true, wrap_errors=false, from_owner=true)
