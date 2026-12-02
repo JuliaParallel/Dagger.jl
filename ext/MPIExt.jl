@@ -2273,13 +2273,14 @@ function move_rewrap(accel::MPIAcceleration, cache::AliasedObjectCache, from_pro
         # collectives below stay matched.
         T_dest = move_type(mpi_inner_proc(as_mpi_proc(from_proc, from_space)),
                            mpi_inner_proc(as_mpi_proc(to_proc, to_space)), T)
-        if Dagger.slot_may_be_uninit(from_space, to_space, T_dest)
-            return aliased_object!(cache, w) do w
+        ainfo = aliasing(cache.accel, w, identity)
+        if Dagger.slot_may_be_uninit(from_space, to_space, T_dest) && Dagger.aliasing_has_identity(ainfo)
+            return aliased_object!(cache, w; ainfo) do w
                 return mpi_endpoint_alloc(accel, to_proc, to_space, T_dest, w)
             end
         end
         # The transfer makes its payload freeable on the destination rank
-        return aliased_object!(cache, w) do w
+        return aliased_object!(cache, w; ainfo) do w
             return mpi_endpoint_transfer(accel, from_proc, to_proc, from_space, to_space, w)
         end
     end

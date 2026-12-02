@@ -99,7 +99,7 @@ SlotReuseRegion(eligible::Set{UInt}) =
 const SLOT_REUSE_REGION = ScopedValue{Union{SlotReuseRegion,Nothing}}(nothing)
 
 """
-    slot_reuse_eligible_args(arg_ws) -> Set{UInt}
+    slot_reuse_eligible_args(arg_ws, arg_to_ainfo) -> Set{UInt}
 
 The identity hashes of the arguments in `arg_ws` whose slots this region may
 reuse: those used only with `dep_mod === identity`.
@@ -119,16 +119,22 @@ under any partial modifier -- `Diagonal`, `UpperTriangular`, the blocked
 factorizations -- is excluded wholesale, including its `identity` uses, since
 they all share the one slot.
 
+By-value arguments are excluded using the descriptors already computed by the
+hierarchical aliasing phase. Do not query aliasing while retaining slots: cache
+iteration order can differ across MPI ranks, and a cold query is collective.
+
 The result is keyed by `_identity_hash` rather than by object identity because
 the same argument reaches slot generation as a re-derived `Chunk`, and because
 these hashes are what the cache itself is keyed on.
 """
-function slot_reuse_eligible_args(arg_ws)
+function slot_reuse_eligible_args(arg_ws, arg_to_ainfo)
     eligible = Set{UInt}()
     partial = Set{UInt}()
     for arg_w in arg_ws
         h = _identity_hash(arg_w.arg)
-        push!(arg_w.dep_mod === identity ? eligible : partial, h)
+        ainfo = get(arg_to_ainfo, arg_w, nothing)
+        reusable = arg_w.dep_mod === identity && ainfo !== nothing && aliasing_has_identity(ainfo)
+        push!(reusable ? eligible : partial, h)
     end
     setdiff!(eligible, partial)
     return eligible

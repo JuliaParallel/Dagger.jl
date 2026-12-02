@@ -2281,3 +2281,15 @@ message limits.
     memory-space/ref hashes. Exercise hashes with a nonzero seed as well as
     the default seed, and retain a control that rejects different logical
     processors. A precompiled extension can hide the problem.
+
+192. **An uninitialized or retained slot needs a later copy that fills it.**
+    Arguments with `NoAliasing` (or recursively memoryless combined aliasing)
+    are read-only values, so nothing orders or fills a later copy into them.
+    Both generic/MPI moves and the direct allocation shortcut must transfer their
+    initial bytes, and cross-region reuse must exclude them. Check the origin
+    descriptor too: backend conversion can change the destination's concrete
+    aliasing without changing the source's by-value contract. Filter reuse from
+    the aliasing phase's completed descriptors; querying aliasing from retention's
+    rank-local dictionary iteration can introduce differently ordered MPI
+    collectives. Test actual payload values in two regions, changing the source
+    between them, and make `move!` throw for the by-value type.

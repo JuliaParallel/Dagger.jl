@@ -58,3 +58,18 @@ bytes; integrated per-region function barrier 900 / 100800 bytes.
 An existing rectangular self-product SYRK dimension guard fails identically on
 master and original dev. Ordinary GEMM passed. GPU/MPI acceleration cross-products
 are not established by these CPU checks.
+
+## By-value slot correction
+
+Follow-up validation exposed a dev-only gap in applying the existing NoAliasing
+contract: generic/MPI moves, direct dense allocation, and slot reuse could leave
+by-value inputs uninitialized or stale. These paths now preserve their initial
+value and never schedule a copy into them. Reuse eligibility consumes the
+completed aliasing map, avoiding collectives during unordered cache iteration.
+The origin descriptor retains this contract across backend conversion.
+
+A throwing `move!` sentinel plus changed input values across two regions passed
+four checks over flat/hierarchical scheduling with one Distributed worker, and
+four checks per rank with two MPI ranks. The same deeply warmed flat-region
+allocation probe measured 1013 allocations / 58288 bytes (previous dev 1017 /
+58144), minimum of five runs after ten warmups and GC.

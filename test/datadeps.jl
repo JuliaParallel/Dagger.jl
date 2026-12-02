@@ -34,6 +34,7 @@ end
 
 include("datadeps/launch_order.jl")
 include("datadeps/chunkview_lifetime.jl")
+include("datadeps/byvalue_slots.jl")
 @testset "ChunkView lifetime on worker $p" for p in workers()
     Dagger.with_options(test_chunkview_lifetime;scope=Dagger.scope(worker=p))
 end

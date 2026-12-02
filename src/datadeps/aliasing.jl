@@ -2056,6 +2056,7 @@ function direct_uninit_slot(::DistributedAcceleration, data::Chunk, from_proc, t
     move_rewrap_child_types(T) === nothing || return nothing
     T_dest = move_type(from_proc, to_proc, T)
     slot_may_be_uninit(from_space, to_space, T_dest) || return nothing
+    aliasing_has_identity(aliasing(data)) || return nothing
     # `tochunk` records `domain(x)`, whose ranges span `size(x)`: what
     # `alloc_header` would compute from the array itself.
     dom = domain(data)
@@ -2208,13 +2209,14 @@ function move_rewrap(accel, cache::AliasedObjectCache, from_proc::Processor, to_
         # establishes the contents, and for a wrapper (a view, say) it copies
         # only the wrapper's own spans rather than the whole backing array.
         # See `slot_may_be_uninit` for why this is safe.
+        ainfo = aliasing(cache.accel, data, identity)
         T_dest = move_type(from_proc, to_proc, typeof(data))
-        if slot_may_be_uninit(from_space, to_space, T_dest)
-            return aliased_object!(cache, data) do data
+        if slot_may_be_uninit(from_space, to_space, T_dest) && aliasing_has_identity(ainfo)
+            return aliased_object!(cache, data; ainfo) do data
                 return remotecall_endpoint_alloc(accel, to_proc, to_space, T_dest, alloc_header(data))
             end
         end
-        return aliased_object!(cache, data) do data
+        return aliased_object!(cache, data; ainfo) do data
             return remotecall_endpoint_transfer(accel, from_proc, to_proc, from_space, to_space, data) do accel, from_proc, to_proc, from_space, to_space, data
                 return tochunk(libc_backed(move(from_proc, to_proc, data)), to_proc, to_space)
             end

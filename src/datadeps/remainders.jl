@@ -130,6 +130,16 @@ function compute_remainder_for_arg!(state::DataDepsState,
         all_local && return NoAliasing(), 0
     end
 
+    # Values with no aliasing identity are read-only copies made by `move`.
+    # No dependency orders a later copy into them, so nothing may overwrite them.
+    origin_ainfo = get(state.ainfo_cache, arg_w, nothing)
+    if origin_ainfo === nothing
+        origin_ainfo = aliasing!(state, state.arg_origin[arg_w.arg], arg_w)
+    end
+    aliasing_has_identity(origin_ainfo) || return NoAliasing(), 0
+    target_ainfo = aliasing!(state, target_space, arg_w)
+    aliasing_has_identity(target_ainfo) || return NoAliasing(), 0
+
     # Whole-object containers (e.g. `DSparseArray`) reallocate their entire
     # storage on every write, so they can never be *partially* current in a
     # memory space -- the whole object is current in exactly one space: the most
@@ -138,7 +148,7 @@ function compute_remainder_for_arg!(state::DataDepsState,
     # `FullCopy` of the aliasing root. The latest history entry includes writes
     # through overlapping wrappers, while `arg_owner` only records direct
     # writes to this argument.
-    if aliases_as_whole(aliasing!(state, target_space, arg_w))
+    if aliases_as_whole(target_ainfo)
         history = state.arg_history[arg_w]
         source_space = isempty(history) ? owner_space : history[end].space
         return source_space == target_space ? (NoAliasing(), 0) : (FullCopy(source_space), 0)
