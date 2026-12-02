@@ -232,7 +232,7 @@ The `spawn_datadeps` function accepts an optional `scheduler` keyword argument t
 ### Built-in Schedulers
 
 - **`RoundRobinScheduler()`** (default): Assigns tasks to processors in round-robin order. This is a simple and effective scheduler for most use cases.
-- **`NaiveScheduler()`**: Uses the main Dagger scheduler's cost estimation to select processors. (Currently experimental)
+- **`NaiveScheduler()`**: Uses the main Dagger scheduler's cost estimation to select processors. Under uniform execution (such as MPI), it uses canonical task-ID rotation instead of rank-local costs so every rank chooses the same processor. (Currently experimental)
 - **`UltraScheduler()`**: An advanced scheduler that tracks task completion times and tries to minimize overall execution time. (Currently experimental)
 
 ### Using a Different Scheduler

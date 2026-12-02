@@ -218,6 +218,29 @@ end
     else
         @test Dagger.gpu_processor(:CUDA) === Dagger.CuArrayDeviceProc
         ndevices = length(collect(CUDA.devices()))
+
+        @testset "Synchronization propagates kernel errors" begin
+            mktempdir() do dir
+                out_path = joinpath(dir, "stdout.log")
+                err_path = joinpath(dir, "stderr.log")
+                cmd = `$(Base.julia_cmd()) --startup-file=no --project=$(dirname(Base.active_project())) $(joinpath(@__DIR__, "cuda_sync_failure.jl"))`
+                process, completion = open(out_path, "w") do out
+                    open(err_path, "w") do err
+                        process = run(pipeline(ignorestatus(cmd); stdout=out, stderr=err); wait=false)
+                        completion = timedwait(() -> process_exited(process), 300)
+                        completion === :ok || kill(process, Base.SIGKILL)
+                        wait(process)
+                        process, completion
+                    end
+                end
+                @test completion === :ok
+                output = read(out_path, String)
+                errors = read(err_path, String)
+                @test !success(process)
+                @test !occursin("DAGGER_SYNC_RETURNED_WITHOUT_EXCEPTION", output)
+                @test occursin(r"KernelException|CUDA error:.*(illegal|launch failure)"s, errors)
+            end
+        end
         gpu_configs = Any[1]
         if ndevices > 1
             push!(gpu_configs, 2)
@@ -300,7 +323,7 @@ end
         # and prior users of the allocations involved. Each case below would
         # read stale or overwritten data if one of those orderings were lost.
         ndevices > 1 && @testset "Cross-GPU copies, one process ($(nameof(typeof(sched))))" for sched in
-                (Dagger.RoundRobinScheduler(), Dagger.GreedyScheduler())
+                (Dagger.RoundRobinScheduler(), Dagger.NaiveScheduler())
             g1 = Dagger.scope(worker=1, cuda_gpu=1)
             g2 = Dagger.scope(worker=1, cuda_gpu=2)
             local_scope = Dagger.scope(worker=1, cuda_gpus=[1, 2])
@@ -546,7 +569,7 @@ end
 
         # Two GPUs of one process: see the CUDA testset of the same name
         ndevices > 1 && @testset "Cross-GPU copies, one process ($(nameof(typeof(sched))))" for sched in
-                (Dagger.RoundRobinScheduler(), Dagger.GreedyScheduler())
+                (Dagger.RoundRobinScheduler(), Dagger.NaiveScheduler())
             g1 = Dagger.scope(worker=1, rocm_gpu=1)
             g2 = Dagger.scope(worker=1, rocm_gpu=2)
             local_scope = Dagger.scope(worker=1, rocm_gpus=[1, 2])
