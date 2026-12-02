@@ -146,6 +146,11 @@ end
     test_dist(rand(100, 100))
     test_dist(sprand(100, 100, 0.1))
 
+    v = sprand(100, 0.1)
+    Dv = distribute(v, Blocks(10))
+    @test Dv isa DArray{eltype(v),1}
+    @test collect(Dv) == v
+
     x = distribute(rand(10), 2)
     @test collect(distribute(x, 3)) == collect(x)
 end
