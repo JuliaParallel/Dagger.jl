@@ -405,3 +405,24 @@ end
         @test all(==(1), B)
     end
 end
+
+@testset "Deferred whole-object writeback" begin
+    # Whole-object aliasing takes FullCopy rather than the span remainder path.
+    # Keep the original on the driver and write its replica on another worker.
+    remote = filter(!=(Dagger.myid()), Dagger.workers())
+    if isempty(remote)
+        @test_skip "requires another worker"
+    else
+        A = Dagger.DSparseArray(zeros(Int, 1, 1))
+        try
+            Dagger.spawn_datadeps(; hierarchical=false, sync=false) do
+                Dagger.@spawn scope=Dagger.scope(worker=first(remote)) setindex!(InOut(A), 9, 1, 1)
+            end
+            @test A[1, 1] == 0
+            Dagger.synchronize()
+            @test A[1, 1] == 9
+        finally
+            Dagger.synchronize()
+        end
+    end
+end
