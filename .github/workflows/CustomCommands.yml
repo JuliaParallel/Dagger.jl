@@ -20,7 +20,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: julia-actions/setup-julia@v3
         with:
-          version: '1.9'
+          version: '1.10'
           arch: 'x64'
 
       - name: Run provided commands
