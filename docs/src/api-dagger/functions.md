@@ -141,3 +141,10 @@ alltoall
 allreduce
 reduce_to
 ```
+
+## MPI Task Graph Functions
+```@docs
+with_rank_local
+per_rank
+with_acceleration
+```

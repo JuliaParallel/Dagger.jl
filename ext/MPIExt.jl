@@ -55,6 +55,8 @@ using MPI
 
 function check_uniform(value::Integer, original=value)
     CHECK_UNIFORMITY[] && uniform_execution() || return true
+    # A rank-local graph is not a world-wide collective
+    mpi_world_acceleration() || return true
     comm = MPI.COMM_WORLD
     rank = MPI.Comm_rank(comm)
     matched = compare_all(value, comm)
@@ -176,6 +178,9 @@ struct MPIAcceleration <: Dagger.Acceleration
     comm::MPI.Comm
 end
 MPIAcceleration() = MPIAcceleration(MPI.COMM_WORLD)
+
+# Whether the acceleration of the current task spans every rank (is not a rank-local graph)
+mpi_world_acceleration() = (a = Dagger.current_acceleration(); !(a isa MPIAcceleration) || a.comm == MPI.COMM_WORLD)
 
 aliasing(accel::MPIAcceleration, x::Chunk, T) =
     Dagger.memoized_chunk_aliasing(() -> _aliasing_bcast(accel, x, T), x, T)
@@ -889,7 +894,13 @@ function to_tag()
     @assert !Dagger.Sch.SCHED_MOVE[] "We should not create a tag during Sch move"
     return to_tag(take_ref_id!())
 end
-to_tag(id::MPIRefID) = ordinary_mpi_tag(id.generic ? id.id : id.tid)
+# An id of a rank-local graph lives above every valid MPI tag (tags are 31 bit; see `MPI_LOCAL_ID_BASE`), so it must
+# not be used as a tag as it is. Such a graph is one rank, so its messages never leave the process; keep the tag a
+# valid one anyway: the low 22 bits (a valid tag where `MPI.tag_ub()` is at least 2^22 - 1, which
+# `mpi_rank_local_acceleration` checks).
+const MPI_LOCAL_TAG_MASK = (1 << 22) - 1
+mpi_tag_of(x::Integer) = x >= MPI_LOCAL_ID_BASE ? Int(x & MPI_LOCAL_TAG_MASK) : ordinary_mpi_tag(x)
+to_tag(id::MPIRefID) = mpi_tag_of(id.generic ? id.id : id.tid)
 
 # DATADEPS_THUNK_ID (current task uid for deterministic MPIRefID generation) is owned by
 # core Dagger (src/datadeps/queue.jl) and imported below; core datadeps sets it
@@ -1141,18 +1152,26 @@ function take_ref_id!()
             throw(ConcurrencyViolationError("Attempted to generate generic MPIRefID in a multi-threaded context"))
         end
         generic = true
-        id = next_id() # Abuse the TID counter for generic IDs
-        check_uniform(id)
+        accel = Dagger.current_acceleration()
+        if accel isa MPIAcceleration && accel.comm != MPI.COMM_WORLD
+            # A rank-local graph (a Datadeps planner running in it, say) must not draw from the
+            # counter the world's uniform generic ids come from: the ranks run different numbers
+            # of local operations, and the world's ids would stop agreeing
+            id = Int(Dagger.eager_next_id(accel))
+        else
+            id = next_id() # Abuse the TID counter for generic IDs
+            check_uniform(id)
+        end
     end
     # Only the tag-relevant component must fit in an MPI tag
     # N.B. Skip when MPI is uninitialized (e.g. pure-Distributed callers)
-    ordinary_mpi_tag(generic == true ? id : tid)
+    mpi_tag_of(generic == true ? id : tid)
     return MPIRefID(tid, generic, id)
 end
 
 #TODO: partitioned scheduling with comm bifurcation
 function tochunk_pset(x, space::MPIMemorySpace; device=nothing, force_nonlocal=false, _owner_elision=nothing, kwargs...)
-    @assert space.comm == MPI.COMM_WORLD "$(space.comm) != $(MPI.COMM_WORLD)"
+    @assert space.comm == MPI.COMM_WORLD || MPI.Comm_size(space.comm) == 1 "$(space.comm) is neither the world nor a rank-local communicator"
     local_rank = MPI.Comm_rank(space.comm)
     Mid = take_ref_id!()
     if local_rank != space.rank || force_nonlocal
@@ -2062,10 +2081,21 @@ mpi_poisonable(f, ref::MPIRef) =
 
 WeakChunk(c::Chunk{T,H}) where {T,H<:MPIRef} = WeakChunk(c.handle.rank, c.handle.id.id, WeakRef(c), T)
 
+# A collective fetch uses the allocator of its reference communicator even
+# when the driver is temporarily planning a rank-local graph.
+function mpi_fetch_tag(comm::MPI.Comm)
+    a = Dagger.current_acceleration()
+    a isa MPIAcceleration && a.comm == comm && return to_tag()
+    return Dagger.with_acceleration(to_tag, MPIAcceleration(comm))
+end
+
 function MemPool.poolget(ref::MPIRef; uniform::Bool=uniform_execution())
     @assert uniform || ref.rank == MPI.Comm_rank(ref.comm) "MPIRef rank mismatch: $(ref.rank) != $(MPI.Comm_rank(ref.comm))"
+    # A communicator of size one has nobody to broadcast to, and the tag a broadcast takes
+    # would be a generic id that only this rank consumes
+    uniform && MPI.Comm_size(ref.comm) == 1 && return poolget(ref.innerRef)
     if uniform
-        tag = to_tag()
+        tag = mpi_fetch_tag(ref.comm)
         if ref.rank == MPI.Comm_rank(ref.comm)
             return bcast_yield(ref.comm, ref.rank, tag, poolget(ref.innerRef))
         else
@@ -2716,7 +2746,7 @@ move(to_proc::MPIProcessor, chunk::Chunk) =
 move(to_proc::Processor, d::MPIRef) =
     move(MPIOSProc(d.rank), to_proc, d)
 move(to_proc::MPIProcessor, x) =
-    move(MPIOSProc(), to_proc, x)
+    move(MPIOSProc(to_proc.comm), to_proc, x)
 
 # Non-Chunk task arguments: dual-sided OOP move via MPIProcessor ranks
 move(src::MPIOSProc, dst::MPIProcessor, x) =
@@ -2728,7 +2758,21 @@ move(src::MPIProcessor, dst::MPIProcessor, x::Union{Function,Type}) =
     move(OSProc(), dst.innerProc, x)
 move(::MPIProcessor, ::MPIProcessor, x::Chunk{<:Union{Function,Type}}) = poolget(x.handle)
 
+# A chunk of one communicator used by a task of another: only what this process owns can cross.
+# A rank-local task may read a chunk of the world that this rank owns, in place; the other
+# direction (a shared task reading a rank-local chunk) needs `per_rank` to make it a shared chunk.
+function mpi_move_across_comms(src::MPIProcessor, dst::MPIProcessor, x::Chunk)
+    h = x.handle
+    if MPI.Comm_size(dst.comm) == 1 && h isa MPIRef && h.rank == MPI.Comm_rank(h.comm)
+        return move(src.innerProc, dst.innerProc, poolget(h.innerRef))
+    elseif MPI.Comm_size(dst.comm) == 1
+        error("A rank-local task cannot read a chunk owned by rank $(h.rank): it is not in this process")
+    end
+    error("A task of the world cannot read a rank-local chunk; hand it over with `Dagger.per_rank`")
+end
+
 function move(src::MPIProcessor, dst::MPIProcessor, x::Chunk)
+    src.comm == dst.comm || return mpi_move_across_comms(src, dst, x)
     if Dagger.Sch.SCHED_MOVE[]
         # SPMD argument move at task launch: every rank enters; owner runs
         # egress move before send, destination runs ingress after recv.
@@ -2744,7 +2788,7 @@ function move(src::MPIProcessor, dst::MPIProcessor, x::Chunk)
             return nothing
         else
             @assert DATADEPS_THUNK_ID[] != 0 "Cross-rank argument transfer requires the thunk's TID in scope (chunk owner $(x.handle.rank), destination rank $(dst.rank))"
-            tag = UInt32(DATADEPS_THUNK_ID[])
+            tag = UInt32(mpi_tag_of(DATADEPS_THUNK_ID[]))
             # Source processor for egress uses the chunk's owning rank
             from = src.rank == x.handle.rank ? src :
                    MPIProcessor(src.innerProc, src.comm, x.handle.rank)
@@ -3291,9 +3335,11 @@ function Dagger.note_chunk_placement!(accel::MPIAcceleration, task, scope)
     return
 end
 
-accel_matches_proc(accel::MPIAcceleration, proc::MPIOSProc) = true
-accel_matches_proc(accel::MPIAcceleration, proc::MPIClusterProc) = true
-accel_matches_proc(accel::MPIAcceleration, proc::MPIProcessor) = true
+# Processors belong to a communicator: a rank-local graph (communicator of size one) must not
+# be placed on the processors of the world, and the other way round
+accel_matches_proc(accel::MPIAcceleration, proc::MPIOSProc) = proc.comm == accel.comm
+accel_matches_proc(accel::MPIAcceleration, proc::MPIClusterProc) = proc.comm == accel.comm
+accel_matches_proc(accel::MPIAcceleration, proc::MPIProcessor) = proc.comm == accel.comm
 accel_matches_proc(accel::MPIAcceleration, proc) = false
 # A task with `acceleration=DistributedAcceleration()` runs only on this rank, outside
 # SPMD execution: it must not be placed on (or stolen by) an MPI processor, whose
@@ -4272,6 +4318,213 @@ end
 function Dagger.alltoall(accel::MPIAcceleration, xs; comm::MPI.Comm=accel.comm)
     blocks = coll_alltoall_bytes(comm, coll_encode_each(xs, comm, "alltoall"))
     return Any[coll_decode(b, r - 1) for (r, b) in enumerate(blocks)]
+end
+
+# --- Rank-local task graphs: a graph on a communicator of size one --------------------
+#
+# Under `with_rank_local` the current acceleration is an `MPIAcceleration` over
+# `MPI.COMM_SELF`. Everything a communicator has to keep in agreement across its ranks is
+# trivially in agreement (one rank), so no other rank plans, places or waits for these tasks
+# and the world's uniform ids and tags cannot be shifted by differing numbers of local tasks.
+# The tasks are ordinary MPI tasks: MPI processors of this rank (placement by the cached
+# deterministic order, no cost estimate), MPI chunks, the MPI execution protocol with size one.
+
+# Task ids of a rank-local graph live above the tag range, so they can never become a tag
+# that a task of the world could receive: ids of the world stay below `MPI.tag_ub()`, which is at most
+# 2^31 - 1 (a tag is a C `int`), and the ids of a rank-local graph start at 2^31.
+const MPI_LOCAL_ID_BASE = 1 << 31
+const MPI_LOCAL_ID_COUNTER = Threads.Atomic{Int}(MPI_LOCAL_ID_BASE)
+
+function Dagger.eager_next_id(accel::MPIAcceleration)
+    accel.comm == MPI.COMM_WORLD && return Dagger.eager_next_id()
+    return UInt64(Threads.atomic_add!(MPI_LOCAL_ID_COUNTER, 1))
+end
+
+const MPI_RANK_LOCAL_ACCELERATION = Ref{Union{MPIAcceleration,Nothing}}(nothing)
+const MPI_RANK_LOCAL_LOCK = ReentrantLock()
+
+# The one-rank communicator is registered once, lazily: its processors join the scheduler's
+# list (the world's processors are filtered out for it by `accel_matches_proc`).
+function mpi_rank_local_acceleration()
+    lock(MPI_RANK_LOCAL_LOCK) do
+        accel = MPI_RANK_LOCAL_ACCELERATION[]
+        accel !== nothing && return accel
+        MPI.Initialized() || error("Rank-local task graphs need MPI: call `Dagger.accelerate!(:mpi)` first")
+        MPI.tag_ub() >= MPI_LOCAL_TAG_MASK ||
+            error("Rank-local task graphs need an MPI implementation whose tag limit is at least $MPI_LOCAL_TAG_MASK (it is $(MPI.tag_ub()))")
+        comm = MPI.COMM_SELF
+        ensure_children!(comm)
+        lock(MPI_NODE_UUIDS) do node_maps
+            node_maps[comm] = [system_uuid().value]
+        end
+        lock(MPI_INITIALIZED_COMMS) do comms
+            push!(comms, comm)
+        end
+        ctx = Dagger.Sch.eager_context()
+        lock(ctx) do
+            push!(ctx.procs, MPIOSProc(comm, 0))
+            unique!(ctx.procs)
+        end
+        accel = MPIAcceleration(comm)
+        MPI_RANK_LOCAL_ACCELERATION[] = accel
+        return accel
+    end
+end
+
+Dagger.with_rank_local(f) = Dagger.with_acceleration(f, mpi_rank_local_acceleration())
+
+# --- Location transparency of rank scopes ----------------------------------------------------------------------------------
+# `Dagger.scope(mpi_rank=r)` is a union of `ExactScope`s of the WORLD processors of rank r. Inside a rank-local graph (comm
+# COMM_SELF, which only knows its own processors) a scope that names this rank's world processors must mean the same processors
+# of that graph. The scheduler asks `localize_scope` before it matches the scope; the common cases (a graph that is not the
+# rank-local one) return at the first test.
+const MPI_LOCAL_PROC_MAP = LockedObject(Dict{MPI.Comm,Dict{Any,Any}}())
+function mpi_local_proc_map(comm::MPI.Comm)
+    lock(MPI_LOCAL_PROC_MAP) do maps
+        get!(maps, comm) do
+            m = Dict{Any,Any}()
+            for p in Dagger.get_processors(MPIOSProc(comm, MPI.Comm_rank(comm)))
+                p isa MPIProcessor && (m[p.innerProc] = p)
+            end
+            m
+        end
+    end
+end
+mpi_localize_scope(accel::MPIAcceleration, s::Dagger.AbstractScope) = s
+function mpi_localize_scope(accel::MPIAcceleration, s::Dagger.ExactScope)
+    p = s.processor
+    (p isa MPIProcessor && p.comm == MPI.COMM_WORLD && p.rank == MPI.Comm_rank(MPI.COMM_WORLD)) || return s
+    lp = get(mpi_local_proc_map(accel.comm), p.innerProc, nothing)
+    return lp === nothing ? s : Dagger.ExactScope(lp)
+end
+function mpi_localize_scope(accel::MPIAcceleration, s::MPIProcessScope)
+    (s.comm == MPI.COMM_WORLD && s.rank == MPI.Comm_rank(MPI.COMM_WORLD)) ? MPIProcessScope(accel.comm, MPI.Comm_rank(accel.comm)) : s
+end
+function mpi_localize_scope(accel::MPIAcceleration, s::Dagger.UnionScope)
+    mine = Dagger.AbstractScope[]
+    changed = false
+    for m in s.scopes
+        l = mpi_localize_scope(accel, m)
+        if l !== m
+            changed = true; push!(mine, l)
+        elseif !(m isa Dagger.ExactScope && m.processor isa MPIProcessor && m.processor.comm == MPI.COMM_WORLD)
+            push!(mine, m)
+        end   # else: a world processor of another rank, which this graph cannot run
+    end
+    # members of other ranks stay out: a union over several ranks keeps what this graph can run
+    return changed ? Dagger.UnionScope(mine) : s
+end
+function mpi_localize_scope(accel::MPIAcceleration, s::Dagger.TaintScope)
+    inner = mpi_localize_scope(accel, s.scope)
+    return inner === s.scope ? s : Dagger.TaintScope(inner, s.taints)
+end
+function Dagger.localize_scope(accel::MPIAcceleration, scope::Dagger.AbstractScope)
+    accel.comm == MPI.COMM_SELF || return scope
+    return mpi_localize_scope(accel, scope)
+end
+
+# Handoff metadata must come from each owner, including its concrete value type.
+# Encode communicator-bearing scopes separately: MPI handles are process-local and must
+# be reconstructed using the destination communicator on every receiving rank.
+mpi_handoff_scope(s::Dagger.AbstractScope) = (:scope, s)
+function mpi_handoff_scope(s::Dagger.ExactScope)
+    p = s.processor
+    return p isa MPIProcessor && p.comm == MPI.COMM_SELF ? (:exact, p.innerProc) : (:scope, s)
+end
+mpi_handoff_scope(s::MPIProcessScope) = s.comm == MPI.COMM_SELF ? (:process,) : (:scope, s)
+mpi_handoff_scope(s::Dagger.UnionScope) = (:union, map(mpi_handoff_scope, s.scopes))
+mpi_handoff_scope(s::Dagger.TaintScope) = (:taint, mpi_handoff_scope(s.scope), s.taints)
+function mpi_handoff_scope(meta::Tuple, comm::MPI.Comm, rank::Int)
+    kind = meta[1]
+    kind === :exact && return Dagger.ExactScope(MPIProcessor(meta[2], comm, rank))
+    kind === :process && return MPIProcessScope(comm, rank)
+    kind === :union && return Dagger.UnionScope(map(s -> mpi_handoff_scope(s, comm, rank), meta[2]))
+    kind === :taint && return Dagger.TaintScope(mpi_handoff_scope(meta[2], comm, rank), meta[3])
+    return meta[2]
+end
+
+function mpi_handoff_metadata(c, ::Type{T}) where {T}
+    c isa Chunk && c.handle isa MPIRef &&
+        c.handle.comm == MPI.COMM_SELF && c.handle.rank == 0 && c.handle.innerRef !== nothing &&
+        c.processor isa MPIProcessor && c.processor.comm == MPI.COMM_SELF && c.processor.rank == 0 &&
+        c.space isa MPIMemorySpace && c.space.comm == MPI.COMM_SELF && c.space.rank == 0 ||
+        error("`per_rank`/`per_group` expects a task or chunk owned by the rank-local graph")
+    value = poolget(c.handle.innerRef)
+    value isa T || error("`per_rank`/`per_group` was told the result type $T, but the rank-local value has type $(typeof(value))")
+    return (:ok, typeof(value), c.domain, c.processor.innerProc, c.space.innerSpace,
+            mpi_handoff_scope(c.scope), c.handle.size)
+end
+
+function mpi_handoff_chunk(meta, inner_ref, id::MPIRefID, comm::MPI.Comm, rank::Int)
+    _, T, domain, inner_proc, inner_space, scope_meta, size = meta
+    ref = MPIRef(comm, rank, size, inner_ref, id)
+    proc = MPIProcessor(inner_proc, comm, rank)
+    space = MPIMemorySpace(inner_space, comm, rank)
+    scope = mpi_handoff_scope(scope_meta, comm, rank)
+    return Chunk{T,typeof(ref),typeof(proc),typeof(scope),typeof(space)}(T, domain, ref, proc, scope, space)
+end
+
+# Every producer reports a status, even if its function, result validation or metadata
+# serialization failed. Drain every report before throwing so all ranks leave the handoff
+# together, with the same error, rather than letting peers resume shared planning.
+function mpi_handoff(f, ::Type{T}, comm::MPI.Comm, ids) where {T}
+    me, P = MPI.Comm_rank(comm), MPI.Comm_size(comm)
+    local_chunk = nothing
+    packet = try
+        local_chunk = Dagger.with_rank_local() do
+            r = f()
+            r isa Chunk ? r : fetch(r isa Dagger.DTask ? r : Dagger.@spawn(identity(r)); raw=true)
+        end
+        metadata = mpi_handoff_metadata(local_chunk, T)
+        bcast_serialize(metadata) # Fail locally before entering the exchange if metadata cannot travel.
+        metadata
+    catch err
+        message = try
+            sprint(showerror, CapturedException(err, catch_backtrace()))
+        catch
+            "Producer exception could not be displayed"
+        end
+        (:error, message)
+    end
+    packets = Vector{Any}(undef, P)
+    for r in 0:P-1
+        packets[r+1] = bcast_yield(comm, r, to_tag(ids[r+1]), r == me ? packet : nothing)
+    end
+    for r in 0:P-1
+        meta = packets[r+1]
+        meta[1] === :error && error("MPI handoff producer rank $r failed: $(meta[2])")
+    end
+    return [mpi_handoff_chunk(packets[r+1], r == me ? local_chunk.handle.innerRef : nothing,
+                              ids[r+1], comm, r) for r in 0:P-1]
+end
+
+function Dagger.per_rank(f, ::Type{T}) where {T}
+    comm = MPI.COMM_WORLD
+    ids = Dagger.with_acceleration(MPIAcceleration(comm)) do
+        [take_ref_id!() for _ in 1:MPI.Comm_size(comm)]
+    end
+    return mpi_handoff(f, T, comm, ids)
+end
+
+# A Datadeps input already owned by this physical rank is the same storage in
+# SELF's graph. Keep the DRef alive, but give the planning handle graph-local
+# processors, spaces and IDs; no payload fetch, collective or copy is needed.
+function Dagger.localize_datadeps_arg(accel::MPIAcceleration, c::Chunk)
+    accel.comm == MPI.COMM_SELF || return c
+    ref = c.handle
+    ref isa MPIRef && ref.comm != accel.comm || return c
+    ref.rank == MPI.Comm_rank(ref.comm) && ref.innerRef !== nothing ||
+        throw(ArgumentError("rank-local Datadeps requires a locally owned input Chunk"))
+    proc = MPIProcessor(c.processor.innerProc, accel.comm, 0)
+    space = MPIMemorySpace(c.space.innerSpace, accel.comm, 0)
+    scope = Dagger.localize_scope(accel, c.scope)
+    local_ref = MPIRef(accel.comm, 0, ref.size, ref.innerRef, take_ref_id!())
+    T = chunktype(c)
+    return Chunk{T,typeof(local_ref),typeof(proc),typeof(scope),typeof(space)}(T, c.domain, local_ref, proc, scope, space)
+end
+function Dagger.localize_datadeps_arg(accel::MPIAcceleration, v::ChunkView)
+    chunk = Dagger.localize_datadeps_arg(accel, v.chunk)
+    return chunk === v.chunk ? v : ChunkView(chunk, v.slices)
 end
 
 end # module MPIExt

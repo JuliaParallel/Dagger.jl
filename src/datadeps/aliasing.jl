@@ -1017,7 +1017,7 @@ end
 # Wrap a non-Chunk argument for datadeps tracking. Most values become local
 # Chunks; remote handles that are already rank-replicated metadata under SPMD
 # (e.g. ChunkView under MPI) override this to stay raw.
-datadeps_arg_wrap(arg) = tochunk(arg)
+datadeps_arg_wrap(arg) = tochunk(localize_datadeps_arg(current_acceleration(), arg))
 
 """
     adopt_sparse_arg!(state, arg, raw_deps) -> DSparseArray
@@ -1077,8 +1077,9 @@ function get_or_make_arg_chunk!(state::DataDepsState, arg, task::DTask)
     existing = get(state.raw_arg_to_chunk, arg, nothing)
     existing === nothing || return existing
     if arg isa Chunk
-        state.raw_arg_to_chunk[arg] = arg
-        return arg
+        localized = localize_datadeps_arg(current_acceleration(), arg)
+        state.raw_arg_to_chunk[arg] = localized
+        return localized
     end
     arg_chunk = with(DATADEPS_THUNK_ID=>task.uid) do
         datadeps_arg_wrap(arg)

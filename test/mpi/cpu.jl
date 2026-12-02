@@ -207,6 +207,8 @@ include("elide.jl")
 include("skip_tasks.jl")
 include("failure_tag.jl")
 include("collectives.jl")
+include("comm_self.jl")
+include("rank_local_scope.jl")
 
 @testset "Datadeps" begin
 
