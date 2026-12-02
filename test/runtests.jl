@@ -25,6 +25,8 @@ tests = [
     ("Dynamic Loop", "bulk.jl"),
     ("Rebalance Plan", "rebalance.jl"),
     ("Light Tasks", "microtask.jl"),
+    ("Two-choices Placement", "two-choices.jl"),
+    ("Local Fast Path", "local-fastpath.jl"),
     ("Processor Grids", "procgrid.jl"),
     ("Memory Spaces", "memory-spaces.jl"),
     ("Interval Tree", "interval_tree.jl"),
