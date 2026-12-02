@@ -61,6 +61,7 @@ struct LocalMemorySpan
     ptr::UInt
     len::UInt
 end
+Base.hash(span::LocalMemorySpan, h::UInt) = hash(span.len, hash(span.ptr, hash(:LocalMemorySpan, h)))
 LocalMemorySpan(span::MemorySpan) = LocalMemorySpan(span.ptr.addr, span.len)
 Base.isempty(x::LocalMemorySpan) = x.len == 0
 span_start(span::LocalMemorySpan) = span.ptr
@@ -83,6 +84,7 @@ end
 struct ManyMemorySpan{N}
     spans::NTuple{N,LocalMemorySpan}
 end
+Base.hash(spans::ManyMemorySpan, h::UInt) = hash(spans.spans, hash(:ManyMemorySpan, h))
 Base.isempty(x::ManyMemorySpan) = all(isempty, x.spans)
 span_start(span::ManyMemorySpan{N}) where N = ManyPair(ntuple(i -> span_start(span.spans[i]), N))
 span_len(span::ManyMemorySpan{N}) where N = ManyPair(ntuple(i -> span_len(span.spans[i]), N))

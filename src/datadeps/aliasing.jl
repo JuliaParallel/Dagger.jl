@@ -614,6 +614,7 @@ whose free of it waits for every task that used its slot (see `UnkeyedSlots`).
 struct CopyKey <: AbstractAliasing
     id::Int
 end
+Base.hash(key::CopyKey, h::UInt) = hash(key.id, hash(:CopyKey, h))
 memory_spans(::CopyKey) = MemorySpan{CPURAMMemorySpace}[]
 
 """
