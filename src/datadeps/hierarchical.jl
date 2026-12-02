@@ -281,9 +281,9 @@ maybe_flush_batch!(::AbstractTaskQueue) = nothing
 # Always drain accepted submissions, including when the final flush fails.
 function finish_submitter!(queue::AbstractTaskQueue)
     try
-        @hier_phase flush maybe_flush_batch!(queue)
+        maybe_flush_batch!(queue)
     finally
-        @hier_phase close close_submitter!(queue)
+        close_submitter!(queue)
     end
 end
 

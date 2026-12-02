@@ -1920,13 +1920,24 @@ function steal_from_queue!(queue, to_proc, proc_occupancy_cached, queued_counter
     scope = task.scope::Dagger.AbstractScope
     accel = something((task.options::Options).acceleration, Dagger.DistributedAcceleration())
     if Dagger.proc_in_scope(to_proc, scope) && Dagger.accel_matches_proc(accel, to_proc) &&
-       typemax(UInt32) - proc_occupancy_cached >= occupancy
+       typemax(UInt32) - proc_occupancy_cached >= occupancy &&
+       (@invokelatest steal_compatible(to_proc, task))
         # Compatible, steal this task
         result = popfirst!(queue)
         Threads.atomic_sub!(queued_counter, 1)
         return result
     end
     return nothing
+end
+
+function steal_compatible(proc, task::TaskSpec)
+    opts = task.options::Options
+    Dagger.iscompatible_func(proc, opts, task.Tf) || return false
+    for idx in 2:length(task.data)
+        Targ = chunktype(Dagger.value(task.data[idx]))
+        Dagger.iscompatible_arg(proc, opts, Targ) || return false
+    end
+    return true
 end
 
 function start_processor_runner!(istate::ProcessorInternalState, uid::UInt64, return_queue::RemoteChannel, start_event::Base.Event)

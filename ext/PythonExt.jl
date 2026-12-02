@@ -85,6 +85,23 @@ end
 # compatibility predicate. Keep the CPU execution's profiling/error handling,
 # but invoke Python through the same GIL-safe path as its own processor.
 function Dagger.execute!(proc::ThreadProc, f::Py, args...; kwargs...)
+    # Match this branch's inline CPU wrapper without changing its generic path.
+    if Dagger.task_logging_enabled()
+        Dagger.TimespanLogging.prof_task_put!(Dagger.get_tls().sch_handle.thunk_id.id)
+    end
+    try
+        return Base.invokelatest(Dagger.execute!, PythonProcessor(proc.owner),
+                                 f, args...; kwargs...)
+    catch err
+        err isa InterruptException && rethrow()
+        rethrow(CapturedException(err, catch_backtrace()))
+    end
+end
+
+# CPU work stealing can select Python work through ThreadProc's broad
+# compatibility predicate. Keep the CPU execution's profiling/error handling,
+# but invoke Python through the same GIL-safe path as its own processor.
+function Dagger.execute!(proc::ThreadProc, f::Py, args...; kwargs...)
     return Dagger.execute_thread_function(Dagger.execute!, PythonProcessor(proc.owner),
                                          f, args...; kwargs...)
 end

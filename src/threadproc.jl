@@ -18,8 +18,9 @@ The IDs of this process's default-pool threads: the threads that Dagger creates
 a [`ThreadProc`](@ref) for, and so the only threads that run Dagger tasks.
 
 Interactive threads are left out. Julia starts one by default since 1.12 (and
-with `julia -t N,M` before that), and numbers them first, so thread 1 is then
-interactive and the default pool is threads `2:N+1`; `Threads.nthreads()` counts
+with `julia -t N,M` before that), and numbers them first. With `M` interactive
+threads, the default pool is `M+1:M+N`; the usual single interactive thread puts
+it at `2:N+1`. Thread 1 is then interactive. `Threads.nthreads()` counts
 only the default pool. The main task (and the REPL) run on thread 1 in that
 case. Julia reserves interactive threads for short, latency-sensitive work, and
 running arbitrary tasks there would make the REPL, and anything else that
