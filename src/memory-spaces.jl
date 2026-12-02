@@ -280,14 +280,373 @@ move_type(from_proc::Processor, to_proc::Processor, ::Type{<:Chunk{T}}) where T 
 
 # Decompose `x` -> `(parts::Tuple, header)`, where each part is a `DenseArray`
 # with a bitstype eltype. Return `nothing` to opt out of the raw-bytes path.
-inplace_mpi_parts(x) = nothing
+#
+# Types that define nothing get the automatic decomposition below when they qualify: a concrete
+# struct that holds at least one plain `Array` of bits, directly or inside an immutable struct field.
+# The arrays travel as raw buffers; every other field (bits, `String`, `Dict`, `Vector{Any}`, ...) travels
+# in the header, which is serialized as usual, so such a field costs what it always did. Measured on
+# our cluster for a struct of three arrays, 40 MB between two nodes: 580 ms with `serialize`, 172 ms as raw
+# buffers (`serialize` copies the data into a fresh buffer, the receiver reads it into another fresh
+# buffer and deserializes it into a third; the raw path receives straight into the final array).
+# A value in which one array is reachable twice (a shared field) opts out, so that the sharing, which
+# `serialize` keeps, survives the transfer.
+# Elements whose bytes are all data: the MPI datatype of a struct with padding between its fields
+# carries the packed bytes only, so a buffer of such elements would not match the one the receiver allocates
+raw_dense(::Type{T}) where {T} = isprimitivetype(T) ||
+    (isbitstype(T) && fieldcount(T) > 0 && all(i -> raw_dense(fieldtype(T, i)), 1:fieldcount(T)) &&
+     sum(i -> sizeof(fieldtype(T, i)), 1:fieldcount(T)) == sizeof(T))
+raw_field_kind(::Type{F}) where {F} =
+    isbitstype(F) ? :value :
+    (F <: Array && isconcretetype(F) && raw_dense(eltype(F))) ? :array :
+    (isconcretetype(F) && isstructtype(F) && !ismutabletype(F) && raw_has_array(F)) ? :struct : :value
+# An array *wrapper* (`SubArray`, `ReshapedArray`, `PermutedDimsArray`, ...) is never decomposed: its
+# array field is the whole parent, which it does not own. A 256 x 256 view of a 2048 x 2048 matrix
+# travelled as all 32 MB of the parent, so `copyto!(::DArray, ::Matrix)` (one view per block) grew
+# with blocks x matrix size: 2048^2 in 256^2 blocks, 2 ranks: 2.1-2.9 s. `serialize` sends only the
+# viewed elements.
+# Types with their own Serialization serialize or deserialize methods must keep
+# those methods: taking a value apart or rebuilding it would bypass them. Only
+# generic struct/tuple dispatch is replaced. Reflection runs outside generated
+# functions and its per-type answers are invalidated when methods are added.
+function raw_plain_serialize(::Type{T}) where {T}
+    try
+        # MPI.serialize uses an IOBuffer-backed Serializer. Query its actual
+        # dispatch too: a method specialized on Serializer would be invisible
+        # when asking which method accepts AbstractSerializer in general.
+        m = which(Serialization.serialize, Tuple{Serialization.Serializer{IOBuffer}, T})
+        p = Base.unwrap_unionall(m.sig).parameters[3]
+        return p === Any || p === Tuple
+    catch
+        return false
+    end
+end
+function raw_plain_deserialize(::Type{T}) where {T}
+    try
+        m = which(Serialization.deserialize, Tuple{Serialization.Serializer{IOBuffer}, Core.Typeof(T)})
+        return Base.unwrap_unionall(m.sig).parameters[3] === DataType
+    catch
+        return false
+    end
+end
+function raw_has_array(::Type{T}) where {T}
+    (isconcretetype(T) && isstructtype(T) && !(T <: AbstractArray) && fieldcount(T) > 0) || return false
+    any(i -> raw_field_kind(fieldtype(T, i)) in (:array, :struct), 1:fieldcount(T))
+end
+# Emit the expressions that read the parts / header values / array sizes of `x::T`, in field order. `checks`
+# collects `isdefined` tests, outermost first: a struct with an undefined field (an inner constructor that
+# leaves one unset) cannot be read field by field, so it is left to `serialize`, which handles it.
+function raw_collect!(parts, vals, sizes, checks, ::Type{T}, x) where {T}
+    for i in 1:fieldcount(T)
+        F = fieldtype(T, i)
+        f = :(getfield($x, $i))
+        isbitstype(F) || push!(checks, :(isdefined($x, $i)))
+        k = raw_field_kind(F)
+        if k === :array
+            push!(parts, f); push!(sizes, :(size($f)))
+        elseif k === :struct
+            raw_collect!(parts, vals, sizes, checks, F, f)
+        else
+            push!(vals, f)
+        end
+    end
+end
+function raw_all_plain(::Type{T}) where {T}
+    (raw_plain_serialize(T) && raw_plain_deserialize(T)) || return false
+    # MPI sends the reconstructed value's type alongside its header too.
+    # A type parameter's codec can reach an array outside the value's fields.
+    (raw_header_known(T) && raw_header_atomic(T)) || return false
+    for i in 1:fieldcount(T)
+        F = fieldtype(T, i)
+        kind = raw_field_kind(F)
+        kind === :struct && !raw_all_plain(F) && return false
+        kind === :array && !raw_header_type_known(F) && return false
+    end
+    return true
+end
+const RAW_ENABLED = Dict{DataType,Bool}()
+const RAW_HEADER_KNOWN = Dict{Tuple{Type,Type},Bool}()
+const RAW_TYPE_ATOMIC = Dict{Type,Bool}()
+const RAW_ENABLED_LOCK = ReentrantLock()
+const RAW_ENABLED_WORLD = Ref{UInt}(0)
+# Both eligibility caches depend on the current Serialization method table.
+function raw_refresh_world!()
+    world = Base.get_world_counter()
+    if RAW_ENABLED_WORLD[] != world
+        empty!(RAW_ENABLED)
+        empty!(RAW_HEADER_KNOWN)
+        empty!(RAW_TYPE_ATOMIC)
+        RAW_ENABLED_WORLD[] = world
+    end
+end
+function raw_enabled(::Type{T}) where {T}
+    lock(RAW_ENABLED_LOCK) do
+        raw_refresh_world!()
+        known = get(RAW_ENABLED, T, nothing)
+        known === nothing || return known
+        # Computing this answer can populate the header cache. Publish only
+        # after reflection has finished, outside a Dict get! callback.
+        enabled = raw_all_plain(T)
+        RAW_ENABLED[T] = enabled
+        return enabled
+    end
+end
+# Field traversal describes Serialization's generic/standard codecs only. A
+# custom codec may reach an array through a registry rather than through any
+# field, even when its header is isbits. Keep the entire value in one stream.
+function raw_header_type_known(::Type{T}, ::Type{D}=T) where {T,D}
+    lock(RAW_ENABLED_LOCK) do
+        raw_refresh_world!()
+        key = (T, D)
+        known = get(RAW_HEADER_KNOWN, key, nothing)
+        known === nothing || return known
+        trusted = try
+            serializer = which(Serialization.serialize, Tuple{Serialization.Serializer{IOBuffer}, T})
+            deserializer = which(Serialization.deserialize, Tuple{Serialization.Serializer{IOBuffer}, Core.Typeof(D)})
+            # Module ownership alone is insufficient: packages can define
+            # their codecs with @eval Serialization. Standard codec methods
+            # must also come from the generic codec's stdlib source file.
+            serialize_source = which(Serialization.serialize, Tuple{Serialization.AbstractSerializer, Any}).file
+            deserialize_source = which(Serialization.deserialize, Tuple{Serialization.AbstractSerializer, DataType}).file
+            serializer.module === Serialization && serializer.file === serialize_source &&
+                deserializer.module === Serialization && deserializer.file === deserialize_source
+        catch
+            false
+        end
+        if trusted && D === T
+            # The value's codec serializes its type before its fields. Check
+            # that metadata too, including a Dict's declared key/value types.
+            trusted = raw_header_known(T) && raw_header_atomic(T)
+        end
+        if trusted && isbitstype(T) && !isprimitivetype(T)
+            # Atomic bits headers can themselves contain a custom-coded bits
+            # field; those fields are skipped by the runtime graph walk.
+            for i in 1:fieldcount(T)
+                raw_header_type_known(fieldtype(T, i)) || (trusted = false; break)
+            end
+        end
+        RAW_HEADER_KNOWN[key] = trusted
+        return trusted
+    end
+end
+raw_header_known(x) = raw_header_type_known(typeof(x))
+# Query actual type-value dispatch, including serialize(::Type{SomeType}).
+# Its serializer sees this particular type value; its deserializer receives
+# the runtime type (e.g. DataType), rather than a dispatch key for that value.
+raw_header_known(x::Type{T}) where {T} = raw_header_type_known(Core.Typeof(x), typeof(x))
+@generated raw_candidate(::T) where {T} = raw_has_array(T)    # decided at compile time: no lock for the common values
+inplace_mpi_parts(x::T) where {T} = raw_candidate(x) && raw_enabled(T) ? raw_parts(x) : nothing
+
+raw_header_scalar_type(::Type{T}) where {T} =
+    !(T <: Type) && (isbitstype(T) || T <: Union{String,Symbol,Module})
+raw_header_atomic(x) = raw_header_scalar_type(typeof(x))
+# A nominal DataType is serialized by name and then by parameter value.
+# Custom parameter codecs can hide raw arrays; whole type definitions and
+# other type representations retain the ordinary stream conservatively.
+function raw_header_atomic(x::Type)
+    x isa DataType || return false
+    x <: Function && return false
+    @lock RAW_ENABLED_LOCK begin
+        raw_refresh_world!()
+        known = get(RAW_TYPE_ATOMIC, x, nothing)
+        known === nothing || return known
+        # Recursive metadata keeps the ordinary stream. Publish true only
+        # after the complete DAG is validated, once per method world.
+        RAW_TYPE_ATOMIC[x] = false
+        atomic = raw_type_metadata_atomic(x)
+        RAW_TYPE_ATOMIC[x] = atomic
+        return atomic
+    end
+end
+function raw_type_metadata_atomic(x::DataType)
+    by_name = try
+        !Serialization.should_send_whole_type(nothing, x)
+    catch
+        false
+    end
+    by_name || return false
+    for value in x.parameters
+        raw_type_parameter_atomic(value) || return false
+    end
+    return true
+end
+raw_type_parameter_atomic(x) = raw_header_known(x) && raw_header_atomic(x)
+function raw_type_parameter_atomic(x::Tuple)
+    raw_header_known(x) || return false
+    for value in x
+        raw_type_parameter_atomic(value) || return false
+    end
+    return true
+end
+# Dict serializes its entries, not its backing arrays. Scalar key/value types
+# cannot carry raw parts; avoid a visited set for ordinary Symbol/Int metadata.
+function raw_header_atomic(x::Dict{K,V}) where {K,V}
+    scalar_keys = raw_header_scalar_type(K)
+    scalar_values = raw_header_scalar_type(V)
+    if scalar_keys && scalar_values
+        return raw_header_type_known(K) && raw_header_type_known(V)
+    end
+    type_keys = K <: Type
+    type_values = V <: Type
+    ((scalar_keys || type_keys) && (scalar_values || type_values)) || return false
+    scalar_keys && !raw_header_type_known(K) && return false
+    scalar_values && !raw_header_type_known(V) && return false
+    for (key, value) in x
+        type_keys && !(raw_header_known(key) && raw_header_atomic(key)) && return false
+        type_values && !(raw_header_known(value) && raw_header_atomic(value)) && return false
+    end
+    return true
+end
+raw_header_array(x) = x isa Array
+@static if isdefined(Core, :Memory)
+    raw_header_array(x::Core.Memory) = true
+end
+function raw_header_disjoint(x, parts, seen)
+    raw_header_known(x) || return false
+    raw_header_atomic(x) && return true
+    x isa Type && return false
+    if x isa AbstractArray || raw_header_array(x)
+        for part in parts
+            (part === x || Base.mightalias(part, x)) && return false
+        end
+        if !raw_header_array(x)
+            # Immutable wrappers can preserve their parents even when empty,
+            # where mightalias is false. Walk their fields without indexing
+            # arbitrary backends; mutable backend handles stay serialized.
+            ismutabletype(typeof(x)) && return false
+        elseif isbitstype(eltype(x))
+            return true
+        end
+    end
+    x in seen && return true
+    push!(seen, x)
+    if raw_header_array(x)
+        for i in eachindex(x)
+            isassigned(x, i) || continue
+            raw_header_disjoint(x[i], parts, seen) || return false
+        end
+    elseif x isa Dict
+        for (key, value) in x
+            raw_header_disjoint(key, parts, seen) || return false
+            raw_header_disjoint(value, parts, seen) || return false
+        end
+    elseif x isa Core.SimpleVector
+        for value in x
+            raw_header_disjoint(value, parts, seen) || return false
+        end
+    else
+        for i in 1:fieldcount(typeof(x))
+            isdefined(x, i) || continue
+            raw_header_disjoint(getfield(x, i), parts, seen) || return false
+        end
+    end
+    return true
+end
+# Flat immutable wrappers need only direct parent checks. Their serialized
+# fields contain only atomic values or host buffers of bits.
+function raw_flat_header_disjoint(x, parts)
+    (x isa AbstractArray && !ismutabletype(typeof(x))) || return nothing
+    for part in parts
+        (part === x || Base.mightalias(part, x)) && return false
+    end
+    for i in 1:fieldcount(typeof(x))
+        isdefined(x, i) || continue
+        value = getfield(x, i)
+        raw_header_known(value) || return false
+        raw_header_atomic(value) && continue
+        (raw_header_array(value) && isbitstype(eltype(value))) || return nothing
+        for part in parts
+            (part === value || Base.mightalias(part, value)) && return false
+        end
+    end
+    return true
+end
+@noinline function raw_headers_disjoint_slow(vals, parts)
+    seen = Base.IdSet{Any}()
+    for value in vals
+        raw_header_disjoint(value, parts, seen) || return false
+    end
+    return true
+end
+function raw_headers_disjoint(vals, parts)
+    # Ordinary scalar/string headers need no graph walk or visited set.
+    for value in vals
+        raw_header_known(value) || return false
+        raw_header_atomic(value) && continue
+        value isa Type && return false
+        flat = raw_flat_header_disjoint(value, parts)
+        flat === true && continue
+        flat === false && return false
+        return raw_headers_disjoint_slow(vals, parts)
+    end
+    return true
+end
+@generated function raw_parts(x::T) where {T}
+    parts = Any[]; vals = Any[]; sizes = Any[]; checks = Any[]
+    raw_collect!(parts, vals, sizes, checks, T, :x)
+    n = length(parts)
+    ok = isempty(checks) ? true : foldr((c, r) -> :($c && $r), checks)
+    return quote
+        $ok || return nothing
+        parts = ($(parts...),)
+        vals = ($(vals...),)
+        # Memory reachable twice (a shared field, or an array next to a view or reshape of it): leave it
+        # to `serialize`, which keeps the sharing; the raw path would rebuild two independent arrays
+        for i in 1:$n
+            for j in (i + 1):$n
+                (parts[i] === parts[j] || Base.mightalias(parts[i], parts[j])) && return nothing
+            end
+        end
+        # Header objects can hide a reference to a raw part inside a Dict,
+        # Ref, non-isbits array or another struct. Serializing the header
+        # separately would sever that sharing, including cyclic graphs.
+        raw_headers_disjoint(vals, parts) || return nothing
+        (parts, (vals, ($(sizes...),)))
+    end
+end
 # Allocate the receive buffers for `T` from `header` (host-resident; the sender
 # host-stages device arrays, and callers convert to the destination space).
-inplace_mpi_alloc(::Type{T}, header) where T =
-    error("inplace_mpi_alloc not defined for $T")
-# Rebuild a value of type `T` from received `parts` and `header`.
-inplace_mpi_build(::Type{T}, parts, header) where T =
-    error("inplace_mpi_build not defined for $T")
+function raw_alloc!(allocs, counter, ::Type{T}) where {T}
+    for i in 1:fieldcount(T)
+        F = fieldtype(T, i)
+        k = raw_field_kind(F)
+        if k === :array
+            counter[] += 1
+            push!(allocs, :($F(undef, header[2][$(counter[])])))
+        elseif k === :struct
+            raw_alloc!(allocs, counter, F)
+        end
+    end
+end
+@generated function inplace_mpi_alloc(::Type{T}, header) where {T}
+    raw_has_array(T) || return :(error("inplace_mpi_alloc not defined for ", $T))
+    allocs = Any[]
+    raw_alloc!(allocs, Ref(0), T)
+    return :(($(allocs...),))
+end
+# Rebuild a value of type `T` from received `parts` and `header`. Like `Serialization`, this does
+# not call a constructor, so a type with an inner constructor round-trips as it was.
+function raw_build(::Type{T}, pi, vi) where {T}
+    fields = Any[]
+    for i in 1:fieldcount(T)
+        F = fieldtype(T, i)
+        k = raw_field_kind(F)
+        if k === :array
+            pi[] += 1; push!(fields, :(parts[$(pi[])]))
+        elseif k === :struct
+            push!(fields, raw_build(F, pi, vi))
+        else
+            vi[] += 1; push!(fields, :(header[1][$(vi[])]))
+        end
+    end
+    return quote
+        vals = Any[$(fields...)]
+        GC.@preserve vals ccall(:jl_new_structv, Any, (Any, Ptr{Any}, UInt32), $T, pointer(vals), $(length(fields)))::$T
+    end
+end
+@generated function inplace_mpi_build(::Type{T}, parts, header) where {T}
+    raw_has_array(T) || return :(error("inplace_mpi_build not defined for ", $T))
+    return raw_build(T, Ref(0), Ref(0))
+end
 
 ### Aliasing and Memory Spans
 
