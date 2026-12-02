@@ -120,3 +120,11 @@ reset_elision_stats!
 traffic_stats
 reset_traffic_stats!
 ```
+
+## MPI Submission Control
+
+```@docs
+elide_foreign_tasks!
+elide_task!
+skip_tasks!
+```
