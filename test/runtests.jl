@@ -33,6 +33,7 @@ tests = [
     ("Task Affinity", "task-affinity.jl"),
     ("Thread Pinning", "threadpinning.jl"),
     ("Datadeps", "datadeps.jl"),
+    ("GPU Peer-copy Fixtures", "gpu_peer_schedulers.jl"),
     ("Streaming", "streaming.jl"),
     ("Domain Utilities", "domain.jl"),
     ("Array - Allocation", "array/allocation.jl"),
