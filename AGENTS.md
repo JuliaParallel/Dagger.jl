@@ -1380,3 +1380,12 @@ this section verbatim). Each entry is one bullet starting with `- `.
    retaining `memory_spans` as the extension fallback. Preserve its exact
    emptiness semantics: a zero-length contiguous span is still one span, but
    a strided view with an empty outer dimension has none.
+
+125. **Validate hardware-gated fixture construction on ordinary CPU CI.**
+    The two-GPU peer-copy tests named a `GreedyScheduler` that mainline Dagger
+    never defined. Single-GPU jobs skipped the entire loop and hid the invalid
+    constructor until a two-device worker failed before checking any copies.
+    Share the valid constructor factory with a registered CPU test, retaining
+    fresh mutable scheduler state. Do not substitute another policy without
+    tracing its current call contract, hide an API typo with an optional guard,
+    or treat constructor checks as native peer-copy proof.

@@ -9,6 +9,8 @@ using Krylov
     using KernelAbstractions
 end
 
+include("gpu_peer_schedulers.jl")
+
 # Sparse test bodies are shared with the CPU and MPI suites; see the file
 # header for the acceleration/backend matrix they cover.
 include(joinpath(@__DIR__, "array", "sparse_defs.jl"))
@@ -300,7 +302,7 @@ end
         # and prior users of the allocations involved. Each case below would
         # read stale or overwritten data if one of those orderings were lost.
         ndevices > 1 && @testset "Cross-GPU copies, one process ($(nameof(typeof(sched))))" for sched in
-                (Dagger.RoundRobinScheduler(), Dagger.GreedyScheduler())
+                gpu_peer_copy_schedulers()
             g1 = Dagger.scope(worker=1, cuda_gpu=1)
             g2 = Dagger.scope(worker=1, cuda_gpu=2)
             local_scope = Dagger.scope(worker=1, cuda_gpus=[1, 2])
@@ -546,7 +548,7 @@ end
 
         # Two GPUs of one process: see the CUDA testset of the same name
         ndevices > 1 && @testset "Cross-GPU copies, one process ($(nameof(typeof(sched))))" for sched in
-                (Dagger.RoundRobinScheduler(), Dagger.GreedyScheduler())
+                gpu_peer_copy_schedulers()
             g1 = Dagger.scope(worker=1, rocm_gpu=1)
             g2 = Dagger.scope(worker=1, rocm_gpu=2)
             local_scope = Dagger.scope(worker=1, rocm_gpus=[1, 2])
