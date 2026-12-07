@@ -257,8 +257,10 @@ supports_lapack_panel(::ThreadProc) = true
 # doesn't change data-movement requirements at all; it just replaces a huge
 # number of tiny tasks with a single task that does the same work (and
 # produces numerically the same row-by-row partial-pivoting factorization)
-# at native LAPACK speed. This is only valid for plain CPU arrays; GPU
-# arrays fall back to the fine-grained algorithm below `factor_panel_lapack!`.
+# at native LAPACK speed. The buffer is allocated like the blocks and factored
+# with `lu!`, so a GPU panel stays on its device and uses that device's solver.
+# Processors opt in through `supports_lapack_panel`; the others fall back to
+# the fine-grained algorithm below `factor_panel_lapack!`.
 function factor_panel_lapack!(ipiv_chunk::AbstractVector{Int}, info::Ref{Int},
                                k::Int, mb::Int,
                                diag_block::AbstractMatrix{T},
@@ -268,7 +270,7 @@ function factor_panel_lapack!(ipiv_chunk::AbstractVector{Int}, info::Ref{Int},
     total_rows = sum(nrows)
     ncols = size(diag_block, 2)
 
-    panel = Matrix{T}(undef, total_rows, ncols)
+    panel = similar(diag_block, total_rows, ncols)
     off = 0
     @views panel[off+1:off+nrows[1], :] .= diag_block
     off += nrows[1]
@@ -277,16 +279,15 @@ function factor_panel_lapack!(ipiv_chunk::AbstractVector{Int}, info::Ref{Int},
         off += nrows[bi+1]
     end
 
-    _, local_ipiv, local_info = LinearAlgebra.LAPACK.getrf!(panel)
+    F = LinearAlgebra.lu!(panel; check=false)
+    local_ipiv, local_info = F.ipiv, F.info
 
     if info[] == 0 && local_info != 0
         info[] = (k-1)*mb + local_info
     end
 
     base = (k-1)*mb
-    @inbounds for p in 1:length(local_ipiv)
-        ipiv_chunk[p] = base + local_ipiv[p]
-    end
+    view(ipiv_chunk, 1:length(local_ipiv)) .= base .+ local_ipiv
 
     off = 0
     @views diag_block .= panel[off+1:off+nrows[1], :]
@@ -295,6 +296,8 @@ function factor_panel_lapack!(ipiv_chunk::AbstractVector{Int}, info::Ref{Int},
         @views blk .= panel[off+1:off+nrows[bi+1], :]
         off += nrows[bi+1]
     end
+    unsafe_free!(local_ipiv)
+    unsafe_free!(panel)
 
     return
 end
@@ -324,8 +327,8 @@ function LinearAlgebra.lu!(A::DMatrix{T}, ::LinearAlgebra.RowMaximum; check::Boo
         ipiv = DVector(collect(1:min(m, n)), Blocks(nb))
         ipivc = ipiv.chunks
 
-        # Plain CPU blocks can use the single-task-per-panel LAPACK fast
-        # path (see `factor_panel_lapack!`); GPU blocks fall back to the
+        # Processors with a native `lu!` can use the single-task-per-panel
+        # fast path (see `factor_panel_lapack!`); the others fall back to the
         # original fine-grained, GPU-kernel-friendly algorithm. Since Dagger's
         # scope options (not argument types) determine where a task actually
         # executes, check the current task-local compute scope rather than

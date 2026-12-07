@@ -606,6 +606,19 @@ end
                 LinearAlgebra.ldiv!(chol_DA, Db)
             end
             @test collect(Db) ≈ b_ref rtol=1e-5
+
+            # Pivoted LU over several uneven panels, and of a singular matrix
+            A = rand(22, 22)
+            S = rand(16, 16)
+            S[:, 3] .= 0
+            Dagger.with_options(;scope=local_scope) do
+                F = lu(DArray(A, Blocks(8, 8)))
+                @test collect(F.L) * collect(F.U) ≈ A[collect(F.p), :]
+                F = lu(DArray(S, Blocks(4, 4)); check=false)
+                @test F.info == 3
+                @test collect(F.L) * collect(F.U) ≈ S[collect(F.p), :]
+                @test_throws SingularException lu(DArray(S, Blocks(4, 4)))
+            end
         end
 
         @testset "Sparse DArray (GPU $gpu)" for gpu in single_gpu_configs
