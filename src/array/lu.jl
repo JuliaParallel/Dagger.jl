@@ -175,14 +175,30 @@ end
 # GPU arrays (to permit the scalar indexing below), plain CPU
 # (`StridedArray`) arguments skip it entirely and swap element-by-element
 # in place with no allocation.
+#
+# GPU blocks swap whole rows instead: element-by-element swaps there are one
+# device round trip each.
 function swaprows_trail!(A::AbstractMatrix{T}, M::AbstractMatrix{T}, ipiv::AbstractVector{Int}, m::Int, mb::Int) where T
     if task_processor() isa ThreadProc
         _swaprows_trail!(A, M, ipiv, m, mb)
+    elseif A isa GPUArraysCore.AbstractGPUArray
+        _swaprows_trail_rows!(A, M, Array(ipiv), m, mb)
     else
         GPUArraysCore.allowscalar() do
             _swaprows_trail!(A, M, ipiv, m, mb)
         end
     end
+end
+# For GPU blocks: one host copy of the pivots, then whole rows per swap
+function _swaprows_trail_rows!(A::AbstractMatrix{T}, M::AbstractMatrix{T}, ipiv::Vector{Int}, m::Int, mb::Int) where T
+    for p in eachindex(ipiv)
+        q = div(ipiv[p]-1,mb) + 1
+        r = (ipiv[p]-1)%mb+1
+        if m == q && !(A === M && p == r)
+            A[p,:], M[r,:] = M[r,:], A[p,:]
+        end
+    end
+    return A
 end
 @inline function _swaprows_trail!(A::AbstractMatrix{T}, M::AbstractMatrix{T}, ipiv::AbstractVector{Int}, m::Int, mb::Int) where T
     @inbounds for p in eachindex(ipiv)
