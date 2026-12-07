@@ -106,6 +106,16 @@ end
     end
 end
 
+@testset "DArray assignment=$assignment ($name)" for (name, scope) in GPU_SCOPES,
+        assignment in (:blockrow, :blockcol, :cyclicrow, :cycliccol)
+    Dagger.with_options(; scope) do
+        DA = rand(Blocks(4, 4), Float32, 16, 16; assignment)
+        A = collect(DA)
+        @test size(A) == (16, 16)
+        @test all(x -> 0 <= x < 1, A)
+    end
+end
+
 @testset "GPU accumulate init capability" begin
     # Module support flags and floating-point arithmetic flags are distinct.
     @test gpu_accumulate_init((flags=UInt32(0), fp64flags=UInt32(2)), UInt32(2)) === 0f0

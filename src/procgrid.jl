@@ -70,8 +70,13 @@ function build_procgrid(assignment::AssignmentType{N}, sizeA::NTuple{N,Int},
     # `compatible_processors` would not match their constructors.
     availprocs = collect(Processor, compatible_processors(accel))
     if !(assignment isa AbstractArray{<:Processor, N})
-        filter!(p -> p isa ThreadProc, availprocs)
-        sort!(availprocs, by=x -> (x.owner, x.tid))
+        if accel isa DistributedAcceleration && !any(p -> p isa ThreadProc, availprocs)
+            # A scope without CPU threads (such as a single GPU) keeps its own processors
+            sort_processors_canonical!(availprocs, accel)
+        else
+            filter!(p -> p isa ThreadProc, availprocs)
+            sort!(availprocs, by=x -> (x.owner, x.tid))
+        end
     end
     np = length(availprocs)
     nblocks = ntuple(i -> cld(sizeA[i], blocksize[i]), N)
