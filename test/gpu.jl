@@ -441,6 +441,13 @@ end
                 LinearAlgebra.ldiv!(chol_DA, Db)
             end
             @test collect(Db) ≈ b_ref rtol=1e-5
+
+            # QR of a matrix with non-square tiles, which is re-tiled first
+            A = rand(32, 8)
+            R = Dagger.with_options(;scope=local_scope) do
+                collect(qr(DArray(A, Blocks(8, 4))).R)
+            end
+            @test abs.(triu(R)[1:8, :]) ≈ abs.(qr(A).R) rtol=1e-5
         end
 
         @testset "Sparse DArray (GPU $gpu)" for gpu in single_gpu_configs
