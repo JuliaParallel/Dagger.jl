@@ -106,6 +106,18 @@ end
     end
 end
 
+@testset "rand! and randn! ($name)" for (name, scope) in GPU_SCOPES
+    Dagger.with_options(; scope) do
+        DA = zeros(Blocks(4, 4), Float32, 16, 16)
+        rand!(DA)
+        A = collect(DA)
+        @test all(x -> 0 <= x < 1, A)
+        @test A[1:4, 1:4] != A[5:8, 1:4]
+        randn!(DA)
+        @test any(<(0), collect(DA))
+    end
+end
+
 @testset "GPU accumulate init capability" begin
     # Module support flags and floating-point arithmetic flags are distinct.
     @test gpu_accumulate_init((flags=UInt32(0), fp64flags=UInt32(2)), UInt32(2)) === 0f0
