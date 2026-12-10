@@ -1479,3 +1479,18 @@ this section verbatim). Each entry is one bullet starting with `- `.
     rewrites a TOML file that Base has parsed, replace it (`mv` a new file)
     rather than writing in place: Base's TOML cache revalidates on inode,
     mtime and size only.
+
+133. **A tuning deadline relative to the default's runtime must not see
+    compilation.** The default configuration is usually already compiled
+    (the application ran before training), while a new configuration still
+    compiles on first use, often on workers that never ran that code. Ten
+    times a warm default of a few milliseconds is far shorter than that
+    compilation, so a ratio-only deadline cancelled the new layouts' first
+    allocations and rejected them spuriously. Holding the first evaluation to
+    the default's *first* evaluation is not enough either, because that
+    evaluation was warm too. Give each configuration's first evaluation an
+    absolute `compile_allowance`. And remember that `cancel!` is cooperative:
+    a cancelled trial's running task bodies keep running and compete with the
+    next trial; only the trial's outcome is cut short. A benchmark that keeps
+    a cancelled trial's arrays then fails on `collect` with an
+    `InterruptException`, which is how the spurious rejections showed up.
