@@ -1452,3 +1452,30 @@ this section verbatim). Each entry is one bullet starting with `- `.
     disabled. Assert `eltype(choices)` at the public boundary so numeric
     thresholds and homogeneous kernel arguments remain concrete; exercise
     both tuple and vector choices with `@inferred`.
+
+131. **`__init__` must not read the source tree, and identities computed there
+    are paid by every user.** `@__DIR__` is a string baked in at precompile
+    time; in a relocated depot, a container copy of `~/.julia` or a
+    PackageCompiler app it names a directory that no longer exists. Autotuning
+    once hashed every file under `src/` and `ext/` from `__init__` to build its
+    code identity, outside any `try`, so `using Dagger` failed with
+    `IOError: readdir(".../ext")` and every load paid ~20 ms for a feature most
+    sessions never use. Use the package version plus the manifest's
+    `git-tree-sha1` (read with Base's loader internals, no Pkg), compute it on
+    first use, and make failure degrade the feature rather than the load.
+    Reproduce by precompiling a copied tree and renaming its `ext/`: Julia
+    still loads the package (only its extensions fail), so the failure
+    observed is Dagger's own.
+
+132. **A fresh-process preferences test needs an environment, not a
+    manifest.** Base applies the `LocalPreferences.toml` of every environment
+    in the load path whose project names the package, under `[extras]` as well
+    as `[deps]`, and `Preferences.set_preferences!` writes to the active
+    project. A temporary project with only `[extras] Dagger = "<uuid>"`, active
+    and first in `JULIA_LOAD_PATH` ahead of the parent's `Base.load_path()`,
+    therefore isolates preferences while Dagger loads from the parent's
+    environments. Fabricating a manifest entry instead ties the test to the
+    active manifest's contents and fails whenever it is stale. When a test
+    rewrites a TOML file that Base has parsed, replace it (`mv` a new file)
+    rather than writing in place: Base's TOML cache revalidates on inode,
+    mtime and size only.
