@@ -183,6 +183,65 @@ function autotune_compile_like(seen)
     sleep(first_time ? 0.3 : 0.02)
     return nothing
 end
+# One callsite, two semantic contexts: only `key` tells them apart. Only the
+# configuration choosing differently for the two keys is accepted.
+function autotune_keyed(seen)
+    values = Int[]
+    for k in (:first, :second)
+        push!(values, Dagger.autotune_decide((1, 2); key=k))
+    end
+    push!(seen, Tuple(values))
+    values == [2, 1] || throw(Dagger.AutotuneFailure())
+    return values
+end
+function autotune_unkeyed(seen)
+    for _ in 1:2
+        push!(seen, Dagger.autotune_decide((1, 2)))
+    end
+end
+function autotune_budget(_)
+    Dagger.autotune_decide(Tuple(1:8))
+    sleep(0.05)
+end
+# Decisions made in a Julia child task cannot be traced back to the trained
+# entry function, so they keep their defaults and are not learned.
+function autotune_child(seen)
+    A = fetch(Threads.@spawn zeros(AutoBlocks(), 24, 24))
+    wait(A)
+    push!(seen, (A.partitioning.blocksize,
+                 fetch(Threads.@spawn Dagger.autotune_decide((:a, :b)))))
+end
+function autotune_layout(seen, bs, dims)
+    A = ones(Blocks(bs...), dims...)
+    wait(A)
+    push!(seen, A)
+end
+autotune_owner(c) = (c isa Dagger.Chunk ? c : fetch(c; raw=true)).processor
+# Owners of the tiles of `A`, checked against the layout's definition: the
+# owner depends only on the tile coordinate along `axis`, and along it is
+# either cyclic with period `np` or contiguous, balanced blocks.
+function autotune_check_layout(A, assignment, np)
+    owners = map(autotune_owner, A.chunks)
+    N = ndims(owners)
+    axis = assignment in (:cyclicrow, :blockrow) ? 1 : N
+    line = [owners[CartesianIndex(ntuple(i -> i == axis ? k : 1, N))] for k in 1:size(owners, axis)]
+    for I in CartesianIndices(owners)
+        owners[I] == line[I[axis]] || return false
+    end
+    T = length(line)
+    if assignment in (:cyclicrow, :cycliccol)
+        length(unique(line[1:min(np, T)])) == min(np, T) || return false
+        all(i -> line[i] == line[i + np], 1:T-np) || return false
+    else
+        runs = [1]
+        for i in 2:T
+            line[i] == line[i-1] ? (runs[end] += 1) : push!(runs, 1)
+        end
+        length(runs) == length(unique(line)) == min(np, T) || return false
+        maximum(runs) - minimum(runs) <= 1 || return false
+    end
+    return true
+end
 
 @testset "Application autotuning" begin
     # Restore is lazy; perform it now so it cannot add entries mid-test.
@@ -555,6 +614,71 @@ end
                 strategy=:grid, trials=2, samples=1, warmup=0, confirm_samples=0,
                 deadline_factor=Inf)
             @test all(isfinite, result.costs)
+        end
+
+        @testset "Semantic keys" begin
+            seen = Tuple{Int,Int}[]
+            result = Dagger.autotune(autotune_keyed, seen; strategy=:grid,
+                trials=4, samples=1, warmup=0)
+            @test result.sites == 2
+            @test Set(seen) == Set(((1,1), (2,1), (1,2), (2,2)))
+            @test result.adopted
+            Dagger.autotune!(true)
+            try
+                @test autotune_keyed(seen) == [2, 1]
+            finally
+                Dagger.autotune!(false)
+            end
+            unkeyed = Int[]
+            result = Dagger.autotune(autotune_unkeyed, unkeyed; strategy=:grid,
+                trials=4, samples=1, warmup=0, confirm_samples=0)
+            @test result.sites == 1
+            @test length(result.costs) == 2
+        end
+
+        @testset "Time budget" begin
+            # Compile first, so the budget measures trials.
+            Dagger.autotune(autotune_budget, nothing; trials=1, samples=1, warmup=0)
+            elapsed = @elapsed result = Dagger.autotune(autotune_budget, nothing;
+                strategy=:random, trials=100, samples=1, warmup=0,
+                seconds=0.5, confirm_samples=0)
+            # Checked between trials: 0.5 s fits about ten 0.05 s trials.
+            @test 2 <= length(result.costs) <= 20
+            @test elapsed < 5
+        end
+
+        @testset "Child tasks fall back to defaults" begin
+            seen = Tuple{Tuple{Int,Int},Symbol}[]
+            before = copy(Dagger.AUTOTUNE_CHOICES)
+            result = Dagger.autotune(autotune_child, seen; strategy=:grid,
+                trials=6, samples=1, warmup=0, block_sizes=[(4, 4), (12, 12)])
+            @test result.sites == 0
+            @test isempty(result.best_choices)
+            @test !result.adopted
+            @test length(result.costs) == 1
+            @test all(==((Dagger.default_auto_blocks((24, 24)).blocksize, :a)), seen)
+            @test Dagger.AUTOTUNE_CHOICES == before
+        end
+
+        @testset "Tuned layouts in 1, 2 and 3 dimensions" begin
+            np = length(Dagger.compatible_processors(Dagger.current_acceleration()))
+            T = 2np + 1
+            for tiles in ((T,), (T, T), (T, 2, T))
+                bs = ntuple(_ -> 2, length(tiles))
+                dims = 2 .* tiles
+                for assignment in (:cyclicrow, :cycliccol, :blockrow, :blockcol)
+                    seen = Any[]
+                    result = Dagger.autotune(autotune_layout, seen, bs, dims;
+                        strategy=:grid, trials=2, samples=1, warmup=0, confirm_samples=0,
+                        assignments=[:arbitrary, assignment])
+                    @test result.sites == 1
+                    @test length(seen) == 2
+                    arbitrary, tuned = seen
+                    @test collect(arbitrary) == ones(dims...)
+                    @test collect(tuned) == ones(dims...)
+                    @test autotune_check_layout(tuned, assignment, np)
+                end
+            end
         end
 
         @testset "Persistence validation" begin
