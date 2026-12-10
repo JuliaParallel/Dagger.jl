@@ -50,7 +50,7 @@ function compare(f, n)
     println(nameof(f), ": default=", round(before; digits=6),
         "s tuned=", round(after; digits=6), "s speedup=",
         round(before / after; digits=2), " trials=", length(result.costs),
-        " sites=", result.sites)
+        " sites=", result.sites, " adopted=", result.adopted)
 end
 
 if abspath(PROGRAM_FILE) == (@__FILE__)

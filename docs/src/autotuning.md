@@ -79,22 +79,29 @@ without a decision and iteration numbers do not create separate sites; supply
 `key` to `autotune_decide` when additional semantic context matters.
 
 Block-size choices include the usual heuristic, scaled versions of it, square
-or cubic tiles, and stripes along each axis. Supply additional explicit tuples
-with `block_sizes=[(64,64), (128,128)]` to narrow exploration to those tuples
-plus the default. `block_scales` controls the scaled heuristic candidates when
-`block_sizes` is empty. Automatic candidates are bounded so that no trial is
-pathological: a candidate is dropped if its tiles have fewer than
-`min_tile_elements` elements (default 16384, e.g. 128×128, below which
-per-task overhead dominates a tile's work) or if it needs more than
-`max_tiles_per_proc` tiles per processor (default 64). For example, a
-100000×100000 array on four processors no longer tries 64×64 tiles (2.4
-million tiles); its candidates are the default heuristic, its scaled
-versions and a stripe along the first axis. The default heuristic is always kept, and
-explicit `block_sizes` are not filtered. Placement choices default to `:arbitrary`, `:cyclicrow`,
-`:cycliccol`, `:blockrow`, and `:blockcol`; `assignments` can restrict this list
-and must begin with `:arbitrary`. Learned block sizes and placements replay
-without repeating these session keywords. Explicit `Blocks(...)` and explicit
-assignments remain fixed.
+or cubic tiles, and stripes along each axis. `block_scales` controls the scaled
+heuristic candidates. Supplying explicit tuples with
+`block_sizes=[(64,64), (128,128)]` replaces all of these automatic candidates:
+exploration is then narrowed to those tuples plus the default heuristic.
+
+Automatic candidates are bounded so that no trial is pathological: a
+candidate is dropped if its tiles have fewer than `min_tile_elements` elements
+(default 16384, e.g. 128×128, below which per-task overhead dominates a
+tile's work) or if it needs more than `max_tiles_per_proc` tiles per processor
+(default 64). For example, a 100000×100000 array on four processors no longer
+tries 64×64 tiles (2.4 million tiles); its candidates are the default
+heuristic, its scaled versions and a stripe along the first axis. The default
+heuristic is always kept, and explicit `block_sizes` are not filtered.
+
+Placement choices default to `:arbitrary`, `:cyclicrow`, `:cycliccol`,
+`:blockrow`, and `:blockcol`; `assignments` can restrict this list and must
+begin with `:arbitrary`. Learned block sizes and placements replay without
+repeating these session keywords. Explicit `Blocks(...)` and named
+assignments such as `assignment=:cyclicrow` remain fixed. `:arbitrary` means
+"no preference", so it is tuned whether it is passed explicitly or used as the
+default. Every `autotune` keyword except `rng`, `setup` and `teardown` can also
+be set for later sessions with `autotune_configure!` or the `autotune_config`
+preference.
 
 A slow trial does not have to run to completion. After trial 1, an
 evaluation that takes longer than `deadline_factor` (default 10) times the
@@ -144,9 +151,13 @@ In a four-thread CPU run with 1024×1024 Float32 matrices, 24 random trials
 and seven warmed validation samples reduced the product's median from
 39.84 ms to 20.36 ms (1.96×) and the chain's from 78.32 ms to 47.06 ms
 (1.66×). A fresh process restored the saved choices and reversed the timing
-order: 1.85× and 1.78× respectively. These are application-specific measurements. On Aurora's single NVIDIA RTX 5060, the same
+order: 1.85× and 1.78× respectively. These are application-specific
+measurements. On a single NVIDIA RTX 5060, the same
 examples measured 0.99× and 0.90×: the default single-device layout was already
-competitive, and tracing still adds overhead to short GPU operations.
+competitive, and tracing still adds overhead to short GPU operations. These
+measurements predate the adoption margin and confirmation round described
+above, which exist to keep the defaults when a trained configuration is not
+clearly faster.
 
 ## Replay and persistence
 

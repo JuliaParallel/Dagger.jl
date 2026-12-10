@@ -163,7 +163,12 @@ end
 """
     autotune_configure!(; kwargs...)
 
-Set session and exploitation defaults. Keywords are the same as `autotune`.
+Set process-wide defaults for later `autotune` sessions and for replay. Accepts
+the configuration keywords of `autotune` (`strategy`, `trials`, `samples`,
+`warmup`, `seconds`, `block_sizes`, `block_scales`, `assignments`, `margin`,
+`confirm_samples`, `max_tiles_per_proc`, `min_tile_elements`,
+`deadline_factor`), but not the per-session `rng`, `setup` or `teardown`.
+Unspecified keywords keep their current values.
 """
 function autotune_configure!(; kwargs...)
     lock(AUTOTUNE_LOCK) do
@@ -754,18 +759,28 @@ timer for every invocation, including warmups; teardown also runs on failure.
 Submitted Dagger tasks are awaited before timing ends. Other asynchronous work
 must be synchronized by `f`.
 
-Keywords: `strategy=:random` (`:grid` also supported), `trials=32`, `samples=3`,
-`warmup=1` per configuration, `seconds=Inf`, `rng=copy(Random.default_rng())`
-(a private copy, so `Random.seed!` makes training reproducible without training
-consuming the application's random stream),
-`block_sizes=[]` (additional tuples), `block_scales=[0.5,1,2]`, and
-`assignments=[:arbitrary,:cyclicrow,:cycliccol,:blockrow,:blockcol]`,
-`max_tiles_per_proc=64` and `min_tile_elements=16384` (bounds on automatic
-block-size candidates; the default heuristic and explicit `block_sizes` are
-exempt), and `deadline_factor=10` (see below). A trial's
-cost is the median of its samples. The time budget is checked between trials.
-Global defaults can be set with `autotune_configure!` or the `autotune_config`
-preference. Training doesn't change the global enable flag.
+Keywords:
+- `strategy=:random` (`:grid` also supported), `trials=32`, `samples=3`, and
+  `warmup=1` untimed evaluations per configuration. A trial's cost is the median
+  of its samples.
+- `seconds=Inf`: a time budget, checked between trials.
+- `rng=copy(Random.default_rng())`: a private copy, so `Random.seed!` makes
+  training reproducible without training consuming the application's random
+  stream.
+- `block_scales=[0.5,1,2]`: scaled versions of the default block size, among the
+  automatic block-size candidates.
+- `block_sizes=[]`: explicit block-size tuples. When nonempty, they *replace*
+  the automatic candidates; the default heuristic's block size is always kept.
+- `assignments=[:arbitrary,:cyclicrow,:cycliccol,:blockrow,:blockcol]`.
+- `max_tiles_per_proc=64`, `min_tile_elements=16384`: bounds on automatic
+  block-size candidates. The default heuristic and explicit `block_sizes` are
+  exempt.
+- `margin=0.05`, `confirm_samples=5`: the adoption rule, below.
+- `deadline_factor=10`: the per-evaluation deadline, below.
+
+All but `rng`, `setup` and `teardown` can also be set process-wide with
+`autotune_configure!` or the `autotune_config` preference. Training doesn't
+change the global enable flag.
 
 Adoption: trial 1 measures the default configuration. The best configuration
 replaces it only if its cost is at most `(1 - margin)` times the default's, both
@@ -786,8 +801,11 @@ held to `deadline_factor` times the default's first evaluation. `Inf` disables
 the deadline. Cancellation is cooperative: a task body that is already
 running, and work on the calling task itself, run to completion.
 
-Ordinary errors propagate; throwing `AutotuneFailure()` rejects a configuration.
-Existing explicit block sizes and assignments are respected. Exploration is
+Ordinary errors propagate; throwing `AutotuneFailure()` rejects a configuration,
+also from inside a Dagger task that `f` fetches. Failed Dagger tasks whose errors
+do not escape `f` are ignored. Explicit `Blocks(...)` and named assignments such
+as `:cyclicrow` are respected; `assignment=:arbitrary` means "no preference" and
+is tuned whether passed explicitly or by default. Exploration is
 currently supported on the calling task with Distributed (including GPUs),
 not SPMD/MPI. Repeated sites in loops share a decision; distinct call chains
 have independent decisions. Custom candidate lists must match during replay;
