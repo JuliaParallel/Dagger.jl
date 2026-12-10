@@ -139,9 +139,14 @@ The best configuration is adopted only if:
    the default's median.
 
 The defaults are `margin=0.05` and `confirm_samples=5`; `confirm_samples=0`
-skips the second step. The confirmation round runs after the `seconds`
-budget. If the default configuration itself was rejected, any configuration
-that was not rejected is adopted without confirmation. `result.adopted`
+skips the second step. The confirmation round counts against a finite
+`seconds` budget: exploration stops early enough to leave time for it,
+estimated from the measured costs of the default and of the best configuration
+so far, plus the time an evaluation spends in setup and teardown. That time is
+held back even when no winner has emerged yet, since one still might. The
+budget is checked between trials, so a session can still overrun it by about
+one trial or a misestimate. If the default configuration itself was rejected,
+any configuration that was not rejected is adopted without confirmation. `result.adopted`
 reports the outcome, and `result.confirm_default_cost` and
 `result.confirm_best_cost` report the confirmation medians (`NaN` when that
 round did not run). When nothing is adopted, the call paths this session

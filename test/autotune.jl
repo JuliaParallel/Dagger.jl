@@ -215,6 +215,12 @@ function autotune_budget(_)
     Dagger.autotune_decide(Tuple(1:8))
     sleep(0.05)
 end
+# Every non-default choice is a clear winner, and there are too many to try
+# them all within the budgets used below.
+function autotune_budget_winner(_)
+    x = Dagger.autotune_decide(1:200)
+    sleep(x == 1 ? 0.1 : 0.02)
+end
 # Decisions made in a Julia child task cannot be traced back to the trained
 # entry function, so they keep their defaults and are not learned.
 function autotune_child(seen)
@@ -699,6 +705,32 @@ include_string(@__MODULE__, """
             # Checked between trials: 0.5 s fits about ten 0.05 s trials.
             @test 2 <= length(result.costs) <= 20
             @test elapsed < 5
+
+            # Exploration leaves time for confirmation within the budget.
+            config = Dagger._autotune_config(Dagger.AUTOTUNE_CONFIG[]; confirm_samples=10)
+            @test Dagger._autotune_confirm_reserve(config, 0.1, 0.02, 0.005) ≈ 10 * (0.1 + 0.02 + 0.01)
+            @test Dagger._autotune_confirm_reserve(config, 0.1, 0.02, Inf) ≈ 10 * 0.12
+            @test Dagger._autotune_confirm_reserve(config, Inf, 0.02, 0.0) == 0
+            # Before a winner emerges, it is priced at the most it may cost.
+            @test Dagger._autotune_confirm_reserve(config, 0.1, 0.1, 0.0) ≈ 10 * (0.1 + 0.095)
+            nocheck = Dagger._autotune_config(config; confirm_samples=0)
+            @test Dagger._autotune_confirm_reserve(nocheck, 0.1, 0.02, 0.0) == 0
+            Dagger.autotune(autotune_budget_winner, nothing; trials=1, samples=1, warmup=0)
+            # Confirmation costs about 10 * (0.1 + 0.02) s. Without the
+            # reserve, it would start only once 2.5 s of exploration had passed.
+            elapsed = @elapsed result = Dagger.autotune(autotune_budget_winner, nothing;
+                strategy=:grid, trials=1000, samples=1, warmup=0,
+                seconds=2.5, confirm_samples=10)
+            @test result.adopted && !isnan(result.confirm_best_cost)
+            @test length(result.costs) >= 2
+            @test 2.0 < elapsed < 3.1
+            # A confirmation round longer than the whole budget leaves no
+            # time to explore beyond the default.
+            result = Dagger.autotune(autotune_budget_winner, nothing;
+                strategy=:grid, trials=1000, samples=1, warmup=0,
+                seconds=1.0, confirm_samples=20)
+            @test length(result.costs) == 1
+            @test !result.adopted
         end
 
         @testset "Child tasks fall back to defaults" begin

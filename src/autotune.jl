@@ -805,6 +805,23 @@ function _autotune_next_grid!(session, visited)
     end
 end
 
+# The smallest per-evaluation time spent outside the timer so far. The minimum
+# excludes evaluations that also compiled setup or teardown.
+_autotune_overhead(overhead, t0, measurement) = isfinite(measurement) ?
+    min(overhead, max(0.0, Float64(time_ns() - t0) / 1e9 - measurement)) : overhead
+
+# Exploration time to hold back so that the confirmation round fits in a finite
+# `seconds` budget: it alternates `confirm_samples` evaluations of the default
+# and of the winner, which costs no more than the best configuration so far,
+# and no more than the most a winner can cost and still be confirmed. Without
+# a measured default there is no confirmation round.
+function _autotune_confirm_reserve(config, default_cost, best_cost, overhead)
+    (config.confirm_samples > 0 && isfinite(default_cost)) || return 0.0
+    winner = min(best_cost, (1 - config.margin) * default_cost)
+    extra = isfinite(overhead) ? 2overhead : 0.0
+    return config.confirm_samples * (default_cost + winner + extra)
+end
+
 # The exploration trials, in a function of their own rather than in the
 # closure `autotune` passes to `with`: `autotune` also assigns these results,
 # and a closure capturing a reassigned local boxes it (`Core.Box`), making
@@ -818,8 +835,13 @@ function _autotune_explore(session, f, args, setup, teardown, started)
     visited = Set{Tuple{Vararg{Int}}}()
     # The default configuration's first evaluation, which compiled it.
     default_first = Inf
+    # Time an evaluation spends outside the timer (setup, teardown, waiting).
+    overhead = Inf
     for trial in 1:config.trials
-        trial > 1 && Float64(time_ns() - started) / 1e9 >= config.seconds && break
+        if trial > 1 && isfinite(config.seconds)
+            reserve = _autotune_confirm_reserve(config, costs[1], best_cost, overhead)
+            Float64(time_ns() - started) / 1e9 + reserve >= config.seconds && break
+        end
         empty!(session.observed)
         session.explore = trial > 1
         if config.strategy == :grid
@@ -841,8 +863,10 @@ function _autotune_explore(session, f, args, setup, teardown, started)
         # Discover new sites and compile each configuration untimed.
         rejected = false
         for _ in 1:config.warmup
+            t0 = time_ns()
             measurement = _autotune_evaluate(f, args, setup, teardown,
                 evaluations == 0 ? first_deadline : deadline)
+            trial == 1 && (overhead = _autotune_overhead(overhead, t0, measurement))
             trial == 1 && evaluations == 0 && (default_first = measurement)
             evaluations += 1
             if !isfinite(measurement)
@@ -853,8 +877,10 @@ function _autotune_explore(session, f, args, setup, teardown, started)
         measurements = Float64[]
         if !rejected
             for _ in 1:config.samples
+                t0 = time_ns()
                 measurement = _autotune_evaluate(f, args, setup, teardown,
                     evaluations == 0 ? first_deadline : deadline)
+                trial == 1 && (overhead = _autotune_overhead(overhead, t0, measurement))
                 trial == 1 && evaluations == 0 && (default_first = measurement)
                 evaluations += 1
                 push!(measurements, measurement)
@@ -895,7 +921,8 @@ Keywords:
 - `strategy=:random` (`:grid` also supported), `trials=32`, `samples=3`, and
   `warmup=1` untimed evaluations per configuration. A trial's cost is the median
   of its samples.
-- `seconds=Inf`: a time budget, checked between trials.
+- `seconds=Inf`: a time budget, checked between trials. It includes the
+  confirmation round, below.
 - `rng=copy(Random.default_rng())`: a private copy, so `Random.seed!` makes
   training reproducible without training consuming the application's random
   stream.
@@ -919,12 +946,17 @@ Adoption: trial 1 measures the default configuration. The best configuration
 replaces it only if its cost is at most `(1 - margin)` times the default's, both
 in training and in a confirmation round that alternates `confirm_samples`
 evaluations of the default and of the best configuration and compares their
-medians (`margin=0.05`, `confirm_samples=5`; `0` skips confirmation). The
-confirmation round runs after the `seconds` budget. A rejected default loses to
-any configuration that was not rejected, without confirmation. When nothing is
-adopted, the call paths this session trained replay the defaults, overriding
-choices learned earlier on them or on a shorter part of them. A session in which
-every configuration was rejected changes nothing.
+medians (`margin=0.05`, `confirm_samples=5`; `0` skips confirmation). With a
+finite `seconds`, exploration stops early enough for the confirmation round to
+fit in the budget, estimating its cost from the measured costs of the default
+and of the best configuration so far, plus the time trial 1 spent in setup and
+teardown. Time is held back even if no winner emerges. Like the budget itself,
+the estimate is checked between trials, so it can be exceeded by about one
+trial or a misestimate. A rejected default loses to any configuration that was
+not rejected, without confirmation. When nothing is adopted, the call paths
+this session trained replay the defaults, overriding choices learned earlier on
+them or on a shorter part of them. A session in which every configuration was
+rejected changes nothing.
 
 Deadline: after trial 1, an evaluation that takes longer than `deadline_factor`
 times the default's cost (at least 10 ms) rejects its configuration. When the
