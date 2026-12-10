@@ -7,7 +7,7 @@
 #          via `partition_affinity_id`)
 # Phase 4: Per-partition scheduling -- under Distributed each partition runs on
 #          its own task concurrently; under MPI (uniform execution) partitions
-#          are scheduled sequentially in global topological order for SPMD
+#          are scheduled sequentially in program (spawn) order for SPMD
 #          safety -- as are all multi-owner regions (see note 2 below). Each
 #          partition assigns processors with its own scheduler shard, restricted
 #          to just its processors.
@@ -783,18 +783,19 @@ function _collect_arg_meta!(all_deps::Vector{HierarchicalTaskInfo}, value_deps::
     # which `build_dependency_dag` turns into a hard edge; aliasing of its
     # result is picked up in `distribute_task!`.
     #
-    # N.B. An unlaunched producer from *outside* the region (`pred_idx == 0`,
-    # reachable when the region is nested inside a `spawn_bulk` that has not
-    # flushed) is skipped entirely: no value dep and no aliasing entry.
-    # `distribute_task!` still fetches and tracks it, so the task itself is
-    # correct, but it contributes no DAG edges -- so if another in-region task
-    # aliases the same underlying data, the dependency between them is missed.
-    # Handling this needs the pre-scan to be able to wait on out-of-region
-    # producers.
+    # An unlaunched producer from *outside* the region (reachable when the region
+    # is nested inside a `spawn_bulk` that has not flushed) has no vertex, so it
+    # is recorded as the sentinel `0`: no DAG edge, but it still marks the task as
+    # taking an unlaunched value. `distribute_task!` fetches and tracks it.
+    #
+    # N.B. Either way the argument gets no aliasing entry, so `dag` has no edges
+    # between tasks that touch the same unlaunched value (e.g. two tasks that both
+    # `InOut` it): planning must recover those from a shared `DataDepsState` in
+    # program order (see `use_shared_state` in `_distribute_tasks_hierarchical!`).
     if arg_pre_unwrap isa DTask
         if !istaskstarted(arg_pre_unwrap)
             pred_idx = get(task_to_idx, arg_pre_unwrap, 0)
-            if pred_idx != 0 && pred_idx != task_idx
+            if pred_idx != task_idx
                 push!(value_deps, pred_idx)
             end
             return nothing
@@ -1048,7 +1049,8 @@ function build_dependency_dag(task_metas::Vector{HierarchicalTaskMeta},
         # Hard edges from same-region DTask value arguments (producer must
         # be launched before we can fetch its result in distribute_task!).
         for pred_v in meta.value_deps
-            if pred_v != v
+            # `0` marks an out-of-region producer, which has no vertex
+            if pred_v != 0
                 add_edge!(dag, pred_v, v)
             end
         end
@@ -1508,8 +1510,8 @@ end
 """
     schedule_partitions_sequential!(...) -> Vector{DataDepsState}
 
-SPMD-safe Phase 4: schedule every partition's tasks on the root task in global
-topological order. Processor assignment remains partition-local (MPI-rank /
+SPMD-safe Phase 4: schedule every partition's tasks on the root task in program
+(spawn) order. Processor assignment remains partition-local (MPI-rank /
 worker affinity), but a *single* shared `DataDepsState` is used so argument
 history, remainders, and final copy-back stay coherent across ranks -- the same
 model as flat `distribute_tasks!`. Per-partition states would otherwise
@@ -1585,23 +1587,28 @@ function schedule_partitions_sequential!(queue::DataDepsTaskQueue,
         temp_queues[pid] = DataDepsTaskQueue(submit_queue; scheduler=similar(queue.scheduler))
     end
 
-    topo = try
-        topological_sort_by_dfs(dag)
-    catch
-        collect(vertices(dag))
-    end
-
     # Copy tasks spawned from within `distribute_task!` go through the same queue
     # as the tasks they serve, so that they are held (or not) alongside them.
     with_options(; task_queue=submit_queue) do
         try
-            for v in topo
+            # N.B. Plan in *program* order, not a topological order of `dag`.
+            # The shared `DataDepsState` derives the real dependencies itself, as
+            # flat `distribute_tasks!` does, and that is only correct if it sees
+            # the tasks in the order they were spawned. Any other topological
+            # order is only equivalent when `dag` holds every conflict, and it
+            # does not: the pre-scan cannot see the data behind an unlaunched
+            # in-region `DTask` argument, so two tasks that both mutate such a
+            # value have no edge between them, and a DFS topological sort is
+            # free to swap them -- silently reordering their writes. Program
+            # order is always a valid topological order here, since every edge
+            # points from an earlier-spawned task to a later one.
+            for v in 1:length(seen_tasks)
                 pid = vertex_to_partition[v]
                 local_procs = partition_procs[pid]
                 isempty(local_procs) && continue
                 # A task taking an in-region task's *value* as an argument has
                 # `distribute_task!` `fetch` that producer, so it must really
-                # have been submitted; its own turn is topologically earlier.
+                # have been submitted; it was spawned, and so planned, earlier.
                 v in value_dep_verts && maybe_flush_batch!(submit_queue)
                 write_num = _schedule_vertex!(
                     v, pid, temp_queues[pid], shared_state, local_procs,
@@ -1745,8 +1752,8 @@ function _distribute_tasks_hierarchical!(queue::DataDepsTaskQueue,
     # Phase 4: per-partition scheduling. Two strategies:
     #
     #  * Shared state, sequential (`schedule_partitions_sequential!`): one
-    #    `DataDepsState` for the whole region, planned on the root task in global
-    #    topological order. Processor assignment stays partition-local, so worker
+    #    `DataDepsState` for the whole region, planned on the root task in
+    #    program (spawn) order. Processor assignment stays partition-local, so worker
     #    / rank affinity is preserved, but planning does not run in parallel.
     #
     #  * Per-partition state, parallel (`schedule_partition_full!`): each
@@ -1789,7 +1796,15 @@ function _distribute_tasks_hierarchical!(queue::DataDepsTaskQueue,
     # different workers necessarily live in different `CPURAMMemorySpace`s.
     # See PERF(hier-2)/(hier-3).
     exec_spaces = unique(Iterators.flatten(memory_spaces(proc) for proc in all_procs))
-    use_shared_state = uniform_execution(accel) || length(exec_spaces) > 1
+    #
+    # Finally, it is required whenever some task takes an unlaunched `DTask` as an
+    # argument (`value_dep_verts`). The pre-scan cannot see the data behind such
+    # an argument, so `dag` has no edges between the tasks that read and write
+    # it, and the per-partition path -- which takes its cross-partition syncdeps
+    # and its planning order from `dag` alone -- would race or reorder them. The
+    # shared state discovers those dependencies itself, in program order.
+    use_shared_state = uniform_execution(accel) || length(exec_spaces) > 1 ||
+                       !isempty(value_dep_verts)
     partition_states = @hier_phase schedule try
         if use_shared_state
             schedule_partitions_sequential!(
