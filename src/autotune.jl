@@ -651,8 +651,63 @@ function _autotune_wait_all(queue::AutotuneTaskQueue)
 end
 function _autotune_finish!(queue::AutotuneTaskQueue)
     _autotune_wait_all(queue)
+    (@atomic queue.expired) && _autotune_wait_running(queue.tasks)
     cleanup_tasks_accel!(current_acceleration(), queue.tasks)
     return
+end
+
+# Graceful cancellation completes a DTask at once, but a body that was already
+# running keeps running, and keeps its processor busy. Left alone, it would
+# compete with the next evaluation and skew its measurement. So after a trial
+# is cut off, wait (untimed, before teardown) until no processor still runs
+# one of its bodies: `DoTaskSpec` removes a task from its processor state's
+# `tasks` when the body returns. (The `Task` itself may be pooled and reused,
+# so it cannot be waited on.)
+function _autotune_wait_running(tasks::Vector{DTask})
+    isempty(tasks) && return
+    state = Sch.EAGER_STATE[]
+    state === nothing && return
+    sch_uid = state.uid
+    tids = Int[Int(task.uid) for task in tasks]
+    for wid in procs()
+        # Not a self-`remotecall`: see AGENTS.md lesson 28.
+        if wid == myid()
+            _autotune_wait_running_local(sch_uid, tids)
+        else
+            remotecall_fetch(_autotune_wait_running_local, wid, sch_uid, tids)
+        end
+    end
+    return
+end
+function _autotune_wait_running_local(sch_uid::UInt64, tids::Vector{Int})
+    states = MemPool.@lock_read Sch.PROCESSOR_TASK_STATE_LOCK begin
+        get(Sch.PROCESSOR_TASK_STATE, sch_uid, nothing)
+    end
+    states === nothing && return
+    delay, waited, warned = 0.001, 0.0, false
+    # Sleep rather than yield between checks (AGENTS.md lesson 12).
+    while _autotune_any_running(states, tids)
+        if !warned && waited >= 60
+            @warn "Autotuning is waiting for a cut-off trial's running tasks to finish"
+            warned = true
+        end
+        sleep(delay)
+        waited += delay
+        delay = min(2delay, 0.05)
+    end
+    return
+end
+function _autotune_any_running(states, tids::Vector{Int})
+    return MemPool.lock_read(states.lock) do
+        for pstate in values(states.dict)
+            istate = pstate.state
+            running = lock(istate.queue) do _
+                any(tid -> haskey(istate.tasks, tid), tids)
+            end
+            running && return true
+        end
+        return false
+    end
 end
 
 # The smallest deadline that is enforced: a timer cannot fire much sooner, and
@@ -879,7 +934,9 @@ rejection. A configuration's first evaluation compiles it, so it is instead
 held to `deadline_factor` times the default's first evaluation, and never to
 less than `compile_allowance` seconds. `deadline_factor=Inf` disables the
 deadline. Cancellation is cooperative: a task body that is already
-running, and work on the calling task itself, run to completion.
+running, and work on the calling task itself, run to completion. Before
+teardown and the next evaluation, training waits (untimed) for such bodies,
+so they cannot slow down later measurements.
 
 Ordinary errors propagate; throwing `AutotuneFailure()` rejects a configuration,
 also from inside a Dagger task that `f` fetches. Failed Dagger tasks whose errors

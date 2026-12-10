@@ -167,12 +167,24 @@ function autotune_adoption(state)
     sleep(fast ? 0.005 : 0.03)
     return x
 end
-# The non-default choice runs far past any deadline, inside a Dagger task that
+# The non-default choice runs past the deadline, inside a Dagger task that
 # the benchmark either fetches (and then fails) or leaves to evaluation.
 function autotune_deadline(fetch_result)
-    x = Dagger.autotune_decide((0.02, 30.0))
+    x = Dagger.autotune_decide((0.02, 1.0))
     t = Dagger.@spawn sleep(x)
     fetch_result && fetch(t)
+    return nothing
+end
+# The second choice's task runs past the deadline, on this process so that
+# its events are visible here. `log` records the order of events.
+function autotune_leftover_body(log, x)
+    sleep(x)
+    push!(log, (:body_done, x))
+end
+function autotune_leftover(log)
+    x = Dagger.autotune_decide((0.02, 1.0, 0.03))
+    push!(log, (:start, x))
+    Dagger.@spawn scope=Dagger.ExactScope(Dagger.ThreadProc(Dagger.myid(), 1)) autotune_leftover_body(log, x)
     return nothing
 end
 # Each choice's first evaluation is slow, as if it were compiling.
@@ -612,15 +624,26 @@ include_string(@__MODULE__, """
         @testset "Per-trial deadline" begin
             @test Dagger.AUTOTUNE_CONFIG[].deadline_factor == 10
             for fetch_result in (true, false)
-                elapsed = @elapsed result = Dagger.autotune(autotune_deadline, fetch_result;
+                result = Dagger.autotune(autotune_deadline, fetch_result;
                     strategy=:grid, trials=2, samples=2, warmup=1, confirm_samples=0,
                     compile_allowance=0)
                 @test isfinite(result.costs[1])
                 @test isinf(result.costs[2])
                 @test !result.adopted
-                # The 30-second task was cancelled, not waited out.
-                @test elapsed < 25
             end
+            # A cut-off trial's running task is waited for, untimed, before
+            # teardown and the next trial, so it cannot slow them down.
+            # The slow choice's last evaluation is the one cut off: a warmed
+            # one is held to 10x the default's ~0.02 s.
+            log = Tuple{Symbol,Float64}[]
+            result = Dagger.autotune(autotune_leftover, log; strategy=:grid,
+                trials=3, samples=1, warmup=1, confirm_samples=0, compile_allowance=0,
+                teardown=l -> push!(l, (:teardown, NaN)))
+            @test isinf(result.costs[2]) && isfinite(result.costs[3])
+            slow = findlast(==((:start, 1.0)), log)
+            @test log[slow+1] == (:body_done, 1.0)
+            @test log[slow+2][1] === :teardown
+            @test log[slow+3] == (:start, 0.03)
             @test Dagger.AUTOTUNE_SESSIONS[] == 0
             # A first evaluation is held to the default's first evaluation
             # (both compile), not to its warmed cost: 0.3 s > 10 * 0.02 s.

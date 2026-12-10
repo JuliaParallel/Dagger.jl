@@ -118,7 +118,10 @@ places tiles on workers that have not run this code yet) still compiles.
 A deadline is never shorter than 10 ms; `deadline_factor=Inf`
 disables it. Cancellation is cooperative: a Dagger task that is already
 running, and work the benchmark does on its own task, continue until they
-finish, and may still use the processors while later trials run.
+finish. Training waits for such tasks, outside the timer, before it runs
+teardown and the next evaluation, so a cut-off trial's leftover work does not
+compete with later measurements. A task that never finishes therefore stalls
+training (a warning is logged after a minute).
 
 ## Adopting a result
 
