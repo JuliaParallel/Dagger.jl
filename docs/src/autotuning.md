@@ -60,7 +60,9 @@ configuration and does not automatically enable exploitation.
 ## Search and call paths
 
 `:grid` enumerates the Cartesian product of the choices discovered along the
-executed paths. `:random` samples combinations using the supplied `rng`.
+executed paths. `:random` samples combinations using the supplied `rng`. By default this is
+a copy of the task's default RNG: `Random.seed!` makes training reproducible,
+but training does not advance the application's own random stream.
 Both have a `trials` limit, a `seconds` budget checked between trials,
 `samples` timed invocations per trial, and `warmup` untimed invocations per
 configuration. Compilation warmups matter when comparing different layouts.

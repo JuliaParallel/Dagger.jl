@@ -563,7 +563,9 @@ Submitted Dagger tasks are awaited before timing ends. Other asynchronous work
 must be synchronized by `f`.
 
 Keywords: `strategy=:random` (`:grid` also supported), `trials=32`, `samples=3`,
-`warmup=1` per configuration, `seconds=Inf`, `rng=Random.default_rng()`,
+`warmup=1` per configuration, `seconds=Inf`, `rng=copy(Random.default_rng())`
+(a private copy, so `Random.seed!` makes training reproducible without training
+consuming the application's random stream),
 `block_sizes=[]` (additional tuples), `block_scales=[0.5,1,2]`, and
 `assignments=[:arbitrary,:cyclicrow,:cycliccol,:blockrow,:blockcol]`. A trial's
 cost is the median of its samples. The time budget is checked between trials.
@@ -578,7 +580,7 @@ have independent decisions. Custom candidate lists must match during replay;
 built-in block sizes and placements replay without repeating session keywords.
 """
 function autotune(f, args...; setup=nothing, teardown=nothing,
-        rng::AbstractRNG=Random.default_rng(), kwargs...)
+        rng::AbstractRNG=copy(Random.default_rng()), kwargs...)
     AUTOTUNE_SESSION[] === nothing || throw(ArgumentError("nested autotune sessions are unsupported"))
     uniform_execution() && throw(ArgumentError("autotune exploration requires the Distributed backend"))
     config = _autotune_config(AUTOTUNE_CONFIG[]; kwargs...)

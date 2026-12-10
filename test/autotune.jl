@@ -197,6 +197,19 @@ end
                 trials=6, samples=1, warmup=0, rng=MersenneTwister(42))
             @test a == b
             @test :a in a && :b in a
+            # The default RNG is a private copy: seeding reproduces training,
+            # and training leaves the application's random stream untouched.
+            a, b = Symbol[], Symbol[]
+            Random.seed!(7)
+            Dagger.autotune(autotune_loop, a; strategy=:random,
+                trials=6, samples=1, warmup=0)
+            after = rand()
+            Random.seed!(7)
+            @test rand() == after
+            Random.seed!(7)
+            Dagger.autotune(autotune_loop, b; strategy=:random,
+                trials=6, samples=1, warmup=0)
+            @test a == b
         end
 
         @testset "Runtime guides search" begin
