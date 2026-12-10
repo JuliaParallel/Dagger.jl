@@ -110,7 +110,11 @@ cancelled, its configuration is rejected, and teardown runs as usual. If the
 benchmark fails because it was waiting for a cancelled task, that failure is
 the rejection, not an error. The first evaluation of each configuration, which
 includes compiling it, is held instead to `deadline_factor` times the default
-configuration's first evaluation, which included compiling the defaults.
+configuration's first evaluation, which included compiling the defaults, and
+is always allowed at least `compile_allowance` seconds (default 10). The
+latter matters when the application ran before training: its defaults are
+then already compiled, while a new configuration (for example, a layout that
+places tiles on workers that have not run this code yet) still compiles.
 A deadline is never shorter than 10 ms; `deadline_factor=Inf`
 disables it. Cancellation is cooperative: a Dagger task that is already
 running, and work the benchmark does on its own task, continue until they

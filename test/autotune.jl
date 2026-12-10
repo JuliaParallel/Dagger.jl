@@ -242,6 +242,14 @@ function autotune_check_layout(A, assignment, np)
     end
     return true
 end
+# Only the non-default choice compiles during training (1 s > 10 * 0.02 s).
+function autotune_new_compile(seen)
+    x = Dagger.autotune_decide((:a, :b))
+    first_time = !(x in seen)
+    push!(seen, x)
+    sleep(x === :b && first_time ? 1.0 : 0.02)
+    return nothing
+end
 
 @testset "Application autotuning" begin
     # Restore is lazy; perform it now so it cannot add entries mid-test.
@@ -264,7 +272,8 @@ end
         end
         for kwargs in ((; margin=-0.1), (; margin=1), (; confirm_samples=-1),
                        (; max_tiles_per_proc=0), (; min_tile_elements=-1),
-                       (; deadline_factor=0), (; deadline_factor=NaN))
+                       (; deadline_factor=0), (; deadline_factor=NaN),
+                       (; compile_allowance=-1))
             @test_throws ArgumentError Dagger.autotune(identity, 1; kwargs...)
         end
         @test_throws ArgumentError Dagger.autotune(() -> Dagger.autotune(identity, 1);
@@ -594,7 +603,8 @@ end
             @test Dagger.AUTOTUNE_CONFIG[].deadline_factor == 10
             for fetch_result in (true, false)
                 elapsed = @elapsed result = Dagger.autotune(autotune_deadline, fetch_result;
-                    strategy=:grid, trials=2, samples=2, warmup=1, confirm_samples=0)
+                    strategy=:grid, trials=2, samples=2, warmup=1, confirm_samples=0,
+                    compile_allowance=0)
                 @test isfinite(result.costs[1])
                 @test isinf(result.costs[2])
                 @test !result.adopted
@@ -606,8 +616,19 @@ end
             # (both compile), not to its warmed cost: 0.3 s > 10 * 0.02 s.
             for warmup in (0, 1)
                 result = Dagger.autotune(autotune_compile_like, Set{Symbol}();
-                    strategy=:grid, trials=2, samples=2, warmup, confirm_samples=0)
+                    strategy=:grid, trials=2, samples=2, warmup, confirm_samples=0,
+                    compile_allowance=0)
                 @test all(isfinite, result.costs)
+            end
+            # When the default was already compiled, only `compile_allowance`
+            # protects a new configuration's compilation.
+            @test Dagger.AUTOTUNE_CONFIG[].compile_allowance == 10
+            autotune_new_compile(Set{Symbol}()) # Warm the default (really compile it).
+            for (allowance, accepted) in ((0, false), (3, true))
+                result = Dagger.autotune(autotune_new_compile, Set{Symbol}();
+                    strategy=:grid, trials=2, samples=2, warmup=1, confirm_samples=0,
+                    compile_allowance=allowance)
+                @test isfinite(result.costs[2]) == accepted
             end
             # Inf disables the deadline.
             result = Dagger.autotune(autotune_compile_like, Set{Symbol}();

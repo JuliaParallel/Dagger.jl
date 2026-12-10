@@ -48,12 +48,13 @@ struct AutotuneConfig
     max_tiles_per_proc::Int
     min_tile_elements::Int
     deadline_factor::Float64
+    compile_allowance::Float64
     block_cache::AutotuneBlockCache
 end
 const AUTOTUNE_CONFIG = Ref(AutotuneConfig(:random, 32, 3, 1, Inf,
     Vector{Int}[], [0.5, 1.0, 2.0],
     [:arbitrary, :cyclicrow, :cycliccol, :blockrow, :blockcol], 0.05, 5, 64, 16384,
-    10.0, AutotuneBlockCache()))
+    10.0, 10.0, AutotuneBlockCache()))
 const AUTOTUNE_ENABLED = Threads.Atomic{Bool}(false)
 const AUTOTUNE_SESSIONS = Threads.Atomic{Int}(0)
 const AUTOTUNE_LOCK = ReentrantLock()
@@ -134,7 +135,7 @@ function _autotune_config(base::AutotuneConfig; strategy=base.strategy,
         block_scales=base.block_scales, assignments=base.assignments,
         margin=base.margin, confirm_samples=base.confirm_samples,
         max_tiles_per_proc=base.max_tiles_per_proc, min_tile_elements=base.min_tile_elements,
-        deadline_factor=base.deadline_factor)
+        deadline_factor=base.deadline_factor, compile_allowance=base.compile_allowance)
     strategy in (:grid, :random) || throw(ArgumentError("strategy must be :grid or :random"))
     trials > 0 || throw(ArgumentError("trials must be positive"))
     samples > 0 || throw(ArgumentError("samples must be positive"))
@@ -145,6 +146,7 @@ function _autotune_config(base::AutotuneConfig; strategy=base.strategy,
     max_tiles_per_proc > 0 || throw(ArgumentError("max_tiles_per_proc must be positive"))
     min_tile_elements >= 0 || throw(ArgumentError("min_tile_elements must be nonnegative"))
     deadline_factor > 0 || throw(ArgumentError("deadline_factor must be positive (Inf disables it)"))
+    compile_allowance >= 0 || throw(ArgumentError("compile_allowance must be nonnegative"))
     sizes = Vector{Int}[collect(Int, s) for s in block_sizes]
     all(s -> all(>(0), s), sizes) || throw(ArgumentError("block sizes must be positive"))
     scales = Float64[block_scales...]
@@ -157,7 +159,7 @@ function _autotune_config(base::AutotuneConfig; strategy=base.strategy,
     return AutotuneConfig(strategy, trials, samples, warmup, Float64(seconds),
         unique(sizes), unique(scales), unique(assigns), Float64(margin),
         Int(confirm_samples), Int(max_tiles_per_proc), Int(min_tile_elements),
-        Float64(deadline_factor), AutotuneBlockCache())
+        Float64(deadline_factor), Float64(compile_allowance), AutotuneBlockCache())
 end
 
 """
@@ -167,7 +169,8 @@ Set process-wide defaults for later `autotune` sessions and for replay. Accepts
 the configuration keywords of `autotune` (`strategy`, `trials`, `samples`,
 `warmup`, `seconds`, `block_sizes`, `block_scales`, `assignments`, `margin`,
 `confirm_samples`, `max_tiles_per_proc`, `min_tile_elements`,
-`deadline_factor`), but not the per-session `rng`, `setup` or `teardown`.
+`deadline_factor`, `compile_allowance`), but not the per-session `rng`, `setup`
+or `teardown`.
 Unspecified keywords keep their current values.
 """
 function autotune_configure!(; kwargs...)
@@ -776,7 +779,8 @@ Keywords:
   block-size candidates. The default heuristic and explicit `block_sizes` are
   exempt.
 - `margin=0.05`, `confirm_samples=5`: the adoption rule, below.
-- `deadline_factor=10`: the per-evaluation deadline, below.
+- `deadline_factor=10`, `compile_allowance=10.0`: the per-evaluation deadline,
+  below.
 
 All but `rng`, `setup` and `teardown` can also be set process-wide with
 `autotune_configure!` or the `autotune_config` preference. Training doesn't
@@ -797,8 +801,9 @@ times the default's cost (at least 10 ms) rejects its configuration. When the
 deadline passes, the Dagger tasks submitted by that evaluation are cancelled
 instead of awaited, and an error escaping `f` as a result counts as the
 rejection. A configuration's first evaluation compiles it, so it is instead
-held to `deadline_factor` times the default's first evaluation. `Inf` disables
-the deadline. Cancellation is cooperative: a task body that is already
+held to `deadline_factor` times the default's first evaluation, and never to
+less than `compile_allowance` seconds. `deadline_factor=Inf` disables the
+deadline. Cancellation is cooperative: a task body that is already
 running, and work on the calling task itself, run to completion.
 
 Ordinary errors propagate; throwing `AutotuneFailure()` rejects a configuration,
@@ -846,10 +851,12 @@ function autotune(f, args...; setup=nothing, teardown=nothing,
                 # deadline. Later evaluations are cut off at `deadline_factor`
                 # times its cost. A configuration's first evaluation also
                 # compiles it, so it is held to the default's first evaluation
-                # (which compiled the default) rather than to its warmed cost.
+                # (which compiled the default, unless the application had
+                # already run) and is always allowed `compile_allowance`.
                 default_cost = trial == 1 ? Inf : costs[1]
                 deadline = _autotune_deadline(config, default_cost)
-                first_deadline = _autotune_deadline(config, max(default_first, default_cost))
+                first_deadline = max(config.compile_allowance,
+                    _autotune_deadline(config, max(default_first, default_cost)))
                 evaluations = 0
                 # Discover new sites and compile each configuration untimed.
                 rejected = false
