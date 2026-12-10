@@ -107,6 +107,25 @@ function autotune_reject_sample(counter)
     counter[] += 1
     counter[] == 2 && throw(Dagger.AutotuneFailure())
 end
+# Test functions exist only on this process, so tasks calling them are pinned.
+autotune_local_scope() = Dagger.ExactScope(Dagger.ThreadProc(Dagger.myid(), 1))
+autotune_reject_bad(x) = x === :bad ? throw(Dagger.AutotuneFailure()) : x
+function autotune_task_failure(seen)
+    x = Dagger.autotune_decide((:bad, :good))
+    push!(seen, x)
+    return fetch(Dagger.@spawn scope=autotune_local_scope() autotune_reject_bad(x))
+end
+function autotune_nested_task_failure(seen)
+    x = Dagger.autotune_decide((:bad, :good))
+    push!(seen, x)
+    @sync Threads.@spawn fetch(Dagger.@spawn scope=autotune_local_scope() autotune_reject_bad(x))
+end
+function autotune_mixed_task_failure()
+    @sync begin
+        Threads.@spawn fetch(Dagger.@spawn throw(Dagger.AutotuneFailure()))
+        Threads.@spawn error("ordinary failure")
+    end
+end
 
 @testset "Application autotuning" begin
     # Restore is lazy; perform it now so it cannot add entries mid-test.
@@ -298,6 +317,28 @@ end
                 trials=1, samples=1, warmup=0, setup=d -> error("setup failed"),
                 teardown=d -> (cleaned[] = true))
             @test cleaned[]
+        end
+
+        @testset "Rejections raised inside Dagger tasks" begin
+            @test Dagger._autotune_is_failure(Dagger.AutotuneFailure())
+            @test !Dagger._autotune_is_failure(ErrorException("x"))
+            t = Threads.@spawn throw(CapturedException(Dagger.AutotuneFailure(), backtrace()))
+            try wait(t) catch end
+            @test Dagger._autotune_is_failure(CompositeException([TaskFailedException(t)]))
+            @test !Dagger._autotune_is_failure(CompositeException([]))
+            for f in (autotune_task_failure, autotune_nested_task_failure)
+                seen = Symbol[]
+                result = Dagger.autotune(f, seen; strategy=:grid,
+                    trials=2, samples=1, warmup=0)
+                @test isinf(result.costs[1])
+                @test isfinite(result.costs[2])
+                @test Set(seen) == Set((:bad, :good))
+                @test only(values(result.best_choices)) == 2
+            end
+            # A rejection together with an ordinary error still propagates.
+            @test_throws CompositeException Dagger.autotune(autotune_mixed_task_failure;
+                trials=1, samples=1, warmup=0)
+            @test Dagger.AUTOTUNE_SESSIONS[] == 0
         end
 
         @testset "Persistence validation" begin
