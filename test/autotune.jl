@@ -369,57 +369,80 @@ end
         end
         @testset "Fresh-process preferences" begin
             prefs = Dagger.Preferences
-            mktempdir() do dir
-                # An isolated environment prevents other tests or benchmarks
-                # from replacing these preferences between subprocesses.
-                toml = prefs.TOML
-                pkg = toml.parsefile(joinpath(dirname(dirname(pathof(Dagger))), "Project.toml"))
-                write(joinpath(dir, "Project.toml"), "[deps]\nDagger = \"$(pkg["uuid"])\"\n")
-                manifest_path = joinpath(dirname(Base.active_project()), "Manifest.toml")
-                manifest = toml.parsefile(manifest_path)
-                manifest["deps"]["Dagger"] = [Dict("uuid" => pkg["uuid"],
-                    "path" => dirname(dirname(pathof(Dagger))), "version" => pkg["version"],
-                    "deps" => sort!(collect(keys(pkg["deps"]))))]
-                open(joinpath(dir, "Manifest.toml"), "w") do io
-                    toml.print(io, manifest)
+            toml = prefs.TOML
+            uuid = string(Base.PkgId(Dagger).uuid)
+            script = """
+                using Dagger
+                function application()
+                    x = Dagger.autotune_decide((:bad, :good))
+                    x === :good || throw(Dagger.AutotuneFailure())
+                    return x
                 end
-                script = joinpath(dir, "application.jl")
-                write(script, """
-                    using Dagger
-                    function application()
-                        x = Dagger.autotune_decide((:bad, :good))
-                        x === :good || throw(Dagger.AutotuneFailure())
-                        return x
+                mode = ARGS[1]
+                if mode == "train"
+                    Dagger.autotune(application; strategy=:grid, trials=2, samples=1, warmup=0)
+                    Dagger.autotune_save!()
+                elseif mode == "replay"
+                    Dagger.autotune!(true)
+                    @assert application() === :good
+                elseif mode == "fallback"
+                    Dagger.autotune!(true)
+                    try
+                        application()
+                        error("unexpected learned choice")
+                    catch err
+                        @assert err isa Dagger.AutotuneFailure
                     end
-                    if ARGS[1] == "train"
-                        Dagger.autotune(application; strategy=:grid, trials=2, samples=1, warmup=0)
-                        Dagger.autotune_save!()
-                    elseif ARGS[1] == "replay"
-                        Dagger.autotune!(true)
-                        @assert application() === :good
-                    else
-                        Dagger.autotune!(true)
-                        try
-                            application()
-                            error("unexpected learned choice")
-                        catch err
-                            @assert err isa Dagger.AutotuneFailure
-                        end
-                    end
-                    """)
-                load_path = join([dir; Base.load_path()], Sys.iswindows() ? ';' : ':')
-                cmd = addenv(`$(Base.julia_cmd()) --startup-file=no --project=$dir $script`,
-                    "JULIA_LOAD_PATH" => load_path)
-                @test success(pipeline(`$cmd train`; stdout=stdout, stderr=stderr))
-                @test success(pipeline(`$cmd replay`; stdout=stdout, stderr=stderr))
-                target = joinpath(dir, "LocalPreferences.toml")
+                end
+                """
+            # Each case runs in its own environment, first in the load path.
+            # Its project names Dagger only under [extras]: that is enough for
+            # Base to apply the LocalPreferences.toml next to it (preferences
+            # apply from every environment naming the package, earlier ones
+            # first) and for `set_preferences!` to write there (the active
+            # project), while Dagger and its dependencies still load from the
+            # rest of this process's load path. No manifest is fabricated, so
+            # the fixture does not depend on the active manifest's contents,
+            # and the developer's own LocalPreferences.toml is never written.
+            function application_env(f)
+                mktempdir() do dir
+                    write(joinpath(dir, "Project.toml"), "[extras]\nDagger = \"$uuid\"\n")
+                    target = joinpath(dir, "LocalPreferences.toml")
+                    # Do not inherit restore settings from outer environments.
+                    prefs.set_preferences!(target, "Dagger", "autotune_restore" => true; force=true)
+                    file = joinpath(dir, "application.jl")
+                    write(file, script)
+                    load_path = join([dir; Base.load_path()], Sys.iswindows() ? ';' : ':')
+                    cmd = addenv(`$(Base.julia_cmd()) --startup-file=no --project=$dir $file`,
+                        "JULIA_LOAD_PATH" => load_path)
+                    run_mode(mode) = success(pipeline(`$cmd $mode`; stdout=stdout, stderr=stderr))
+                    f(run_mode, target, file)
+                end
+            end
+            saved_data(target) = toml.parsefile(target)["Dagger"]["autotune_data"]
+
+            application_env() do run_mode, target, file
+                @test run_mode("train")
+                @test !isempty(saved_data(target)["entries"])
+                @test run_mode("replay")
                 prefs.set_preferences!(target, "Dagger", "autotune_restore" => false; force=true)
-                @test success(pipeline(`$cmd fallback`; stdout=stdout, stderr=stderr))
+                @test run_mode("fallback")
                 prefs.set_preferences!(target, "Dagger", "autotune_restore" => true; force=true)
-                open(script, "a") do io
+                # A different recorded Dagger identity invalidates the choices.
+                data = saved_data(target)
+                code = data["code"]
+                @test code == Dagger._autotune_code_id()
+                data["code"] = "Dagger@0.0.1+tree.0000000000000000000000000000000000000000"
+                prefs.set_preferences!(target, "Dagger", "autotune_data" => data; force=true)
+                @test run_mode("fallback")
+                data["code"] = code
+                prefs.set_preferences!(target, "Dagger", "autotune_data" => data; force=true)
+                @test run_mode("replay")
+                # So does changed application source on the trained path.
+                open(file, "a") do io
                     write(io, "\n# changed application source\n")
                 end
-                @test success(pipeline(`$cmd fallback`; stdout=stdout, stderr=stderr))
+                @test run_mode("fallback")
             end
         end
         Dagger.autotune_configure!(strategy=:grid, trials=2)
