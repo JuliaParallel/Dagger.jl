@@ -71,6 +71,15 @@ end
 function autotune_chain_b(seen)
     autotune_chain_leaf(seen)
 end
+# Replay precedence: the same leaf decision trained under two roots, one of
+# which calls the other.
+Base.@noinline function autotune_prec_leaf(want)
+    x = Dagger.autotune_decide((1, 2))
+    want === nothing || x == want || throw(Dagger.AutotuneFailure())
+    return x
+end
+Base.@noinline autotune_prec_mid(want) = autotune_prec_leaf(want)
+Base.@noinline autotune_prec_outer(want) = autotune_prec_mid(want)
 function autotune_reject_sample(counter)
     Dagger.autotune_decide((1,))
     counter[] += 1
@@ -155,6 +164,20 @@ end
             a = Dagger.autotune(autotune_chain_a, seen; trials=1, samples=1, warmup=0)
             b = Dagger.autotune(autotune_chain_b, seen; trials=1, samples=1, warmup=0)
             @test isempty(intersect(keys(a.best_choices), keys(b.best_choices)))
+        end
+
+        @testset "Replay prefers the most specific trained path" begin
+            # `autotune_prec_mid` trained alone learns 2; the longer chain
+            # through `autotune_prec_outer` learns 1 for the same leaf call.
+            a = Dagger.autotune(autotune_prec_mid, 2; strategy=:grid,
+                trials=2, samples=1, warmup=0)
+            b = Dagger.autotune(autotune_prec_outer, 1; strategy=:grid,
+                trials=2, samples=1, warmup=0)
+            @test isfinite(a.best_cost) && isfinite(b.best_cost)
+            Dagger.autotune!(true)
+            @test autotune_prec_outer(nothing) == 1
+            @test autotune_prec_mid(nothing) == 2
+            Dagger.autotune!(false)
         end
 
         @testset "Allocation hooks and explicit choices" begin

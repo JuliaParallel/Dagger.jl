@@ -118,9 +118,12 @@ function _autotune_file_hash(file::String)
 end
 
 # A path is a stack sampled at a decision, not a task ID or an iteration
-# count. Repeated loop iterations therefore intern the same site. During
-# replay, check prefixes from the innermost frame outward: the trained entry
-# function can now be called from any application wrapper.
+# count. Repeated loop iterations therefore intern the same site. Keys are
+# returned for every prefix of the stack, from the innermost frame alone to the
+# whole stack. Replay must try every prefix because the trained entry function
+# can now be called from any application wrapper; it tries the longest first,
+# because the longest trained prefix is the most specific (a chain trained as a
+# whole wins over one of its algorithms trained alone).
 function _autotune_path_keys(kind, context, choices, session)
     # Resolving stack frames on every allocation costs milliseconds on short
     # GPU workloads. Raw return addresses are only an in-process cache key;
@@ -246,8 +249,9 @@ function _autotune_decide(choices, kind, context)
         return choices[firstindex(choices) + idx - 1]
     end
     learned = lock(AUTOTUNE_LOCK) do
-        # Prefer the most specific trained path (e.g. a chain over an isolated
-        # algorithm). Missing sites and changed choices fall back safely.
+        # Longest prefix first: prefer the most specific trained path (e.g. a
+        # chain over an isolated algorithm; see `_autotune_path_keys`).
+        # Missing sites and changed choices fall back safely.
         for site in Iterators.reverse(keys)
             candidate = get(AUTOTUNE_CHOICES, site, nothing)
             if candidate !== nothing && (candidate.value !== nothing || 1 <= candidate.index <= length(choices))
