@@ -761,18 +761,36 @@ function autotune_init!()
     AUTOTUNE_CODE_ID[] = nothing
     AUTOTUNE_CODE_ID_READY[] = false
     try
-        prefs = Preferences.load_preference(@__MODULE__, "autotune_config", Dict())
-        kwargs = (; (Symbol(k) => v for (k, v) in prefs)...)
-        # TOML stores symbols as strings.
-        if haskey(kwargs, :strategy)
-            kwargs = merge(kwargs, (; strategy=Symbol(kwargs.strategy)))
-        end
-        if haskey(kwargs, :assignments)
-            kwargs = merge(kwargs, (; assignments=Symbol.(kwargs.assignments)))
-        end
-        AUTOTUNE_CONFIG[] = _autotune_config(AUTOTUNE_CONFIG[]; kwargs...)
+        _autotune_load_config!(Preferences.load_preference(@__MODULE__, "autotune_config", Dict()))
     catch err
         @warn "Could not load autotuning configuration preferences" exception=(err, catch_backtrace())
     end
+    return nothing
+end
+
+# Apply the `autotune_config` preference. TOML stores symbols as strings. An
+# invalid entry must neither fail `using Dagger` nor discard the valid ones:
+# apply the whole table if it validates, otherwise each entry on its own,
+# warning about (and skipping) those that do not.
+_autotune_config_pair(k, v) =
+    Symbol(k) => (k == "strategy" ? Symbol(v) : k == "assignments" ? Symbol.(v) : v)
+function _autotune_load_config!(prefs)
+    if !(prefs isa AbstractDict)
+        @warn "Ignoring the `autotune_config` preference: expected a table" prefs
+        return nothing
+    end
+    config = AUTOTUNE_CONFIG[]
+    try
+        config = _autotune_config(config; (_autotune_config_pair(k, v) for (k, v) in prefs)...)
+    catch
+        for k in sort!(collect(keys(prefs)))
+            try
+                config = _autotune_config(config; (_autotune_config_pair(k, prefs[k]),)...)
+            catch err
+                @warn "Ignoring invalid `autotune_config` preference entry" key=k value=prefs[k] exception=err
+            end
+        end
+    end
+    AUTOTUNE_CONFIG[] = config
     return nothing
 end

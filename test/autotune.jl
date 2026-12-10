@@ -379,9 +379,10 @@ end
                     return x
                 end
                 mode = ARGS[1]
-                if mode == "train"
+                if mode in ("train", "train-exit")
                     Dagger.autotune(application; strategy=:grid, trials=2, samples=1, warmup=0)
-                    Dagger.autotune_save!()
+                    # "train-exit" relies on the exit hook to save.
+                    mode == "train" && Dagger.autotune_save!()
                 elseif mode == "replay"
                     Dagger.autotune!(true)
                     @assert application() === :good
@@ -393,6 +394,12 @@ end
                     catch err
                         @assert err isa Dagger.AutotuneFailure
                     end
+                elseif mode == "config"
+                    # Valid entries apply despite an invalid one.
+                    config = Dagger.AUTOTUNE_CONFIG[]
+                    @assert config.strategy === :grid
+                    @assert config.assignments == [:arbitrary, :cyclicrow]
+                    @assert config.trials > 0
                 end
                 """
             # Each case runs in its own environment, first in the load path.
@@ -443,6 +450,42 @@ end
                     write(io, "\n# changed application source\n")
                 end
                 @test run_mode("fallback")
+            end
+            application_env() do run_mode, target, file
+                # Training without `autotune_save!` saves at exit.
+                @test run_mode("train-exit")
+                @test !isempty(saved_data(target)["entries"])
+                @test run_mode("replay")
+                # An invalid configuration entry is ignored with a warning;
+                # it neither fails `using Dagger` nor discards valid entries.
+                prefs.set_preferences!(target, "Dagger", "autotune_config" => Dict(
+                    "strategy" => "grid", "trials" => 0,
+                    "assignments" => ["arbitrary", "cyclicrow"]); force=true)
+                @test run_mode("config")
+            end
+        end
+        @testset "Configuration preferences" begin
+            old = Dagger.AUTOTUNE_CONFIG[]
+            try
+                # TOML stores symbols as strings.
+                Dagger._autotune_load_config!(Dict("strategy" => "grid", "trials" => 7,
+                    "assignments" => ["arbitrary", "blockrow"]))
+                config = Dagger.AUTOTUNE_CONFIG[]
+                @test config.strategy === :grid
+                @test config.assignments == [:arbitrary, :blockrow]
+                @test config.trials == 7
+                # Invalid entries are skipped with a warning; valid ones apply.
+                Dagger.AUTOTUNE_CONFIG[] = old
+                @test_logs (:warn, r"Ignoring invalid") (:warn, r"Ignoring invalid") Dagger._autotune_load_config!(
+                    Dict("strategy" => "other", "trials" => 5, "unknown" => 1))
+                config = Dagger.AUTOTUNE_CONFIG[]
+                @test config.strategy === old.strategy
+                @test config.trials == 5
+                Dagger.AUTOTUNE_CONFIG[] = old
+                @test_logs (:warn, r"expected a table") Dagger._autotune_load_config!("grid")
+                @test Dagger.AUTOTUNE_CONFIG[] === old
+            finally
+                Dagger.AUTOTUNE_CONFIG[] = old
             end
         end
         Dagger.autotune_configure!(strategy=:grid, trials=2)
