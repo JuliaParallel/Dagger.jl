@@ -138,6 +138,24 @@ function autotune_handled_task_failure(seen)
     Dagger.@spawn error("discarded failure")
     return x
 end
+# Stands in for MPI: only `uniform_execution` matters to the replay guard.
+struct AutotuneFakeUniformAccel <: Dagger.Acceleration end
+Dagger.uniform_execution(::AutotuneFakeUniformAccel) = true
+function autotune_uniform_guard()
+    Dagger.ACCELERATION[] = AutotuneFakeUniformAccel()
+    for _ in 1:3
+        Dagger.autotune_decide((1, 2))
+        Dagger.auto_blocks((24, 24))
+        Dagger.default_auto_blocks((24, 24))
+    end
+    # `@allocated` also counts other threads' allocations (the scheduler,
+    # earlier tests' tasks); the minimum over repetitions excludes them.
+    return (Dagger.autotune_decide((1, 2)),
+            minimum(_ -> @allocated(Dagger.autotune_decide((1, 2))), 1:20),
+            Dagger.auto_blocks((24, 24)) == Dagger.default_auto_blocks((24, 24)),
+            minimum(_ -> @allocated(Dagger.auto_blocks((24, 24))), 1:20),
+            minimum(_ -> @allocated(Dagger.default_auto_blocks((24, 24))), 1:20))
+end
 
 @testset "Application autotuning" begin
     # Restore is lazy; perform it now so it cannot add entries mid-test.
@@ -373,6 +391,23 @@ end
             @test all(isfinite, result.costs)
             @test Set(seen) == Set((:a, :b))
             @test Dagger.AUTOTUNE_SESSIONS[] == 0
+        end
+
+        @testset "SPMD replay guard" begin
+            # Replay costs nothing beyond the default heuristic: no stack
+            # trace, no candidate list. Run in a fresh task, whose
+            # acceleration is task-local.
+            Dagger.autotune!(true)
+            try
+                choice, decide_bytes, same, blocks_bytes, default_bytes =
+                    fetch(Threads.@spawn autotune_uniform_guard())
+                @test choice == 1
+                @test decide_bytes == 0
+                @test same
+                @test blocks_bytes <= default_bytes
+            finally
+                Dagger.autotune!(false)
+            end
         end
 
         @testset "Persistence validation" begin

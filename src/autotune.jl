@@ -350,6 +350,9 @@ serialized or evaluated from preferences.
 Base.@noinline function autotune_decide(choices; key=nothing)
     isempty(choices) && throw(ArgumentError("autotune_decide requires at least one choice"))
     _autotune_active() || return first(choices)
+    # Nothing can be learned under SPMD (training refuses it), so don't pay
+    # for tracing a decision that replay can never find.
+    uniform_execution() && return first(choices)
     # The registry also stores built-in tuple/symbol layouts. Keep those
     # unrelated value types out of inference for custom thresholds/kernels.
     return _autotune_decide(choices, :user, key)::eltype(choices)
@@ -433,6 +436,9 @@ function _autotune_block_choices(dims::Dims{N}, config) where N
     return unique!(choices)
 end
 function autotune_blocks(dims::Dims{N}) where N
+    # See `autotune_decide`: replay is inert under SPMD until training is
+    # rank-uniform, so skip the candidate list and path tracing entirely.
+    uniform_execution() && return default_auto_blocks(dims)
     session = AUTOTUNE_SESSION[]
     session === nothing && !AUTOTUNE_ENABLED[] && return default_auto_blocks(dims)
     config = session === nothing ? AUTOTUNE_CONFIG[] : session.config
@@ -441,8 +447,10 @@ function autotune_blocks(dims::Dims{N}) where N
 end
 
 function autotune_procgrid(dims::Dims{N}, bs::Dims{N}, accel) where N
+    # Checked first, like `autotune_blocks`: no tracing under SPMD.
+    uniform_execution(accel) && return _build_procgrid(:arbitrary, dims, bs, accel)
     session = AUTOTUNE_SESSION[]
-    if N == 0 || (session === nothing && !AUTOTUNE_ENABLED[]) || uniform_execution(accel)
+    if N == 0 || (session === nothing && !AUTOTUNE_ENABLED[])
         return _build_procgrid(:arbitrary, dims, bs, accel)
     end
     config = session === nothing ? AUTOTUNE_CONFIG[] : session.config
