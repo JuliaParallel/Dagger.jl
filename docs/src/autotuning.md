@@ -107,16 +107,32 @@ global flag is disabled. `autotune_configure!(; kwargs...)` sets process-wide
 defaults for later sessions.
 
 Learned choices are stored in the active environment's `LocalPreferences.toml`
-when Julia exits, or immediately with `Dagger.autotune_save!()`. Restore happens
-when Dagger initializes. Enable exploitation explicitly in your main script.
-Source fingerprints invalidate saved choices when Dagger or the source files
-on a trained call path change. Julia version, CPU, available processors,
-backend, workload dimensions, source callsites, and custom candidate lists also
-participate in decision identity. REPL and other source-less definitions can be
-trained in memory but are not saved. Changes outside the observed call path
-are not a general dependency analysis; retrain when application behavior changes.
+when Julia exits after training, or immediately with `Dagger.autotune_save!()`.
+Loading Dagger does not read them. They are restored once per process, on first
+use: when `Dagger.autotune!(true)` enables exploitation, at the first replayed
+decision, or when saving. Choices learned earlier in the same process take
+precedence over restored ones. Enable exploitation explicitly in your main
+script.
 
-Preferences can also configure defaults or disable automatic restore:
+Saved choices record which Dagger produced them: its version and, for a
+registered or `add`ed installation, the tree hash of that installation from the
+manifest of the environment Dagger is loaded from. Upgrading Dagger, or
+installing a different revision, invalidates them. A `develop`ed checkout has
+no tree hash, so editing Dagger's own source does **not** invalidate saved
+choices; retrain, or remove the `autotune_data` preference, after changing
+Dagger in development. If Dagger's version cannot be determined, nothing is
+saved or restored, but tuning within a process still works.
+
+Source fingerprints invalidate a saved choice when a source file on its trained
+call path changes. Julia version, CPU, available processors, backend, workload
+dimensions, source callsites, and custom candidate lists also participate in
+decision identity. REPL and other source-less definitions can be trained in
+memory but are not saved. Changes outside the observed call path are not a
+general dependency analysis; retrain when application behavior changes.
+
+Preferences can also configure defaults or disable automatic restore. The
+configuration is read when Dagger loads; an invalid entry is ignored with a
+warning, and the remaining entries still apply:
 
 ```toml
 [Dagger]
