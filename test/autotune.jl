@@ -410,6 +410,20 @@ end
             end
         end
 
+        @testset "Block candidate cache" begin
+            config = Dagger._autotune_config(Dagger.AUTOTUNE_CONFIG[])
+            list = Dagger._autotune_block_choices((4096, 4096), config, 4)
+            @test (@inferred Dagger._autotune_block_choices((4096, 4096), config, 4)) === list
+            @test first(list) == Dagger.default_auto_blocks((4096, 4096)).blocksize ||
+                Dagger.num_processors() != 4
+            # Processor-count and configuration changes build a new list.
+            @test Dagger._autotune_block_choices((4096, 4096), config, 2) !== list
+            @test first(Dagger._autotune_block_choices((4096, 4096), config, 2)) == (4096, 2048)
+            other = Dagger._autotune_config(config; block_sizes=[(64, 64)])
+            @test Dagger._autotune_block_choices((4096, 4096), other, 4) == [(4096, 1024), (64, 64)]
+            @test other.block_sizes isa Vector{Vector{Int}}
+        end
+
         @testset "Persistence validation" begin
             saved = Dagger._autotune_saved_data()
             @test !isempty(saved["entries"])

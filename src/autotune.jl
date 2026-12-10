@@ -20,19 +20,34 @@ _autotune_is_failure(err::CompositeException) =
     !isempty(err.exceptions) && all(_autotune_is_failure, err.exceptions)
 _autotune_is_failure(err) = false
 
+# Replay asks for the block-size candidates on every `AutoBlocks` allocation.
+# They depend only on the configuration, the dimensions and the processor
+# count, so each list is built once. Every configuration owns its cache, so
+# changing the configuration discards stale lists; the processor count is part
+# of the key. Callers must not mutate a returned list.
+struct AutotuneBlockCache
+    lock::ReentrantLock
+    lists::Dict{Tuple{Int,Tuple{Vararg{Int}}},Vector}
+end
+AutotuneBlockCache() = AutotuneBlockCache(ReentrantLock(), Dict{Tuple{Int,Tuple{Vararg{Int}}},Vector}())
+const AUTOTUNE_MAX_BLOCK_LISTS = 256
+
 struct AutotuneConfig
     strategy::Symbol
     trials::Int
     samples::Int
     warmup::Int
     seconds::Float64
-    block_sizes::Vector{Tuple{Vararg{Int}}}
+    # Concrete storage: a `Vector{Tuple{Vararg{Int}}}` made every candidate
+    # loop dispatch dynamically on the abstract tuple type.
+    block_sizes::Vector{Vector{Int}}
     block_scales::Vector{Float64}
     assignments::Vector{Symbol}
+    block_cache::AutotuneBlockCache
 end
 const AUTOTUNE_CONFIG = Ref(AutotuneConfig(:random, 32, 3, 1, Inf,
-    Tuple{Vararg{Int}}[], [0.5, 1.0, 2.0],
-    [:arbitrary, :cyclicrow, :cycliccol, :blockrow, :blockcol]))
+    Vector{Int}[], [0.5, 1.0, 2.0],
+    [:arbitrary, :cyclicrow, :cycliccol, :blockrow, :blockcol], AutotuneBlockCache()))
 const AUTOTUNE_ENABLED = Threads.Atomic{Bool}(false)
 const AUTOTUNE_SESSIONS = Threads.Atomic{Int}(0)
 const AUTOTUNE_LOCK = ReentrantLock()
@@ -116,7 +131,7 @@ function _autotune_config(base::AutotuneConfig; strategy=base.strategy,
     samples > 0 || throw(ArgumentError("samples must be positive"))
     warmup >= 0 || throw(ArgumentError("warmup must be nonnegative"))
     seconds > 0 || throw(ArgumentError("seconds must be positive"))
-    sizes = Tuple{Vararg{Int}}[Tuple(Int.(s)) for s in block_sizes]
+    sizes = Vector{Int}[collect(Int, s) for s in block_sizes]
     all(s -> all(>(0), s), sizes) || throw(ArgumentError("block sizes must be positive"))
     scales = Float64[block_scales...]
     all(s -> isfinite(s) && s > 0, scales) || throw(ArgumentError("block scales must be finite and positive"))
@@ -126,7 +141,7 @@ function _autotune_config(base::AutotuneConfig; strategy=base.strategy,
     all(a -> a in (:arbitrary, :cyclicrow, :cycliccol, :blockrow, :blockcol), assigns) ||
         throw(ArgumentError("unsupported assignment"))
     return AutotuneConfig(strategy, trials, samples, warmup, Float64(seconds),
-        unique(sizes), unique(scales), unique(assigns))
+        unique(sizes), unique(scales), unique(assigns), AutotuneBlockCache())
 end
 
 """
@@ -411,8 +426,24 @@ function _autotune_decide(choices, kind, context)
     return choices[firstindex(choices) + learned.index - 1]
 end
 
-function _autotune_block_choices(dims::Dims{N}, config) where N
-    baseline = default_auto_blocks(dims).blocksize
+function _autotune_block_choices(dims::Dims{N}, config::AutotuneConfig, np::Int) where N
+    cache = config.block_cache
+    key = (np, dims)
+    lock(cache.lock)
+    try
+        list = get(cache.lists, key, nothing)
+        list === nothing || return list::Vector{NTuple{N,Int}}
+        list = _autotune_build_block_choices(dims, config, np)
+        # Dynamic dimensions must not grow the cache forever.
+        length(cache.lists) >= AUTOTUNE_MAX_BLOCK_LISTS && empty!(cache.lists)
+        cache.lists[key] = list
+        return list
+    finally
+        unlock(cache.lock)
+    end
+end
+function _autotune_build_block_choices(dims::Dims{N}, config::AutotuneConfig, np::Int) where N
+    baseline = _default_blocksize(dims, np)
     choices = NTuple{N,Int}[baseline]
     if !isempty(config.block_sizes)
         for bs in config.block_sizes
@@ -428,9 +459,8 @@ function _autotune_block_choices(dims::Dims{N}, config) where N
         for edge in (64, 128, 256, 512, 1024)
             push!(choices, ntuple(i -> max(1, min(dims[i], edge)), N))
         end
-        np = max(1, num_processors())
         for axis in 1:N
-            push!(choices, ntuple(i -> max(1, i == axis ? cld(dims[i], np) : dims[i]), N))
+            push!(choices, ntuple(i -> max(1, i == axis ? cld(dims[i], max(1, np)) : dims[i]), N))
         end
     end
     return unique!(choices)
@@ -442,7 +472,8 @@ function autotune_blocks(dims::Dims{N}) where N
     session = AUTOTUNE_SESSION[]
     session === nothing && !AUTOTUNE_ENABLED[] && return default_auto_blocks(dims)
     config = session === nothing ? AUTOTUNE_CONFIG[] : session.config
-    choices = _autotune_block_choices(dims, config)
+    # Count processors once; the default heuristic needs the same count.
+    choices = _autotune_block_choices(dims, config, num_processors())
     return Blocks(_autotune_decide(choices, :blocks, dims)::NTuple{N,Int})
 end
 

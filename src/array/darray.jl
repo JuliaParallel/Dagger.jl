@@ -653,11 +653,12 @@ function auto_blocks(dims::Dims{N}) where N
     _autotune_active() && return autotune_blocks(dims)
     return default_auto_blocks(dims)
 end
-function default_auto_blocks(dims::Dims{N}) where N
+default_auto_blocks(dims::Dims{N}) where N =
+    Blocks(_default_blocksize(dims, num_processors()))
+function _default_blocksize(dims::Dims{N}, np::Int) where N
     # TODO: Allow other partitioning schemes
-    np = num_processors()
     p = N > 0 ? cld(dims[end], np) : 1
-    return Blocks(ntuple(i->i == N ? p : dims[i], N))
+    return ntuple(i->i == N ? p : dims[i], N)
 end
 auto_blocks(A::AbstractArray{T,N}) where {T,N} = auto_blocks(size(A))
 
