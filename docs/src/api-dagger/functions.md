@@ -35,6 +35,11 @@ shard
 spawn_datadeps
 ```
 
+## Automatic Differentiation Functions
+```@docs
+spawn_enzyme
+```
+
 ## Scope Functions
 ```@docs
 scope

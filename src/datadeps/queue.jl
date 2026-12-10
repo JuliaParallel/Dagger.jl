@@ -109,6 +109,19 @@ function spawn_datadeps(f::Base.Callable; static::Bool=true,
         return result
     end
 end
+"""
+    spawn_enzyme(f; seed=nothing) -> (value, adjoints)
+
+Runs `f` as a reverse-mode differentiated region (see the "Automatic
+Differentiation" docs page): tasks spawned by `f` execute eagerly while being
+recorded, and are then differentiated with Enzyme. Returns the primal value of
+`f` and an `IdDict` mapping each recorded value (the `Chunk` behind a `DTask`)
+to its adjoint. Requires `Enzyme` and `DifferentiationInterface` to be loaded;
+most users should call `DifferentiationInterface.value_and_gradient(f,
+AutoEnzyme(), x)` instead.
+"""
+function spawn_enzyme end
+
 const DATADEPS_SCHEDULER = ScopedValue{Union{DataDepsScheduler,Nothing}}(nothing)
 const DATADEPS_LAUNCH_WAIT = ScopedValue{Union{Bool,Nothing}}(nothing)
 const DATADEPS_HIERARCHICAL = ScopedValue{Union{Bool,Nothing}}(nothing)

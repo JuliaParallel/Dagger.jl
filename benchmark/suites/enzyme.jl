@@ -3,7 +3,7 @@
 # Measures `DifferentiationInterface.value_and_gradient(f, AutoEnzyme(), x)` --
 # Dagger's task-graph-level reverse-mode AD -- across one representative
 # operation from each supported category (copies, reductions, user maps,
-# broadcasting, GEMM, GEMV, and unpivoted LU). Its purpose is to catch
+# broadcasting, GEMM, GEMV, and LU with and without pivoting). Its purpose is to catch
 # performance regressions in the AD path.
 #
 # Enzyme and DifferentiationInterface are heavy and are NOT part of the
@@ -93,6 +93,9 @@ function enzyme_suite(ctx; method, accels)
 
         # LU (unpivoted): gradient of sum over the factors.
         sub["lu (NoPivot)"] = @benchmarkable(_force_grad(X -> lu(X, NoPivot()), A),
+            setup = (A = _dd($T, $N, $b); wait(A)),
+            teardown = (A = nothing; @everywhere GC.gc()))
+        sub["lu (pivoted)"] = @benchmarkable(_force_grad(X -> lu(X), A),
             setup = (A = _dd($T, $N, $b); wait(A)),
             teardown = (A = nothing; @everywhere GC.gc()))
 

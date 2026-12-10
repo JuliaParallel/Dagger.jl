@@ -5,7 +5,7 @@
 
 How a task accesses one of its arguments, as resolved by Datadeps. Datadeps
 records these into a task's `arg_accesses` option when it forwards the task to
-the queue below it, but only while [`RECORD_ARG_ACCESSES`](@ref) is set (it
+the queue below it, but only while `RECORD_ARG_ACCESSES` is set (it
 costs an allocation per task, and nothing else needs it). This lets a queue that
 sits *below* a Datadeps region -- such as the autodiff queue in `EnzymeExt` --
 see which arguments a task reads and writes even though Datadeps has already
@@ -31,7 +31,7 @@ end
     RECORD_ARG_ACCESSES::ScopedValue{Bool}
 
 When `true`, Datadeps stamps every task it forwards with its resolved per-argument
-accesses (the `arg_accesses` option, see [`ArgumentAccess`](@ref)). Off by
+accesses (the `arg_accesses` option, see `ArgumentAccess`). Off by
 default; set by consumers that need it, such as `EnzymeExt.spawn_enzyme`.
 """
 const RECORD_ARG_ACCESSES = ScopedValue{Bool}(false)
@@ -76,7 +76,7 @@ Stores per-task options to be passed to the scheduler.
 - `stream_buffer_type::Union{Type,Nothing}=nothing`: (Streaming only) Specifies the type of buffer to use for the input and output buffers of the task. Defaults to `Dagger.ProcessRingBuffer`.
 - `stream_max_evals::Union{Int,Nothing}=nothing`: (Streaming only) Specifies the maximum number of times the task will be evaluated before returning a result. Defaults to infinite evaluations.
 - `acceleration::Union{Acceleration,Nothing}=nothing`: The acceleration backend used to plan and execute this task (e.g. `DistributedAcceleration`, `MPIAcceleration`). When `nothing`, the current acceleration (`Dagger.current_acceleration()`) is used.
-- `arg_accesses::Union{Vector{ArgumentAccess},Nothing}=nothing`: (Datadeps, set automatically when [`RECORD_ARG_ACCESSES`](@ref) is enabled) How the task reads and writes each of its arguments, and each argument's logical identity; see [`ArgumentAccess`](@ref). `nothing` when not recorded.
+- `arg_accesses::Union{Vector{ArgumentAccess},Nothing}=nothing`: (Datadeps, set automatically when `RECORD_ARG_ACCESSES` is enabled) How the task reads and writes each of its arguments, and each argument's logical identity; see `ArgumentAccess`. `nothing` when not recorded.
 - `writes::Union{Vector{Int},Nothing}=nothing`: (Datadeps, set automatically) Indices, among the positional arguments passed to `execute!`, of the arguments this task writes. Lets asynchronous device backends order their own transfers against only the producers of the data they move. `nothing` means unknown.
 - `return_type::Union{Type,Nothing}=nothing`: The expected return type of the task's function. When set to a concrete type, it is used as the task's `chunktype` before the task has run (e.g. so downstream metadata and, under MPI, cross-rank type uniformity are known ahead of execution). When `nothing`, the type is left unknown until the result is available.
 """
