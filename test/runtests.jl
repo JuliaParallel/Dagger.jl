@@ -73,6 +73,8 @@ tests = [
     ("External Languages - Python", "extlang/python.jl"),
     ("Precompilation", "precompile.jl"),
     ("Preferences", "preferences.jl"),
+    ("Autodiff - Enzyme", "enzyme.jl"),
+    ("Autodiff - DI Backends", "di_backends.jl"),
     #("Fault Tolerance", "fault-tolerance.jl"),
 ]
 if USE_GPU
@@ -93,8 +95,7 @@ if USE_ENZYME
     tests = [
         ("Autodiff - Enzyme", "enzyme.jl"),
     ]
-end
-if USE_DI_BACKENDS
+elseif USE_DI_BACKENDS
     # Only run the exploratory DI-backend autodiff tests in their own job.
     tests = [
         ("Autodiff - DI Backends", "di_backends.jl"),
@@ -109,6 +110,10 @@ all_test_names = map(test -> replace(last(test), ".jl"=>""), tests)
 optin_test_names = USE_FINCH ? String[] : String[
     "array/linalg/matmul_finch",
 ]
+# Enzyme and the DI backends are likewise heavy, weak dependencies that are
+# only installed on demand (see `optional_packages` below).
+USE_ENZYME || push!(optin_test_names, "enzyme")
+USE_DI_BACKENDS || push!(optin_test_names, "di_backends")
 
 additional_workers::Int = 3
 # AMDGPU's persistent host-call tasks can monopolize a worker's only thread.
@@ -234,7 +239,9 @@ flush(stderr)
 # Resolve optional dependencies before loading Dagger (and its dependencies) or
 # starting workers. Adding a GPU backend can downgrade LLVM/Atomix; a process
 # that already loaded them cannot switch to the newly resolved versions.
-if USE_GPU || USE_FINCH || "extlang/python" in to_test
+run_enzyme = "enzyme" in to_test
+run_di_backends = "di_backends" in to_test
+if USE_GPU || USE_FINCH || run_enzyme || run_di_backends || "extlang/python" in to_test
     using Pkg
     optional_packages = String[]
     USE_CUDA && push!(optional_packages, "CUDA")
@@ -243,6 +250,12 @@ if USE_GPU || USE_FINCH || "extlang/python" in to_test
     USE_METAL && push!(optional_packages, "Metal")
     USE_OPENCL && append!(optional_packages, ["OpenCL", "pocl_jll"])
     USE_FINCH && push!(optional_packages, "Finch")
+    run_enzyme && append!(optional_packages, ["Enzyme", "DifferentiationInterface"])
+    if run_di_backends
+        append!(optional_packages, ["DifferentiationInterface", "ForwardDiff", "ReverseDiff",
+                                    "FiniteDiff", "FiniteDifferences"])
+    end
+    unique!(optional_packages)
     if "extlang/python" in to_test
         append!(optional_packages, ["CondaPkg", "PythonCall"])
     end
