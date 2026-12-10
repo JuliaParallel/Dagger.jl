@@ -49,10 +49,11 @@ The shape of the gradient depends on what `f` returns:
 
 - **Scalar output** (a reduction such as `sum`, `prod`, `mapreduce`): the
   gradient is of that scalar.
-- **`DArray` or factorization output** (e.g. `A * B`, `lu(A, NoPivot())`): the
-  outputs are seeded with ones, so the gradient is taken of the *sum* over
-  those outputs. This is equivalent to seeding the output adjoint with a
-  one-like value.
+- **`DArray` or factorization output** (e.g. `A * B`, `lu(A)`): the gradient is
+  of the *sum of its output entries* (equivalently, the output adjoint is
+  seeded with ones on those entries). The output entries are all of a `DArray`
+  or of an `LU`'s `factors`, the factor's triangle of a `Cholesky` (`U` or `L`;
+  the other triangle of `factors` is scratch space), and `R` of a `QR`.
 
 ```julia
 B = distribute(rand(64, 64), Blocks(16, 16))
@@ -61,34 +62,44 @@ B = distribute(rand(64, 64), Blocks(16, 16))
 val, grad = value_and_gradient(A -> A * B, AutoEnzyme(), x)
 ```
 
+Returning anything else (e.g. a tuple of a scalar and an array) is an error.
+
 ## What works
 
-The following operations are differentiable today and are covered by the test
-suite (`test/enzyme.jl`):
+The following operations are differentiable and are checked against finite
+differences by the test suite (`test/enzyme.jl`), with multiple threads and with
+multiple worker processes:
 
 - Allocation and copies (`copy`, `map`-based scaling).
 - Reductions: `sum`, `prod`, and user-specified `mapreduce` operators.
 - User-specified `map` functions (e.g. `map(sin, x)`, custom polynomials).
 - Broadcasting (element-wise `.*`, `.^`, etc.).
 - `GEMM` (`A * B`, `B * A`) and `GEMV` (`A * v`).
-- Unpivoted LU factorization (`lu(A, NoPivot())`).
+- LU factorization, with and without pivoting (`lu(A)`, `lu(A, NoPivot())`).
+- Cholesky factorization (`cholesky`).
+- QR factorization (`qr`). Note that Dagger's tiled QR may choose different
+  signs for the rows of `R` than LAPACK does; both are valid factorizations.
+- Linear solves (`A \ b`) and inverses (`inv`).
+- Stencils (`@stencil`).
+- Your own tasks inside `spawn_datadeps` regions, including ones that take
+  non-differentiable inputs (indices, flags) that later tasks overwrite.
 
-### Known gaps
+LAPACK kernels Enzyme cannot differentiate (the diagonal-block `getrf!`/
+`potrf!` and the unpivoted LU panel) have dedicated reverse rules; BLAS kernels
+and Dagger's pure-Julia kernels are differentiated by Enzyme directly.
 
-A few operations do not yet produce correct gradients and are tracked as broken
-tests:
+### Limitations
 
-- **Cholesky** (`cholesky`): the per-block `potrf!` kernel has a custom Enzyme
-  reverse rule and the surrounding BLAS updates differentiate natively, but a
-  functional task in the factorization graph currently raises an Enzyme
-  activity error.
-- **QR** (`qr`): the Householder-reflector kernels run but differentiate to an
-  incorrect adjoint.
-- **Linear solve** (`\`): the triangular-solve path hits an Enzyme
-  `No augmented forward pass` error.
-- **Stencils** (`@stencil`): pending verification.
-
-Contributions of dedicated reverse rules for these kernels are welcome.
+- If Enzyme cannot differentiate a task's function, `value_and_gradient` throws
+  a `TaskVJPError` naming that function. (Dagger never substitutes a guessed
+  derivative.)
+- Values computed on the host from fetched results (rather than inside Dagger
+  tasks) are invisible to the AD tape. A scalar result is assumed to be built
+  from the region's floating-point "dead-end" task results, as Dagger's
+  reductions are.
+- Tasks that access *different views* of the same chunk (`ChunkView`s with
+  different slices) are rejected with an `ArgumentError`.
+- MPI (uniform execution) is not supported.
 
 ## How it works
 
@@ -97,17 +108,23 @@ AD-instrumented algorithms. When you call `value_and_gradient(f, AutoEnzyme(),
 x)`, Dagger:
 
 1. Installs an `EnzymeTaskQueue` beneath your code. As `f` runs, the queue
-   *records* every spawned task onto an AD tape and immediately forwards it
-   downstream for normal (eager) execution. Because the region is not buffered,
-   code that fetches intermediate results mid-region (e.g. a reduction ending in
+   *records* every spawned task onto an AD tape and forwards it downstream for
+   normal (eager) execution. Because the region is not buffered, code that
+   fetches intermediate results mid-region (e.g. a reduction ending in
    `collect`) works normally.
-2. Reads each task's `In`/`Out`/`InOut`/`Deps` data-access metadata from the
-   task's [`Options`](@ref) (the `arg_accesses` and `arg_aliases` fields), which
-   Dagger records at spawn time. This is what lets AD compose with Datadeps
-   regions no matter where in the task-queue stack the recording happens.
-3. Walks the tape in reverse, running Enzyme's reverse-mode VJP on each kernel
-   and accumulating adjoints, keyed by a canonical buffer identity so that
-   adjoints chain correctly across copies and across Datadeps regions.
+2. Learns how each task accesses its arguments. Datadeps regions inside `f`
+   strip the `In`/`Out`/`InOut`/`Deps` wrappers (and may copy data between
+   workers) before tasks reach the queue, so while differentiating, Datadeps
+   records each task's resolved accesses, and the *logical* identity of each
+   argument, in the task's `arg_accesses` option (see `Dagger.ArgumentAccess`).
+3. Before forwarding a task that writes an argument, inserts a task that copies
+   the argument's current state, so the reverse pass can re-run the task's
+   kernel on exactly the inputs it saw. Frees issued during `f` (e.g. by
+   Datadeps) are held back until the reverse pass is done.
+4. Walks the tape in reverse (in spawn order), running Enzyme's reverse-mode
+   VJP on each task's kernel and accumulating adjoints, keyed by each buffer's
+   logical identity so that adjoints chain correctly across copies and across
+   Datadeps regions.
 
 This design means the *same* user code is differentiable whether or not it uses
 Datadeps, and no separate "AD-enabled" algorithm variants are needed.

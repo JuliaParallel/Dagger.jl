@@ -3,11 +3,11 @@
 # These exercise `value_and_gradient(f, AutoEnzyme(), x::DArray)`, which
 # differentiates arbitrary Dagger task graphs (functional *and* mutating/
 # DataDeps regions) by sitting an `EnzymeTaskQueue` below the user's code and
-# reading the In/Out/InOut access metadata Dagger records into task options.
+# reading the argument accesses Datadeps records into task options.
 #
-# Enzyme is only a weak dependency and is slow to load, so this file runs in its
-# own CI job (which `Pkg.add`s Enzyme + DifferentiationInterface on demand) and
-# is gated behind `CI_ENZYME=1` in `runtests.jl`.
+# Enzyme is only a weak dependency and is slow to load, so this file is opt-in:
+# run it with `--test enzyme` (or `CI_ENZYME=1`), which installs Enzyme and
+# DifferentiationInterface on demand.
 
 using Enzyme
 using DifferentiationInterface
@@ -15,6 +15,8 @@ using DifferentiationInterface
 # kernels can run wherever Dagger schedules them.
 @everywhere using Enzyme
 @everywhere using DifferentiationInterface
+# `@stencil` kernels reference `Pad` from the caller's module, on the workers.
+@everywhere import Dagger: Pad
 
 using LinearAlgebra
 using Random
@@ -36,8 +38,9 @@ end
 #
 # `fdag` runs on a `DArray`. When it returns a scalar (a reduction), the gradient
 # is of that scalar. When it returns a `DArray`/factorization (a linear-algebra
-# result), `value_and_gradient` seeds its outputs with ones, so the gradient is
-# of `sum(outputs)`. `fref` is the matching *dense scalar* reference.
+# result), `value_and_gradient` seeds its output entries with ones, so the
+# gradient is of the sum of those entries. `fref` is the matching *dense scalar*
+# reference.
 function grad_matches_fd(fdag, fref, A, blocks; rtol=1e-3, atol=1e-6)
     DA = distribute(A, blocks)
     _, grad = value_and_gradient(fdag, AutoEnzyme(), DA)
@@ -98,6 +101,8 @@ end
     # Differentiate sum(x*B) and sum(B*x) w.r.t. x (primal output seeded ones).
     @test grad_matches_fd(x -> x * Bd, x -> sum(x * Bm), A, Blocks(4, 4))
     @test grad_matches_fd(x -> Bd * x, x -> sum(Bm * x), A, Blocks(4, 4))
+    # A functional reduction layered on the mutating GEMM output.
+    @test grad_matches_fd(x -> sum(x * Bd), x -> sum(x * Bm), A, Blocks(4, 4))
 end
 
 @testset "GEMV (matrix-vector multiply)" begin
@@ -107,57 +112,61 @@ end
     @test grad_matches_fd(x -> x * vd, x -> sum(x * vm), A, Blocks(4, 4))
 end
 
-@testset "LU factorization (NoPivot)" begin
+@testset "LU factorization" begin
     # Well-conditioned so unpivoted LU is stable; custom Enzyme rule for
     # `generic_lufact!` drives the per-block factorization.
     A = rand(8, 8) + 8I
     fref(x) = (F = copy(x); LinearAlgebra.generic_lufact!(F, NoPivot(); check=false); sum(F))
-    @test grad_matches_fd(x -> lu(x, NoPivot()), fref, A, Blocks(4, 4); rtol=1e-3)
+    @test grad_matches_fd(x -> lu(x, NoPivot()), fref, A, Blocks(4, 4))
+
+    # Pivoted: the panel kernel calls LAPACK `getrf!`, which has a custom rule.
+    # Dagger factors each block column exactly as LAPACK would, so dense `lu`
+    # is the reference.
+    P = rand(8, 8)
+    @test grad_matches_fd(x -> lu(x), x -> sum(lu(x).factors), P, Blocks(4, 4))
+
+    # Repeated runs give identical gradients.
+    DP = distribute(P, Blocks(4, 4))
+    grads = [collect(last(value_and_gradient(x -> lu(x), AutoEnzyme(), DP))) for _ in 1:3]
+    @test grads[1] == grads[2] == grads[3]
 end
 
 @testset "Cholesky factorization" begin
     A = rand(8, 8)
     SPD = Matrix(A'A + 8I)
+    # Only the factor's triangle is output; the other triangle is scratch.
     fref(x) = (F = copy(x); LinearAlgebra._chol!(F, UpperTriangular); sum(UpperTriangular(F)))
-    # The per-block `potrf_checked!` kernel now has a custom Enzyme reverse rule
-    # (the symmetric-Cholesky pullback, see `EnzymeExt.jl`), analogous to the
-    # `generic_lufact!` rule, and the `trsm!`/`syrk!`/`gemm!` updates differentiate
-    # natively. The remaining blocker is upstream of those kernels: a functional
-    # task in the `cholesky`/`cholcopy` graph raises an Enzyme activity error
-    # ("Return type `Bool` not marked Const, but type is guaranteed to be
-    # constant") that escapes as a plain `ErrorException` and produces a wrong
-    # adjoint. TODO: identify/annotate that task as Const-returning.
-    @test_broken grad_matches_fd(x -> cholesky(x), fref, SPD, Blocks(4, 4); rtol=1e-3)
+    @test grad_matches_fd(x -> cholesky(x), fref, SPD, Blocks(4, 4))
 end
 
 @testset "QR factorization" begin
     A = rand(8, 8)
-    # The Householder-based QR kernels run without error but differentiate to an
-    # incorrect adjoint (the reverse pass through the reflector kernels does not
-    # match the true QR pullback); needs dedicated reverse rules.
-    @test_broken grad_matches_fd(x -> qr(x), x -> sum(qr(x).R), A, Blocks(4, 4); rtol=1e-3)
+    # Dagger's tiled QR and LAPACK may choose opposite signs for rows of R
+    # (both are valid QR factorizations), so compare against dense `R` with
+    # Dagger's signs applied. The signs are locally constant in `x`.
+    Rdag = triu(collect(qr(distribute(A, Blocks(4, 4))).factors))
+    D = Diagonal(sign.(diag(Rdag)) .* sign.(diag(qr(A).R)))
+    @test Rdag ≈ D * qr(A).R
+    @test grad_matches_fd(x -> qr(x), x -> sum(D * qr(x).R), A, Blocks(4, 4))
 end
 
-@testset "Linear solve" begin
+@testset "Linear solve and inverse" begin
     A = rand(8, 8)
     SPD = Matrix(A'A + 8I)
     bm = rand(8)
     bd = distribute(bm, Blocks(4))
-    # TODO: `\` fails in the reverse VJP with `EnzymeNoDerivativeError: No
-    # augmented forward pass found for ijl_eqtable_pop` -- the solve's
-    # scalar-indexing path hits an `IdDict` op Enzyme can't differentiate.
-    # Needs dedicated reverse rules for the triangular-solve kernels.
-    @test_broken grad_matches_fd(x -> x \ bd, x -> sum(x \ bm), SPD, Blocks(4, 4); rtol=1e-3)
+    @test grad_matches_fd(x -> x \ bd, x -> sum(x \ bm), SPD, Blocks(4, 4))
+    # `inv` frees its LU factors before returning, while the reverse pass still
+    # needs them; the free has to wait for the reverse pass.
+    @test grad_matches_fd(x -> inv(x), x -> sum(inv(x)), SPD, Blocks(4, 4))
 end
 
 @testset "Stencils" begin
-    # A simple linear stencil (sum of a Pad(0) neighborhood) written through the
-    # `@stencil` DataDeps macro; differentiate sum of the output w.r.t. input.
+    # A simple linear stencil (sum of a Pad(0) neighborhood); differentiate the
+    # sum of the output w.r.t. the input.
     function stencil_apply(A)
         B = zeros(Blocks(4, 4), eltype(A), size(A)...)
-        Dagger.spawn_datadeps() do
-            @stencil B[idx] = sum(@neighbors(A[idx], 1, Pad(0)))
-        end
+        @stencil B[idx] = sum(@neighbors(A[idx], 1, Pad(0)))
         return B
     end
     function stencil_ref(A)
@@ -174,7 +183,48 @@ end
         return s
     end
     A = rand(8, 8)
-    # TODO: verify the @stencil kernel differentiates; marked broken pending
-    # confirmation in CI.
-    @test_broken grad_matches_fd(stencil_apply, stencil_ref, A, Blocks(4, 4); rtol=1e-3)
+    @test grad_matches_fd(stencil_apply, stencil_ref, A, Blocks(4, 4))
+end
+
+# Kernels for the tests below; needed on every worker.
+@everywhere begin
+    # out[i] = i * src[p[i]]
+    weighted_gather!(out, src, p) = (out .= src[p] .* eachindex(p); nothing)
+    # Round-trips through a C call Enzyme has no derivative for.
+    reparse(t::Float64) = ccall(:strtod, Float64, (Cstring, Ptr{Cvoid}), string(t), C_NULL)
+end
+
+@testset "Inputs overwritten later in the region" begin
+    # The gather reads the permutation `p`, and a later task overwrites it. The
+    # gather's derivative must use `p` as the gather saw it, not its final state.
+    n = 6
+    p0 = [3, 1, 6, 2, 5, 4]
+    function f(x)
+        out = zeros(Blocks(n), Float64, n)
+        p = copy(p0)
+        Dagger.spawn_datadeps() do
+            Dagger.@spawn weighted_gather!(Out(only(out.chunks)), In(only(x.chunks)), In(p))
+            Dagger.@spawn reverse!(InOut(p))
+        end
+        return out
+    end
+    x = distribute(rand(n), Blocks(n))
+    _, g = value_and_gradient(f, AutoEnzyme(), x)
+    expected = zeros(n)
+    expected[p0] .= 1:n
+    @test collect(g) ≈ expected
+end
+
+@testset "Undifferentiable tasks fail loudly" begin
+    # A task Enzyme can't differentiate must raise, not yield a guessed (and
+    # silently wrong) derivative.
+    x = distribute(rand(8), Blocks(4))
+    err = try
+        value_and_gradient(x -> sum(map(reparse, x)), AutoEnzyme(), x)
+        nothing
+    catch e
+        e
+    end
+    @test err !== nothing
+    @test occursin("TaskVJPError", sprint(showerror, err))
 end
