@@ -156,6 +156,17 @@ function autotune_uniform_guard()
             minimum(_ -> @allocated(Dagger.auto_blocks((24, 24))), 1:20),
             minimum(_ -> @allocated(Dagger.default_auto_blocks((24, 24))), 1:20))
 end
+# `state.mode` selects when the non-default `:b` is fast: always (`:fast_b`),
+# never (`:equal`), or only during its training trial (`:curse`), which
+# simulates a lucky training measurement that confirmation does not repeat.
+function autotune_adoption(state)
+    x = Dagger.autotune_decide((:a, :b))
+    state.calls[] += 1
+    mode = state.mode[]
+    fast = x === :b && (mode === :fast_b || (mode === :curse && state.calls[] <= 2))
+    sleep(fast ? 0.005 : 0.03)
+    return x
+end
 
 @testset "Application autotuning" begin
     # Restore is lazy; perform it now so it cannot add entries mid-test.
@@ -174,6 +185,9 @@ end
         for kwargs in ((; strategy=:other), (; trials=0), (; samples=0),
                        (; warmup=-1), (; seconds=0), (; block_scales=[NaN]),
                        (; block_sizes=[(0, 2)]), (; assignments=[:cyclicrow]))
+            @test_throws ArgumentError Dagger.autotune(identity, 1; kwargs...)
+        end
+        for kwargs in ((; margin=-0.1), (; margin=1), (; confirm_samples=-1))
             @test_throws ArgumentError Dagger.autotune(identity, 1; kwargs...)
         end
         @test_throws ArgumentError Dagger.autotune(() -> Dagger.autotune(identity, 1);
@@ -204,15 +218,15 @@ end
         @testset "Loop deduplication and random search" begin
             seen = Symbol[]
             result = Dagger.autotune(autotune_loop, seen; strategy=:grid,
-                trials=10, samples=1, warmup=0)
+                trials=10, samples=1, warmup=0, confirm_samples=0)
             @test result.sites == 1
             @test length(result.costs) == 2
             @test seen == [:a,:a,:a,:a,:a,:b,:b,:b,:b,:b]
             a, b = Symbol[], Symbol[]
             Dagger.autotune(autotune_loop, a; strategy=:random,
-                trials=6, samples=1, warmup=0, rng=MersenneTwister(42))
+                trials=6, samples=1, warmup=0, confirm_samples=0, rng=MersenneTwister(42))
             Dagger.autotune(autotune_loop, b; strategy=:random,
-                trials=6, samples=1, warmup=0, rng=MersenneTwister(42))
+                trials=6, samples=1, warmup=0, confirm_samples=0, rng=MersenneTwister(42))
             @test a == b
             @test :a in a && :b in a
             # The default RNG is a private copy: seeding reproduces training,
@@ -220,13 +234,13 @@ end
             a, b = Symbol[], Symbol[]
             Random.seed!(7)
             Dagger.autotune(autotune_loop, a; strategy=:random,
-                trials=6, samples=1, warmup=0)
+                trials=6, samples=1, warmup=0, confirm_samples=0)
             after = rand()
             Random.seed!(7)
             @test rand() == after
             Random.seed!(7)
             Dagger.autotune(autotune_loop, b; strategy=:random,
-                trials=6, samples=1, warmup=0)
+                trials=6, samples=1, warmup=0, confirm_samples=0)
             @test a == b
         end
 
@@ -422,6 +436,55 @@ end
             other = Dagger._autotune_config(config; block_sizes=[(64, 64)])
             @test Dagger._autotune_block_choices((4096, 4096), other, 4) == [(4096, 1024), (64, 64)]
             @test other.block_sizes isa Vector{Vector{Int}}
+        end
+
+        @testset "Adoption margin and confirmation" begin
+            @test Dagger._autotune_beats(0.94, 1.0, 0.05)
+            @test !Dagger._autotune_beats(0.96, 1.0, 0.05)
+            @test Dagger._autotune_beats(5.0, Inf, 0.05)
+            @test !Dagger._autotune_beats(Inf, Inf, 0.05)
+            @test !Dagger._autotune_beats(Inf, 1.0, 0.05)
+            state = (mode=Ref(:fast_b), calls=Ref(0))
+            train(; kwargs...) = (state.calls[] = 0;
+                Dagger.autotune(autotune_adoption, state; strategy=:grid,
+                    trials=2, samples=1, warmup=0, kwargs...))
+            replay() = (Dagger.autotune!(true);
+                try autotune_adoption(state) finally Dagger.autotune!(false) end)
+
+            # A clearly faster choice is adopted after confirmation.
+            result = train()
+            @test result.adopted
+            @test result.confirm_best_cost < 0.95 * result.confirm_default_cost
+            @test state.calls[] == 2 + 2 * 5
+            @test replay() === :b
+
+            # Training favors :b, but confirmation does not: keep the defaults
+            # and drop the previously adopted :b rather than replaying it.
+            state.mode[] = :curse
+            result = train()
+            @test result.costs[2] < 0.95 * result.costs[1]
+            @test !result.adopted
+            @test !(result.confirm_best_cost < 0.95 * result.confirm_default_cost)
+            @test replay() === :a
+            # Confirmation can be disabled: the training margin alone decides.
+            result = train(; confirm_samples=0)
+            @test result.adopted
+            @test isnan(result.confirm_default_cost) && isnan(result.confirm_best_cost)
+            @test state.calls[] == 2
+            @test replay() === :b
+
+            # Equal costs never clear the margin twice; the defaults remain.
+            state.mode[] = :equal
+            for _ in 1:3
+                result = train(; strategy=:random, trials=4)
+                @test !result.adopted
+                @test replay() === :a
+            end
+            # A margin larger than the real gain also keeps the defaults.
+            state.mode[] = :fast_b
+            result = train(; margin=0.95)
+            @test !result.adopted
+            @test replay() === :a
         end
 
         @testset "Persistence validation" begin

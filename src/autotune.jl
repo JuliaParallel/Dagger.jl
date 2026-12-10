@@ -43,11 +43,13 @@ struct AutotuneConfig
     block_sizes::Vector{Vector{Int}}
     block_scales::Vector{Float64}
     assignments::Vector{Symbol}
+    margin::Float64
+    confirm_samples::Int
     block_cache::AutotuneBlockCache
 end
 const AUTOTUNE_CONFIG = Ref(AutotuneConfig(:random, 32, 3, 1, Inf,
     Vector{Int}[], [0.5, 1.0, 2.0],
-    [:arbitrary, :cyclicrow, :cycliccol, :blockrow, :blockcol], AutotuneBlockCache()))
+    [:arbitrary, :cyclicrow, :cycliccol, :blockrow, :blockcol], 0.05, 5, AutotuneBlockCache()))
 const AUTOTUNE_ENABLED = Threads.Atomic{Bool}(false)
 const AUTOTUNE_SESSIONS = Threads.Atomic{Int}(0)
 const AUTOTUNE_LOCK = ReentrantLock()
@@ -125,12 +127,15 @@ end
 function _autotune_config(base::AutotuneConfig; strategy=base.strategy,
         trials=base.trials, samples=base.samples, warmup=base.warmup,
         seconds=base.seconds, block_sizes=base.block_sizes,
-        block_scales=base.block_scales, assignments=base.assignments)
+        block_scales=base.block_scales, assignments=base.assignments,
+        margin=base.margin, confirm_samples=base.confirm_samples)
     strategy in (:grid, :random) || throw(ArgumentError("strategy must be :grid or :random"))
     trials > 0 || throw(ArgumentError("trials must be positive"))
     samples > 0 || throw(ArgumentError("samples must be positive"))
     warmup >= 0 || throw(ArgumentError("warmup must be nonnegative"))
     seconds > 0 || throw(ArgumentError("seconds must be positive"))
+    0 <= margin < 1 || throw(ArgumentError("margin must be in [0, 1)"))
+    confirm_samples >= 0 || throw(ArgumentError("confirm_samples must be nonnegative"))
     sizes = Vector{Int}[collect(Int, s) for s in block_sizes]
     all(s -> all(>(0), s), sizes) || throw(ArgumentError("block sizes must be positive"))
     scales = Float64[block_scales...]
@@ -141,7 +146,8 @@ function _autotune_config(base::AutotuneConfig; strategy=base.strategy,
     all(a -> a in (:arbitrary, :cyclicrow, :cycliccol, :blockrow, :blockcol), assigns) ||
         throw(ArgumentError("unsupported assignment"))
     return AutotuneConfig(strategy, trials, samples, warmup, Float64(seconds),
-        unique(sizes), unique(scales), unique(assigns), AutotuneBlockCache())
+        unique(sizes), unique(scales), unique(assigns), Float64(margin),
+        Int(confirm_samples), AutotuneBlockCache())
 end
 
 """
@@ -502,13 +508,55 @@ function autotune_procgrid(dims::Dims{N}, bs::Dims{N}, accel) where N
     return BlockedProcGrid(ps, [count + (i <= extra) for i in 1:np], shape, axis)
 end
 
-"""Measurements from `autotune`: costs in seconds, the best complete choice
-configuration, and the number of unique call paths discovered."""
+"""
+    AutotuneResult
+
+Measurements from `autotune`, in seconds:
+- `costs`: the median cost of each trial; `costs[1]` is the default
+  configuration (every decision at its first candidate).
+- `best_cost`, `best_choices`: the best trial and its candidate indices.
+- `sites`: the number of unique call paths discovered.
+- `adopted`: whether the best configuration replaced the defaults. If not,
+  replay uses the defaults on these call paths.
+- `confirm_default_cost`, `confirm_best_cost`: the confirmation round's medians
+  for the default and best configurations, or `NaN` when it did not run.
+"""
 struct AutotuneResult
     costs::Vector{Float64}
     best_cost::Float64
     best_choices::Dict{String,Int}
     sites::Int
+    adopted::Bool
+    confirm_default_cost::Float64
+    confirm_best_cost::Float64
+end
+
+# Whether `cost` beats `baseline` by the adoption margin. A rejected baseline
+# loses to any configuration that was not rejected.
+_autotune_beats(cost, baseline, margin) =
+    isfinite(baseline) ? cost <= (1 - margin) * baseline : isfinite(cost)
+
+# The best of many noisy trials is biased low (the winner's curse), so its
+# training cost alone cannot justify replacing the defaults. Measure both
+# configurations again, alternating so that drift (load, GC, clocks) affects
+# them alike. Each plan is forced completely; sites the plan does not name
+# take their default.
+function _autotune_confirm!(session, f, args, setup, teardown, winner)
+    n = session.config.confirm_samples
+    default_times, winner_times = Float64[], Float64[]
+    session.explore = false
+    for _ in 1:n
+        empty!(session.plan)
+        empty!(session.observed)
+        push!(default_times, _autotune_evaluate(f, args, setup, teardown))
+        empty!(session.plan)
+        merge!(session.plan, winner)
+        empty!(session.observed)
+        push!(winner_times, _autotune_evaluate(f, args, setup, teardown))
+        # A rejected winner cannot be adopted; skip the remaining samples.
+        isfinite(last(winner_times)) || break
+    end
+    return Statistics.median(default_times), Statistics.median(winner_times)
 end
 
 # Wait for all work submitted by f, including discarded asynchronous outputs,
@@ -611,6 +659,16 @@ cost is the median of its samples. The time budget is checked between trials.
 Global defaults can be set with `autotune_configure!` or the `autotune_config`
 preference. Training doesn't change the global enable flag.
 
+Adoption: trial 1 measures the default configuration. The best configuration
+replaces it only if its cost is at most `(1 - margin)` times the default's, both
+in training and in a confirmation round that alternates `confirm_samples`
+evaluations of the default and of the best configuration and compares their
+medians (`margin=0.05`, `confirm_samples=5`; `0` skips confirmation). The
+confirmation round runs after the `seconds` budget. A rejected default loses to
+any configuration that was not rejected, without confirmation. When nothing is
+adopted, choices learned earlier on the same call paths are removed, so replay
+uses the defaults there.
+
 Ordinary errors propagate; throwing `AutotuneFailure()` rejects a configuration.
 Existing explicit block sizes and assignments are respected. Exploration is
 currently supported on the calling task with Distributed (including GPUs),
@@ -631,6 +689,8 @@ function autotune(f, args...; setup=nothing, teardown=nothing,
     best = Dict{String,Int}()
     best_values = copy(session.values)
     best_cost = Inf
+    adopted = false
+    confirm_default = confirm_best = NaN
     visited = Set{Tuple{Vararg{Int}}}()
     started = time_ns()
     Threads.atomic_add!(AUTOTUNE_SESSIONS, 1)
@@ -679,8 +739,31 @@ function autotune(f, args...; setup=nothing, teardown=nothing,
                 end
             end
         end
-        if isfinite(best_cost)
-            lock(AUTOTUNE_LOCK) do
+        # Trial 1 measured the default configuration. A winner replaces it
+        # only if it beats it by `margin` in training and again in an
+        # independent confirmation round (unless the default was rejected).
+        default_cost = isempty(costs) ? Inf : costs[1]
+        is_default = all(==(1), values(best))
+        if isfinite(best_cost) && !is_default &&
+                _autotune_beats(best_cost, default_cost, config.margin)
+            if isfinite(default_cost) && config.confirm_samples > 0
+                confirm_default, confirm_best = with(AUTOTUNE_SESSION => session) do
+                    _autotune_confirm!(session, f, args, setup, teardown, best)
+                end
+                adopted = _autotune_beats(confirm_best, confirm_default, config.margin)
+            else
+                adopted = true
+            end
+        end
+        lock(AUTOTUNE_LOCK)
+        try
+            # A result from an earlier session must not outlive this one:
+            # without adoption, replay must use the defaults on these paths.
+            for site in session.sites
+                AUTOTUNE_DIRTY[] |= haskey(AUTOTUNE_CHOICES, site)
+                delete!(AUTOTUNE_CHOICES, site)
+            end
+            if adopted
                 # Replace the complete winner together; independent per-site
                 # minima can produce a configuration that was never measured.
                 for (site, idx) in best
@@ -688,11 +771,14 @@ function autotune(f, args...; setup=nothing, teardown=nothing,
                 end
                 AUTOTUNE_DIRTY[] |= !isempty(best)
             end
+        finally
+            unlock(AUTOTUNE_LOCK)
         end
     finally
         Threads.atomic_sub!(AUTOTUNE_SESSIONS, 1)
     end
-    return AutotuneResult(costs, best_cost, best, length(session.sites))
+    return AutotuneResult(costs, best_cost, best, length(session.sites),
+        adopted, confirm_default, confirm_best)
 end
 
 function _autotune_saved_data()

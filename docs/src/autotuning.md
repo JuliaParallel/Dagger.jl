@@ -88,6 +88,31 @@ and must begin with `:arbitrary`. Learned block sizes and placements replay
 without repeating these session keywords. Explicit `Blocks(...)` and explicit
 assignments remain fixed.
 
+## Adopting a result
+
+The best of many noisy measurements is biased low, so even when every choice
+costs the same, some non-default configuration usually measures fastest.
+Training therefore keeps the default configuration unless the evidence
+against it is clear. Trial 1 always measures the defaults (every decision at
+its first candidate, which is the usual heuristic for built-in decisions).
+The best configuration is adopted only if:
+
+1. its training cost is at most `(1 - margin)` times the default's, and
+2. in a separate confirmation round, which alternates `confirm_samples`
+   evaluations of the default and of the best configuration (each with its
+   complete set of choices), its median is again at most `(1 - margin)` times
+   the default's median.
+
+The defaults are `margin=0.05` and `confirm_samples=5`; `confirm_samples=0`
+skips the second step. The confirmation round runs after the `seconds`
+budget. If the default configuration itself was rejected, any configuration
+that was not rejected is adopted without confirmation. `result.adopted`
+reports the outcome, and `result.confirm_default_cost` and
+`result.confirm_best_cost` report the confirmation medians (`NaN` when that
+round did not run). When nothing is adopted, choices learned by earlier
+sessions on the same call paths are removed, so replay uses the defaults
+there rather than an outdated result.
+
 The complete winning configuration is retained together, because choices at
 different allocations can interact. Costs include path tracing during training;
 measure a separate warmed application run with exploitation enabled to assess
