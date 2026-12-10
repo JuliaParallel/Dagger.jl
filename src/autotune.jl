@@ -45,11 +45,14 @@ struct AutotuneConfig
     assignments::Vector{Symbol}
     margin::Float64
     confirm_samples::Int
+    max_tiles_per_proc::Int
+    min_tile_elements::Int
     block_cache::AutotuneBlockCache
 end
 const AUTOTUNE_CONFIG = Ref(AutotuneConfig(:random, 32, 3, 1, Inf,
     Vector{Int}[], [0.5, 1.0, 2.0],
-    [:arbitrary, :cyclicrow, :cycliccol, :blockrow, :blockcol], 0.05, 5, AutotuneBlockCache()))
+    [:arbitrary, :cyclicrow, :cycliccol, :blockrow, :blockcol], 0.05, 5, 64, 16384,
+    AutotuneBlockCache()))
 const AUTOTUNE_ENABLED = Threads.Atomic{Bool}(false)
 const AUTOTUNE_SESSIONS = Threads.Atomic{Int}(0)
 const AUTOTUNE_LOCK = ReentrantLock()
@@ -128,7 +131,8 @@ function _autotune_config(base::AutotuneConfig; strategy=base.strategy,
         trials=base.trials, samples=base.samples, warmup=base.warmup,
         seconds=base.seconds, block_sizes=base.block_sizes,
         block_scales=base.block_scales, assignments=base.assignments,
-        margin=base.margin, confirm_samples=base.confirm_samples)
+        margin=base.margin, confirm_samples=base.confirm_samples,
+        max_tiles_per_proc=base.max_tiles_per_proc, min_tile_elements=base.min_tile_elements)
     strategy in (:grid, :random) || throw(ArgumentError("strategy must be :grid or :random"))
     trials > 0 || throw(ArgumentError("trials must be positive"))
     samples > 0 || throw(ArgumentError("samples must be positive"))
@@ -136,6 +140,8 @@ function _autotune_config(base::AutotuneConfig; strategy=base.strategy,
     seconds > 0 || throw(ArgumentError("seconds must be positive"))
     0 <= margin < 1 || throw(ArgumentError("margin must be in [0, 1)"))
     confirm_samples >= 0 || throw(ArgumentError("confirm_samples must be nonnegative"))
+    max_tiles_per_proc > 0 || throw(ArgumentError("max_tiles_per_proc must be positive"))
+    min_tile_elements >= 0 || throw(ArgumentError("min_tile_elements must be nonnegative"))
     sizes = Vector{Int}[collect(Int, s) for s in block_sizes]
     all(s -> all(>(0), s), sizes) || throw(ArgumentError("block sizes must be positive"))
     scales = Float64[block_scales...]
@@ -147,7 +153,8 @@ function _autotune_config(base::AutotuneConfig; strategy=base.strategy,
         throw(ArgumentError("unsupported assignment"))
     return AutotuneConfig(strategy, trials, samples, warmup, Float64(seconds),
         unique(sizes), unique(scales), unique(assigns), Float64(margin),
-        Int(confirm_samples), AutotuneBlockCache())
+        Int(confirm_samples), Int(max_tiles_per_proc), Int(min_tile_elements),
+        AutotuneBlockCache())
 end
 
 """
@@ -458,18 +465,33 @@ function _autotune_build_block_choices(dims::Dims{N}, config::AutotuneConfig, np
         end
     else
         for scale in config.block_scales
-            push!(choices, ntuple(i -> max(1, min(dims[i], round(Int, baseline[i] * scale))), N))
+            _autotune_push_bounded!(choices, ntuple(i -> max(1, min(dims[i], round(Int, baseline[i] * scale))), N),
+                dims, config, np)
         end
         # Square/cubic tiles and stripes along other axes complement the
         # existing last-axis-only heuristic. Bound the automatic candidate set.
         for edge in (64, 128, 256, 512, 1024)
-            push!(choices, ntuple(i -> max(1, min(dims[i], edge)), N))
+            _autotune_push_bounded!(choices, ntuple(i -> max(1, min(dims[i], edge)), N),
+                dims, config, np)
         end
         for axis in 1:N
-            push!(choices, ntuple(i -> max(1, i == axis ? cld(dims[i], max(1, np)) : dims[i]), N))
+            _autotune_push_bounded!(choices,
+                ntuple(i -> max(1, i == axis ? cld(dims[i], max(1, np)) : dims[i]), N),
+                dims, config, np)
         end
     end
     return unique!(choices)
+end
+# A trial with millions of tiles can take far longer than the whole training
+# budget, and tiles below a task's overhead cannot win. Bound automatic
+# candidates by size and count; the default heuristic (always first) and
+# explicitly requested `block_sizes` are exempt.
+function _autotune_push_bounded!(choices, bs::NTuple{N,Int}, dims::NTuple{N,Int}, config, np) where N
+    prod(bs) >= config.min_tile_elements || return
+    ntiles = prod(ntuple(i -> cld(dims[i], bs[i]), N))
+    cld(ntiles, max(1, np)) <= config.max_tiles_per_proc || return
+    push!(choices, bs)
+    return
 end
 function autotune_blocks(dims::Dims{N}) where N
     # See `autotune_decide`: replay is inert under SPMD until training is
@@ -654,7 +676,10 @@ Keywords: `strategy=:random` (`:grid` also supported), `trials=32`, `samples=3`,
 (a private copy, so `Random.seed!` makes training reproducible without training
 consuming the application's random stream),
 `block_sizes=[]` (additional tuples), `block_scales=[0.5,1,2]`, and
-`assignments=[:arbitrary,:cyclicrow,:cycliccol,:blockrow,:blockcol]`. A trial's
+`assignments=[:arbitrary,:cyclicrow,:cycliccol,:blockrow,:blockcol]`,
+`max_tiles_per_proc=64` and `min_tile_elements=16384` (bounds on automatic
+block-size candidates; the default heuristic and explicit `block_sizes` are
+exempt). A trial's
 cost is the median of its samples. The time budget is checked between trials.
 Global defaults can be set with `autotune_configure!` or the `autotune_config`
 preference. Training doesn't change the global enable flag.

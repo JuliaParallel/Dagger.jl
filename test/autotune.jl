@@ -187,7 +187,8 @@ end
                        (; block_sizes=[(0, 2)]), (; assignments=[:cyclicrow]))
             @test_throws ArgumentError Dagger.autotune(identity, 1; kwargs...)
         end
-        for kwargs in ((; margin=-0.1), (; margin=1), (; confirm_samples=-1))
+        for kwargs in ((; margin=-0.1), (; margin=1), (; confirm_samples=-1),
+                       (; max_tiles_per_proc=0), (; min_tile_elements=-1))
             @test_throws ArgumentError Dagger.autotune(identity, 1; kwargs...)
         end
         @test_throws ArgumentError Dagger.autotune(() -> Dagger.autotune(identity, 1);
@@ -485,6 +486,32 @@ end
             result = train(; margin=0.95)
             @test !result.adopted
             @test replay() === :a
+        end
+
+        @testset "Block candidate bounds" begin
+            config = Dagger._autotune_config(Dagger.AUTOTUNE_CONFIG[])
+            @test config.max_tiles_per_proc == 64 && config.min_tile_elements == 16384
+            ntiles(dims, bs) = prod(cld.(dims, bs))
+            # Square tiles of 64..1024 would mean 9,604 to 2.4 million tiles.
+            big = Dagger._autotune_block_choices((100_000, 100_000), config, 4)
+            @test big == [(100_000, 25_000), (50_000, 12_500), (100_000, 50_000), (25_000, 100_000)]
+            cube = Dagger._autotune_block_choices((2048, 2048, 2048), config, 4)
+            @test first(cube) == (2048, 2048, 512)
+            @test (512, 512, 512) in cube && !((256, 256, 256) in cube) && !((64, 64, 64) in cube)
+            for (dims, list) in (((100_000, 100_000), big), ((2048, 2048, 2048), cube))
+                @test all(bs -> cld(ntiles(dims, bs), 4) <= 64 && prod(bs) >= 16384, list)
+            end
+            # More processors admit more tiles.
+            @test (256, 256, 256) in Dagger._autotune_block_choices((2048, 2048, 2048), config, 16)
+            # The default heuristic is kept whatever the bounds.
+            @test Dagger._autotune_block_choices((24, 24), config, 4) == [(24, 6)]
+            tight = Dagger._autotune_config(config; max_tiles_per_proc=1, min_tile_elements=typemax(Int))
+            @test Dagger._autotune_block_choices((4096, 4096), tight, 4) == [(4096, 1024)]
+            loose = Dagger._autotune_config(config; max_tiles_per_proc=typemax(Int), min_tile_elements=0)
+            @test (64, 64) in Dagger._autotune_block_choices((100_000, 100_000), loose, 4)
+            # Explicitly requested sizes are not filtered.
+            explicit = Dagger._autotune_config(config; block_sizes=[(4, 4)])
+            @test Dagger._autotune_block_choices((24, 24), explicit, 4) == [(24, 6), (4, 4)]
         end
 
         @testset "Persistence validation" begin

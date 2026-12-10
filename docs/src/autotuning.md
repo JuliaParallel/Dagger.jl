@@ -82,7 +82,15 @@ Block-size choices include the usual heuristic, scaled versions of it, square
 or cubic tiles, and stripes along each axis. Supply additional explicit tuples
 with `block_sizes=[(64,64), (128,128)]` to narrow exploration to those tuples
 plus the default. `block_scales` controls the scaled heuristic candidates when
-`block_sizes` is empty. Placement choices default to `:arbitrary`, `:cyclicrow`,
+`block_sizes` is empty. Automatic candidates are bounded so that no trial is
+pathological: a candidate is dropped if its tiles have fewer than
+`min_tile_elements` elements (default 16384, e.g. 128×128, below which
+per-task overhead dominates a tile's work) or if it needs more than
+`max_tiles_per_proc` tiles per processor (default 64). For example, a
+100000×100000 array on four processors no longer tries 64×64 tiles (2.4
+million tiles); its candidates are the default heuristic, its scaled
+versions and a stripe along the first axis. The default heuristic is always kept, and
+explicit `block_sizes` are not filtered. Placement choices default to `:arbitrary`, `:cyclicrow`,
 `:cycliccol`, `:blockrow`, and `:blockcol`; `assignments` can restrict this list
 and must begin with `:arbitrary`. Learned block sizes and placements replay
 without repeating these session keywords. Explicit `Blocks(...)` and explicit
