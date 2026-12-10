@@ -100,6 +100,9 @@ const AUTOTUNE_MAX_ENVIRONMENTS = 64
 
 mutable struct AutotuneSession
     root::Method
+    # `root`'s source file, absolute when it exists. Computed once per session:
+    # decisions run inside timed trials, so they must not stat it each time.
+    rootfile::String
     config::AutotuneConfig
     rng::AbstractRNG
     explore::Bool
@@ -364,9 +367,7 @@ function _autotune_resolve_trace(bt, session)
         print(io, ';')
         push!(prefixes, String(take!(copy(io))))
         if session !== nothing
-            rootfile = String(session.root.file)
-            rootfile = isfile(rootfile) ? abspath(rootfile) : rootfile
-            if m === session.root || (frame.func === session.root.name && file == rootfile)
+            if m === session.root || (frame.func === session.root.name && file == session.rootfile)
                 found_root = true
                 break
             end
@@ -416,9 +417,6 @@ function _autotune_decide(choices, kind, context)
                 push!(session.sites, site)
             end
             merge!(session.files, files)
-            if !isfile(String(session.root.file))
-                session.files["__source_unavailable__"] = ""
-            end
             i = get!(session.plan, site) do
                 session.config.strategy == :random && session.explore ? rand(session.rng, 1:length(choices)) : 1
             end
@@ -823,9 +821,18 @@ function autotune(f, args...; setup=nothing, teardown=nothing,
     uniform_execution() && throw(ArgumentError("autotune exploration requires the Distributed backend"))
     config = _autotune_config(AUTOTUNE_CONFIG[]; kwargs...)
     root = which(f, Tuple{map(typeof, args)...})
-    session = AutotuneSession(root, config, rng, false, String[], Dict{String,Int}(),
+    rootfile = String(root.file)
+    files = Dict{String,String}()
+    if isfile(rootfile)
+        rootfile = abspath(rootfile)
+    else
+        # A source-less entry point (e.g. the REPL) cannot be validated in a
+        # later process, so its choices are kept in memory only.
+        files["__source_unavailable__"] = ""
+    end
+    session = AutotuneSession(root, rootfile, config, rng, false, String[], Dict{String,Int}(),
         Dict{String,Int}(), Dict{String,Int}(),
-        Dict{String,Union{Nothing,Symbol,Tuple{Vararg{Int}}}}(), Dict{String,String}(), ReentrantLock())
+        Dict{String,Union{Nothing,Symbol,Tuple{Vararg{Int}}}}(), files, ReentrantLock())
     costs = Float64[]
     best = Dict{String,Int}()
     best_values = copy(session.values)

@@ -250,6 +250,16 @@ function autotune_new_compile(seen)
     sleep(x === :b && first_time ? 1.0 : 0.02)
     return nothing
 end
+# Defined from a source file that does not exist. (The path is absolute: Julia
+# reports a relative one, such as `REPL[1]`, as `./REPL[1]` in an inlined
+# frame, which tracing skips like a Base frame.)
+include_string(@__MODULE__, """
+    function autotune_sourceless()
+        x = Dagger.autotune_decide((:bad, :good))
+        x === :good || throw(Dagger.AutotuneFailure())
+        return x
+    end
+    """, joinpath(@__DIR__, "autotune_sourceless_nonexistent.jl"))
 
 @testset "Application autotuning" begin
     # Restore is lazy; perform it now so it cannot add entries mid-test.
@@ -732,6 +742,22 @@ end
             @test length(Dagger.AUTOTUNE_CHOICES) == length(saved["entries"])
             empty!(Dagger.AUTOTUNE_CHOICES)
             merge!(Dagger.AUTOTUNE_CHOICES, before)
+        end
+        @testset "Source-less entry points are learned but not saved" begin
+            result = Dagger.autotune(autotune_sourceless; strategy=:grid,
+                trials=2, samples=1, warmup=0)
+            @test result.adopted
+            sites = collect(keys(result.best_choices))
+            @test !isempty(sites)
+            @test all(site -> haskey(Dagger.AUTOTUNE_CHOICES[site].files, "__source_unavailable__"), sites)
+            saved = Dagger._autotune_saved_data()["entries"]
+            @test !any(site -> haskey(saved, site), sites)
+            Dagger.autotune!(true)
+            try
+                @test autotune_sourceless() === :good
+            finally
+                Dagger.autotune!(false)
+            end
         end
         @testset "Code identity" begin
             # The version, and a tree hash only for registered/added installs;
