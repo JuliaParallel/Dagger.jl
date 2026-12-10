@@ -775,16 +775,27 @@ end
             uuid = string(Base.PkgId(Dagger).uuid)
             script = """
                 using Dagger
+                mode = ARGS[1]
+                # "withhold" makes :good fail instead, so training keeps the default.
+                const WANT = mode == "withhold" ? :bad : :good
                 function application()
                     x = Dagger.autotune_decide((:bad, :good))
-                    x === :good || throw(Dagger.AutotuneFailure())
+                    x === WANT || throw(Dagger.AutotuneFailure())
                     return x
                 end
-                mode = ARGS[1]
                 if mode in ("train", "train-exit")
                     Dagger.autotune(application; strategy=:grid, trials=2, samples=1, warmup=0)
                     # "train-exit" relies on the exit hook to save.
                     mode == "train" && Dagger.autotune_save!()
+                elseif mode == "withhold"
+                    # Training is this process's first use, so nothing has been
+                    # restored yet; the exit hook must still save the default.
+                    @assert !Dagger.AUTOTUNE_RESTORED[]
+                    result = Dagger.autotune(application; strategy=:grid, trials=2, samples=1, warmup=0)
+                    @assert !result.adopted
+                    Dagger.autotune!(true)
+                    @assert application() === :bad
+                    Dagger.autotune!(false)
                 elseif mode == "replay"
                     Dagger.autotune!(true)
                     @assert application() === :good
@@ -858,6 +869,13 @@ end
                 @test run_mode("train-exit")
                 @test !isempty(saved_data(target)["entries"])
                 @test run_mode("replay")
+                # A session that withholds adoption replaces the saved choice
+                # with the default, even though restore had not run before it
+                # trained (a later restore must not bring the choice back).
+                @test run_mode("withhold")
+                entries = saved_data(target)["entries"]
+                @test !isempty(entries) && all(e -> e["index"] == 1, values(entries))
+                @test run_mode("fallback")
                 # An invalid configuration entry is ignored with a warning;
                 # it neither fails `using Dagger` nor discards valid entries.
                 prefs.set_preferences!(target, "Dagger", "autotune_config" => Dict(

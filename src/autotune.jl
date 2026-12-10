@@ -793,8 +793,9 @@ evaluations of the default and of the best configuration and compares their
 medians (`margin=0.05`, `confirm_samples=5`; `0` skips confirmation). The
 confirmation round runs after the `seconds` budget. A rejected default loses to
 any configuration that was not rejected, without confirmation. When nothing is
-adopted, choices learned earlier on the same call paths are removed, so replay
-uses the defaults there.
+adopted, the call paths this session trained replay the defaults, overriding
+choices learned earlier on them or on a shorter part of them. A session in which
+every configuration was rejected changes nothing.
 
 Deadline: after trial 1, an evaluation that takes longer than `deadline_factor`
 times the default's cost (at least 10 ms) rejects its configuration. When the
@@ -918,11 +919,24 @@ function autotune(f, args...; setup=nothing, teardown=nothing,
         end
         lock(AUTOTUNE_LOCK)
         try
-            # A result from an earlier session must not outlive this one:
-            # without adoption, replay must use the defaults on these paths.
-            for site in session.sites
-                AUTOTUNE_DIRTY[] |= haskey(AUTOTUNE_CHOICES, site)
-                delete!(AUTOTUNE_CHOICES, site)
+            # Every path this session trained replays what it concluded: the
+            # winner where adopted, the default (index 1) everywhere else. An
+            # explicit default entry, rather than a deletion, is needed twice
+            # over. Replay tries the longest trained prefix first, so without
+            # an entry here a shorter prefix trained on its own (the same leaf
+            # under an inner function) would take over this path. And restore
+            # is lazy and keeps only choices absent from the process, so it
+            # would bring a deleted saved choice back. A session in which every
+            # configuration failed measured nothing, the default included, and
+            # leaves earlier choices alone.
+            if isfinite(default_cost) || isfinite(best_cost)
+                default_files = copy(session.files)
+                # Restore rejects a nonfinite cost, and the default may have failed.
+                marker_cost = isfinite(default_cost) ? default_cost : best_cost
+                for site in session.sites
+                    AUTOTUNE_CHOICES[site] = AutotuneChoice(1, nothing, marker_cost, default_files)
+                end
+                AUTOTUNE_DIRTY[] |= !isempty(session.sites)
             end
             if adopted
                 # Replace the complete winner together; independent per-site

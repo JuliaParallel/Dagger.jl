@@ -141,9 +141,11 @@ budget. If the default configuration itself was rejected, any configuration
 that was not rejected is adopted without confirmation. `result.adopted`
 reports the outcome, and `result.confirm_default_cost` and
 `result.confirm_best_cost` report the confirmation medians (`NaN` when that
-round did not run). When nothing is adopted, choices learned by earlier
-sessions on the same call paths are removed, so replay uses the defaults
-there rather than an outdated result.
+round did not run). When nothing is adopted, the call paths this session
+trained replay the defaults, rather than an outdated result from an earlier
+session or a choice trained on only part of the path (for example, the same
+inner function trained on its own). A session in which every configuration
+was rejected, the default included, changes no learned choices.
 
 The complete winning configuration is retained together, because choices at
 different allocations can interact. Costs include path tracing during training;
