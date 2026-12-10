@@ -268,16 +268,20 @@ function autotune_new_compile(seen)
     sleep(x === :b && first_time ? 1.0 : 0.02)
     return nothing
 end
-# Defined from a source file that does not exist. (The path is absolute: Julia
-# reports a relative one, such as `REPL[1]`, as `./REPL[1]` in an inlined
-# frame, which tracing skips like a Base frame.)
-include_string(@__MODULE__, """
-    function autotune_sourceless()
-        x = Dagger.autotune_decide((:bad, :good))
-        x === :good || throw(Dagger.AutotuneFailure())
-        return x
-    end
-    """, joinpath(@__DIR__, "autotune_sourceless_nonexistent.jl"))
+# Defined from source files that do not exist: an absolute path, and the names
+# Julia gives to code entered at the REPL and with `-e`. Stack frames report
+# the relative names as `./REPL[1]` and `./none`, like Base's own files.
+for (name, file) in ((:autotune_sourceless, joinpath(@__DIR__, "autotune_sourceless_nonexistent.jl")),
+                     (:autotune_sourceless_repl, "REPL[1]"),
+                     (:autotune_sourceless_none, "none"))
+    include_string(@__MODULE__, """
+        function $name()
+            x = Dagger.autotune_decide((:bad, :good))
+            x === :good || throw(Dagger.AutotuneFailure())
+            return x
+        end
+        """, file)
+end
 
 @testset "Application autotuning" begin
     # Restore is lazy; perform it now so it cannot add entries mid-test.
@@ -799,19 +803,28 @@ include_string(@__MODULE__, """
             merge!(Dagger.AUTOTUNE_CHOICES, before)
         end
         @testset "Source-less entry points are learned but not saved" begin
-            result = Dagger.autotune(autotune_sourceless; strategy=:grid,
-                trials=2, samples=1, warmup=0)
-            @test result.adopted
-            sites = collect(keys(result.best_choices))
-            @test !isempty(sites)
-            @test all(site -> haskey(Dagger.AUTOTUNE_CHOICES[site].files, "__source_unavailable__"), sites)
-            saved = Dagger._autotune_saved_data()["entries"]
-            @test !any(site -> haskey(saved, site), sites)
-            Dagger.autotune!(true)
-            try
-                @test autotune_sourceless() === :good
-            finally
-                Dagger.autotune!(false)
+            # Only Base's own relative files are skipped as Base frames.
+            if isdir(joinpath(Sys.BINDIR, Base.DATAROOTDIR, "julia", "base"))
+                @test Dagger._autotune_base_file("./boot.jl")
+            end
+            @test !Dagger._autotune_base_file("./REPL[1]")
+            @test !Dagger._autotune_base_file("./none")
+            @test !Dagger._autotune_base_file(@__FILE__)
+            for f in (autotune_sourceless, autotune_sourceless_repl, autotune_sourceless_none)
+                result = Dagger.autotune(f; strategy=:grid, trials=2, samples=1, warmup=0)
+                @test result.sites == 1
+                @test result.adopted
+                sites = collect(keys(result.best_choices))
+                @test !isempty(sites)
+                @test all(site -> haskey(Dagger.AUTOTUNE_CHOICES[site].files, "__source_unavailable__"), sites)
+                saved = Dagger._autotune_saved_data()["entries"]
+                @test !any(site -> haskey(saved, site), sites)
+                Dagger.autotune!(true)
+                try
+                    @test f() === :good
+                finally
+                    Dagger.autotune!(false)
+                end
             end
         end
         @testset "Code identity" begin

@@ -333,6 +333,31 @@ function _autotune_environment(accel, entry::Sch.CompatEntry)
         Sys.CPU_NAME, ':', typeof(accel), ':', _autotune_digest(join(ps, ',')))
 end
 
+# Whether an (inlined, so module-less) frame's file is one of Base's sources.
+# Stack frames name those with relative "./" paths, but they give every other
+# relative source name the same prefix: `./REPL[1]` for code entered at the
+# REPL, `./none` for `-e`, or an `include_string` name. Those are user frames.
+const AUTOTUNE_BASE_FILES = Dict{String,Bool}()
+function _autotune_base_file(file::String)
+    startswith(file, "./") || return false
+    return @lock AUTOTUNE_LOCK begin
+        known = get(AUTOTUNE_BASE_FILES, file, nothing)
+        if known === nothing
+            base = joinpath(Sys.BINDIR, Base.DATAROOTDIR, "julia", "base")
+            known = if isdir(base)
+                isfile(joinpath(base, file))
+            else
+                # Without Base's sources, recognize the names Julia gives to
+                # code entered interactively instead.
+                !(file == "./none" || startswith(file, "./REPL["))
+            end
+            length(AUTOTUNE_BASE_FILES) >= 1024 && empty!(AUTOTUNE_BASE_FILES)
+            AUTOTUNE_BASE_FILES[file] = known
+        end
+        known
+    end
+end
+
 function _autotune_resolve_trace(bt, session)
     frames = stacktrace(bt)
     io = IOBuffer()
@@ -352,7 +377,7 @@ function _autotune_resolve_trace(bt, session)
         # Dagger's algorithm frames (including inlined allocation callsites).
         if m isa Method
             first(Base.fullname(m.module)) in (:Base, :Core) && continue
-        elseif startswith(file, "./") && file != "./none"
+        elseif _autotune_base_file(file)
             continue
         end
         file = isfile(file) ? abspath(file) : file
@@ -994,6 +1019,8 @@ function autotune(f, args...; setup=nothing, teardown=nothing,
         # A source-less entry point (e.g. the REPL) cannot be validated in a
         # later process, so its choices are kept in memory only.
         files["__source_unavailable__"] = ""
+        # Stack frames name a relative source such as `REPL[1]` `./REPL[1]`.
+        isabspath(rootfile) || startswith(rootfile, "./") || (rootfile = "./" * rootfile)
     end
     session = AutotuneSession(root, rootfile, config, rng, false, String[], Dict{String,Int}(),
         Dict{String,Int}(), Dict{String,Int}(),
@@ -1181,6 +1208,7 @@ end
 function autotune_init!()
     empty!(AUTOTUNE_CHOICES)
     empty!(AUTOTUNE_FILE_HASHES)
+    empty!(AUTOTUNE_BASE_FILES)
     empty!(AUTOTUNE_TRACES)
     empty!(AUTOTUNE_ENVIRONMENTS)
     AUTOTUNE_ENABLED[] = false
