@@ -96,6 +96,19 @@ and must begin with `:arbitrary`. Learned block sizes and placements replay
 without repeating these session keywords. Explicit `Blocks(...)` and explicit
 assignments remain fixed.
 
+A slow trial does not have to run to completion. After trial 1, an
+evaluation that takes longer than `deadline_factor` (default 10) times the
+default configuration's cost is stopped: Dagger tasks it submitted are
+cancelled, its configuration is rejected, and teardown runs as usual. If the
+benchmark fails because it was waiting for a cancelled task, that failure is
+the rejection, not an error. The first evaluation of each configuration, which
+includes compiling it, is held instead to `deadline_factor` times the default
+configuration's first evaluation, which included compiling the defaults.
+A deadline is never shorter than 10 ms; `deadline_factor=Inf`
+disables it. Cancellation is cooperative: a Dagger task that is already
+running, and work the benchmark does on its own task, continue until they
+finish, and may still use the processors while later trials run.
+
 ## Adopting a result
 
 The best of many noisy measurements is biased low, so even when every choice

@@ -47,12 +47,13 @@ struct AutotuneConfig
     confirm_samples::Int
     max_tiles_per_proc::Int
     min_tile_elements::Int
+    deadline_factor::Float64
     block_cache::AutotuneBlockCache
 end
 const AUTOTUNE_CONFIG = Ref(AutotuneConfig(:random, 32, 3, 1, Inf,
     Vector{Int}[], [0.5, 1.0, 2.0],
     [:arbitrary, :cyclicrow, :cycliccol, :blockrow, :blockcol], 0.05, 5, 64, 16384,
-    AutotuneBlockCache()))
+    10.0, AutotuneBlockCache()))
 const AUTOTUNE_ENABLED = Threads.Atomic{Bool}(false)
 const AUTOTUNE_SESSIONS = Threads.Atomic{Int}(0)
 const AUTOTUNE_LOCK = ReentrantLock()
@@ -132,7 +133,8 @@ function _autotune_config(base::AutotuneConfig; strategy=base.strategy,
         seconds=base.seconds, block_sizes=base.block_sizes,
         block_scales=base.block_scales, assignments=base.assignments,
         margin=base.margin, confirm_samples=base.confirm_samples,
-        max_tiles_per_proc=base.max_tiles_per_proc, min_tile_elements=base.min_tile_elements)
+        max_tiles_per_proc=base.max_tiles_per_proc, min_tile_elements=base.min_tile_elements,
+        deadline_factor=base.deadline_factor)
     strategy in (:grid, :random) || throw(ArgumentError("strategy must be :grid or :random"))
     trials > 0 || throw(ArgumentError("trials must be positive"))
     samples > 0 || throw(ArgumentError("samples must be positive"))
@@ -142,6 +144,7 @@ function _autotune_config(base::AutotuneConfig; strategy=base.strategy,
     confirm_samples >= 0 || throw(ArgumentError("confirm_samples must be nonnegative"))
     max_tiles_per_proc > 0 || throw(ArgumentError("max_tiles_per_proc must be positive"))
     min_tile_elements >= 0 || throw(ArgumentError("min_tile_elements must be nonnegative"))
+    deadline_factor > 0 || throw(ArgumentError("deadline_factor must be positive (Inf disables it)"))
     sizes = Vector{Int}[collect(Int, s) for s in block_sizes]
     all(s -> all(>(0), s), sizes) || throw(ArgumentError("block sizes must be positive"))
     scales = Float64[block_scales...]
@@ -154,7 +157,7 @@ function _autotune_config(base::AutotuneConfig; strategy=base.strategy,
     return AutotuneConfig(strategy, trials, samples, warmup, Float64(seconds),
         unique(sizes), unique(scales), unique(assigns), Float64(margin),
         Int(confirm_samples), Int(max_tiles_per_proc), Int(min_tile_elements),
-        AutotuneBlockCache())
+        Float64(deadline_factor), AutotuneBlockCache())
 end
 
 """
@@ -563,7 +566,7 @@ _autotune_beats(cost, baseline, margin) =
 # configurations again, alternating so that drift (load, GC, clocks) affects
 # them alike. Each plan is forced completely; sites the plan does not name
 # take their default.
-function _autotune_confirm!(session, f, args, setup, teardown, winner)
+function _autotune_confirm!(session, f, args, setup, teardown, winner, deadline)
     n = session.config.confirm_samples
     default_times, winner_times = Float64[], Float64[]
     session.explore = false
@@ -574,65 +577,145 @@ function _autotune_confirm!(session, f, args, setup, teardown, winner)
         empty!(session.plan)
         merge!(session.plan, winner)
         empty!(session.observed)
-        push!(winner_times, _autotune_evaluate(f, args, setup, teardown))
+        push!(winner_times, _autotune_evaluate(f, args, setup, teardown, deadline))
         # A rejected winner cannot be adopted; skip the remaining samples.
         isfinite(last(winner_times)) || break
     end
     return Statistics.median(default_times), Statistics.median(winner_times)
 end
 
+# Records every Dagger task submitted while a benchmark phase runs, so that
+# evaluation can wait for it or, past the deadline, cancel it. Julia child
+# tasks of the benchmark inherit the queue and may enqueue concurrently.
+mutable struct AutotuneTaskQueue <: AbstractTaskQueue
+    upper_queue::AbstractTaskQueue
+    tasks::Vector{DTask}
+    lock::ReentrantLock
+    @atomic expired::Bool
+end
+AutotuneTaskQueue(upper::AbstractTaskQueue) = AutotuneTaskQueue(upper, DTask[], ReentrantLock(), false)
+function enqueue!(queue::AutotuneTaskQueue, pair::DTaskPair)
+    @lock queue.lock push!(queue.tasks, pair.task)
+    enqueue!(queue.upper_queue, pair)
+    # Work submitted after the deadline is cancelled as soon as it exists.
+    (@atomic queue.expired) && _autotune_cancel!(pair.task)
+    return
+end
+function enqueue!(queue::AutotuneTaskQueue, pairs::Vector{DTaskPair})
+    @lock queue.lock for pair in pairs
+        push!(queue.tasks, pair.task)
+    end
+    enqueue!(queue.upper_queue, pairs)
+    if @atomic queue.expired
+        for pair in pairs
+            _autotune_cancel!(pair.task)
+        end
+    end
+    return
+end
+function _autotune_cancel!(task::DTask)
+    (istaskstarted(task) && !isready(task)) || return
+    try
+        # Cooperative (graceful) cancellation: the scheduler abandons the
+        # task, but a kernel that is already running is not interrupted.
+        cancel!(task; warn=false)
+    catch err
+        @debug "Could not cancel an autotuning trial's task" exception=(err, catch_backtrace())
+    end
+    return
+end
+function _autotune_expire!(queue::AutotuneTaskQueue)
+    @atomic queue.expired = true
+    tasks = @lock queue.lock copy(queue.tasks)
+    for task in tasks
+        _autotune_cancel!(task)
+    end
+    return
+end
+# Wait for every recorded task, including tasks enqueued while waiting. Past
+# the deadline, cancel each one that has not finished instead of waiting it out.
+function _autotune_wait_all(queue::AutotuneTaskQueue)
+    i = 0
+    while true
+        task = @lock queue.lock (i < length(queue.tasks) ? queue.tasks[i += 1] : nothing)
+        task === nothing && return
+        (@atomic queue.expired) && _autotune_cancel!(task)
+        wait(task)
+    end
+end
+function _autotune_finish!(queue::AutotuneTaskQueue)
+    _autotune_wait_all(queue)
+    cleanup_tasks_accel!(current_acceleration(), queue.tasks)
+    return
+end
+
+# The smallest deadline that is enforced: a timer cannot fire much sooner, and
+# for very short benchmarks a ratio alone would reject ordinary jitter.
+const AUTOTUNE_MIN_DEADLINE = 0.01
+_autotune_deadline(config, base) = max(AUTOTUNE_MIN_DEADLINE, config.deadline_factor * base)
+
 # Wait for all work submitted by f, including discarded asynchronous outputs,
 # before stopping the clock or running teardown. Drain on failure as well.
 # Only exceptions escaping f decide the outcome: a benchmark may handle (or
 # deliberately discard) a failed task, so those tasks are waited, not fetched.
-function _autotune_evaluate(f, args, setup, teardown)
-    queue = WaitAllQueue(get_options(:task_queue, DefaultTaskQueue()), DTask[])
+# An evaluation exceeding `deadline` seconds is rejected; when the deadline
+# passes, the Dagger tasks it submitted are cancelled rather than awaited.
+function _autotune_evaluate(f, args, setup, teardown, deadline::Float64=Inf)
+    upper = get_options(:task_queue, DefaultTaskQueue())
+    queue = AutotuneTaskQueue(upper)
     cost = Inf
     try
         # Setup can submit asynchronous Dagger initializers too. Finish them
         # before the timer starts, and keep teardown after all submitted work.
-        with_options(; task_queue=queue) do
-            setup === nothing || setup(args...)
+        setup_queue = AutotuneTaskQueue(upper)
+        try
+            with_options(; task_queue=setup_queue) do
+                setup === nothing || setup(args...)
+            end
+            for task in setup_queue.tasks
+                fetch(task; move_value=false)
+            end
+        finally
+            _autotune_finish!(setup_queue)
         end
-        for task in queue.tasks
-            fetch(task; move_value=false)
-        end
-        cleanup_tasks_accel!(current_acceleration(), queue.tasks)
-        empty!(queue.tasks)
+        timer = nothing
         try
             start = time_ns()
+            if isfinite(deadline)
+                timer = Timer(deadline) do _
+                    _autotune_expire!(queue)
+                end
+            end
             with_options(; task_queue=queue) do
                 f(args...)
             end
-            for task in queue.tasks
-                wait(task)
-            end
-            cost = Float64(time_ns() - start) / 1e9
+            _autotune_wait_all(queue)
+            elapsed = Float64(time_ns() - start) / 1e9
+            # Late is rejected even when the timer has not fired yet.
+            cost = (@atomic(queue.expired) || elapsed > deadline) ? Inf : elapsed
         catch err
-            _autotune_is_failure(err) || rethrow()
+            # A benchmark blocked on a task cancelled at the deadline fails
+            # with whatever error that produces; the trial is rejected either way.
+            @atomic(queue.expired) || _autotune_is_failure(err) || rethrow()
+        finally
+            timer === nothing || close(timer)
         end
     finally
+        # A failure can leave other submitted tasks running. Teardown must
+        # not free their storage; errors here were checked above or f failed.
         try
-            # A failure can leave other submitted tasks running. Teardown must
-            # not free their storage; errors here were checked above or f failed.
-            for task in queue.tasks
-                wait(task)
-            end
-            cleanup_tasks_accel!(current_acceleration(), queue.tasks)
+            _autotune_finish!(queue)
         finally
-            empty!(queue.tasks)
+            teardown_queue = AutotuneTaskQueue(upper)
             try
-                with_options(; task_queue=queue) do
+                with_options(; task_queue=teardown_queue) do
                     teardown === nothing || teardown(args...)
                 end
-                for task in queue.tasks
+                for task in teardown_queue.tasks
                     fetch(task; move_value=false)
                 end
             finally
-                for task in queue.tasks
-                    wait(task)
-                end
-                cleanup_tasks_accel!(current_acceleration(), queue.tasks)
+                _autotune_finish!(teardown_queue)
             end
         end
     end
@@ -679,7 +762,7 @@ consuming the application's random stream),
 `assignments=[:arbitrary,:cyclicrow,:cycliccol,:blockrow,:blockcol]`,
 `max_tiles_per_proc=64` and `min_tile_elements=16384` (bounds on automatic
 block-size candidates; the default heuristic and explicit `block_sizes` are
-exempt). A trial's
+exempt), and `deadline_factor=10` (see below). A trial's
 cost is the median of its samples. The time budget is checked between trials.
 Global defaults can be set with `autotune_configure!` or the `autotune_config`
 preference. Training doesn't change the global enable flag.
@@ -693,6 +776,15 @@ confirmation round runs after the `seconds` budget. A rejected default loses to
 any configuration that was not rejected, without confirmation. When nothing is
 adopted, choices learned earlier on the same call paths are removed, so replay
 uses the defaults there.
+
+Deadline: after trial 1, an evaluation that takes longer than `deadline_factor`
+times the default's cost (at least 10 ms) rejects its configuration. When the
+deadline passes, the Dagger tasks submitted by that evaluation are cancelled
+instead of awaited, and an error escaping `f` as a result counts as the
+rejection. A configuration's first evaluation compiles it, so it is instead
+held to `deadline_factor` times the default's first evaluation. `Inf` disables
+the deadline. Cancellation is cooperative: a task body that is already
+running, and work on the calling task itself, run to completion.
 
 Ordinary errors propagate; throwing `AutotuneFailure()` rejects a configuration.
 Existing explicit block sizes and assignments are respected. Exploration is
@@ -721,6 +813,8 @@ function autotune(f, args...; setup=nothing, teardown=nothing,
     Threads.atomic_add!(AUTOTUNE_SESSIONS, 1)
     try
         with(AUTOTUNE_SESSION => session) do
+            # The default configuration's first evaluation, which compiled it.
+            default_first = Inf
             for trial in 1:config.trials
                 trial > 1 && Float64(time_ns() - started) / 1e9 >= config.seconds && break
                 empty!(session.observed)
@@ -730,10 +824,23 @@ function autotune(f, args...; setup=nothing, teardown=nothing,
                 else
                     empty!(session.plan)
                 end
+                # Trial 1 measures the default configuration, without a
+                # deadline. Later evaluations are cut off at `deadline_factor`
+                # times its cost. A configuration's first evaluation also
+                # compiles it, so it is held to the default's first evaluation
+                # (which compiled the default) rather than to its warmed cost.
+                default_cost = trial == 1 ? Inf : costs[1]
+                deadline = _autotune_deadline(config, default_cost)
+                first_deadline = _autotune_deadline(config, max(default_first, default_cost))
+                evaluations = 0
                 # Discover new sites and compile each configuration untimed.
                 rejected = false
                 for _ in 1:config.warmup
-                    if !isfinite(_autotune_evaluate(f, args, setup, teardown))
+                    measurement = _autotune_evaluate(f, args, setup, teardown,
+                        evaluations == 0 ? first_deadline : deadline)
+                    trial == 1 && evaluations == 0 && (default_first = measurement)
+                    evaluations += 1
+                    if !isfinite(measurement)
                         rejected = true
                         break
                     end
@@ -741,7 +848,10 @@ function autotune(f, args...; setup=nothing, teardown=nothing,
                 measurements = Float64[]
                 if !rejected
                     for _ in 1:config.samples
-                        measurement = _autotune_evaluate(f, args, setup, teardown)
+                        measurement = _autotune_evaluate(f, args, setup, teardown,
+                            evaluations == 0 ? first_deadline : deadline)
+                        trial == 1 && evaluations == 0 && (default_first = measurement)
+                        evaluations += 1
                         push!(measurements, measurement)
                         if !isfinite(measurement)
                             rejected = true
@@ -773,7 +883,8 @@ function autotune(f, args...; setup=nothing, teardown=nothing,
                 _autotune_beats(best_cost, default_cost, config.margin)
             if isfinite(default_cost) && config.confirm_samples > 0
                 confirm_default, confirm_best = with(AUTOTUNE_SESSION => session) do
-                    _autotune_confirm!(session, f, args, setup, teardown, best)
+                    _autotune_confirm!(session, f, args, setup, teardown, best,
+                        _autotune_deadline(config, default_cost))
                 end
                 adopted = _autotune_beats(confirm_best, confirm_default, config.margin)
             else

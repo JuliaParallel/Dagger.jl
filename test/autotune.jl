@@ -167,6 +167,22 @@ function autotune_adoption(state)
     sleep(fast ? 0.005 : 0.03)
     return x
 end
+# The non-default choice runs far past any deadline, inside a Dagger task that
+# the benchmark either fetches (and then fails) or leaves to evaluation.
+function autotune_deadline(fetch_result)
+    x = Dagger.autotune_decide((0.02, 30.0))
+    t = Dagger.@spawn sleep(x)
+    fetch_result && fetch(t)
+    return nothing
+end
+# Each choice's first evaluation is slow, as if it were compiling.
+function autotune_compile_like(seen)
+    x = Dagger.autotune_decide((:a, :b))
+    first_time = !(x in seen)
+    push!(seen, x)
+    sleep(first_time ? 0.3 : 0.02)
+    return nothing
+end
 
 @testset "Application autotuning" begin
     # Restore is lazy; perform it now so it cannot add entries mid-test.
@@ -188,7 +204,8 @@ end
             @test_throws ArgumentError Dagger.autotune(identity, 1; kwargs...)
         end
         for kwargs in ((; margin=-0.1), (; margin=1), (; confirm_samples=-1),
-                       (; max_tiles_per_proc=0), (; min_tile_elements=-1))
+                       (; max_tiles_per_proc=0), (; min_tile_elements=-1),
+                       (; deadline_factor=0), (; deadline_factor=NaN))
             @test_throws ArgumentError Dagger.autotune(identity, 1; kwargs...)
         end
         @test_throws ArgumentError Dagger.autotune(() -> Dagger.autotune(identity, 1);
@@ -512,6 +529,32 @@ end
             # Explicitly requested sizes are not filtered.
             explicit = Dagger._autotune_config(config; block_sizes=[(4, 4)])
             @test Dagger._autotune_block_choices((24, 24), explicit, 4) == [(24, 6), (4, 4)]
+        end
+
+        @testset "Per-trial deadline" begin
+            @test Dagger.AUTOTUNE_CONFIG[].deadline_factor == 10
+            for fetch_result in (true, false)
+                elapsed = @elapsed result = Dagger.autotune(autotune_deadline, fetch_result;
+                    strategy=:grid, trials=2, samples=2, warmup=1, confirm_samples=0)
+                @test isfinite(result.costs[1])
+                @test isinf(result.costs[2])
+                @test !result.adopted
+                # The 30-second task was cancelled, not waited out.
+                @test elapsed < 25
+            end
+            @test Dagger.AUTOTUNE_SESSIONS[] == 0
+            # A first evaluation is held to the default's first evaluation
+            # (both compile), not to its warmed cost: 0.3 s > 10 * 0.02 s.
+            for warmup in (0, 1)
+                result = Dagger.autotune(autotune_compile_like, Set{Symbol}();
+                    strategy=:grid, trials=2, samples=2, warmup, confirm_samples=0)
+                @test all(isfinite, result.costs)
+            end
+            # Inf disables the deadline.
+            result = Dagger.autotune(autotune_compile_like, Set{Symbol}();
+                strategy=:grid, trials=2, samples=1, warmup=0, confirm_samples=0,
+                deadline_factor=Inf)
+            @test all(isfinite, result.costs)
         end
 
         @testset "Persistence validation" begin
