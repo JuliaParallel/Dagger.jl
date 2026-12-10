@@ -883,6 +883,49 @@ end
                     "assignments" => ["arbitrary", "cyclicrow"]); force=true)
                 @test run_mode("config")
             end
+            # A downstream package whose precompile workload trains must not
+            # write preferences: precompilation runs exit hooks too, and an
+            # image build is not the application run the choices are for.
+            application_env() do _, target, file
+                packages = joinpath(dirname(target), "packages")
+                pkg = joinpath(packages, "AutotunePrecompileWorkload")
+                mkpath(joinpath(pkg, "src"))
+                write(joinpath(pkg, "Project.toml"), """
+                    name = "AutotunePrecompileWorkload"
+                    uuid = "5c0f6f6e-3c55-4d8e-9a43-6a1d8f4f2b71"
+                    [deps]
+                    Dagger = "$uuid"
+                    """)
+                # The default fails, so the other choice is always adopted.
+                write(joinpath(pkg, "src", "AutotunePrecompileWorkload.jl"), """
+                    module AutotunePrecompileWorkload
+                    using Dagger
+                    function work()
+                        x = Dagger.autotune_decide((:bad, :good))
+                        x === :good || throw(Dagger.AutotuneFailure())
+                        return x
+                    end
+                    const RESULT = Dagger.autotune(work; strategy=:grid, trials=2, samples=1, warmup=0)
+                    end
+                    """)
+                write(file, """
+                    using AutotunePrecompileWorkload
+                    @assert AutotunePrecompileWorkload.RESULT.adopted
+                    """)
+                dir = dirname(target)
+                mktempdir() do depot
+                    sep = Sys.iswindows() ? ';' : ':'
+                    # Base resolves a package's dependencies only in the load
+                    # path up to its own environment, so the package comes last.
+                    # It compiles into a temporary depot; Dagger's own image
+                    # still comes from the existing depots.
+                    cmd = addenv(`$(Base.julia_cmd()) --startup-file=no --project=$dir $file`,
+                        "JULIA_LOAD_PATH" => join([dir; Base.load_path(); packages], sep),
+                        "JULIA_DEPOT_PATH" => join([depot; DEPOT_PATH], sep))
+                    @test success(pipeline(cmd; stdout=stdout, stderr=stderr))
+                end
+                @test !haskey(toml.parsefile(target)["Dagger"], "autotune_data")
+            end
         end
         @testset "Configuration preferences" begin
             old = Dagger.AUTOTUNE_CONFIG[]

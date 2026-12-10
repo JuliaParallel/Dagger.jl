@@ -977,7 +977,8 @@ end
     autotune_save!()
 
 Write learned indices and source fingerprints to Dagger's `autotune_data`
-local preference. Also called on Julia exit when training changed the data.
+local preference. Also called on Julia exit when training changed the data,
+except in a process that is precompiling (e.g. a package's precompile workload).
 Saved choices are restored on first use (enabling replay, a replayed
 decision, or saving) unless `autotune_restore=false`; choices learned in the
 current process take precedence over restored ones. A changed Dagger version
@@ -1000,6 +1001,10 @@ end
 
 function _autotune_atexit()
     AUTOTUNE_DIRTY[] || return
+    # Precompilation runs exit hooks too. A package whose precompile workload
+    # trains must not write the active environment's preferences: building
+    # an image is not the application run the choices are meant for.
+    ccall(:jl_generating_output, Cint, ()) == 1 && return
     try
         autotune_save!()
     catch err

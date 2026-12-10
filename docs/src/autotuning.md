@@ -176,6 +176,9 @@ defaults for later sessions.
 
 Learned choices are stored in the active environment's `LocalPreferences.toml`
 when Julia exits after training, or immediately with `Dagger.autotune_save!()`.
+A process that is precompiling, such as a package's precompile workload that
+trains, does not save at exit; call `Dagger.autotune_save!()` there if that is
+really intended.
 Loading Dagger does not read them. They are restored once per process, on first
 use: when `Dagger.autotune!(true)` enables exploitation, at the first replayed
 decision, or when saving. Choices learned earlier in the same process take
