@@ -51,6 +51,9 @@ Dagger.autotune(update!, input;
 Ordinary errors terminate training and propagate after submitted work is
 drained and teardown runs. Catch an expected error in your benchmark and
 throw `Dagger.AutotuneFailure()` to reject the current configuration instead.
+It may also be thrown inside a Dagger task that the benchmark fetches. Only
+exceptions escaping the benchmark count: a failed Dagger task whose error the
+benchmark handles, or never fetches, is awaited but ignored.
 A rejected configuration has infinite cost. Training never commits a failed
 configuration and does not automatically enable exploitation.
 

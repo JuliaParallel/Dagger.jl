@@ -126,6 +126,18 @@ function autotune_mixed_task_failure()
         Threads.@spawn error("ordinary failure")
     end
 end
+function autotune_handled_task_failure(seen)
+    x = Dagger.autotune_decide((:a, :b))
+    push!(seen, x)
+    t = Dagger.@spawn error("handled failure")
+    try
+        fetch(t)
+    catch
+    end
+    # A failed task that the benchmark discards is not a benchmark failure either.
+    Dagger.@spawn error("discarded failure")
+    return x
+end
 
 @testset "Application autotuning" begin
     # Restore is lazy; perform it now so it cannot add entries mid-test.
@@ -338,6 +350,15 @@ end
             # A rejection together with an ordinary error still propagates.
             @test_throws CompositeException Dagger.autotune(autotune_mixed_task_failure;
                 trials=1, samples=1, warmup=0)
+            @test Dagger.AUTOTUNE_SESSIONS[] == 0
+        end
+
+        @testset "Task failures handled by the benchmark" begin
+            seen = Symbol[]
+            result = Dagger.autotune(autotune_handled_task_failure, seen;
+                strategy=:grid, trials=2, samples=1, warmup=0)
+            @test all(isfinite, result.costs)
+            @test Set(seen) == Set((:a, :b))
             @test Dagger.AUTOTUNE_SESSIONS[] == 0
         end
 

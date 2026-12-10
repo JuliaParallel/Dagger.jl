@@ -474,6 +474,8 @@ end
 
 # Wait for all work submitted by f, including discarded asynchronous outputs,
 # before stopping the clock or running teardown. Drain on failure as well.
+# Only exceptions escaping f decide the outcome: a benchmark may handle (or
+# deliberately discard) a failed task, so those tasks are waited, not fetched.
 function _autotune_evaluate(f, args, setup, teardown)
     queue = WaitAllQueue(get_options(:task_queue, DefaultTaskQueue()), DTask[])
     cost = Inf
@@ -494,7 +496,7 @@ function _autotune_evaluate(f, args, setup, teardown)
                 f(args...)
             end
             for task in queue.tasks
-                fetch(task; move_value=false)
+                wait(task)
             end
             cost = Float64(time_ns() - start) / 1e9
         catch err
