@@ -40,15 +40,27 @@ const AUTOTUNE_ATEXIT = Threads.Atomic{Bool}(false)
 const AUTOTUNE_CODE_ID = Ref{Union{Nothing,String}}(nothing)
 const AUTOTUNE_CODE_ID_READY = Threads.Atomic{Bool}(false)
 
+# Version of the saved-data format, including the content of decision keys.
+# 2: the processor set is a digest in a cached environment prefix.
+const AUTOTUNE_DATA_VERSION = 2
+
+# `contexts` maps (environment, kind, context) to the keys of every prefix. For
+# built-in kinds the context is the dimensions tuple itself; for `:user`
+# decisions it is the printed key and candidates (never the caller's object,
+# which may be mutable).
 struct AutotuneTrace
     prefixes::Vector{String}
     files::Dict{String,String}
     found_root::Bool
-    contexts::Dict{String,Vector{String}}
+    contexts::Dict{Tuple{String,Symbol,Any},Vector{String}}
 end
 const AutotuneIP = Union{Ptr{Cvoid},Base.InterpreterIP}
 const AUTOTUNE_TRACES = Dict{Tuple{Union{Nothing,Method},Vector{AutotuneIP}},AutotuneTrace}()
 const AUTOTUNE_MAX_TRACES = 1024
+# Environment prefix of every key (code, Julia, CPU, backend, processors) per
+# scheduler compatible-processor cache entry: see `_autotune_environment`.
+const AUTOTUNE_ENVIRONMENTS = IdDict{Sch.CompatEntry,String}()
+const AUTOTUNE_MAX_ENVIRONMENTS = 64
 
 mutable struct AutotuneSession
     root::Method
@@ -175,6 +187,7 @@ function _autotune_tree_hash()
     end
     return nothing
 end
+# Caller holds `AUTOTUNE_LOCK`.
 function _autotune_file_hash(file::String)
     info = stat(file)
     previous = get(AUTOTUNE_FILE_HASHES, file, nothing)
@@ -193,34 +206,75 @@ end
 # can now be called from any application wrapper; it tries the longest first,
 # because the longest trained prefix is the most specific (a chain trained as a
 # whole wins over one of its algorithms trained alone).
+#
+# Only cache lookups run under `AUTOTUNE_LOCK`; tracing, fingerprinting and
+# hashing run outside it, so concurrent replayed allocations do not serialize.
 function _autotune_path_keys(kind, context, choices, session)
+    # Only a session can make choices worth saving at exit.
+    session === nothing || _autotune_register_atexit!()
     # Resolving stack frames on every allocation costs milliseconds on short
     # GPU workloads. Raw return addresses are only an in-process cache key;
     # persistent identity still uses source and callsite fingerprints.
-    # Only a session can make choices worth saving at exit.
-    session === nothing || _autotune_register_atexit!()
     trace_key = (session === nothing ? nothing : session.root, backtrace())
-    trace = get(AUTOTUNE_TRACES, trace_key, nothing)
+    accel = current_acceleration()
+    entry = Sch.compat_entry(accel, get_compute_scope(), procs(Sch.eager_context()))
+    # Mutable user objects must not become cache keys; print them instead.
+    context_key = kind === :user ? string(repr(context), ':', repr(choices)) : context
+    local trace, env, keys
+    lock(AUTOTUNE_LOCK)
+    try
+        trace = get(AUTOTUNE_TRACES, trace_key, nothing)
+        env = get(AUTOTUNE_ENVIRONMENTS, entry, nothing)
+        keys = trace === nothing || env === nothing ? nothing :
+            get(trace.contexts, (env, kind, context_key), nothing)
+    finally
+        unlock(AUTOTUNE_LOCK)
+    end
+    keys === nothing || return keys, trace.files, trace.found_root
+    if env === nothing
+        env = _autotune_environment(accel, entry)
+    end
     if trace === nothing
         trace = _autotune_resolve_trace(trace_key[2], session)
-        length(AUTOTUNE_TRACES) >= AUTOTUNE_MAX_TRACES && empty!(AUTOTUNE_TRACES)
-        AUTOTUNE_TRACES[trace_key] = trace
     end
-    io = IOBuffer()
-    print(io, something(_autotune_code_id(), ""), ':', VERSION, ':', Sys.ARCH, ':', Sys.CPU_NAME,
-        ':', typeof(current_acceleration()), ':', kind, ':', repr(context), ':')
-    kind === :user && print(io, repr(choices), ':')
-    ps = sort!(string.(collect(compatible_processors(current_acceleration()))))
-    print(io, ps, ':')
-    context_id = String(take!(io))
-    keys = get(trace.contexts, context_id, nothing)
-    if keys === nothing
-        keys = [_autotune_digest(context_id * prefix) for prefix in trace.prefixes]
+    context_id = string(env, ':', kind, ':', repr(context), ':',
+        kind === :user ? repr(choices) * ":" : "")
+    keys = [_autotune_digest(context_id * prefix) for prefix in trace.prefixes]
+    lock(AUTOTUNE_LOCK)
+    try
+        if !haskey(AUTOTUNE_ENVIRONMENTS, entry)
+            length(AUTOTUNE_ENVIRONMENTS) >= AUTOTUNE_MAX_ENVIRONMENTS && empty!(AUTOTUNE_ENVIRONMENTS)
+            AUTOTUNE_ENVIRONMENTS[entry] = env
+        end
+        # Another task may have resolved the same stack meanwhile; keep one.
+        # (No `get!` closure: it would box the reassigned `trace`.)
+        existing = get(AUTOTUNE_TRACES, trace_key, nothing)
+        if existing === nothing
+            length(AUTOTUNE_TRACES) >= AUTOTUNE_MAX_TRACES && empty!(AUTOTUNE_TRACES)
+            AUTOTUNE_TRACES[trace_key] = trace
+        else
+            trace = existing
+        end
         # Dynamic dimensions/candidate collections must not grow a cache forever.
         length(trace.contexts) >= 64 && empty!(trace.contexts)
-        trace.contexts[context_id] = keys
+        trace.contexts[(env, kind, context_key)] = keys
+    finally
+        unlock(AUTOTUNE_LOCK)
     end
     return keys, trace.files, trace.found_root
+end
+
+# The machine-dependent prefix of a decision key. It depends on the compute
+# scope (task-local) and on the processor set, which changes when workers or
+# processor callbacks are added or removed. `Sch.compat_entry` already tracks
+# exactly that: it returns the same entry while the acceleration, the scope and
+# the context's processors are unchanged, and a new one after any of them or a
+# processor callback changes. Caching per entry therefore invalidates whenever
+# the processor fingerprint could change.
+function _autotune_environment(accel, entry::Sch.CompatEntry)
+    ps = sort!([string(p) for p in entry.compat])
+    return string(something(_autotune_code_id(), ""), ':', VERSION, ':', Sys.ARCH, ':',
+        Sys.CPU_NAME, ':', typeof(accel), ':', _autotune_digest(join(ps, ',')))
 end
 
 function _autotune_resolve_trace(bt, session)
@@ -251,7 +305,7 @@ function _autotune_resolve_trace(bt, session)
         # benchmark wrapper and normal execution (and across fresh processes).
         print(io, file, ':', frame.func, ':', frame.line, ':')
         if isfile(file)
-            files[file] = _autotune_file_hash(file)
+            files[file] = @lock AUTOTUNE_LOCK _autotune_file_hash(file)
             print(io, files[file])
         end
         print(io, ';')
@@ -265,7 +319,7 @@ function _autotune_resolve_trace(bt, session)
             end
         end
     end
-    return AutotuneTrace(prefixes, files, found_root, Dict{String,Vector{String}}())
+    return AutotuneTrace(prefixes, files, found_root, Dict{Tuple{String,Symbol,Any},Vector{String}}())
 end
 
 """
@@ -290,11 +344,10 @@ end
 function _autotune_decide(choices, kind, context)
     session = AUTOTUNE_SESSION[]
     session === nothing && !AUTOTUNE_ENABLED[] && return first(choices)
-    # Registry and fingerprint caches are shared; a session has its own lock
-    # so concurrently called sites cannot race discovery or plan selection.
-    keys, files, found_root = lock(AUTOTUNE_LOCK) do
-        _autotune_path_keys(kind, context, choices, session)
-    end
+    # Registry and fingerprint caches are shared and locked internally; a
+    # session has its own lock so concurrently called sites cannot race
+    # discovery or plan selection.
+    keys, files, found_root = _autotune_path_keys(kind, context, choices, session)
     isempty(keys) && return first(choices)
     if session !== nothing
         # A Julia child task's stack omits its spawning frame. Such decisions
@@ -320,17 +373,21 @@ function _autotune_decide(choices, kind, context)
         return choices[firstindex(choices) + idx - 1]
     end
     _autotune_ensure_restored!()
-    learned = lock(AUTOTUNE_LOCK) do
+    learned = nothing
+    lock(AUTOTUNE_LOCK)
+    try
         # Longest prefix first: prefer the most specific trained path (e.g. a
         # chain over an isolated algorithm; see `_autotune_path_keys`).
         # Missing sites and changed choices fall back safely.
         for site in Iterators.reverse(keys)
             candidate = get(AUTOTUNE_CHOICES, site, nothing)
             if candidate !== nothing && (candidate.value !== nothing || 1 <= candidate.index <= length(choices))
-                return candidate
+                learned = candidate
+                break
             end
         end
-        return nothing
+    finally
+        unlock(AUTOTUNE_LOCK)
     end
     learned === nothing && return first(choices)
     learned.value === nothing || return learned.value
@@ -595,7 +652,7 @@ function _autotune_saved_data()
         end
         entries[site] = entry
     end
-    return Dict("version" => 1, "code" => something(_autotune_code_id(), ""), "entries" => entries)
+    return Dict("version" => AUTOTUNE_DATA_VERSION, "code" => something(_autotune_code_id(), ""), "entries" => entries)
 end
 
 """
@@ -659,7 +716,7 @@ end
 _autotune_restore!(data) = @lock AUTOTUNE_LOCK _autotune_restore_locked!(data)
 function _autotune_restore_locked!(data)
     data isa AbstractDict || return
-    get(data, "version", 0) == 1 || return
+    get(data, "version", 0) == AUTOTUNE_DATA_VERSION || return
     code = _autotune_code_id()
     code === nothing && return
     get(data, "code", "") == code || return
@@ -696,6 +753,7 @@ function autotune_init!()
     empty!(AUTOTUNE_CHOICES)
     empty!(AUTOTUNE_FILE_HASHES)
     empty!(AUTOTUNE_TRACES)
+    empty!(AUTOTUNE_ENVIRONMENTS)
     AUTOTUNE_ENABLED[] = false
     AUTOTUNE_DIRTY[] = false
     AUTOTUNE_RESTORED[] = false

@@ -80,6 +80,28 @@ Base.@noinline function autotune_prec_leaf(want)
 end
 Base.@noinline autotune_prec_mid(want) = autotune_prec_leaf(want)
 Base.@noinline autotune_prec_outer(want) = autotune_prec_mid(want)
+# Replay key cache. Only the innermost prefix's key is comparable between
+# calls from different test lines; the longer prefixes include those lines.
+Base.@noinline autotune_keys() = first(first(Dagger._autotune_path_keys(:blocks, (8, 8), nothing, nothing)))
+Base.@noinline autotune_bt() = (backtrace(); nothing)
+# A processor that is listed but never runs anything: it changes the processor
+# set without giving the scheduler anywhere new to place work.
+struct AutotuneTestProc <: Dagger.Processor
+    owner::Int
+end
+Dagger.get_parent(p::AutotuneTestProc) = Dagger.OSProc(p.owner)
+Dagger.default_enabled(::AutotuneTestProc) = true
+function autotune_min_allocs(f, n=100)
+    for _ in 1:10; f(); end
+    GC.gc()
+    best = typemax(Int)
+    for _ in 1:5
+        before = Base.gc_num()
+        for _ in 1:n; f(); end
+        best = min(best, Base.gc_alloc_count(Base.GC_Diff(Base.gc_num(), before)))
+    end
+    return best / n
+end
 function autotune_reject_sample(counter)
     Dagger.autotune_decide((1,))
     counter[] += 1
@@ -180,6 +202,33 @@ end
             @test autotune_prec_outer(nothing) == 1
             @test autotune_prec_mid(nothing) == 2
             Dagger.autotune!(false)
+        end
+
+        @testset "Replay key cache" begin
+            a = autotune_keys()
+            @test autotune_keys() == a
+            # The cached environment prefix equals a fresh computation.
+            empty!(Dagger.AUTOTUNE_ENVIRONMENTS)
+            empty!(Dagger.AUTOTUNE_TRACES)
+            @test autotune_keys() == a
+            # The compute scope is task-local and part of the key.
+            scope = Dagger.ExactScope(Dagger.ThreadProc(Dagger.myid(), 1))
+            b = Dagger.with_options(() -> autotune_keys(); scope)
+            @test b != a
+            @test Dagger.with_options(() -> autotune_keys(); scope) == b
+            # So is the processor set: a registered processor changes it.
+            Dagger.add_processor_callback!(() -> AutotuneTestProc(Dagger.myid()), "__autotune_test__")
+            try
+                c = autotune_keys()
+                @test c != a
+                @test c != b
+            finally
+                Dagger.delete_processor_callback!("__autotune_test__")
+            end
+            @test autotune_keys() == a
+            # A cached lookup costs little beyond sampling the stack: no
+            # processor list, strings or global lock contention per call.
+            @test autotune_min_allocs(autotune_keys) - autotune_min_allocs(autotune_bt) <= 20
         end
 
         @testset "Allocation hooks and explicit choices" begin
