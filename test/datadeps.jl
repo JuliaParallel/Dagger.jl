@@ -1728,3 +1728,46 @@ end
 end
 
 include("datadeps/slot_metadata.jl")
+
+# The hierarchical planner's dependency DAG cannot see the data behind a DTask
+# that was spawned in the same region and has not launched yet, so it has no
+# edges between the tasks that mutate that value. Planning in a topological
+# order of that DAG used to swap such writes, silently giving wrong results.
+@everywhere inregion_addto!(a, b) = (a .+= b; nothing)
+@everywhere inregion_scale!(a, s) = (a .*= s; nothing)
+@testset "In-region DTasks mutated via InOut, hierarchical=$hierarchical" for hierarchical in (false, true)
+    nb, rounds = 4, 3
+    function body!(bufs)
+        for r in 1:rounds, i in 1:nb
+            j = mod1(i + r, nb)
+            Dagger.@spawn inregion_addto!(InOut(bufs[i]), In(bufs[j]))
+            Dagger.@spawn inregion_scale!(InOut(bufs[j]), 0.5)
+        end
+    end
+    ref = [fill(Float64(i), 4) for i in 1:nb]
+    for r in 1:rounds, i in 1:nb
+        j = mod1(i + r, nb)
+        ref[i] .+= ref[j]
+        ref[j] .*= 0.5
+    end
+
+    @testset "plain arrays" begin
+        a = [fill(Float64(i), 4) for i in 1:nb]
+        Dagger.spawn_datadeps(() -> body!(a); hierarchical)
+        @test a ≈ ref
+    end
+    @testset "DTasks created before the region" begin
+        t = [Dagger.@spawn fill(Float64(i), 4) for i in 1:nb]
+        foreach(wait, t)
+        Dagger.spawn_datadeps(() -> body!(t); hierarchical)
+        @test fetch.(t) ≈ ref
+    end
+    @testset "DTasks created inside the region" begin
+        local u
+        Dagger.spawn_datadeps(; hierarchical) do
+            u = [Dagger.@spawn fill(Float64(i), 4) for i in 1:nb]
+            body!(u)
+        end
+        @test fetch.(u) ≈ ref
+    end
+end
