@@ -32,7 +32,13 @@ end
 const AUTOTUNE_CHOICES = Dict{String,AutotuneChoice}()
 const AUTOTUNE_FILE_HASHES = Dict{String,Tuple{Float64,Int64,String}}()
 const AUTOTUNE_DIRTY = Ref(false)
-const AUTOTUNE_CODE_ID = Ref("")
+# Saved choices are restored on first use, not in `__init__`: see
+# `_autotune_ensure_restored!`.
+const AUTOTUNE_RESTORED = Threads.Atomic{Bool}(false)
+const AUTOTUNE_ATEXIT = Threads.Atomic{Bool}(false)
+# Identity of the running Dagger code; see `_autotune_code_id`.
+const AUTOTUNE_CODE_ID = Ref{Union{Nothing,String}}(nothing)
+const AUTOTUNE_CODE_ID_READY = Threads.Atomic{Bool}(false)
 
 struct AutotuneTrace
     prefixes::Vector{String}
@@ -69,7 +75,11 @@ Enable learned choices in normal application execution. This only exploits;
 unknown call paths retain their defaults. `false` restores normal heuristics.
 Does not affect an explicit `autotune` session.
 """
-autotune!(enabled::Bool) = (AUTOTUNE_ENABLED[] = enabled; enabled)
+function autotune!(enabled::Bool)
+    enabled && _autotune_ensure_restored!()
+    AUTOTUNE_ENABLED[] = enabled
+    return enabled
+end
 
 function _autotune_config(base::AutotuneConfig; strategy=base.strategy,
         trials=base.trials, samples=base.samples, warmup=base.warmup,
@@ -106,6 +116,65 @@ function autotune_configure!(; kwargs...)
 end
 
 _autotune_digest(x) = bytes2hex(SHA.sha256(x))
+
+"""
+    _autotune_code_id() -> Union{String,Nothing}
+
+Identity of the running Dagger code, recorded with saved choices: the package
+version plus, for a registered or `add`ed install, the `git-tree-sha1` of
+Dagger's entry in the manifest that provides it. A `develop`ed checkout has no
+tree hash, so its local edits do not invalidate saved choices. Computed on
+first use rather than in `__init__`, and never from the source tree, which may
+be absent (relocated depot, container image, PackageCompiler app). Never
+throws: `nothing` means the identity is unknown, which disables persistence
+while leaving in-process tuning working.
+"""
+function _autotune_code_id()
+    AUTOTUNE_CODE_ID_READY[] && return AUTOTUNE_CODE_ID[]
+    @lock AUTOTUNE_LOCK begin
+        if !AUTOTUNE_CODE_ID_READY[]
+            AUTOTUNE_CODE_ID[] = try
+                _autotune_compute_code_id()
+            catch err
+                @warn "Could not identify Dagger's version; autotuning choices will not be saved or restored" exception=(err, catch_backtrace())
+                nothing
+            end
+            AUTOTUNE_CODE_ID_READY[] = true
+        end
+    end
+    return AUTOTUNE_CODE_ID[]
+end
+function _autotune_compute_code_id()
+    version = pkgversion(@__MODULE__)
+    tree = _autotune_tree_hash()
+    version === nothing && tree === nothing && return nothing
+    id = "Dagger"
+    version === nothing || (id *= "@" * string(version))
+    tree === nothing || (id *= "+tree." * tree)
+    return id
+end
+# Reads the manifests with Base's loader internals (no Pkg): the first
+# environment in the load path that provides Dagger is the one it was loaded
+# from. Returns `nothing` for a `develop`ed path or a checkout that is itself
+# the active project, neither of which records a tree hash.
+function _autotune_tree_hash()
+    uuid = string(Base.PkgId(@__MODULE__).uuid)
+    for env in Base.load_path()
+        project = Base.env_project_file(env)
+        project isa String || continue
+        get(Base.parsed_toml(project), "uuid", nothing) == uuid && return nothing
+        manifest = Base.project_file_manifest_path(project)
+        manifest === nothing && continue
+        entries = get(Base.get_deps(Base.parsed_toml(manifest)), "Dagger", nothing)
+        entries isa AbstractVector || continue
+        for entry in entries
+            entry isa AbstractDict && get(entry, "uuid", nothing) == uuid || continue
+            tree = get(entry, "git-tree-sha1", nothing)
+            return tree isa String ? tree : nothing
+        end
+    end
+    return nothing
+end
 function _autotune_file_hash(file::String)
     info = stat(file)
     previous = get(AUTOTUNE_FILE_HASHES, file, nothing)
@@ -128,6 +197,8 @@ function _autotune_path_keys(kind, context, choices, session)
     # Resolving stack frames on every allocation costs milliseconds on short
     # GPU workloads. Raw return addresses are only an in-process cache key;
     # persistent identity still uses source and callsite fingerprints.
+    # Only a session can make choices worth saving at exit.
+    session === nothing || _autotune_register_atexit!()
     trace_key = (session === nothing ? nothing : session.root, backtrace())
     trace = get(AUTOTUNE_TRACES, trace_key, nothing)
     if trace === nothing
@@ -136,7 +207,7 @@ function _autotune_path_keys(kind, context, choices, session)
         AUTOTUNE_TRACES[trace_key] = trace
     end
     io = IOBuffer()
-    print(io, AUTOTUNE_CODE_ID[], ':', VERSION, ':', Sys.ARCH, ':', Sys.CPU_NAME,
+    print(io, something(_autotune_code_id(), ""), ':', VERSION, ':', Sys.ARCH, ':', Sys.CPU_NAME,
         ':', typeof(current_acceleration()), ':', kind, ':', repr(context), ':')
     kind === :user && print(io, repr(choices), ':')
     ps = sort!(string.(collect(compatible_processors(current_acceleration()))))
@@ -248,6 +319,7 @@ function _autotune_decide(choices, kind, context)
         end
         return choices[firstindex(choices) + idx - 1]
     end
+    _autotune_ensure_restored!()
     learned = lock(AUTOTUNE_LOCK) do
         # Longest prefix first: prefer the most specific trained path (e.g. a
         # chain over an isolated algorithm; see `_autotune_path_keys`).
@@ -523,7 +595,7 @@ function _autotune_saved_data()
         end
         entries[site] = entry
     end
-    return Dict("version" => 1, "code" => AUTOTUNE_CODE_ID[], "entries" => entries)
+    return Dict("version" => 1, "code" => something(_autotune_code_id(), ""), "entries" => entries)
 end
 
 """
@@ -531,10 +603,19 @@ end
 
 Write learned indices and source fingerprints to Dagger's `autotune_data`
 local preference. Also called on Julia exit when training changed the data.
-Restore is automatic at initialization unless `autotune_restore=false`.
-Changed Dagger or application source invalidates saved choices.
+Saved choices are restored on first use (enabling replay, a replayed
+decision, or saving) unless `autotune_restore=false`; choices learned in the
+current process take precedence over restored ones. A changed Dagger version
+or installed tree, or changed application source on a trained path,
+invalidates saved choices.
 """
 function autotune_save!()
+    # Merge saved choices first, or saving would discard those not yet restored.
+    _autotune_ensure_restored!()
+    if _autotune_code_id() === nothing
+        @warn "Dagger's version is unknown; learned autotuning choices were not saved" maxlog=1
+        return nothing
+    end
     lock(AUTOTUNE_LOCK) do
         Preferences.set_preferences!(@__MODULE__, "autotune_data" => _autotune_saved_data(); force=true)
         AUTOTUNE_DIRTY[] = false
@@ -542,11 +623,48 @@ function autotune_save!()
     return nothing
 end
 
-function _autotune_restore!(data)
+function _autotune_atexit()
+    AUTOTUNE_DIRTY[] || return
+    try
+        autotune_save!()
+    catch err
+        @warn "Could not save autotuning preferences" exception=(err, catch_backtrace())
+    end
+end
+_autotune_register_atexit!() =
+    (AUTOTUNE_ATEXIT[] || Threads.atomic_xchg!(AUTOTUNE_ATEXIT, true) || atexit(_autotune_atexit); nothing)
+
+# Restore once per process, on first use rather than in `__init__`: it needs
+# the code identity and hashes the source files of every saved path. Training
+# may already have run, so restored entries never replace choices learned in
+# this process.
+function _autotune_ensure_restored!()
+    AUTOTUNE_RESTORED[] && return nothing
+    @lock AUTOTUNE_LOCK begin
+        if !AUTOTUNE_RESTORED[]
+            # Set first: a failed restore is not retried on every decision.
+            AUTOTUNE_RESTORED[] = true
+            try
+                if Preferences.load_preference(@__MODULE__, "autotune_restore", true)
+                    _autotune_restore!(Preferences.load_preference(@__MODULE__, "autotune_data", nothing))
+                end
+            catch err
+                @warn "Could not restore autotuning preferences" exception=(err, catch_backtrace())
+            end
+        end
+    end
+    return nothing
+end
+
+_autotune_restore!(data) = @lock AUTOTUNE_LOCK _autotune_restore_locked!(data)
+function _autotune_restore_locked!(data)
     data isa AbstractDict || return
     get(data, "version", 0) == 1 || return
-    get(data, "code", "") == AUTOTUNE_CODE_ID[] || return
+    code = _autotune_code_id()
+    code === nothing && return
+    get(data, "code", "") == code || return
     for (site, entry) in get(data, "entries", Dict())
+        haskey(AUTOTUNE_CHOICES, site) && continue
         try
             files = Dict{String,String}(entry["files"])
             isempty(files) && continue
@@ -571,24 +689,19 @@ function _autotune_restore!(data)
     end
 end
 
+# Called from `__init__`: reset state a precompile workload may have left in
+# the image. Nothing here may read the source tree, which can be absent, or
+# compute the code identity; restore and the exit hook are lazy too.
 function autotune_init!()
     empty!(AUTOTUNE_CHOICES)
     empty!(AUTOTUNE_FILE_HASHES)
     empty!(AUTOTUNE_TRACES)
     AUTOTUNE_ENABLED[] = false
     AUTOTUNE_DIRTY[] = false
-    # Hash source contents, not mtimes or a release version: development builds
-    # and extension changes must invalidate old tuning too.
-    io = IOBuffer()
-    for dir in ("src", "ext")
-        for (root, _, files) in walkdir(joinpath(dirname(@__DIR__), dir))
-            for file in sort!(files)
-                endswith(file, ".jl") || continue
-                write(io, read(joinpath(root, file)))
-            end
-        end
-    end
-    AUTOTUNE_CODE_ID[] = _autotune_digest(take!(io))
+    AUTOTUNE_RESTORED[] = false
+    AUTOTUNE_ATEXIT[] = false
+    AUTOTUNE_CODE_ID[] = nothing
+    AUTOTUNE_CODE_ID_READY[] = false
     try
         prefs = Preferences.load_preference(@__MODULE__, "autotune_config", Dict())
         kwargs = (; (Symbol(k) => v for (k, v) in prefs)...)
@@ -600,19 +713,8 @@ function autotune_init!()
             kwargs = merge(kwargs, (; assignments=Symbol.(kwargs.assignments)))
         end
         AUTOTUNE_CONFIG[] = _autotune_config(AUTOTUNE_CONFIG[]; kwargs...)
-        if Preferences.load_preference(@__MODULE__, "autotune_restore", true)
-            _autotune_restore!(Preferences.load_preference(@__MODULE__, "autotune_data", nothing))
-        end
     catch err
-        @warn "Could not restore autotuning preferences" exception=(err, catch_backtrace())
-    end
-    atexit() do
-        AUTOTUNE_DIRTY[] || return
-        try
-            autotune_save!()
-        catch err
-            @warn "Could not save autotuning preferences" exception=(err, catch_backtrace())
-        end
+        @warn "Could not load autotuning configuration preferences" exception=(err, catch_backtrace())
     end
     return nothing
 end

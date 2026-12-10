@@ -87,6 +87,8 @@ function autotune_reject_sample(counter)
 end
 
 @testset "Application autotuning" begin
+    # Restore is lazy; perform it now so it cannot add entries mid-test.
+    Dagger._autotune_ensure_restored!()
     old_choices = copy(Dagger.AUTOTUNE_CHOICES)
     old_config = Dagger.AUTOTUNE_CONFIG[]
     old_enabled = Dagger.AUTOTUNE_ENABLED[]
@@ -270,7 +272,51 @@ end
             end
             Dagger._autotune_restore!(invalid)
             @test isempty(Dagger.AUTOTUNE_CHOICES)
+            # Choices learned in this process win over restored ones: restore
+            # is lazy and may run after training.
+            site = first(keys(saved["entries"]))
+            Dagger.AUTOTUNE_CHOICES[site] = Dagger.AutotuneChoice(99, nothing, 1.0, Dict("f" => "h"))
+            Dagger._autotune_restore!(saved)
+            @test Dagger.AUTOTUNE_CHOICES[site].index == 99
+            @test length(Dagger.AUTOTUNE_CHOICES) == length(saved["entries"])
+            empty!(Dagger.AUTOTUNE_CHOICES)
             merge!(Dagger.AUTOTUNE_CHOICES, before)
+        end
+        @testset "Code identity" begin
+            # The version, and a tree hash only for registered/added installs;
+            # this checkout is developed by path, so it has none.
+            id = Dagger._autotune_code_id()
+            @test id == "Dagger@$(pkgversion(Dagger))"
+            @test Dagger._autotune_saved_data()["code"] == id
+            uuid = string(Base.PkgId(Dagger).uuid)
+            mktempdir() do dir
+                write(joinpath(dir, "Project.toml"), "[deps]\nDagger = \"$uuid\"\n")
+                # Replace rather than rewrite: Base's TOML cache can miss an
+                # in-place update of the same size and mtime.
+                function manifest(entry)
+                    tmp = joinpath(dir, "Manifest.tmp")
+                    write(tmp, """
+                        manifest_format = "2.0"
+                        [[deps.Dagger]]
+                        uuid = "$uuid"
+                        version = "$(pkgversion(Dagger))"
+                        $entry
+                        """)
+                    mv(tmp, joinpath(dir, "Manifest.toml"); force=true)
+                end
+                pushfirst!(LOAD_PATH, dir)
+                try
+                    manifest("git-tree-sha1 = \"0123456789abcdef0123456789abcdef01234567\"")
+                    @test Dagger._autotune_tree_hash() == "0123456789abcdef0123456789abcdef01234567"
+                    @test Dagger._autotune_compute_code_id() ==
+                        "Dagger@$(pkgversion(Dagger))+tree.0123456789abcdef0123456789abcdef01234567"
+                    # A path (develop) entry records no tree hash.
+                    manifest("path = \"$(escape_string(pkgdir(Dagger)))\"")
+                    @test Dagger._autotune_tree_hash() === nothing
+                finally
+                    popfirst!(LOAD_PATH)
+                end
+            end
         end
         @testset "Fresh-process preferences" begin
             prefs = Dagger.Preferences
