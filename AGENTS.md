@@ -1494,3 +1494,25 @@ this section verbatim). Each entry is one bullet starting with `- `.
     next trial; only the trial's outcome is cut short. A benchmark that keeps
     a cancelled trial's arrays then fails on `collect` with an
     `InterruptException`, which is how the spurious rejections showed up.
+
+134. **"Forget what was learned here" must be an entry, not a deletion, when
+    lookups fall back and loads are lazy.** Autotuning replay tries the
+    longest trained call-path prefix first, and restore runs on first use
+    and keeps only keys absent from the process. A training session that
+    withheld adoption used to delete its paths' entries. That let a choice
+    trained on a shorter prefix take over the path whose own training had
+    just kept the defaults, and, when training was the process's first use,
+    let a later restore bring back the deleted saved choice (with nothing
+    dirty, the exit hook did not save the removal either). An explicit
+    default entry is both a precedence answer and a tombstone. Test the
+    restore half in a fresh process whose first use is training; a test that
+    restores at its start cannot see it.
+
+135. **Precompilation runs `atexit` hooks, so an exit hook must check
+    `jl_generating_output`.** A downstream package's precompile workload that
+    trained wrote `LocalPreferences.toml` from the image build. To test this,
+    precompile a throwaway package into a temporary first depot. Put its
+    implicit-environment directory *last* in `JULIA_LOAD_PATH`: Base resolves
+    a package's dependencies only in the environments up to the one the
+    package was found in, so a package directory placed first cannot see
+    Dagger ("is required but does not seem to be installed").
