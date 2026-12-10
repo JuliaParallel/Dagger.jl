@@ -750,6 +750,82 @@ function _autotune_next_grid!(session, visited)
     end
 end
 
+# The exploration trials, in a function of their own rather than in the
+# closure `autotune` passes to `with`: `autotune` also assigns these results,
+# and a closure capturing a reassigned local boxes it (`Core.Box`), making
+# every use of it dynamically typed.
+function _autotune_explore(session, f, args, setup, teardown, started)
+    config = session.config
+    costs = Float64[]
+    best = Dict{String,Int}()
+    best_values = copy(session.values)
+    best_cost = Inf
+    visited = Set{Tuple{Vararg{Int}}}()
+    # The default configuration's first evaluation, which compiled it.
+    default_first = Inf
+    for trial in 1:config.trials
+        trial > 1 && Float64(time_ns() - started) / 1e9 >= config.seconds && break
+        empty!(session.observed)
+        session.explore = trial > 1
+        if config.strategy == :grid
+            _autotune_next_grid!(session, visited) || break
+        else
+            empty!(session.plan)
+        end
+        # Trial 1 measures the default configuration, without a
+        # deadline. Later evaluations are cut off at `deadline_factor`
+        # times its cost. A configuration's first evaluation also
+        # compiles it, so it is held to the default's first evaluation
+        # (which compiled the default, unless the application had
+        # already run) and is always allowed `compile_allowance`.
+        default_cost = trial == 1 ? Inf : costs[1]
+        deadline = _autotune_deadline(config, default_cost)
+        first_deadline = max(config.compile_allowance,
+            _autotune_deadline(config, max(default_first, default_cost)))
+        evaluations = 0
+        # Discover new sites and compile each configuration untimed.
+        rejected = false
+        for _ in 1:config.warmup
+            measurement = _autotune_evaluate(f, args, setup, teardown,
+                evaluations == 0 ? first_deadline : deadline)
+            trial == 1 && evaluations == 0 && (default_first = measurement)
+            evaluations += 1
+            if !isfinite(measurement)
+                rejected = true
+                break
+            end
+        end
+        measurements = Float64[]
+        if !rejected
+            for _ in 1:config.samples
+                measurement = _autotune_evaluate(f, args, setup, teardown,
+                    evaluations == 0 ? first_deadline : deadline)
+                trial == 1 && evaluations == 0 && (default_first = measurement)
+                evaluations += 1
+                push!(measurements, measurement)
+                if !isfinite(measurement)
+                    rejected = true
+                    break
+                end
+            end
+        end
+        cost = rejected ? Inf : Statistics.median(measurements)
+        push!(costs, cost)
+        # An inactive branch still consumed this proposed combination.
+        # Recording only observed sites would retry that combination
+        # forever and starve the branch which introduces another axis.
+        if config.strategy == :grid
+            push!(visited, Tuple(session.plan[site] for site in session.sites))
+        end
+        if cost < best_cost
+            best_cost = cost
+            best = copy(session.observed)
+            best_values = copy(session.values)
+        end
+    end
+    return costs, best, best_values, best_cost
+end
+
 """
     autotune(f, args...; setup=nothing, teardown=nothing, kwargs...) -> AutotuneResult
 
@@ -833,79 +909,13 @@ function autotune(f, args...; setup=nothing, teardown=nothing,
     session = AutotuneSession(root, rootfile, config, rng, false, String[], Dict{String,Int}(),
         Dict{String,Int}(), Dict{String,Int}(),
         Dict{String,Union{Nothing,Symbol,Tuple{Vararg{Int}}}}(), files, ReentrantLock())
-    costs = Float64[]
-    best = Dict{String,Int}()
-    best_values = copy(session.values)
-    best_cost = Inf
     adopted = false
     confirm_default = confirm_best = NaN
-    visited = Set{Tuple{Vararg{Int}}}()
     started = time_ns()
     Threads.atomic_add!(AUTOTUNE_SESSIONS, 1)
     try
-        with(AUTOTUNE_SESSION => session) do
-            # The default configuration's first evaluation, which compiled it.
-            default_first = Inf
-            for trial in 1:config.trials
-                trial > 1 && Float64(time_ns() - started) / 1e9 >= config.seconds && break
-                empty!(session.observed)
-                session.explore = trial > 1
-                if config.strategy == :grid
-                    _autotune_next_grid!(session, visited) || break
-                else
-                    empty!(session.plan)
-                end
-                # Trial 1 measures the default configuration, without a
-                # deadline. Later evaluations are cut off at `deadline_factor`
-                # times its cost. A configuration's first evaluation also
-                # compiles it, so it is held to the default's first evaluation
-                # (which compiled the default, unless the application had
-                # already run) and is always allowed `compile_allowance`.
-                default_cost = trial == 1 ? Inf : costs[1]
-                deadline = _autotune_deadline(config, default_cost)
-                first_deadline = max(config.compile_allowance,
-                    _autotune_deadline(config, max(default_first, default_cost)))
-                evaluations = 0
-                # Discover new sites and compile each configuration untimed.
-                rejected = false
-                for _ in 1:config.warmup
-                    measurement = _autotune_evaluate(f, args, setup, teardown,
-                        evaluations == 0 ? first_deadline : deadline)
-                    trial == 1 && evaluations == 0 && (default_first = measurement)
-                    evaluations += 1
-                    if !isfinite(measurement)
-                        rejected = true
-                        break
-                    end
-                end
-                measurements = Float64[]
-                if !rejected
-                    for _ in 1:config.samples
-                        measurement = _autotune_evaluate(f, args, setup, teardown,
-                            evaluations == 0 ? first_deadline : deadline)
-                        trial == 1 && evaluations == 0 && (default_first = measurement)
-                        evaluations += 1
-                        push!(measurements, measurement)
-                        if !isfinite(measurement)
-                            rejected = true
-                            break
-                        end
-                    end
-                end
-                cost = rejected ? Inf : Statistics.median(measurements)
-                push!(costs, cost)
-                # An inactive branch still consumed this proposed combination.
-                # Recording only observed sites would retry that combination
-                # forever and starve the branch which introduces another axis.
-                if config.strategy == :grid
-                    push!(visited, Tuple(session.plan[site] for site in session.sites))
-                end
-                if cost < best_cost
-                    best_cost = cost
-                    best = copy(session.observed)
-                    best_values = copy(session.values)
-                end
-            end
+        costs, best, best_values, best_cost = with(AUTOTUNE_SESSION => session) do
+            _autotune_explore(session, f, args, setup, teardown, started)
         end
         # Trial 1 measured the default configuration. A winner replaces it
         # only if it beats it by `margin` in training and again in an
@@ -956,11 +966,11 @@ function autotune(f, args...; setup=nothing, teardown=nothing,
         finally
             unlock(AUTOTUNE_LOCK)
         end
+        return AutotuneResult(costs, best_cost, best, length(session.sites),
+            adopted, confirm_default, confirm_best)
     finally
         Threads.atomic_sub!(AUTOTUNE_SESSIONS, 1)
     end
-    return AutotuneResult(costs, best_cost, best, length(session.sites),
-        adopted, confirm_default, confirm_best)
 end
 
 function _autotune_saved_data()
