@@ -74,6 +74,7 @@ tests = [
     ("Precompilation", "precompile.jl"),
     ("Preferences", "preferences.jl"),
     ("Autodiff - Enzyme", "enzyme.jl"),
+    ("Autodiff - Enzyme (GPU)", "enzyme_gpu.jl"),
     ("Autodiff - DI Backends", "di_backends.jl"),
     #("Fault Tolerance", "fault-tolerance.jl"),
 ]
@@ -90,7 +91,12 @@ if USE_FINCH
         ("Array - LinearAlgebra - Matmul (Finch)", "array/linalg/matmul_finch.jl"),
     ]
 end
-if USE_ENZYME
+if USE_ENZYME && USE_GPU
+    # A GPU job with autodiff enabled: only the GPU autodiff tests.
+    tests = [
+        ("Autodiff - Enzyme (GPU)", "enzyme_gpu.jl"),
+    ]
+elseif USE_ENZYME
     # Only run the autodiff tests in the Enzyme job.
     tests = [
         ("Autodiff - Enzyme", "enzyme.jl"),
@@ -112,7 +118,7 @@ optin_test_names = USE_FINCH ? String[] : String[
 ]
 # Enzyme and the DI backends are likewise heavy, weak dependencies that are
 # only installed on demand (see `optional_packages` below).
-USE_ENZYME || push!(optin_test_names, "enzyme")
+USE_ENZYME || append!(optin_test_names, ["enzyme", "enzyme_gpu"])
 USE_DI_BACKENDS || push!(optin_test_names, "di_backends")
 
 additional_workers::Int = 3
@@ -239,7 +245,7 @@ flush(stderr)
 # Resolve optional dependencies before loading Dagger (and its dependencies) or
 # starting workers. Adding a GPU backend can downgrade LLVM/Atomix; a process
 # that already loaded them cannot switch to the newly resolved versions.
-run_enzyme = "enzyme" in to_test
+run_enzyme = "enzyme" in to_test || "enzyme_gpu" in to_test
 run_di_backends = "di_backends" in to_test
 if USE_GPU || USE_FINCH || run_enzyme || run_di_backends || "extlang/python" in to_test
     using Pkg

@@ -50,14 +50,15 @@ module EnzymeExt
 #     emitted inside a nested `spawn_datadeps` so Datadeps derives the backward
 #     syncdeps for us.
 #
-# Primal availability at backward time (versioned buffers):
-#   Before forwarding a task that writes a buffer, we insert a copy of the
-#   buffer's pre-task state (ordered via syncdeps). At reverse time, walking the
-#   tape in spawn order, any task -- functional or mutating -- that read a
-#   buffer gets the copy taken before the *next* write to it (or the buffer
-#   itself if nothing overwrote it). So every task's VJP sees exactly the
-#   inputs it ran on, including non-differentiable ones (pivots, flags).
-#   Frees issued during the region are deferred until the reverse pass ends.
+# Primal availability at backward time:
+#   The reverse pass re-runs each kernel, so it needs each task's inputs as the
+#   task saw them. Before forwarding a task that writes (a region of) a buffer,
+#   we insert copies of what earlier tasks read of that region (ordered after
+#   those readers) and of what the task itself reads of it (ordered after its
+#   predecessors). Reads never overwritten use the buffer itself. This works the
+#   same for whole chunks and for (overlapping) views of them, and for
+#   non-differentiable inputs (pivots, flags). Frees issued during the region
+#   are deferred until the reverse pass ends.
 #
 # Failure policy: a task Enzyme cannot differentiate raises a `TaskVJPError`.
 # We never substitute a guessed derivative.
@@ -173,14 +174,16 @@ function EnzymeRules.reverse(config::EnzymeRules.RevConfig,
     F, piv = tape
     shadows = (diag_block.dval, map(b -> b.dval, offdiag_blocks)...)
     Abar = _lu_factors_pullback(F, vcat(shadows...))
-    # Forward applied swaps p = 1:npiv in order; undo them in reverse.
-    for p in length(piv):-1:1
-        r = piv[p]
-        r == p && continue
-        for c in axes(Abar, 2)
-            Abar[p, c], Abar[r, c] = Abar[r, c], Abar[p, c]
-        end
+    # Forward applied swaps p = 1:npiv in order, so row `perm[i]` of the input
+    # became row `i`; scatter the rows back. (A gather with an index array, so
+    # this also runs on GPU arrays.)
+    perm = collect(1:size(Abar, 1))
+    for p in eachindex(piv)
+        perm[p], perm[piv[p]] = perm[piv[p]], perm[p]
     end
+    iperm = similar(Abar, Int, length(perm))
+    copyto!(iperm, invperm(perm))
+    Abar = Abar[iperm, :]
     off = 0
     for s in shadows
         s .= view(Abar, off+1:off+size(s, 1), :)
@@ -206,6 +209,97 @@ end
 # (independently-perturbed) stored entries is the relevant triangle of the
 # symmetric sensitivity `S` with off-diagonals doubled. The other triangle is
 # neither read nor written, so its adjoint passes through unchanged.
+# --- LU row swaps ---------------------------------------------------------------
+#
+# `swaprows_panel!` and `swaprows_trail!` exchange rows between two blocks (the
+# same block, when both are the diagonal one) according to the pivots. Enzyme
+# could differentiate the swaps themselves, but on GPU arrays (and under MPI,
+# whose processors wrap `ThreadProc`) the kernels run inside
+# `GPUArraysCore.allowscalar`, which uses `task_local_storage` and has no
+# derivative. A swap is its own adjoint, so the reverse simply undoes the
+# forward's swaps, in reverse order, on the shadows. Row views keep this free of
+# scalar indexing, so it runs on GPU arrays too.
+
+_dval(x::Const) = nothing
+_dval(x) = x.dval
+_row(X::AbstractMatrix, i) = view(X, i, :)
+_row(X::AbstractVector, i) = view(X, i:i)
+
+# Exchange row `i` of `X` with row `j` of `Y` (either may be absent: a constant
+# argument, whose adjoint is zero). Safe when `X === Y`.
+function _swap_rows!(X, i, Y, j)
+    if X !== nothing && Y !== nothing
+        xi = copy(_row(X, i))
+        _row(X, i) .= _row(Y, j)
+        _row(Y, j) .= xi
+    elseif X !== nothing
+        fill!(_row(X, i), zero(eltype(X)))
+    elseif Y !== nothing
+        fill!(_row(Y, j), zero(eltype(Y)))
+    end
+    return
+end
+
+# The swaps (row of `A`, row of `M`) a call applied, in order.
+function _applied_swaps(ipiv, m, mb, ps)
+    piv = Array(ipiv)
+    swaps = Tuple{Int,Int}[]
+    for p in ps
+        q = div(piv[p] - 1, mb) + 1
+        r = (piv[p] - 1) % mb + 1
+        m == q && push!(swaps, (p, r))
+    end
+    return swaps
+end
+
+function _undo_swaps!(A, M, swaps)
+    Abar, Mbar = _dval(A), _dval(M)
+    for (p, r) in Iterators.reverse(swaps)
+        _swap_rows!(Abar, p, Mbar, r)
+    end
+    return
+end
+
+_swap_shadow(config, res, A) =
+    EnzymeRules.needs_shadow(config) && res !== nothing ? _dval(A) : nothing
+
+function EnzymeRules.augmented_primal(config::EnzymeRules.RevConfig,
+        func::Const{typeof(Dagger.swaprows_panel!)}, ::Type{RT},
+        A::Enzyme.Annotation, M::Enzyme.Annotation, ipiv::Const,
+        m::Const, p::Const, mb::Const) where {RT}
+    res = func.val(A.val, M.val, ipiv.val, m.val, p.val, mb.val)
+    swaps = _applied_swaps(ipiv.val, m.val, mb.val, p.val:p.val)
+    primal = EnzymeRules.needs_primal(config) ? res : nothing
+    return EnzymeRules.AugmentedReturn(primal, _swap_shadow(config, res, A), swaps)
+end
+function EnzymeRules.reverse(config::EnzymeRules.RevConfig,
+        func::Const{typeof(Dagger.swaprows_panel!)}, ::Type{RT}, swaps,
+        A::Enzyme.Annotation, M::Enzyme.Annotation, ipiv::Const,
+        m::Const, p::Const, mb::Const) where {RT}
+    _undo_swaps!(A, M, swaps)
+    return (nothing, nothing, nothing, nothing, nothing, nothing)
+end
+
+function EnzymeRules.augmented_primal(config::EnzymeRules.RevConfig,
+        func::Const{typeof(Dagger.swaprows_trail!)}, ::Type{RT},
+        A::Enzyme.Annotation, M::Enzyme.Annotation, ipiv::Const,
+        m::Const, mb::Const) where {RT}
+    res = func.val(A.val, M.val, ipiv.val, m.val, mb.val)
+    swaps = _applied_swaps(ipiv.val, m.val, mb.val, eachindex(ipiv.val))
+    primal = EnzymeRules.needs_primal(config) ? res : nothing
+    return EnzymeRules.AugmentedReturn(primal, _swap_shadow(config, res, A), swaps)
+end
+function EnzymeRules.reverse(config::EnzymeRules.RevConfig,
+        func::Const{typeof(Dagger.swaprows_trail!)}, ::Type{RT}, swaps,
+        A::Enzyme.Annotation, M::Enzyme.Annotation, ipiv::Const,
+        m::Const, mb::Const) where {RT}
+    _undo_swaps!(A, M, swaps)
+    return (nothing, nothing, nothing, nothing, nothing)
+end
+
+_halve_diag!(M) = (view(M, LinearAlgebra.diagind(M)) .*= 1//2; M)
+_copy_diag!(R, S) = (view(R, LinearAlgebra.diagind(R)) .= view(S, LinearAlgebra.diagind(S)); R)
+
 function EnzymeRules.augmented_primal(config::EnzymeRules.RevConfig,
         func::Const{typeof(Dagger.potrf_checked!)},
         ::Type{RT}, uplo::Const, A::Duplicated, info::Const; kwargs...) where {RT}
@@ -220,23 +314,23 @@ function EnzymeRules.reverse(config::EnzymeRules.RevConfig,
         ::Type{RT}, tape, uplo::Const, A::Duplicated, info::Const; kwargs...) where {RT}
     F, ul = tape
     Abar = A.dval
+    # Written with whole-array operations (no scalar indexing), so this also
+    # runs on GPU arrays.
     upper = ul == 'U' || ul == 'u'
     if upper
         U = UpperTriangular(F)
-        Ubar = triu(Abar)
-        M = U * Ubar'
-        P = tril(M) - Diagonal(M) ./ 2          # Φ(U Ūᴴ)
-        S = U \ (P / U')                         # U⁻¹ Φ U⁻ᴴ
+        P = tril(U * triu(Abar)')               # Φ(U Ūᴴ)ᴴ, before halving the diagonal
+        S = U \ (_halve_diag!(P) / U')            # U⁻¹ Φ U⁻ᴴ
         S = (S + S') ./ 2                         # symmetric sensitivity
-        Abar .= triu(2 .* S) .- Diagonal(S) .+ tril(Abar, -1)
+        R = triu(2 .* S)
+        Abar .= _copy_diag!(R, S) .+ tril(Abar, -1)
     else
         L = LowerTriangular(F)
-        Lbar = tril(Abar)
-        M = L' * Lbar
-        P = tril(M) - Diagonal(M) ./ 2          # Φ(Lᴴ L̄)
-        S = (L') \ (P / L)                       # L⁻ᴴ Φ L⁻¹
+        P = tril(L' * tril(Abar))               # Φ(Lᴴ L̄), before halving the diagonal
+        S = (L') \ (_halve_diag!(P) / L)          # L⁻ᴴ Φ L⁻¹
         S = (S + S') ./ 2
-        Abar .= tril(2 .* S) .- Diagonal(S) .+ triu(Abar, 1)
+        R = tril(2 .* S)
+        Abar .= _copy_diag!(R, S) .+ triu(Abar, 1)
     end
     return (nothing, nothing, nothing)
 end
@@ -275,6 +369,54 @@ function Enzyme.EnzymeCore.make_zero(::Type{DT}, seen::IdDict, prev::DT,
     return z
 end
 
+
+# -----------------------------------------------------------------------------
+# Buffer identity
+# -----------------------------------------------------------------------------
+#
+# Adjoints and primal snapshots are tracked per *buffer*. A buffer is identified
+# by a canonical key:
+#   * a `Chunk` by its storage handle, as Datadeps does (`_identity_hash`): the
+#     same data can be referenced by distinct `Chunk` objects across workers (or
+#     ranks), but never by different handles;
+#   * a `ChunkView` by `(key of its chunk, slices)`: a *region* of that buffer;
+#   * a `DTask` by the key of the `Chunk` it produced (only once it finished);
+#   * anything else (host arrays, `Ref`s) by object identity.
+# A key's *base* is the whole buffer it refers to; its *region* is the slices
+# (or `nothing` for the whole buffer).
+
+struct ChunkKey
+    id::UInt
+end
+_akey(x) = x
+_akey(t::Dagger.DTask) = _akey(fetch(t; raw=true))
+_akey(c::Dagger.Chunk) = ChunkKey(Dagger._identity_hash(c))
+_akey(v::Dagger.ChunkView) = (_akey(v.chunk), v.slices)
+
+_basekey(k) = k
+_basekey(k::Tuple{ChunkKey,Tuple}) = k[1]
+_region(k) = nothing
+_region(k::Tuple{ChunkKey,Tuple}) = k[2]
+
+# The whole buffer behind a logical value (for shaping its adjoint).
+_base_value(x) = x
+_base_value(t::Dagger.DTask) = fetch(t; raw=true)
+_base_value(v::Dagger.ChunkView) = v.chunk
+
+# Whether two regions of one buffer overlap (`nothing` is the whole buffer).
+_overlaps(::Nothing, ::Nothing) = true
+_overlaps(::Nothing, _) = true
+_overlaps(_, ::Nothing) = true
+_overlaps(a::Tuple, b::Tuple) = all(map(_slice_overlaps, a, b))
+_slice_overlaps(::Colon, ::Colon) = true
+_slice_overlaps(::Colon, _) = true
+_slice_overlaps(_, ::Colon) = true
+_slice_overlaps(a, b) = !isempty(intersect(a, b))
+
+# Values whose contents can change under us (and so may need a snapshot).
+_is_buffer(::Union{Dagger.Chunk,Dagger.ChunkView,Dagger.DTask,AbstractArray,Base.RefValue}) = true
+_is_buffer(_) = false
+
 # -----------------------------------------------------------------------------
 # The intercepting queue
 # -----------------------------------------------------------------------------
@@ -285,8 +427,7 @@ struct ArgView
     val::Any          # the physical value passed to the task (buffer/DTask/scalar)
     key::Any          # the *logical* identity of the argument: the access's
                       # `alias` when Datadeps recorded one (stable across the
-                      # copies Datadeps makes), else `val`. Canonicalized with
-                      # `_akey` at reverse time.
+                      # copies Datadeps makes), else `val`.
     readdep::Bool
     writedep::Bool
     positional::Bool
@@ -299,10 +440,19 @@ struct TapeEntry
     f::Any
     views::Vector{ArgView}
     task::Dagger.DTask
+    scope::Any
     mutating::Bool
-    # Per view: for each argument the task writes, a `DTask` holding a copy of
-    # that argument's state from just before the task ran; else `nothing`.
-    pre::Vector{Any}
+    # Per view: a `DTask` holding a copy of what the task read, when that was
+    # later overwritten (or, for an argument the task itself writes, its state
+    # just before the task ran); `nothing` means the value is still current.
+    primals::Vector{Any}
+end
+
+# A recorded read whose buffer has not been overwritten (yet).
+struct PendingRead
+    entry::TapeEntry
+    idx::Int
+    region::Any
 end
 
 """
@@ -312,9 +462,12 @@ A transparent record-and-forward task queue: it records every spawned task onto
 the AD tape and forwards it to the queue below for normal, eager execution.
 Constructed and used via `Dagger.spawn_enzyme`.
 
-Before forwarding a task that writes an argument, the queue inserts (ahead of it,
-in the same batch) a task copying that argument's current state, so the reverse
-pass can re-run the kernel on its true inputs. Frees spawned during the region
+The reverse pass re-runs each task's kernel, so it needs every input as the task
+saw it. Before forwarding a task that writes (part of) a buffer, the queue
+inserts, ahead of it in the same batch, copies of that buffer's state: of each
+earlier read of an overlapping region that hasn't been preserved yet (ordered
+after that reader), and of the region the task itself reads and writes (ordered
+after the task's own predecessors). Frees spawned during the region
 (`Dagger.unsafe_free!`, e.g. by Datadeps or `copy_buffered`) are replaced with
 no-ops and replayed once the reverse pass is done, because the reverse pass may
 still read the buffers they free.
@@ -323,12 +476,17 @@ mutable struct EnzymeTaskQueue <: AbstractTaskQueue
     upper_queue::AbstractTaskQueue
     lock::ReentrantLock
     tape::Vector{TapeEntry}
+    # Reads not yet preserved: by base key, plus reads of `DTask`s whose
+    # result (and so key) isn't known yet.
+    pending::IdDict{Any,Vector{PendingRead}}
+    pending_tasks::Vector{PendingRead}
     deferred_frees::Vector{Tuple{Any,Any}}   # (value, scope) of intercepted frees
     adjoints::IdDict{Any,Any}
     seed::Any
 end
 EnzymeTaskQueue(upper, seed) =
-    EnzymeTaskQueue(upper, ReentrantLock(), TapeEntry[], Tuple{Any,Any}[], IdDict{Any,Any}(), seed)
+    EnzymeTaskQueue(upper, ReentrantLock(), TapeEntry[], IdDict{Any,Vector{PendingRead}}(),
+                    PendingRead[], Tuple{Any,Any}[], IdDict{Any,Any}(), seed)
 
 function enqueue!(q::EnzymeTaskQueue, pair::DTaskPair)
     out = DTaskPair[]
@@ -343,6 +501,9 @@ function enqueue!(q::EnzymeTaskQueue, pairs::Vector{DTaskPair})
     enqueue!(q.upper_queue, out)
 end
 
+_task_scope(spec::DTaskSpec) =
+    @something(spec.options.compute_scope, spec.options.scope, Dagger.DefaultScope())
+
 # Record `pair` onto the tape and push what should be forwarded in its place
 # (the pair itself, preceded by any snapshot tasks) onto `out`.
 function _record!(q::EnzymeTaskQueue, pair::DTaskPair, out::Vector{DTaskPair})
@@ -353,18 +514,113 @@ function _record!(q::EnzymeTaskQueue, pair::DTaskPair, out::Vector{DTaskPair})
         return
     end
     views = decode_task(spec)
-    pre = Any[nothing for _ in views]
     mutating = any(v -> v.writedep, views)
-    mutating && snapshot_pre_state!(spec, views, pre, out)
-    push!(q.tape, TapeEntry(f, views, pair.task, mutating, pre))
+    entry = TapeEntry(f, views, pair.task, _task_scope(spec), mutating,
+                      Any[nothing for _ in views])
+    if mutating
+        snaps = Dagger.DTask[]
+        captured = Dagger.LazyTaskQueue()
+        Dagger.with_options(; task_queue=captured) do
+            _preserve_overwritten!(q, entry, spec, snaps)
+        end
+        append!(out, captured.tasks)
+        if spec.options.syncdeps === nothing
+            spec.options.syncdeps = Set{Dagger.ThunkSyncdep}()
+        end
+        for snap in snaps
+            push!(spec.options.syncdeps, Dagger.ThunkSyncdep(snap))
+        end
+    end
+    _register_reads!(q, entry)
+    push!(q.tape, entry)
     push!(out, pair)
+    return
+end
+
+# Reads are filed under their buffer's base key. A `DTask`'s buffer only exists
+# once it has finished, so reads of `DTask`s are filed when the next write
+# arrives, waiting for them then. (Deciding by whether a task happens to be
+# finished already would make the bookkeeping, and so the order of the snapshot
+# tasks we spawn, differ between MPI ranks.) The wait can't deadlock: such
+# reads come from tasks spawned outside Datadeps, which are already submitted.
+function _register_reads!(q::EnzymeTaskQueue, e::TapeEntry)
+    for (i, v) in enumerate(e.views)
+        (v.readdep && !v.writedep && _is_buffer(v.val)) || continue
+        if v.key isa Dagger.DTask
+            push!(q.pending_tasks, PendingRead(e, i, nothing))
+        else
+            _file_read!(q, PendingRead(e, i, nothing), _akey(v.key))
+        end
+    end
+end
+_file_read!(q::EnzymeTaskQueue, r::PendingRead, k) =
+    push!(get!(() -> PendingRead[], q.pending, _basekey(k)),
+          PendingRead(r.entry, r.idx, _region(k)))
+
+# Before `e` overwrites (part of) a buffer, preserve what earlier tasks read of
+# it, and what `e` itself reads of it. Spawned snapshot tasks are pushed onto
+# `snaps`; `e` must wait on them.
+function _preserve_overwritten!(q::EnzymeTaskQueue, e::TapeEntry, spec::DTaskSpec,
+                                snaps::Vector{Dagger.DTask})
+    for r in q.pending_tasks
+        _file_read!(q, r, _akey(r.entry.views[r.idx].key))
+    end
+    empty!(q.pending_tasks)
+
+    written = Tuple{Any,Any}[]   # (base key, region) of each write
+    for v in e.views
+        v.writedep || continue
+        k = _akey(v.key)
+        push!(written, (_basekey(k), _region(k)))
+    end
+    overwrites(base, region) =
+        any(w -> w[1] === base && _overlaps(w[2], region), written)
+
+    # Earlier reads of an overwritten region: copy what the reader saw, after
+    # it ran. Readers of the same value share one copy.
+    shared = IdDict{Any,Dagger.DTask}()
+    for (base, _) in written
+        rs = get(q.pending, base, nothing)
+        rs === nothing && continue
+        keep = PendingRead[]
+        for r in rs
+            if overwrites(base, r.region)
+                v = r.entry.views[r.idx]
+                dedup = _akey(v.val)
+                snap = get!(shared, dedup) do
+                    Dagger.@spawn scope=r.entry.scope syncdeps=Set([Dagger.ThunkSyncdep(r.entry.task)]) tag=Dagger.datadeps_task_tag() _snapshot(v.val)
+                end
+                r.entry.primals[r.idx] = snap
+                push!(snaps, snap)
+            else
+                push!(keep, r)
+            end
+        end
+        q.pending[base] = keep
+    end
+
+    # What `e` itself reads of the buffers it writes: copy after its
+    # predecessors, before it runs. (Write-only arguments need no copy: the
+    # reverse pass only needs their shape.)
+    preds = spec.options.syncdeps === nothing ? Set{Dagger.ThunkSyncdep}() :
+            copy(spec.options.syncdeps)
+    for (i, v) in enumerate(e.views)
+        v.readdep || continue
+        _is_buffer(v.val) || continue
+        if !v.writedep
+            k = _akey(v.key)
+            overwrites(_basekey(k), _region(k)) || continue
+        end
+        e.primals[i] = Dagger.@spawn scope=e.scope syncdeps=copy(preds) tag=Dagger.datadeps_task_tag() _snapshot(v.val)
+        push!(snaps, e.primals[i])
+    end
     return
 end
 
 _deferred_free(_...) = nothing
 function _defer_free!(q::EnzymeTaskQueue, pair::DTaskPair, out::Vector{DTaskPair})
     spec = pair.spec
-    scope = @something(spec.options.compute_scope, spec.options.scope, Dagger.DefaultScope())
+    scope = _task_scope(spec)
     for idx in 2:length(spec.fargs)
         push!(q.deferred_frees, (value(spec.fargs[idx]), scope))
     end
@@ -373,31 +629,6 @@ function _defer_free!(q::EnzymeTaskQueue, pair::DTaskPair, out::Vector{DTaskPair
     return
 end
 
-# Spawn (without submitting) one copy task per argument the task writes,
-# capturing its pre-task state: each copy waits on the task's predecessors, and
-# the task waits on the copies. The copies go ahead of the task in `out`, so they
-# are submitted after any predecessors in the same batch.
-function snapshot_pre_state!(spec::DTaskSpec, views::Vector{ArgView}, pre::Vector{Any},
-                             out::Vector{DTaskPair})
-    scope = @something(spec.options.compute_scope, spec.options.scope, Dagger.DefaultScope())
-    preds = spec.options.syncdeps === nothing ? Set{Dagger.ThunkSyncdep}() :
-            copy(spec.options.syncdeps)
-    captured = Dagger.LazyTaskQueue()
-    Dagger.with_options(; task_queue=captured) do
-        for (i, v) in enumerate(views)
-            v.writedep || continue
-            pre[i] = Dagger.@spawn scope=scope syncdeps=copy(preds) _snapshot(v.val)
-        end
-    end
-    append!(out, captured.tasks)
-    if spec.options.syncdeps === nothing
-        spec.options.syncdeps = Set{Dagger.ThunkSyncdep}()
-    end
-    for snap in pre
-        snap === nothing || push!(spec.options.syncdeps, Dagger.ThunkSyncdep(snap))
-    end
-    return
-end
 _snapshot(x::AbstractArray) = copy(x)
 _snapshot(x::Base.RefValue) = Ref(x[])
 _snapshot(x) = deepcopy(x)
@@ -405,6 +636,37 @@ _snapshot(x) = deepcopy(x)
 # -----------------------------------------------------------------------------
 # Region entry point
 # -----------------------------------------------------------------------------
+
+# --- Where the reverse pass runs ----------------------------------------------
+#
+# Reverse tasks run on CPU threads. Enzyme can't yet reliably differentiate
+# device kernels (CUDA broadcasts inside kernel launches, vendor BLAS/LAPACK,
+# which its built-in BLAS rules would hand to host BLAS with device pointers,
+# KernelAbstractions kernels, ...), while every Dagger tile kernel also has a
+# host method. So when the compute scope includes GPUs, the reverse pass runs on
+# the CPU threads of the GPUs' workers: Dagger moves the primals and adjoints
+# there, kernels that consult `task_processor()` take their host paths, and
+# Datadeps copies updated adjoints back. The finished gradient is moved to the
+# input's devices (`gradient_darray`). The forward pass is unaffected.
+_inner_proc(p) = hasproperty(p, :innerProc) ? _inner_proc(p.innerProc) : p
+_is_host_proc(p) = _inner_proc(p) isa Dagger.ThreadProc
+
+# The scope for the reverse pass, or `nothing` to keep the current one.
+function _reverse_scope()
+    procs = collect(Dagger.compatible_processors(Dagger.get_compute_scope()))
+    all(_is_host_proc, procs) && return nothing
+    # TODO: MPI wraps processors (`MPIProcessor`); building a rank-uniform
+    # host scope for MPI x GPU isn't supported yet, so keep the scope there.
+    any(p -> _inner_proc(p) !== p, procs) && return nothing
+    host = Dagger.AbstractScope[]
+    for p in procs
+        hosts = _is_host_proc(p) ? (p,) : Dagger.get_processors(Dagger.get_parent(p))
+        for h in hosts
+            h isa Dagger.ThreadProc && push!(host, Dagger.ExactScope(h))
+        end
+    end
+    return Dagger.UnionScope(unique(host)...)
+end
 
 # All reverse-pass tasks have finished when this returns.
 function Dagger.spawn_enzyme(f; seed=nothing)
@@ -420,8 +682,15 @@ function Dagger.spawn_enzyme(f; seed=nothing)
 
     # Reverse pass, then the frees the forward pass asked for.
     try
+        rscope = _reverse_scope()
         Dagger.wait_all(; check_errors=true) do
-            build_reverse!(q, primal)
+            if rscope === nothing
+                build_reverse!(q, primal)
+            else
+                Dagger.with_options(; scope=rscope, compute_scope=rscope) do
+                    build_reverse!(q, primal)
+                end
+            end
         end
     finally
         for (val, scope) in q.deferred_frees
@@ -448,13 +717,25 @@ function decode_task(spec::DTaskSpec)
         val = value(arg)
         acc = arg_access(spec.options, arg.pos)
         if acc !== nothing
-            rd, wr, key = acc.readdep, acc.writedep, acc.alias
+            rd, wr, key = acc.readdep, acc.writedep, _unwrap_view(acc.alias)
         else
             rd, wr, key = true, false, val
         end
         push!(views, ArgView(arg.pos, val, key, rd, wr, ispositional(arg)))
     end
     return views
+end
+
+# Outside uniform (MPI) execution, Datadeps wraps a `ChunkView` argument in a
+# `Chunk` of its own (`datadeps_arg_wrap`), created on the spawning process.
+# Key the argument by the view itself (a region of the underlying chunk), not by
+# that wrapper.
+_unwrap_view(x) = x
+function _unwrap_view(c::Dagger.Chunk)
+    Dagger.chunktype(c) <: Dagger.ChunkView || return c
+    h = c.handle
+    h isa Dagger.DRef && h.owner == Dagger.myid() || return c
+    return Dagger.MemPool.poolget(h)
 end
 
 # -----------------------------------------------------------------------------
@@ -469,6 +750,7 @@ is_active_type(::Type) = false
 
 _value_type(x::Dagger.DTask) = Dagger.chunktype(x)
 _value_type(x::Dagger.Chunk) = Dagger.chunktype(x)
+_value_type(x::Dagger.ChunkView) = Dagger.chunktype(x.chunk)
 _value_type(x) = typeof(x)
 
 is_active_concrete(::AbstractFloat) = true
@@ -495,61 +777,29 @@ _materialize(t::Dagger.DTask) = fetch(t)
 _materialize(c::Dagger.Chunk) = fetch(c)
 
 # -----------------------------------------------------------------------------
-# Adjoint map and buffer identity
+# Adjoint map
 # -----------------------------------------------------------------------------
-
-# Canonical identity of a value. Functional edges reference their producing
-# `DTask`, while Datadeps-recorded aliases (and stored chunks) reference the
-# `Chunk` behind it; mapping a `DTask` to its `Chunk` makes the two agree, so a
-# functional reduction of a mutated buffer (e.g. `sum(lu(x).factors)`) connects
-# to the tasks that wrote it. Only valid once the forward pass has finished.
 #
-# A `Chunk` is identified by its storage handle, not by object identity: across
-# workers the same data can be referenced by distinct `Chunk` (and `DRef`)
-# objects, as Datadeps also assumes (see `_identity_hash(::Chunk)`).
-_akey(x) = x
-_akey(t::Dagger.DTask) = _akey(fetch(t; raw=true))
-_akey(c::Dagger.Chunk) = ChunkKey(_handle_key(c.handle))
-_akey(v::Dagger.ChunkView) = (_akey(v.chunk), v.slices)
-struct ChunkKey{H}
-    handle::H
-end
-_handle_key(h::Dagger.DRef) = (h.owner, h.id)
-_handle_key(h) = h
+# `q.adjoints` maps a base key to the adjoint of that whole buffer (or, for a
+# task output only ever used functionally, of that value). When the reverse
+# pass runs inside a Datadeps region, adjoints of buffers are allocated up front
+# (`q.shadowed`) and updated in place, through views for regions; otherwise
+# contributions are summed functionally.
 
-# Datadeps tracks overlapping sub-chunk accesses (`ChunkView`s) by memory
-# overlap; the adjoint map tracks whole objects. Mixing different views of one
-# chunk (or a view and the whole chunk) would silently split its adjoint, so
-# refuse it instead.
-function _check_views(keys)
-    seen = IdDict{Any,Any}()
-    for k in keys
-        k isa Tuple{ChunkKey,Any} || continue
-        c, slices = k
-        prev = get!(seen, c, slices)
-        prev == slices || throw(ArgumentError(
-            "Enzyme AD over Dagger does not support differentiating through different " *
-            "views of the same chunk"))
-    end
-    for k in keys
-        k isa ChunkKey && haskey(seen, k) && throw(ArgumentError(
-            "Enzyme AD over Dagger does not support differentiating through both a " *
-            "chunk and a view of it"))
-    end
-end
+_add(a, b) = a .+ _same_device(a, b)
+_addto!(a, b) = (a .+= _same_device(a, b); nothing)
 
-# Accumulate `contrib` into the adjoint of `key` (`+=`), allocating on first
-# contribution (a value used by several tasks sums their contributions).
-function _accumulate!(q::EnzymeTaskQueue, key, contrib)
-    if haskey(q.adjoints, key)
-        prev = q.adjoints[key]
-        q.adjoints[key] = Dagger.@spawn _add(prev, contrib)
-    else
-        q.adjoints[key] = contrib
-    end
-    return
+# Adjoint contributions and seeds are passed between tasks as plain values, so
+# Dagger doesn't move them to the device the receiving task runs on. Bring an
+# array onto the same kind of storage as `like` (e.g. host -> GPU) before
+# combining them.
+_storage_root(x::AbstractArray) = (p = parent(x); p === x ? x : _storage_root(p))
+_same_device(like, x) = x
+
+function _same_device(like::AbstractArray, x::AbstractArray)
+    Base.typename(typeof(_storage_root(like))) === Base.typename(typeof(_storage_root(x))) && return x
+    return copyto!(similar(like, eltype(x), size(x)), x)
 end
-_add(a, b) = a .+ b
 
 # Output-adjoint seeding.
 _one_like(x::AbstractFloat) = one(x)
@@ -563,13 +813,12 @@ _seed_like(seed, out) = seed
 # Reverse-pass construction
 # -----------------------------------------------------------------------------
 
-# The tape, resolved for the reverse pass: entries in program (spawn) order,
-# each argument's canonical key, and for each written buffer the pre-state
-# snapshots in program order.
+# The tape, ready for the reverse pass: entries in program (spawn) order, and
+# each argument's canonical key.
 struct ResolvedTape
     entries::Vector{TapeEntry}
     keys::Vector{Vector{Any}}
-    writers::IdDict{Any,Vector{Tuple{UInt,Any}}}
+    in_region::Bool
 end
 
 function resolve_tape(q::EnzymeTaskQueue)
@@ -578,62 +827,91 @@ function resolve_tape(q::EnzymeTaskQueue)
     # per-partition) order.
     entries = sort(q.tape; by = e -> e.task.uid)
     keys = [Any[_akey(v.key) for v in e.views] for e in entries]
-    _check_views(Iterators.flatten(keys))
-    writers = IdDict{Any,Vector{Tuple{UInt,Any}}}()
-    for (e, ks) in zip(entries, keys), (i, v) in enumerate(e.views)
-        v.writedep || continue
-        push!(get!(() -> Tuple{UInt,Any}[], writers, ks[i]), (e.task.uid, e.pre[i]))
-    end
-    return ResolvedTape(entries, keys, writers)
+    # Mutating tasks and regions of buffers need Datadeps to order the reverse
+    # tasks updating their adjoints in place.
+    in_region = any(e -> e.mutating, entries) ||
+                any(ks -> any(k -> _region(k) !== nothing, ks), keys)
+    return ResolvedTape(entries, keys, in_region)
 end
 
-# The value argument `i` of `e` held when `e` ran: the snapshot taken before
-# the next task (in program order) that overwrote it, or its current value if
-# nothing did. A task that writes the argument itself saw its own snapshot.
-function primal_of(rt::ResolvedTape, e::TapeEntry, ks::Vector{Any}, i::Int)
-    v = e.views[i]
-    v.writedep && return e.pre[i]
-    ws = get(rt.writers, ks[i], nothing)
-    ws === nothing && return v.val
-    for (uid, snap) in ws
-        uid > e.task.uid && return snap
-    end
-    return v.val
-end
+# The value argument `i` of `e` held when `e` ran.
+primal_of(e::TapeEntry, i::Int) = something(e.primals[i], e.views[i].val)
 
 function build_reverse!(q::EnzymeTaskQueue, primal)
     rt = resolve_tape(q)
     seed_outputs!(q, rt, primal)
 
-    # Functional VJPs use plain spawns; mutating VJPs are emitted inside a
-    # Datadeps region so Datadeps orders them (and everything reading or
-    # accumulating into their adjoint buffers) for us.
-    #
-    # N.B. The region uses the flat planner: the adjoint buffers are created by
-    # tasks inside the region and then mutated (`InOut`), and the hierarchical
-    # planner orders that pattern incorrectly across workers (wrong results,
-    # no error), which made e.g. `x \ b` and `qr` gradients wrong under
-    # multiprocessing.
-    if any(e -> e.mutating, rt.entries)
+    if rt.in_region
+        shadowed = allocate_buffer_adjoints!(q, rt)
+        # N.B. The flat planner: the hierarchical one has mis-ordered tasks
+        # that mutate buffers created inside the same region. All in-place
+        # targets here are allocated before the region, which avoids that
+        # pattern, but the flat planner is also the conservative choice for
+        # the long chains of in-place accumulation the reverse pass emits.
         Dagger.spawn_datadeps(; hierarchical=false) do
-            _reverse_walk!(q, rt)
+            _reverse_walk!(q, rt, shadowed)
         end
     else
-        _reverse_walk!(q, rt)
+        _reverse_walk!(q, rt, nothing)
     end
     return q.adjoints
 end
 
-function _reverse_walk!(q::EnzymeTaskQueue, rt::ResolvedTape)
+# Allocate the adjoint of every differentiable buffer the tape reads or writes
+# (whole buffers, even when only regions are accessed), starting from its seed
+# if it has one, so the reverse tasks can update it in place. Returns the set
+# of base keys allocated this way.
+function allocate_buffer_adjoints!(q::EnzymeTaskQueue, rt::ResolvedTape)
+    shadowed = Base.IdSet{Any}()
+    for (e, ks) in zip(rt.entries, rt.keys), (i, v) in enumerate(e.views)
+        v.positional || continue
+        (e.mutating || _region(ks[i]) !== nothing) || continue
+        _is_buffer(v.val) && is_active_value(v.val) || continue
+        base = _basekey(ks[i])
+        base in shadowed && continue
+        adj = get(q.adjoints, base, nothing)
+        if adj === nothing
+            adj = Dagger.@spawn make_zero_buffer(_base_value(v.key))
+        end
+        # A `Chunk`, so it can be viewed and tracked by Datadeps.
+        q.adjoints[base] = adj isa Dagger.DTask ? fetch(adj; raw=true) : adj
+        push!(shadowed, base)
+    end
+    return shadowed
+end
+make_zero_buffer(x) = Enzyme.make_zero(x)
+
+# The adjoint of key `k` as an argument: the buffer's adjoint, or a view of it.
+function _adjoint_arg(q::EnzymeTaskQueue, k)
+    adj = q.adjoints[_basekey(k)]
+    region = _region(k)
+    return region === nothing ? adj : view(adj, region...)
+end
+
+# Accumulate `contrib` into the adjoint of `key` (`+=`).
+function _accumulate!(q::EnzymeTaskQueue, shadowed, key, contrib)
+    base = _basekey(key)
+    if shadowed !== nothing && base in shadowed
+        Dagger.@spawn _addto!(InOut(_adjoint_arg(q, key)), In(contrib))
+    elseif haskey(q.adjoints, base)
+        prev = q.adjoints[base]
+        q.adjoints[base] = Dagger.@spawn _add(prev, contrib)
+    else
+        q.adjoints[base] = contrib
+    end
+    return
+end
+
+function _reverse_walk!(q::EnzymeTaskQueue, rt::ResolvedTape, shadowed)
     for idx in reverse(eachindex(rt.entries))
         e = rt.entries[idx]
         ks = rt.keys[idx]
         if e.mutating
-            emit_mutating_vjp!(q, rt, e, ks)
+            emit_mutating_vjp!(q, e, ks)
         else
             ybar = get(q.adjoints, _akey(e.task), nothing)
             ybar === nothing && continue   # no adjoint flows back through it
-            emit_functional_vjp!(q, rt, e, ks, ybar)
+            emit_functional_vjp!(q, shadowed, e, ks, ybar)
         end
     end
 end
@@ -678,9 +956,10 @@ function seed_buffer(val, seed, mask)
     s = _seed_like(seed, val)
     if mask !== nothing
         kind, rows, cols = mask
-        for (j, c) in enumerate(cols), (i, r) in enumerate(rows)
-            _in_mask(kind, r, c) || (s[i, j] = zero(eltype(s)))
-        end
+        # Built on the host and copied over, so this also works for GPU arrays.
+        m = similar(s)
+        copyto!(m, [eltype(s)(_in_mask(kind, r, c)) for r in rows, c in cols])
+        s .*= m
     end
     return s
 end
@@ -699,7 +978,7 @@ function seed_outputs!(q::EnzymeTaskQueue, rt::ResolvedTape, primal)
     if primal isa Number
         consumed = Base.IdSet{Any}()
         for ks in rt.keys, k in ks
-            push!(consumed, k)
+            push!(consumed, _basekey(k))
         end
         for e in rt.entries
             e.mutating && continue
@@ -722,14 +1001,14 @@ end
 # For `y = f(a, b, ...)` with no mutation: accumulate `argᵢ̄ += VJP_f(args, ȳ)`
 # into each active input's adjoint. A single backward task runs the local Enzyme
 # reverse VJP over all active inputs at once and returns their contributions.
-function emit_functional_vjp!(q::EnzymeTaskQueue, rt::ResolvedTape, e::TapeEntry,
+function emit_functional_vjp!(q::EnzymeTaskQueue, shadowed, e::TapeEntry,
                               ks::Vector{Any}, ybar)
     posvals = Any[]
     poskeys = Any[]
     kwpairs = Pair{Symbol,Any}[]
     for (i, v) in enumerate(e.views)
         if v.positional
-            push!(posvals, primal_of(rt, e, ks, i))
+            push!(posvals, primal_of(e, i))
             push!(poskeys, ks[i])
         else
             push!(kwpairs, pos_kw(v.pos) => v.val)
@@ -740,10 +1019,10 @@ function emit_functional_vjp!(q::EnzymeTaskQueue, rt::ResolvedTape, e::TapeEntry
     active = Tuple(is_active_value(v) for v in posvals)
     any(active) || return
 
-    contrib = Dagger.@spawn functional_vjp_kernel(e.f, kw, active, ybar, posvals...)
+    contrib = Dagger.@spawn functional_vjp_kernel(Dagger.host_function(e.f), kw, active, ybar, posvals...)
     for i in 1:length(posvals)
         active[i] || continue
-        _accumulate!(q, poskeys[i], Dagger.@spawn _get_contrib(contrib, i))
+        _accumulate!(q, shadowed, poskeys[i], Dagger.@spawn _get_contrib(contrib, i))
     end
     return
 end
@@ -811,7 +1090,7 @@ function functional_vjp_kernel(f, kw::NamedTuple, active::Tuple, ybar, prim_args
         else
             y = g(prim_args...)
             ybuf = y isa AbstractArray ? copy(y) : [y]
-            ybar_buf = ybar isa AbstractArray ? copy(ybar) : fill(convert(eltype(ybuf), ybar), size(ybuf))
+            ybar_buf = ybar isa AbstractArray ? copy(_same_device(ybuf, ybar)) : fill!(similar(ybuf), ybar)
             ginplace! = (out, a...) -> (out .= g(a...); nothing)
             ret = Enzyme.autodiff(REVERSE_RA, Enzyme.Const(ginplace!), Enzyme.Const,
                                   Enzyme.Duplicated(ybuf, ybar_buf), annots...)[1]
@@ -828,21 +1107,13 @@ end
 
 # --- Mutating / aliasing path ------------------------------------------------
 #
-# Adjoints live on the buffers (keyed by logical buffer identity). Walking the
-# tape in reverse, each kernel's reverse VJP runs over
-# `Duplicated(primal, shadow)` arguments, inside the `spawn_datadeps` region
-# opened by `build_reverse!`. Enzyme re-runs the kernel's forward on the
-# primals, so arguments the kernel writes are copied first (inside the VJP
-# task): their snapshots are shared with the VJPs of earlier readers.
+# Adjoints live on the buffers. Walking the tape in reverse, each kernel's
+# reverse VJP runs over `Duplicated(primal, adjoint)` arguments, inside the
+# `spawn_datadeps` region opened by `build_reverse!`. Enzyme re-runs the
+# kernel's forward on the primals, so arguments the kernel writes are copied
+# first (inside the VJP task): their snapshots may be shared with other VJPs.
 
-function get_buffer_adjoint!(q::EnzymeTaskQueue, key, val)
-    return get!(q.adjoints, key) do
-        Dagger.@spawn make_zero_buffer(val)
-    end
-end
-make_zero_buffer(x) = Enzyme.make_zero(x)
-
-function emit_mutating_vjp!(q::EnzymeTaskQueue, rt::ResolvedTape, e::TapeEntry, ks::Vector{Any})
+function emit_mutating_vjp!(q::EnzymeTaskQueue, e::TapeEntry, ks::Vector{Any})
     # Keyword arguments (e.g. `check` for `generic_lufact!`) are passed through
     # as constants; we keep them as kwargs so custom rules that dispatch on the
     # kwarg form still fire.
@@ -855,33 +1126,51 @@ function emit_mutating_vjp!(q::EnzymeTaskQueue, rt::ResolvedTape, e::TapeEntry, 
             push!(kwpairs, pos_kw(v.pos) => v.val)
             continue
         end
-        push!(bw_args, Dagger.In(primal_of(rt, e, ks, i)))
+        push!(bw_args, Dagger.In(primal_of(e, i)))
         push!(written, v.writedep)
-        if is_active_value(v.val)
-            push!(bw_args, Dagger.InOut(get_buffer_adjoint!(q, ks[i], v.val)))
+        if _is_buffer(v.val) && is_active_value(v.val)
+            push!(bw_args, Dagger.InOut(_adjoint_arg(q, ks[i])))
             push!(access, :dup)
         else
             push!(access, :const)
         end
     end
-    # Nothing differentiable (e.g. a permutation update): no adjoint to move.
-    any(==(:dup), access) || return
-    Dagger.@spawn enzyme_vjp_mutating!(e.f, NamedTuple(kwpairs), Tuple(access), Tuple(written), bw_args...)
+    # A task that writes nothing differentiable (e.g. a pivot search, which
+    # writes only integer pivots) has no derivative: nothing it computed
+    # carries an adjoint back to its inputs.
+    any(j -> access[j] === :dup && written[j], eachindex(access)) || return
+    # Reverse tasks run on CPU threads (`_reverse_scope`), so undo any swap
+    # of a host function for a vendor GPU one made when the forward task was
+    # placed on a GPU.
+    Dagger.@spawn enzyme_vjp_mutating!(Dagger.host_function(e.f), NamedTuple(kwpairs), Tuple(access), Tuple(written), bw_args...)
     return
 end
 
 # Local node: reverse-mode VJP of a mutating kernel `f` over concrete buffers.
 # `access` tags each positional arg as `:const` or `:dup`; `args` holds, per
-# original arg, `(primal,)` for `:const` and `(primal, shadow)` for `:dup`.
+# original arg, `(primal,)` for `:const` and `(primal, adjoint)` for `:dup`.
 function enzyme_vjp_mutating!(f, kw::NamedTuple, access::Tuple, written::Tuple, args...)
     annotated = Any[]
+    # Enzyme needs a primal and its shadow to have the same type. They differ
+    # when a task used a view of a buffer: its primal is then a copy of what
+    # the view held (a plain array), while its adjoint is the matching view of
+    # the buffer's adjoint. Such adjoints go through a temporary of the
+    # primal's type, written back afterwards. (One temporary per adjoint, so
+    # an adjoint passed twice stays shared.)
+    staged = IdDict{Any,Any}()
     k = 1
     for (j, a) in enumerate(access)
         primal = written[j] ? _snapshot(args[k]) : args[k]
         if a === :const
             push!(annotated, Enzyme.Const(primal)); k += 1
         else
-            push!(annotated, Enzyme.Duplicated(primal, args[k+1])); k += 2
+            shadow = args[k+1]
+            if typeof(shadow) !== typeof(primal)
+                shadow = get!(staged, shadow) do
+                    copyto!(similar(primal), shadow)
+                end
+            end
+            push!(annotated, Enzyme.Duplicated(primal, shadow)); k += 2
         end
     end
     g = isempty(kw) ? f : ((a...) -> f(a...; kw...))
@@ -889,6 +1178,9 @@ function enzyme_vjp_mutating!(f, kw::NamedTuple, access::Tuple, written::Tuple, 
         Enzyme.autodiff(REVERSE_RA, Enzyme.Const(g), Enzyme.Const, annotated...)
     catch err
         throw(TaskVJPError(f, err))
+    end
+    for (shadow, tmp) in staged
+        copyto!(shadow, tmp)
     end
     return nothing
 end
@@ -906,10 +1198,23 @@ function gradient_darray(A::DArrayLike, adjoints::IdDict)
     newchunks = similar(cs, Any)
     for i in eachindex(cs)
         adj = get(adjoints, _akey(cs[i]), nothing)
-        newchunks[i] = adj !== nothing ? adj : Dagger.@spawn _zeros_chunk(T, size(dcs[i]))
+        proc = _chunk_processor(cs[i])
+        if proc === nothing || _is_host_proc(proc)
+            newchunks[i] = adj !== nothing ? adj : Dagger.@spawn make_zero_buffer(cs[i])
+        else
+            # The reverse pass ran on the host (`_reverse_scope`); put the
+            # gradient where the input lives.
+            scope = Dagger.ExactScope(proc)
+            newchunks[i] = adj !== nothing ? (Dagger.@spawn scope=scope copy(adj)) :
+                                             (Dagger.@spawn scope=scope make_zero_buffer(cs[i]))
+        end
     end
     return Dagger.DArray(T, Dagger.domain(A), dcs, newchunks, A.partitioning, A.concat)
 end
+
+_chunk_processor(c::Dagger.Chunk) = c.processor
+_chunk_processor(t::Dagger.DTask) = _chunk_processor(fetch(t; raw=true))
+_chunk_processor(_) = nothing
 
 """
     value_and_gradient(f, AutoEnzyme(), x::DArray) -> (value, gradient::DArray)
