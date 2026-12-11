@@ -209,9 +209,12 @@ decision identity. REPL and other source-less definitions can be trained in
 memory but are not saved. Changes outside the observed call path are not a
 general dependency analysis; retrain when application behavior changes.
 
-Preferences can also configure defaults or disable automatic restore. The
-configuration is read when Dagger loads; an invalid entry is ignored with a
-warning, and the remaining entries still apply:
+Preferences can also configure defaults or disable automatic restore. With
+`autotune_restore = false`, saved choices are not applied, but saving keeps
+those that the process did not learn itself, so turning restore off for one
+run does not erase earlier results. The configuration is read when Dagger
+loads; an invalid entry is ignored with a warning, and the remaining entries
+still apply:
 
 ```toml
 [Dagger]

@@ -877,6 +877,11 @@ end
                     x === WANT || throw(Dagger.AutotuneFailure())
                     return x
                 end
+                function other()
+                    x = Dagger.autotune_decide((:bad, :good))
+                    x === :good || throw(Dagger.AutotuneFailure())
+                    return x
+                end
                 if mode in ("train", "train-exit")
                     Dagger.autotune(application; strategy=:grid, trials=2, samples=1, warmup=0)
                     # "train-exit" relies on the exit hook to save.
@@ -890,6 +895,10 @@ end
                     Dagger.autotune!(true)
                     @assert application() === :bad
                     Dagger.autotune!(false)
+                elseif mode == "train-other"
+                    # Saved at exit, with restore off ("fallback" checks that
+                    # restore off does not apply saved choices).
+                    Dagger.autotune(other; strategy=:grid, trials=2, samples=1, warmup=0)
                 elseif mode == "replay"
                     Dagger.autotune!(true)
                     @assert application() === :good
@@ -970,6 +979,13 @@ end
                 entries = saved_data(target)["entries"]
                 @test !isempty(entries) && all(e -> e["index"] == 1, values(entries))
                 @test run_mode("fallback")
+                # With restore off, saving keeps the saved choices that this
+                # process did not learn (here, `application`'s default entry).
+                prefs.set_preferences!(target, "Dagger", "autotune_restore" => false; force=true)
+                @test run_mode("train-other")
+                prefs.set_preferences!(target, "Dagger", "autotune_restore" => true; force=true)
+                entries = saved_data(target)["entries"]
+                @test sort!([e["index"] for e in values(entries)]) == [1, 2]
                 # An invalid configuration entry is ignored with a warning;
                 # it neither fails `using Dagger` nor discards valid entries.
                 prefs.set_preferences!(target, "Dagger", "autotune_config" => Dict(

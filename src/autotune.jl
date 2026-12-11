@@ -1114,7 +1114,9 @@ local preference. Also called on Julia exit when training changed the data,
 except in a process that is precompiling (e.g. a package's precompile workload).
 Saved choices are restored on first use (enabling replay, a replayed
 decision, or saving) unless `autotune_restore=false`; choices learned in the
-current process take precedence over restored ones. A changed Dagger version
+current process take precedence over restored ones. With
+`autotune_restore=false`, saving still keeps the saved choices this process
+did not learn. A changed Dagger version
 or installed tree, or changed application source on a trained path,
 invalidates saved choices.
 """
@@ -1126,10 +1128,34 @@ function autotune_save!()
         return nothing
     end
     lock(AUTOTUNE_LOCK) do
-        Preferences.set_preferences!(@__MODULE__, "autotune_data" => _autotune_saved_data(); force=true)
+        data = _autotune_saved_data()
+        # `autotune_restore=false` means "do not apply saved choices in this
+        # process", not "erase them". Nothing was restored to merge above, so
+        # keep the saved entries this process did not learn, as they are.
+        if !Preferences.load_preference(@__MODULE__, "autotune_restore", true)
+            _autotune_keep_saved!(data, Preferences.load_preference(@__MODULE__, "autotune_data", nothing))
+        end
+        Preferences.set_preferences!(@__MODULE__, "autotune_data" => data; force=true)
         AUTOTUNE_DIRTY[] = false
     end
     return nothing
+end
+
+# Add `saved`'s entries to `data` where this process has no choice of its own.
+# Saved data in another format or from another Dagger would not be restored
+# by any process running this code, so it is not kept either.
+function _autotune_keep_saved!(data, saved)
+    saved isa AbstractDict || return data
+    get(saved, "version", 0) == AUTOTUNE_DATA_VERSION || return data
+    get(saved, "code", "") == data["code"] || return data
+    entries = data["entries"]
+    saved_entries = get(saved, "entries", nothing)
+    saved_entries isa AbstractDict || return data
+    for (site, entry) in saved_entries
+        (haskey(entries, site) || haskey(AUTOTUNE_CHOICES, site)) && continue
+        entries[site] = entry
+    end
+    return data
 end
 
 function _autotune_atexit()
