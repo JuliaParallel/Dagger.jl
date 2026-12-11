@@ -340,6 +340,7 @@ for lib in [BLAS, LAPACK]
             fn = getproperty(lib, name)
             mklfn = getproperty(oneAPI.oneMKL, name)
             @eval Dagger.move(from_proc::CPUProc, to_proc::oneArrayDeviceProc, ::$(typeof(fn))) = $mklfn
+            @eval Dagger.host_function(::$(typeof(mklfn))) = $fn
         end
     end
 end

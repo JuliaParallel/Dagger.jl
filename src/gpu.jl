@@ -3,6 +3,17 @@ export CuArrayDeviceProc, ROCArrayDeviceProc, oneArrayDeviceProc, MtlArrayDevice
 const CPUProc = Union{OSProc, ThreadProc}
 
 """
+    host_function(f) -> Function
+
+The host (CPU) function that `f` replaced, when moving a task to a GPU swapped a
+host function for a vendor one (e.g. `LinearAlgebra.BLAS.gemm!` becomes cuBLAS's
+`gemm!`; see the BLAS/LAPACK `move` methods in the GPU extensions), or `f`
+itself otherwise. Used to re-run a task's work on the host, as the Enzyme
+reverse pass does.
+"""
+host_function(f) = f
+
+"""
     Kernel{F}
 
 A type that wraps a KernelAbstractions kernel function. Can be passed to
