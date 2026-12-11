@@ -1517,3 +1517,21 @@ this section verbatim). Each entry is one bullet starting with `- `.
     a package's dependencies only in the environments up to the one the
     package was found in, so a package directory placed first cannot see
     Dagger ("is required but does not seem to be installed").
+
+136. **A gracefully cancelled `DTask` is finished before its body is.**
+    Graceful `cancel!` posts an `InterruptException` result at once, so
+    `wait`/`fetch` on the `DTask` return while an already-running body keeps
+    going and keeps its processor busy. To wait for the body itself, poll
+    the processor state: `DoTaskSpec` removes the thunk id from
+    `istate.tasks` when the body returns. Do not wait on the `Task` stored
+    there: it may come from a reusable pool and outlive the body. Autotuning
+    measured the next trial alongside a cut-off trial's leftovers until it
+    waited this way.
+
+137. **Julia names every relative source file `./name` in stack frames.**
+    Base's files (`./boot.jl`), and also `./REPL[1]`, `./none` (`-e`) and
+    `include_string` names, share the prefix, while `Method.file` has none
+    (`REPL[1]`). Inlined frames carry no module, so "starts with `./`" is
+    not a Base test: it silently dropped every small REPL-defined entry
+    point. Check the name against Base's source directory instead, and
+    normalize before comparing a method's file with a frame's.
