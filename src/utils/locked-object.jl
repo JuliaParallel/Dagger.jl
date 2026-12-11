@@ -34,6 +34,29 @@ macro safe_lock1(l, o, ex)
         end
     end
 end
+# Take a `ReentrantLock` after a bounded spin on `trylock`, then park as usual. The scheduler's
+# critical sections last 5-30 us, and a contended `lock` parks the waiter and makes the release wake it, which
+# costs more than the section itself: with several threads submitting and completing tasks, a rank-local `@spawn`
+# was about 1.5x slower with plain `lock` (2000 spawns, 4 ranks x 3 threads: 33-45 us against 22-29 us with the spin).
+# The spin is bounded, so a descheduled holder never stalls a waiter for longer than the spin, and it must not be
+# used where a finalizer may run (see `@safe_lock_spin1`).
+const SCHED_LOCK_SPINS = 2000
+@inline function lock_brief!(l::ReentrantLock)
+    for _ in 1:SCHED_LOCK_SPINS
+        trylock(l) && return
+        GC.safepoint()
+    end
+    lock(l)
+    return
+end
+@inline function lock_brief(f, l::ReentrantLock)
+    lock_brief!(l)
+    try
+        return f()
+    finally
+        unlock(l)
+    end
+end
 # If we actually want to acquire a lock from a finalizer, we can't cause a task
 # switch. As a NonReentrantLock can only be taken by another thread that should
 # be running, and not a concurrent task we'd need to switch to, we can safely

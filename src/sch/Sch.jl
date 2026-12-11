@@ -589,7 +589,7 @@ end
 # task's signature (`missing` without metadata) for the cost-model update.
 # A function, not a `do` block, so nothing is captured and boxed.
 function finish_result_locked!(ctx, state::ComputeState, thunk_id, res, metadata, ready::Vector{Thunk})
-    lock(state.lock)
+    Dagger.lock_brief!(state.lock)
     try
         thunk_failed = false
         if res isa Exception
@@ -1028,7 +1028,7 @@ concurrently across threads.
     # assigned to captured outer locals, which would Core.Box them.
     ctx = state.ctx
 
-    p1_resolved, procs_filt = lock(state.lock) do
+    p1_resolved, procs_filt = Dagger.lock_brief(state.lock) do
         safepoint(state)
 
         # Remove processors that aren't yet initialized
@@ -1230,7 +1230,7 @@ concurrently across threads.
     # Keep the thunk alive until its execution spec has copied all inputs and
     # options. Cancellation can finish and recycle a running thunk under this
     # same lock, so publishing `running` before releasing it is insufficient.
-    lock(state.lock)
+    Dagger.lock_brief!(state.lock)
     try
         if scheduled
             fire_tasks!(ctx, best_loc, [best_spec], state, restore_ready)
