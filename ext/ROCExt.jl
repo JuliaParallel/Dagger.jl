@@ -837,6 +837,7 @@ for lib in [BLAS, LAPACK]
                 fn = getproperty(lib, name)
                 rocfn = getproperty(roclib, name)
                 @eval Dagger.move(from_proc::CPUProc, to_proc::ROCArrayDeviceProc, ::$(typeof(fn))) = $rocfn
+                @eval Dagger.host_function(::$(typeof(rocfn))) = $fn
             end
         end
     end

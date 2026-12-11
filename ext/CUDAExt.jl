@@ -790,6 +790,7 @@ for lib in [BLAS, LAPACK]
                 fn = getproperty(lib, name)
                 cufn = getproperty(culib, name)
                 @eval Dagger.move(from_proc::CPUProc, to_proc::CuArrayDeviceProc, ::$(typeof(fn))) = $cufn
+                @eval Dagger.host_function(::$(typeof(cufn))) = $fn
             end
         end
     end
