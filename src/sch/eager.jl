@@ -136,7 +136,11 @@ function _thunk_yield(f)
     if Dagger.in_task()
         h = sch_handle()
         tls = Dagger.get_tls()
-        proc = Dagger.task_processor()
+        # The processor the scheduler placed this task on, not `task_processor()`: under MPI the latter names the
+        # thread that executes the query, and a migratable task may run on a thread that has no state in this
+        # scheduler (`proc_state` then fails with "No value arguments present"). The occupancy kept here
+        # belongs to the placed processor.
+        proc = tls.processor
         proc_istate = proc_state(tls.sch_uid, proc).state
         task_occupancy = tls.task_spec.est_occupancy
 
