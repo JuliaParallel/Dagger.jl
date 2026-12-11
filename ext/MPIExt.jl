@@ -2286,8 +2286,8 @@ function move_rewrap(accel::MPIAcceleration, cache::AliasedObjectCache, from_pro
 end
 
 # A Chunk-wrapped ChunkView cannot cross ranks: the inner chunk record is only
-# resolvable on the wrapping rank. `datadeps_arg_wrap` keeps ChunkViews raw
-# under MPI, so reaching this indicates a manual `tochunk(::ChunkView)`.
+# resolvable on the wrapping rank. `datadeps_arg_wrap` keeps ChunkViews raw,
+# so reaching this indicates a manual `tochunk(::ChunkView)`.
 function move_rewrap(accel::MPIAcceleration, cache::AliasedObjectCache, from_proc::Processor, to_proc::Processor, from_space::MemorySpace, to_space::MemorySpace, w::MPIWireValue{T}) where {T<:ChunkView}
     throw(ArgumentError("ChunkView must not be wrapped in a Chunk under MPI; pass the ChunkView directly"))
 end
