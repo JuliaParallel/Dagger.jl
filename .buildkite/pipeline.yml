@@ -59,6 +59,42 @@ steps:
       # oneMKL native-queue interop aborts with the v2 adapter on Xe2.
       SYCL_UR_USE_LEVEL_ZERO_V2: "0"
 
+  # Autodiff over GPU-tiled DArrays (test/enzyme_gpu.jl): CI_ENZYME together
+  # with a GPU backend selects only that file, and installs Enzyme and
+  # DifferentiationInterface on demand.
+  - label: Julia 1.11 (CUDA, Enzyme)
+    key: test-cuda-enzyme
+    <<: *gputest
+    timeout_in_minutes: 90
+    plugins:
+      - JuliaCI/julia#v1:
+          version: "1.11"
+      - JuliaCI/julia-test#v1: ~
+      - JuliaCI/julia-coverage#v1:
+          codecov: true
+    agents:
+      queue: "cuda"
+    env:
+      CI_USE_CUDA: "1"
+      CI_ENZYME: "1"
+
+  - label: Julia 1.11 (oneAPI, Enzyme)
+    key: test-oneapi-enzyme
+    <<: *gputest
+    timeout_in_minutes: 90
+    plugins:
+      - JuliaCI/julia#v1:
+          version: "1.11"
+      - JuliaCI/julia-test#v1: ~
+      - JuliaCI/julia-coverage#v1:
+          codecov: true
+    agents:
+      queue: "oneapi"
+    env:
+      CI_USE_ONEAPI: "1"
+      CI_ENZYME: "1"
+      SYCL_UR_USE_LEVEL_ZERO_V2: "0"
+
   - label: Julia 1.11 (Metal)
     key: test-metal
     timeout_in_minutes: 20

@@ -154,6 +154,31 @@ jobs:
           token: ${{ secrets.CODECOV_TOKEN }}
           fail_ci_if_error: false
 
+  enzyme-mpi:
+    name: Julia 1 - Autodiff (Enzyme, MPI / 2 ranks)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    if: ${{ !contains(github.event.head_commit.message, '[skip tests]') }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: julia-actions/setup-julia@v3
+        with:
+          version: '1'
+          arch: x64
+      - uses: julia-actions/cache@v3
+      # The shared MPI test environment, plus the AD packages (added here
+      # rather than to test/mpi/env, so the other MPI jobs don't build Enzyme).
+      - name: Instantiate MPI autodiff environment
+        run: julia --project=test/mpi/env -e 'using Pkg; Pkg.develop([PackageSpec(path=pwd()), PackageSpec(path="lib/TimespanLogging")]); Pkg.add(["Enzyme", "DifferentiationInterface"]); Pkg.instantiate()'
+      - name: Run MPI autodiff tests
+        run: julia --code-coverage=user --project=test/mpi/env test/mpi/run.jl 2 2 test/mpi/enzyme.jl
+      - uses: julia-actions/julia-processcoverage@v1
+      - uses: codecov/codecov-action@v7
+        with:
+          files: lcov.info
+          token: ${{ secrets.CODECOV_TOKEN }}
+          fail_ci_if_error: false
+
   enzyme-multithreaded:
     name: Julia 1 - Autodiff (Enzyme, multithreaded)
     runs-on: ubuntu-latest

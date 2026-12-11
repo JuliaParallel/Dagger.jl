@@ -148,6 +148,14 @@ end
     D = Diagonal(sign.(diag(Rdag)) .* sign.(diag(qr(A).R)))
     @test Rdag ≈ D * qr(A).R
     @test grad_matches_fd(x -> qr(x), x -> sum(D * qr(x).R), A, Blocks(4, 4))
+
+    # A 7x5 matrix can't be re-tiled into uniform squares, so Dagger factors it
+    # in place through overlapping views (`ChunkView`s) of its tiles.
+    A = rand(7, 5)
+    Rdag = triu(collect(qr(distribute(A, Blocks(3, 3))).factors))[1:5, :]
+    D = Diagonal(sign.(diag(Rdag)) .* sign.(diag(qr(A).R)))
+    @test Rdag ≈ D * qr(A).R
+    @test grad_matches_fd(x -> qr(x), x -> sum(D * qr(x).R), A, Blocks(3, 3))
 end
 
 @testset "Linear solve and inverse" begin
@@ -190,6 +198,9 @@ end
 @everywhere begin
     # out[i] = i * src[p[i]]
     weighted_gather!(out, src, p) = (out .= src[p] .* eachindex(p); nothing)
+    scale_into!(dst, src, s) = (dst .= s .* src; nothing)
+    square!(a) = (a .= a .^ 2; nothing)
+    addinto!(a, b) = (a .+= b; nothing)
     # Round-trips through a C call Enzyme has no derivative for.
     reparse(t::Float64) = ccall(:strtod, Float64, (Cstring, Ptr{Cvoid}), string(t), C_NULL)
 end
@@ -213,6 +224,34 @@ end
     expected = zeros(n)
     expected[p0] .= 1:n
     @test collect(g) ≈ expected
+end
+
+@testset "Views of the same chunk" begin
+    # Tasks access overlapping row ranges of one chunk (and the whole chunk):
+    # a read whose rows are later overwritten through an overlapping view,
+    # writes through two different views, and a whole-chunk read after them.
+    function f(x)
+        B = copy(x)
+        Y = zeros(Blocks(6, 4), Float64, 6, 4)
+        b = only(B.chunks); y = only(Y.chunks)
+        Dagger.spawn_datadeps() do
+            Dagger.@spawn scale_into!(Out(view(y, 1:3, :)), In(view(b, 1:3, :)), 2.0)
+            Dagger.@spawn square!(InOut(view(b, 2:5, :)))
+            Dagger.@spawn scale_into!(Out(view(y, 4:6, :)), In(view(b, 4:6, :)), 3.0)
+            Dagger.@spawn addinto!(InOut(y), In(b))
+        end
+        return Y
+    end
+    function fref(x)
+        b = copy(x); y = zeros(6, 4)
+        y[1:3, :] .= 2.0 .* b[1:3, :]
+        b[2:5, :] .= b[2:5, :] .^ 2
+        y[4:6, :] .= 3.0 .* b[4:6, :]
+        y .+= b
+        return sum(y)
+    end
+    A = rand(6, 4)
+    @test grad_matches_fd(f, fref, A, Blocks(6, 4))
 end
 
 @testset "Undifferentiable tasks fail loudly" begin

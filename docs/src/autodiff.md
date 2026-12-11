@@ -68,7 +68,7 @@ Returning anything else (e.g. a tuple of a scalar and an array) is an error.
 
 The following operations are differentiable and are checked against finite
 differences by the test suite (`test/enzyme.jl`), with multiple threads and with
-multiple worker processes:
+multiple worker processes, and (`test/mpi/enzyme.jl`) under MPI:
 
 - Allocation and copies (`copy`, `map`-based scaling).
 - Reductions: `sum`, `prod`, and user-specified `mapreduce` operators.
@@ -82,11 +82,34 @@ multiple worker processes:
 - Linear solves (`A \ b`) and inverses (`inv`).
 - Stencils (`@stencil`).
 - Your own tasks inside `spawn_datadeps` regions, including ones that take
-  non-differentiable inputs (indices, flags) that later tasks overwrite.
+  non-differentiable inputs (indices, flags) that later tasks overwrite, and
+  ones that access overlapping views of the same chunk (`view(chunk, ...)`),
+  as Dagger's QR does for irregularly tiled matrices.
 
 LAPACK kernels Enzyme cannot differentiate (the diagonal-block `getrf!`/
-`potrf!` and the unpivoted LU panel) have dedicated reverse rules; BLAS kernels
-and Dagger's pure-Julia kernels are differentiated by Enzyme directly.
+`potrf!` and the unpivoted LU panel) have dedicated reverse rules, as do LU's
+row swaps; BLAS kernels and Dagger's pure-Julia kernels are differentiated by
+Enzyme directly.
+
+### MPI
+
+Under MPI (`Dagger.accelerate!(:mpi)`), call `value_and_gradient` on every rank,
+as with any other Dagger operation; every rank gets the same value and gradient.
+The operations above are tested on 2 ranks with uniformity checks enabled.
+
+### GPUs
+
+`x` may have its tiles on a GPU (e.g. created by `rand(Blocks(...), ...)` inside
+`Dagger.with_options(; scope=Dagger.scope(cuda_gpu=1))`). The forward pass runs
+on the GPU as usual, and the gradient comes back on the GPU, tiled like `x`.
+The reverse pass, however, runs on the CPU threads of the GPUs' workers: Enzyme
+cannot yet reliably differentiate device kernels (or vendor BLAS/LAPACK), while
+every Dagger tile kernel also runs on the host. This is correct but costs a
+device-host round trip per reverse task. The operations above except unpivoted
+LU (whose forward pass doesn't yet run on GPUs) are tested on CUDA and oneAPI
+(`test/enzyme_gpu.jl`), except stencils on oneAPI, which Enzyme currently
+rejects. ROCm and Metal are untested, and MPI combined with GPUs is not yet
+supported.
 
 ### Limitations
 
@@ -97,9 +120,6 @@ and Dagger's pure-Julia kernels are differentiated by Enzyme directly.
   tasks) are invisible to the AD tape. A scalar result is assumed to be built
   from the region's floating-point "dead-end" task results, as Dagger's
   reductions are.
-- Tasks that access *different views* of the same chunk (`ChunkView`s with
-  different slices) are rejected with an `ArgumentError`.
-- MPI (uniform execution) is not supported.
 
 ## How it works
 
@@ -117,9 +137,11 @@ x)`, Dagger:
    workers) before tasks reach the queue, so while differentiating, Datadeps
    records each task's resolved accesses, and the *logical* identity of each
    argument, in the task's `arg_accesses` option (see `Dagger.ArgumentAccess`).
-3. Before forwarding a task that writes an argument, inserts a task that copies
-   the argument's current state, so the reverse pass can re-run the task's
-   kernel on exactly the inputs it saw. Frees issued during `f` (e.g. by
+3. Before forwarding a task that writes (part of) a buffer, inserts tasks that
+   copy what earlier tasks read of that part, and what the task itself reads
+   of it, so the reverse pass can re-run every kernel on exactly the inputs it
+   saw. Adjoints are kept per whole buffer; a task that used a view of a buffer
+   updates the matching view of its adjoint. Frees issued during `f` (e.g. by
    Datadeps) are held back until the reverse pass is done.
 4. Walks the tape in reverse (in spawn order), running Enzyme's reverse-mode
    VJP on each task's kernel and accumulating adjoints, keyed by each buffer's
