@@ -867,7 +867,7 @@ UnkeyedSlots() = UnkeyedSlots(IdDict{Any,Int}(), Dict{Int,Int}(), Vector{DTask}[
 # the resulting identity-based `hash`/`==` are not observed.
 mutable struct DataDepsState
     # The mapping of original raw argument to its Chunk
-    # N.B. Values are Chunks, or raw remote handles (e.g. ChunkView under MPI)
+    # N.B. Values are Chunks, or raw remote handles (e.g. ChunkView)
     raw_arg_to_chunk::IdDict{Any,Any}
 
     # The mapping of a bare sparse container passed as a task argument to the
@@ -883,7 +883,7 @@ mutable struct DataDepsState
 
     # The mapping of memory space to argument to remote argument copies
     # Used to replace an argument with its remote copy
-    # N.B. Values are Chunks, or raw remote handles (e.g. ChunkView under MPI),
+    # N.B. Values are Chunks, or raw remote handles (e.g. ChunkView),
     # matching `raw_arg_to_chunk` above -- hence `IdDict{Any,Any}`. Every
     # construction site (`generate_slot!`, `get_or_generate_slot!`,
     # hierarchical's ownership sync) builds `IdDict{Any,Any}`; declaring a
@@ -1015,8 +1015,8 @@ function is_writedep(arg, deps, task::DTask)
 end
 
 # Wrap a non-Chunk argument for datadeps tracking. Most values become local
-# Chunks; remote handles that are already rank-replicated metadata under SPMD
-# (e.g. ChunkView under MPI) override this to stay raw.
+# Chunks; remote handles whose own `memory_space` already names where their
+# data lives (e.g. ChunkView) override this to stay raw.
 datadeps_arg_wrap(arg) = tochunk(arg)
 
 """

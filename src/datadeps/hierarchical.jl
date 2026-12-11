@@ -402,8 +402,8 @@ end
 
 struct HierarchicalTaskMeta
     pair::DTaskPair
-    # Wrapped argument identity for the task's first aliasing arg. Under MPI
-    # this may be a raw `ChunkView` (kept unwrapped by `datadeps_arg_wrap`).
+    # Wrapped argument identity for the task's first aliasing arg. This may
+    # be a raw `ChunkView` (kept unwrapped by `datadeps_arg_wrap`).
     arg_chunk::Any
     may_alias::Bool
     inplace_move::Bool
@@ -666,7 +666,7 @@ function collect_aliased_args(seen_tasks::Vector{DTaskPair})
 
     supports_cache = IdDict{Any,Bool}()
     # Values are Chunks, or raw remote handles kept by `datadeps_arg_wrap`
-    # (e.g. ChunkView under MPI).
+    # (e.g. ChunkView).
     raw_arg_cache = IdDict{Any,Any}()
 
     # Under uniform execution (MPI), `tochunk` / `MPIRefID` allocation must stay
