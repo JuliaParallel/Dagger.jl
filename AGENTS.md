@@ -1503,3 +1503,15 @@ this section verbatim). Each entry is one bullet starting with `- `.
    outlives the task that created it. LTS mode is a runtime setting, so it is
    read once in IntelExt's `__init__` (`USE_SLOTS`), not in the
    precompile-time version gate.
+
+132. **A task's recorded function and arguments may already be GPU-specific.**
+   Datadeps moves a task while planning, and moving a task to a GPU replaces
+   `BLAS.gemm!` (and every other BLAS/LAPACK `!` function) with the vendor's
+   function. Anything that records tasks after planning, as the Enzyme queue
+   does, therefore sees cuBLAS's `gemm!`, which has no host methods. Map it
+   back with `host_function` before running the work elsewhere. When checking
+   where a tile lives, inspect `chunktype(fetch(c; raw=true))`: a plain
+   `fetch` copies the tile to the caller, so it always looks like an `Array`.
+   And running a GPU task's work on the host is not enough to make the
+   kernels take their host paths. Dagger kernels branch on `task_processor()`,
+   so they must run in a task scheduled on a CPU processor.
