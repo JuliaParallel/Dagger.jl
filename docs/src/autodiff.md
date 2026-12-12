@@ -106,10 +106,10 @@ The reverse pass, however, runs on the CPU threads of the GPUs' workers: Enzyme
 cannot yet reliably differentiate device kernels (or vendor BLAS/LAPACK), while
 every Dagger tile kernel also runs on the host. This is correct but costs a
 device-host round trip per reverse task. The operations above except unpivoted
-LU (whose forward pass doesn't yet run on GPUs) are tested on CUDA and oneAPI
-(`test/enzyme_gpu.jl`), except stencils on oneAPI, which Enzyme currently
-rejects. ROCm and Metal are untested, and MPI combined with GPUs is not yet
-supported.
+LU (whose forward pass doesn't yet run on GPUs) are tested on CUDA, ROCm and
+oneAPI (`test/enzyme_gpu.jl`), and under MPI with CUDA and ROCm
+(`test/mpi/enzyme_gpu.jl`, 2 ranks sharing one GPU). Under MPI, the reverse
+pass runs on each rank's CPU threads. Metal is untested.
 
 ### Limitations
 
