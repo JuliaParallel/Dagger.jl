@@ -78,6 +78,23 @@ steps:
       CI_USE_CUDA: "1"
       CI_ENZYME: "1"
 
+  - label: Julia 1.11 (ROCm, Enzyme)
+    key: test-rocm-enzyme
+    <<: *gputest
+    timeout_in_minutes: 90
+    plugins:
+      - JuliaCI/julia#v1:
+          version: "1.11"
+      - JuliaCI/julia-test#v1: ~
+      - JuliaCI/julia-coverage#v1:
+          codecov: true
+    agents:
+      queue: "rocm"
+    env:
+      CI_USE_ROCM: "1"
+      CI_ENZYME: "1"
+      JULIA_NUM_THREADS: "2"
+
   - label: Julia 1.11 (oneAPI, Enzyme)
     key: test-oneapi-enzyme
     <<: *gputest
@@ -147,6 +164,36 @@ steps:
     command: |
       julia --project=test/oneapienv -e 'using Pkg; Pkg.develop([PackageSpec(path=pwd()), PackageSpec(path="lib/TimespanLogging")]); Pkg.instantiate()'
       julia --project=test/oneapienv test/mpi/run.jl 2 2 test/mpi/oneapi.jl
+
+  # Autodiff over GPU-tiled DArrays under MPI (test/mpi/enzyme_gpu.jl). Enzyme
+  # and DifferentiationInterface are added only here, so the MPI x GPU jobs
+  # above don't load them. No oneAPI job: on the Arc B60 we validate on,
+  # Dagger's oneMKL tasks crash the process at exit (on master too).
+  - label: Julia 1.11 (CUDA, MPI, Enzyme)
+    key: test-cuda-mpi-enzyme
+    <<: *mpigputest
+    timeout_in_minutes: 90
+    plugins:
+      - JuliaCI/julia#v1:
+          version: "1.11"
+    agents:
+      queue: "cuda"
+    command: |
+      julia --project=test/cudaenv -e 'using Pkg; Pkg.develop([PackageSpec(path=pwd()), PackageSpec(path="lib/TimespanLogging")]); Pkg.add(["Enzyme", "DifferentiationInterface"]); Pkg.instantiate()'
+      julia --project=test/cudaenv test/mpi/run.jl 2 2 test/mpi/enzyme_gpu.jl cuda
+
+  - label: Julia 1.11 (ROCm, MPI, Enzyme)
+    key: test-rocm-mpi-enzyme
+    <<: *mpigputest
+    timeout_in_minutes: 90
+    plugins:
+      - JuliaCI/julia#v1:
+          version: "1.11"
+    agents:
+      queue: "rocm"
+    command: |
+      julia --project=test/rocmenv -e 'using Pkg; Pkg.develop([PackageSpec(path=pwd()), PackageSpec(path="lib/TimespanLogging")]); Pkg.add(["Enzyme", "DifferentiationInterface"]); Pkg.instantiate()'
+      julia --project=test/rocmenv test/mpi/run.jl 2 2 test/mpi/enzyme_gpu.jl rocm
 
   # Disabled: has failed on every build since at least 2026-09-16, including on master (the
   # process aborts with Metal's "commit command buffer with uncommitted encoder" assertion).
