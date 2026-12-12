@@ -692,21 +692,25 @@ _snapshot(x) = deepcopy(x)
 _inner_proc(p) = hasproperty(p, :innerProc) ? _inner_proc(p.innerProc) : p
 _is_host_proc(p) = _inner_proc(p) isa Dagger.ThreadProc
 
-# The scope for the reverse pass, or `nothing` to keep the current one.
+# The scope for the reverse pass, or `nothing` to keep the current one. Under
+# MPI, processors are `MPIProcessor` wrappers (their parent's children are the
+# rank's wrapped CPU threads); the result is sorted so every rank builds the same
+# scope.
 function _reverse_scope()
     procs = collect(Dagger.compatible_processors(Dagger.get_compute_scope()))
     all(_is_host_proc, procs) && return nothing
-    # TODO: MPI wraps processors (`MPIProcessor`); building a rank-uniform
-    # host scope for MPI x GPU isn't supported yet, so keep the scope there.
-    any(p -> _inner_proc(p) !== p, procs) && return nothing
-    host = Dagger.AbstractScope[]
+    host = Dagger.Processor[]
     for p in procs
-        hosts = _is_host_proc(p) ? (p,) : Dagger.get_processors(Dagger.get_parent(p))
-        for h in hosts
-            h isa Dagger.ThreadProc && push!(host, Dagger.ExactScope(h))
+        if _is_host_proc(p)
+            push!(host, p)
+        else
+            for h in Dagger.get_processors(Dagger.get_parent(p))
+                _is_host_proc(h) && push!(host, h)
+            end
         end
     end
-    return Dagger.UnionScope(unique(host)...)
+    unique!(sort!(host; by=repr))
+    return Dagger.UnionScope(map(Dagger.ExactScope, host)...)
 end
 
 # All reverse-pass tasks have finished when this returns.
@@ -1095,6 +1099,21 @@ function Base.showerror(io::IO, e::TaskVJPError)
     showerror(io, e.err)
 end
 
+# `out .= g(a...)`, with `g`'s result asserted to the type `Y` it had when run
+# forward. A tile function may not infer to one type: under MPI, a stencil halo
+# ends in `move(task_processor(), x)`, which returns either a host or a device
+# array depending on the processor. Enzyme's type analysis rejects broadcasting
+# from such a union (IllegalTypeAnalysisException), even though only one branch
+# runs. `Y` is a type parameter, so the assertion is a compile-time constant.
+struct _InplaceVJP{Y,G}
+    g::G
+end
+_InplaceVJP{Y}(g::G) where {Y,G} = _InplaceVJP{Y,G}(g)
+function (h::_InplaceVJP{Y})(out, a...) where {Y}
+    out .= h.g(a...)::Y
+    return nothing
+end
+
 # Local node: reverse-mode VJP of a functional kernel `f` over its active
 # inputs. Handles scalar- and array-returning `f`, and scalar (`Active`) or array
 # (`Duplicated`) inputs. Returns the contributions (`nothing` for inactive
@@ -1132,7 +1151,7 @@ function functional_vjp_kernel(f, kw::NamedTuple, active::Tuple, ybar, prim_args
             y = g(prim_args...)
             ybuf = y isa AbstractArray ? copy(y) : [y]
             ybar_buf = ybar isa AbstractArray ? copy(_same_device(ybuf, ybar)) : fill!(similar(ybuf), ybar)
-            ginplace! = (out, a...) -> (out .= g(a...); nothing)
+            ginplace! = _InplaceVJP{typeof(y)}(g)
             ret = Enzyme.autodiff(REVERSE_RA, Enzyme.Const(ginplace!), Enzyme.Const,
                                   Enzyme.Duplicated(ybuf, ybar_buf), annots...)[1]
             return VJPContribs(ntuple(n) do i
