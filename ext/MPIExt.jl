@@ -1005,6 +1005,8 @@ function supports_inplace_mpi(value)
         return false
     end
 end
+# The same question for a value of type `T` (e.g. a chunk's type).
+_inplace_mpi_type(::Type{T}) where {T} = T <: DenseArray && isbitstype(eltype(T))
 
 # Whether the loaded MPI library is known to support device buffers of `kind`
 # (GPU extensions cannot depend on MPI, so they query through this).
@@ -1725,6 +1727,17 @@ function move!(dep_mod, to_space::MPIMemorySpace, from_space::MPIMemorySpace, to
             # Full copy: receive directly into the destination buffer when possible
             elseif local_rank == from_space.rank
                 from_val = dep_mod(poolget(from.handle; uniform=false))
+                # The receiver picks the protocol from its own buffer
+                # (`recv_yield!`): raw bytes into a dense isbits array,
+                # otherwise a serialized value. A view (e.g. a tile of the
+                # host source of `copyto!(D, x)`) is not dense, so it would
+                # be serialized while the receiver waits for raw bytes.
+                # Densify it whenever the destination is dense; both sides
+                # know the destination's type.
+                if dep_mod === identity && !supports_inplace_mpi(from_val) &&
+                   from_val isa AbstractArray && _inplace_mpi_type(chunktype(to))
+                    from_val = copy(from_val)
+                end
                 send_yield!(from_val, to_space.comm, to_space.rank, tag)
             elseif local_rank == to_space.rank
                 to_val = dep_mod(poolget(to.handle; uniform=false))
