@@ -1354,6 +1354,11 @@ TaskSpec() = TaskSpec(0, UInt64(0), UInt64(0), UInt32(0),
                       nothing, Nothing, Argument[], nothing, nothing, nothing,
                       UInt64(0), true)
 Base.hash(task::TaskSpec, h::UInt) = hash(task.thunk_id, hash(TaskSpec, h))
+# A spec stands for its thunk, matching `hash`: a processor queue (keyed by
+# `TaskSpec`) can then be asked about one thunk with a probe spec carrying its
+# id, rather than scanned (see `cancel!`). A worker holds at most one queued
+# spec per thunk (`do_tasks` admits a thunk once, via `TASKS_RUNNING`).
+Base.isequal(a::TaskSpec, b::TaskSpec) = a.thunk_id == b.thunk_id
 
 "Maximum number of `TaskSpec`s retained per processor for reuse."
 const TASKSPEC_POOL_MAX = 32
