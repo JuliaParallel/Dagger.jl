@@ -1515,3 +1515,29 @@ this section verbatim). Each entry is one bullet starting with `- `.
    And running a GPU task's work on the host is not enough to make the
    kernels take their host paths. Dagger kernels branch on `task_processor()`,
    so they must run in a task scheduled on a CPU processor.
+
+133. **Both ends of an MPI transfer must choose its protocol from the same
+   information.** `recv_yield!` decides from the *destination* buffer: raw
+   bytes into a dense isbits array, otherwise a serialized value. The sender
+   decided from its *own* value. `copyto!(D, x)` sends tiles that are views of
+   the host `x`, which are not dense, so they were serialized while a dense
+   device tile on the other rank waited for raw bytes ("expected 16 bytes, got
+   107"). CPU-only MPI never sees this, because there the destination slot is
+   not pre-allocated as a dense array. Decide from something both ranks know,
+   such as the destination chunk's type. One failed transfer also makes every
+   later test on both ranks fail the uniformity check, so read the *first*
+   error in an MPI log, not the most common one.
+
+134. **A GPU compiler crash can be a poisoned on-disk runtime cache.**
+   GPUCompiler caches each target's device runtime as
+   `~/.julia/scratchspaces/61eb1bfa-.../compiled/v<julia>/v<gpucompiler>/runtime_<target>.bc`.
+   The name covers the Julia and GPUCompiler versions and the target, nothing
+   else, and every environment and process shares it. During an MPI×ROCm run
+   one process wrote a runtime without AMD's device library (29 functions
+   instead of 42; every `__ockl_*` was missing). From then on, *every* AMDGPU
+   process segfaulted in `check_ir` on its first kernel, even a bare `sum` with
+   neither Dagger nor Enzyme loaded, until the file was deleted. Changing the
+   AMDGPU version, the LLVM backend, or loading Enzyme did not reproduce the
+   bad file in a single process. If a GPU kernel compile segfaults before any
+   Dagger code runs, move this file aside (it is rebuilt automatically) before
+   debugging anything else.
