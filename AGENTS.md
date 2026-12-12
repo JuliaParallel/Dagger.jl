@@ -1380,3 +1380,23 @@ this section verbatim). Each entry is one bullet starting with `- `.
    retaining `memory_spans` as the extension fallback. Preserve its exact
    emptiness semantics: a zero-length contiguous span is still one span, but
    a strided view with an empty outer dimension has none.
+
+125. **Iterating a DataStructures `PriorityQueue` is a sort.** Its default
+   `iterate` is *ordered*: it copies the heap and its index and pops every
+   entry, allocating O(n) and costing O(n log n). `cancel!` looped
+   `for (spec, _) in queue` on every processor for every task it cancelled,
+   which with the thunk-table scans made cancelling 10,000 queued tasks one
+   at a time take 73 s. Look an entry up by key instead (`TaskSpec` compares
+   by thunk id, so a probe spec works), or iterate `pq.xs` when order does
+   not matter. Count visited entries with an opt-in `@opcounter` to test
+   scaling without timing anything.
+
+126. **A forced cancellation is delivered by a cross-thread `throwto`, which
+   may never land.** `cancel!(t; force=true)` spawns a task that calls
+   `Base.throwto` on the running Julia task; on master, escalating a
+   graceful cancellation this way interrupted a sleeping task in only 1 of
+   4 trials. Test that a forced cancellation *reaches* its task (it is
+   reported by the warning), not that the interrupt arrives. Also, when a
+   test fixture blocks worker 1's first thread with gated tasks, create any
+   unpinned task it needs first: the scheduler may queue it behind the gate,
+   and the test then hangs in `fetch` with no error.
