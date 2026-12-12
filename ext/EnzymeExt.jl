@@ -297,6 +297,47 @@ function EnzymeRules.reverse(config::EnzymeRules.RevConfig,
     return (nothing, nothing, nothing, nothing, nothing)
 end
 
+# --- Data movement inside tile kernels -----------------------------------------
+#
+# Kernels such as the stencil's halo loaders end with `move(task_processor(), x)`.
+# `task_processor()` is only known at runtime, so Julia union-splits that call
+# over the few matching `move` methods and compiles a direct call to each, e.g.
+# oneAPI's host-to-device move, even in a task running on a CPU thread. Enzyme
+# would analyze those never-taken branches too, and its type analysis rejects
+# oneAPI's context-switching code (IllegalTypeAnalysisException). With this rule,
+# Enzyme calls `move` as ordinary code instead. The derivative of a move is the
+# identity: when the move returns `x` itself (a host move), the output's shadow is
+# `x`'s; when it copies, the copy's adjoint is added back into `x`'s.
+function EnzymeRules.augmented_primal(config::EnzymeRules.RevConfig,
+        func::Const{typeof(Dagger.move)}, ::Type{RT},
+        proc::Const{<:Dagger.Processor}, x::Enzyme.Annotation{<:AbstractArray}) where {RT}
+    y = func.val(proc.val, x.val)
+    shadow = nothing
+    copied = nothing
+    if EnzymeRules.needs_shadow(config)
+        if x isa Const
+            shadow = Enzyme.make_zero(y)
+        elseif y === x.val
+            shadow = x.dval
+        else
+            shadow = copied = Enzyme.make_zero(y)
+        end
+    end
+    primal = EnzymeRules.needs_primal(config) ? y : nothing
+    # When the call's return type is not concrete (e.g. a Union over the
+    # union-split `move` methods, as under MPI), Enzyme requires exactly the
+    # AugmentedReturn type it computes for `RT`, not the one inferred here.
+    return EnzymeRules.augmented_rule_return_type(config, RT)(primal, shadow, copied)
+end
+function EnzymeRules.reverse(config::EnzymeRules.RevConfig,
+        func::Const{typeof(Dagger.move)}, ::Type{RT}, copied,
+        proc::Const{<:Dagger.Processor}, x::Enzyme.Annotation{<:AbstractArray}) where {RT}
+    if copied !== nothing && !(x isa Const)
+        x.dval .+= _same_device(x.dval, copied)
+    end
+    return (nothing, nothing)
+end
+
 _halve_diag!(M) = (view(M, LinearAlgebra.diagind(M)) .*= 1//2; M)
 _copy_diag!(R, S) = (view(R, LinearAlgebra.diagind(R)) .= view(S, LinearAlgebra.diagind(S)); R)
 
