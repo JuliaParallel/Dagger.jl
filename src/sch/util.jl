@@ -57,9 +57,9 @@ end
 const ERRORMONITOR_TRACKED = LockedObject(Pair{String,Task}[])
 
 """
-    unwrap_nested_exception(err::Exception) -> Bool
+    unwrap_nested_exception(err::Exception) -> Exception
 
-Extracts the "core" exception from a nested exception."
+Extracts the "core" exception from a nested exception.
 """
 unwrap_nested_exception(err::CapturedException) =
     unwrap_nested_exception(err.ex)
@@ -68,7 +68,7 @@ unwrap_nested_exception(err::RemoteException) =
 unwrap_nested_exception(err::DTaskFailedException) =
     unwrap_nested_exception(err.ex)
 unwrap_nested_exception(err::TaskFailedException) =
-    unwrap_nested_exception(err.t.exception)
+    unwrap_nested_exception(err.task.exception)
 unwrap_nested_exception(err::LoadError) =
     unwrap_nested_exception(err.error)
 unwrap_nested_exception(err) = err

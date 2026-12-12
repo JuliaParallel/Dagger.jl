@@ -124,6 +124,22 @@ end
             end
             @test Dagger.Sch.unwrap_nested_exception(ex) isa ErrorException
         end
+        @testset "unwrap TaskFailedException" begin
+            # A failure surfaced through a plain Julia task (`@sync`/`fetch`
+            # on `Threads.@spawn`) wraps Dagger's own exception.
+            ex = try
+                fetch(Threads.@spawn fetch(Dagger.@spawn error("Test")))
+            catch err
+                err
+            end
+            @test ex isa TaskFailedException
+            @test Dagger.Sch.unwrap_nested_exception(ex) isa ErrorException
+            inner = ErrorException("inner")
+            t = Threads.@spawn throw(inner)
+            try; wait(t); catch; end
+            @test Dagger.Sch.unwrap_nested_exception(
+                CapturedException(TaskFailedException(t), [])) === inner
+        end
     end
     @testset "Thunk options" begin
         @testset "meta" begin
