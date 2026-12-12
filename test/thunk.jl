@@ -183,6 +183,73 @@ end
         Dagger.Sch.EAGER_CONTEXT[] = nothing
         @test fetch(Dagger.@spawn 1+1) == 2
     end
+    # Tasks pinned to worker 1's first thread, each blocked until `gate` is
+    # notified: the first occupies the thread, the rest wait in its queue
+    wait_gate(gate) = (wait(gate); 1)
+    spawn_gated(gate, n) =
+        [Dagger.@spawn scope=Dagger.scope(worker=1, thread=1) wait_gate(gate) for _ in 1:n]
+    function cancel_thunk(t::Dagger.DTask)
+        state = Dagger.Sch.EAGER_STATE[]
+        return lock(state.thunk_dict) do d
+            Dagger._cancel_lookup(d, Int(t.uid))
+        end
+    end
+    function is_fired(t::Dagger.DTask)
+        thunk = cancel_thunk(t)
+        return thunk !== nothing && (@atomic thunk.running)
+    end
+    cancel_visits() = Dagger.OPCOUNTER_cancel_visits.value[]
+    is_interrupted(t) =
+        try fetch(t); false catch err
+            Dagger.Sch.unwrap_nested_exception(err) isa InterruptException
+        end
+    @testset "cancelling one task does not visit unrelated tasks" begin
+        # `cancel!(task)` used to scan the whole thunk table three times, and
+        # (in priority order, copying it) every processor queue, so cancelling
+        # a job task by task was quadratic in its size. The entries examined
+        # must now depend only on the tasks cancelled.
+        gate = Base.Event()
+        others = spawn_gated(gate, 2000)
+        targets = spawn_gated(gate, 5)
+        @test timedwait(() -> all(is_fired, targets), 60) == :ok
+        push!(Dagger.OPCOUNTER_CATEGORIES, :cancel_visits)
+        try
+            Dagger.OPCOUNTER_cancel_visits.value[] = 0
+            for t in targets
+                Dagger.cancel!(t; warn=false)
+            end
+            visits = cancel_visits()
+            # A few lookups per task in the thunk table, plus one per task in
+            # each structure of each of worker 1's processors
+            nprocs1 = length(Dagger.Sch.proc_states(Dagger.Sch.EAGER_STATE[].uid).dict)
+            @test 0 < visits <= length(targets) * (4 + 4nprocs1)
+        finally
+            filter!(!=(:cancel_visits), Dagger.OPCOUNTER_CATEGORIES)
+            notify(gate)
+        end
+        @test all(is_interrupted, targets)
+        @test all(t -> fetch(t) == 1, others)
+    end
+    @testset "a forced cancellation reaches a gracefully cancelled task" begin
+        # A graceful cancellation finishes the task in the scheduler but
+        # leaves its Julia task running; a forced one must still find it,
+        # although its thunk no longer says where it runs. (It is found, and
+        # reported, deterministically; whether the deferred `throwto` then
+        # lands in the sleeping task is up to the Julia runtime.)
+        started = Base.Event()
+        t = Dagger.spawn(Dagger.Options(; scope=Dagger.scope(worker=1))) do
+            notify(started)
+            try
+                sleep(5)
+            catch err
+                err isa InterruptException || rethrow()
+            end
+        end
+        wait(started)
+        @test_logs (:warn, Regex("^Cancelled Dagger task $(Int(t.uid)) \\(`cancel!`\\)\$")) Dagger.cancel!(t)
+        @test is_interrupted(t)
+        @test_logs (:warn, Regex("^Cancelled Dagger task $(Int(t.uid)) \\(`cancel!`\\)\$")) Dagger.cancel!(t; force=true)
+    end
     @testset "per-call" begin
         x = 2
         a = @spawn x + x
