@@ -96,6 +96,9 @@ Cancellation allows the scheduler to free up execution resources for other
 tasks which are waiting to run. Using `cancel!` is generally a much safer
 alternative to Ctrl+C, as it cooperates with the scheduler and runtime and
 avoids unintended side effects.
+
+To cancel many tasks, pass them all at once (`cancel!(tasks)`, below) rather
+than calling `cancel!` once per task.
 """
 function cancel!(task::DTask; force::Bool=false, graceful::Bool=true, halt_sch::Bool=false, warn::Bool=true)
     # Eager DTask uid and Sch thunk id are the same value. A task that already
@@ -107,6 +110,39 @@ function cancel!(tid::Union{Int,Nothing}=nothing;
     cancelled, halted = _cancel_request!(tid, force, graceful, halt_sch)
     if warn
         what = tid === nothing ? "every Dagger task" : "Dagger task $tid"
+        _warn_cancelled(what, cancelled, halted)
+    end
+    return
+end
+
+"""
+    cancel!(tasks::AbstractVector{<:DTask}; force::Bool=false, graceful::Bool=true, halt_sch::Bool=false, warn::Bool=true)
+
+Cancels every task in `tasks`, as `cancel!(task)` does for one task, and with
+the same keyword arguments. The tasks are cancelled together, in one request to
+the scheduler, which is much cheaper for a large job than calling
+`cancel!(task)` for each of its tasks.
+
+Tasks that have already finished (successfully or not) are left alone, and a
+task listed more than once is cancelled once. With `halt_sch=true` the
+scheduler is halted once, after the tasks are cancelled, even if `tasks` is
+empty. With `warn=true` one warning covers the whole batch.
+
+```julia
+ts = [Dagger.@spawn sleep(1000) for _ in 1:100]
+# Cancel all 100 tasks at once
+Dagger.cancel!(ts)
+```
+"""
+function cancel!(tasks::AbstractVector{<:DTask};
+                 force::Bool=false, graceful::Bool=true, halt_sch::Bool=false, warn::Bool=true)
+    # Eager DTask uids are thunk ids (see `cancel!(::DTask)`)
+    tids = Int[Int(task.uid) for task in tasks]
+    unique!(tids)
+    cancelled, halted = _cancel_request!(tids, force, graceful, halt_sch)
+    if warn
+        what = length(tids) == 1 ? "Dagger task $(only(tids))" :
+                                   "one or more of $(length(tids)) Dagger tasks"
         _warn_cancelled(what, cancelled, halted)
     end
     return
