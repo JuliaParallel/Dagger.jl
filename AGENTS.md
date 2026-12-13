@@ -1541,3 +1541,25 @@ this section verbatim). Each entry is one bullet starting with `- `.
    bad file in a single process. If a GPU kernel compile segfaults before any
    Dagger code runs, move this file aside (it is rebuilt automatically) before
    debugging anything else.
+
+135. **A crash at exit after oneMKL, and a hang in `return_type`, are both
+   upstream, and both reduce without Dagger.** On Intel GPUs, the first
+   *shared* (USM) allocation, which oneMKL's GEMM makes, makes the Level Zero
+   driver (NEO) install its own SIGSEGV handler in front of Julia's. Julia's
+   GC stops threads by making them fault on a safepoint page, and NEO's
+   handler forwards those faults using one counter shared by all threads, so
+   two threads faulting at once crash the process (intel/compute-runtime#1009).
+   Dagger hits it at exit, when MemPool's exit hook runs `GC.gc()` while the
+   scheduler's threads are still running. Reproduce with one
+   `oneArray{Float32,1,oneL0.SharedBuffer}` allocation and two threads
+   spinning through `GC.gc()`; a device buffer, or one spinning thread, does
+   not crash. NEO_jll 26.35.39758+1 fixes it, but needs oneAPI.jl 2.10 and
+   therefore KernelAbstractions 0.10, which NextLA 0.2's compat
+   (`0.9.34 - 0.9`) currently blocks for Dagger. Separately, Julia 1.12's
+   `Core.Compiler.return_type` (reached through `promote_op`) can deadlock
+   against another thread's compilation: it waits on the inference lock
+   while holding method reservations that the lock holder waits for
+   (JuliaLang/julia#65027; fixed on 1.14 by #61255, no 1.12/1.13 fix).
+   A two-rank MPI x oneAPI Cholesky hit it, but it needs no GPU: compare a
+   hang's stacks against `jl_engine_reserve` and `jl_type_infer` before
+   suspecting Dagger's own locking.
