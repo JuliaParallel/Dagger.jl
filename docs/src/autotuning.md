@@ -209,6 +209,14 @@ decision identity. REPL and other source-less definitions can be trained in
 memory but are not saved. Changes outside the observed call path are not a
 general dependency analysis; retrain when application behavior changes.
 
+Callsites are identified by function, line and a *portable* file name, never
+an absolute path: a file in a named project (a package, or an application
+with a named `Project.toml`) by its path inside that project, a file under the
+running script's directory by its path relative to that directory, and any
+other file by its base name. Moving the application, or the depot that holds
+its packages, therefore keeps its saved choices, as long as the files
+themselves are unchanged.
+
 Preferences can also configure defaults or disable automatic restore. With
 `autotune_restore = false`, saved choices are not applied, but saving keeps
 those that the process did not learn itself, so turning restore off for one
@@ -228,13 +236,61 @@ warmup = 1
 assignments = ["arbitrary", "cyclicrow", "cycliccol"]
 ```
 
-Current exploration supports allocations on the calling task using the
-Distributed backend, including GPU scopes. Named tuned placement layouts use
-processors in that scope, including devices. Decisions inside remote Dagger
+Exploration supports allocations on the calling task using the Distributed
+backend, including GPU scopes, and with MPI (below). Named tuned placement
+layouts use processors in that scope, including devices, in the backend's
+canonical order (grouped by worker or rank). Decisions inside remote Dagger
 kernels or spawned Julia child tasks do not inherit a replayable caller stack
-and fall back to defaults. SPMD/MPI exploration is currently rejected: it needs
-a rank-uniform search and collective cost reduction before it can safely use
-this API. Nested tuning sessions are also rejected.
+and fall back to defaults. Nested tuning sessions are rejected.
+
+## MPI
+
+Under MPI (`Dagger.accelerate!(:mpi)`), every rank runs the same program, so
+every rank also calls `autotune`, `autotune!` and `autotune_save!` at the same
+points. Training is replicated: each rank traces its own decisions and runs the
+same search, from one seed that rank 0 shares at the start of the session, so
+every rank allocates the same block sizes and layouts in every evaluation and
+adopts the same configuration. Only decisions that every rank reaches in the
+same order can be tuned: those on the main (root) task, outside any Dagger
+task. Decisions inside a Dagger task (which runs on one rank) or a Julia child
+task use their defaults, in training and in replay.
+
+Each evaluation's cost is the slowest rank's time. Before an evaluation's
+timer starts, every rank waits until all have finished setup, so one rank's
+teardown or garbage collection is not charged to the next sample. There is no
+cancellation under MPI: an evaluation past its deadline runs to completion and
+is then rejected on every rank. `AutotuneFailure` on any rank rejects the
+configuration on every rank. To reject a configuration without risk, raise it
+uniformly (for example from a Dagger task that every rank fetches) or after the
+benchmark's Dagger work: a rank that leaves the benchmark early can strand its
+peers, which then wait until MPI's deadlock timeout
+(`JULIA_DAGGER_MPI_TIMEOUT_PERIOD`) fails them.
+
+When the ranks cannot continue uniformly, every rank throws the same
+`Dagger.AutotuneRankError` and the session ends without adopting anything:
+when some but not all ranks fail with an ordinary error (or they fail with
+different errors), when the ranks make different decisions or issue different
+Dagger tasks, or when they call `autotune` or `autotune!` with different
+arguments. Treat it as fatal: Dagger's state may no longer be consistent
+across ranks. Pass `mpi_abort=true` to `autotune` to abort the whole job
+instead. If every rank fails with the same ordinary error, each rank rethrows
+its own, as without MPI.
+
+Replay is a local lookup on every rank, with no communication per decision.
+`autotune!` is collective: every rank must pass the same value. The first
+`autotune!(true)` restores rank 0's saved choices on every rank (other ranks
+need no preferences file of their own) and keeps only the entries that every
+rank can validate against its own sources, so the ranks' tables stay identical.
+Only rank 0 writes `LocalPreferences.toml`. The decision keys contain no
+absolute paths, so ranks may run the application from different directories.
+The hardware facts in each key (CPU name and architecture) are those of every
+rank, gathered at each session and `autotune!` call.
+
+With `Dagger.check_uniformity!(true)`, every decision is also compared across
+ranks as it is made, and a divergence throws `AutotuneRankError` at that
+decision; training then warns that the measured costs include the checks'
+traffic. Without the checks, decisions cost no communication, and a
+divergence is detected when the evaluation ends.
 
 ## API
 
@@ -245,5 +301,6 @@ Dagger.autotune_decide
 Dagger.autotune_configure!
 Dagger.autotune_save!
 Dagger.AutotuneFailure
+Dagger.AutotuneRankError
 Dagger.AutotuneResult
 ```

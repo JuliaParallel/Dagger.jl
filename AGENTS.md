@@ -1535,3 +1535,33 @@ this section verbatim). Each entry is one bullet starting with `- `.
     not a Base test: it silently dropped every small REPL-defined entry
     point. Check the name against Base's source directory instead, and
     normalize before comparing a method's file with a frame's.
+
+138. **Keys computed independently on every rank must not contain anything
+    rank-local, and neither may their validation.** Under MPI, autotuning
+    decides on every rank from identical tables, with no message per decision,
+    so a key is only useful if every rank computes the same one. Absolute paths
+    matched 0/16 between two ranks running the same script from two
+    directories (also the case for a relocated depot). Identify a frame by its
+    project-relative file name, function and line, and keep content hashes as
+    a validity check keyed by those names, resolved back to a local file when
+    restoring. Restore must be collective too: rank 0 sends its saved data and
+    every rank keeps only the entries all ranks validate, or one rank's missing
+    file silently changes its replay. The project-root cache is never
+    invalidated, so a test that creates `Project.toml` in a directory it has
+    already looked up sees the stale answer: create the fixture first.
+
+139. **After a rank-local failure, a collective must outlast its peers'
+    deadlock timers, and must check that the ranks still agree.** A rank that
+    fails inside an autotuning evaluation reaches the outcome gather at once,
+    while its peers may wait inside the benchmark on a collective it skipped
+    until `JULIA_DAGGER_MPI_TIMEOUT_PERIOD` fails them. With the same timeout,
+    the failed rank's wait can expire first, so the ranks throw different
+    errors and some never reach the outcome. The autotuner's collectives use
+    three times the timeout. And a clean finish proves nothing: a rank that
+    raised `AutotuneFailure` before an allocation its peers made leaves them
+    with different thunk ID counters, and the next evaluation would then use
+    mismatched tags. Comparing `ID_COUNTER[]` (and a digest of the decisions)
+    at every outcome is one integer per rank; treat any difference as fatal on
+    every rank. In test code, note that `@test_logs` turns an exception from
+    its expression into a test error instead of propagating it: catch inside
+    the expression when the exception itself is under test.
