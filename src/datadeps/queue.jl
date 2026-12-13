@@ -81,7 +81,9 @@ function spawn_datadeps(f::Base.Callable; static::Bool=true,
     # to Reactant instead of being planned and scheduled by Datadeps
     reactant_mode = get_options(:reactant, nothing)
     if reactant_mode isa ReactantFull
-        return reactant_spawn_datadeps(reactant_mode, f)
+        # The keywords are passed on so that a region Reactant hands back to
+        # Datadeps is planned as its caller asked
+        return reactant_spawn_datadeps(reactant_mode, f; scheduler, launch_wait, hierarchical)
     end
 
     return _spawn_datadeps(f; scheduler, launch_wait, hierarchical)

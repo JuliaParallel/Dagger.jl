@@ -242,16 +242,18 @@ function reactant_execute!(mode::ReactantMode, to_proc::Processor, f, args...; k
 end
 
 """
-    Dagger.reactant_spawn_datadeps(mode::ReactantMode, f) -> Any
+    Dagger.reactant_spawn_datadeps(mode::ReactantMode, f; kwargs...) -> Any
 
 Executes the Datadeps region `f` through Reactant, as requested by `mode`.
+`kwargs` are `spawn_datadeps`'s planning keywords (`scheduler`, `launch_wait`,
+`hierarchical`), which apply whenever the region is run by Datadeps instead.
 Specialized by the ReactantExt extension; the fallback here runs the region
 through Datadeps as usual, as this process does not have Reactant loaded.
 """
-function reactant_spawn_datadeps(mode::ReactantMode, f)
+function reactant_spawn_datadeps(mode::ReactantMode, f; kwargs...)
     mode.must_load && throw(ReactantUnavailableError())
     warn_reactant_unavailable()
-    return _spawn_datadeps(f)
+    return _spawn_datadeps(f; kwargs...)
 end
 
 # Cache of Reactant-compiled programs, filled in by ReactantExt.
