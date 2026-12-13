@@ -95,12 +95,29 @@ end
 # `mpi_deadlock_detect` fires.
 #
 # Use the top of the MPI tag space (`MPI.tag_ub()`): `take_ref_id!` asserts every
-# ordinary tag is strictly `< MPI.tag_ub()`, so this value provably cannot
-# collide with one. `tag_ub()` is a valid tag (the MPI standard allows tags in
-# `0:MPI_TAG_UB`) and is a library constant identical on every rank, which the
-# cross-rank uniformity sends/receives require. (Computed lazily rather than as a
-# load-time `const`, since MPI is not yet initialized at module load.)
-compare_all_mpi_tag() = UInt32(MPI.tag_ub())
+# ordinary tag lies below the reserved range (`mpi_first_reserved_tag()`), so
+# this value provably cannot collide with one. `tag_ub()` is a valid tag (the
+# MPI standard allows tags in `0:MPI_TAG_UB`) and is a library constant
+# identical on every rank, which the cross-rank uniformity sends/receives
+# require. (Computed lazily rather than as a load-time `const`, since MPI is not
+# yet initialized at module load.)
+compare_all_mpi_tag() = reserved_mpi_tag(MPI_TAG_COMPARE_ALL)
+
+# The top `MPI_RESERVED_TAGS` tags (`tag_ub() - k` for `k` in
+# `0:MPI_RESERVED_TAGS-1`) belong to fixed-purpose protocols that run outside
+# any task, at sequential points of the SPMD program: `compare_all` and the
+# autotuner's collectives. Ordinary Dagger tags are thunk and generic ref IDs
+# from one monotonic counter, and `take_ref_id!` asserts they stay below this
+# range. A protocol needs its own tag rather than a fresh ID because it must
+# not consume IDs (which would make it part of the uniform ID sequence), and
+# because a receiver that matches on `(source, tag)` must never be able to take
+# another protocol's message.
+const MPI_RESERVED_TAGS = 16
+const MPI_TAG_COMPARE_ALL = 0
+const MPI_TAG_AUTOTUNE_GATHER = 1
+const MPI_TAG_AUTOTUNE_BCAST = 2
+reserved_mpi_tag(k::Integer) = UInt32(MPI.tag_ub() - k)
+mpi_first_reserved_tag() = MPI.tag_ub() - (MPI_RESERVED_TAGS - 1)
 
 function compare_all(value, comm)
     rank = MPI.Comm_rank(comm)
@@ -861,9 +878,10 @@ function take_ref_id!()
         id = next_id() # Abuse the TID counter for generic IDs
         check_uniform(id)
     end
-    # Only the tag-relevant component must fit in an MPI tag
+    # Only the tag-relevant component must fit in an MPI tag, below the range
+    # reserved for fixed-purpose protocols (see `MPI_RESERVED_TAGS`).
     # N.B. Skip when MPI is uninitialized (e.g. pure-Distributed callers)
-    @assert !MPI.Initialized() || (generic == true ? id : tid) < MPI.tag_ub()
+    @assert !MPI.Initialized() || (generic == true ? id : tid) < mpi_first_reserved_tag()
     return MPIRefID(tid, generic, id)
 end
 
