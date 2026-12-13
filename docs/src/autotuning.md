@@ -133,22 +133,51 @@ its first candidate, which is the usual heuristic for built-in decisions).
 The best configuration is adopted only if:
 
 1. its training cost is at most `(1 - margin)` times the default's, and
-2. in a separate confirmation round, which alternates `confirm_samples`
-   evaluations of the default and of the best configuration (each with its
-   complete set of choices), its median is again at most `(1 - margin)` times
-   the default's median.
+2. a separate confirmation round shows that it is that much faster.
 
-The defaults are `margin=0.05` and `confirm_samples=5`; `confirm_samples=0`
-skips the second step. The confirmation round counts against a finite
-`seconds` budget: exploration stops early enough to leave time for it,
+The confirmation round evaluates the default and the best configuration (each
+with its complete set of choices) in alternating pairs, so that drift in load
+or clocks affects both alike, and keeps going until the pairs settle the
+question. A pair counts as a win when the best configuration took at most
+`(1 - margin)` times the default's time in it. The best configuration is
+adopted once the wins are too many to be chance if it were not that much
+faster, and rejected once the losses are as conclusive the other way, or once
+neither can happen within the pair limit. Equivalently, a distribution-free
+confidence interval for the median of the pairs' time ratios lies entirely
+below `1 - margin` (adopt) or entirely above it (reject). The test makes no
+assumption about the distribution of timings, so an occasional GC pause or
+other outlier counts as one lost pair, however large. Its options:
+
+- `confirm_confidence=0.95`: the chance of *not* adopting a configuration
+  whose median ratio to the default is exactly `1 - margin`, over the whole
+  round (every check after each pair included). Configurations that are no
+  faster at all are adopted far less often than that.
+- `confirm_samples=5`: the minimum number of pairs. `0` skips the round and
+  adopts on the training margin alone.
+- `confirm_max_samples=30`: the cap. A round that is still unresolved at the
+  cap does not adopt.
+
+A clear, consistent difference resolves in 6 pairs. Noisy measurements take
+more: in simulations with 20% timing noise per evaluation, a real 30% speedup
+was adopted 99% of the time, after about 11 pairs on average, while equally
+fast configurations were adopted in about 1% of sessions (the previous rule,
+which compared the medians of a fixed 5 pairs, adopted them in 37%). A small apparent gain
+that the noise does not resolve, such as a 6% speedup with 10% noise, is
+usually not adopted.
+
+The confirmation round counts against a finite `seconds` budget: exploration
+stops early enough to leave time for its first `confirm_samples` pairs,
 estimated from the measured costs of the default and of the best configuration
 so far, plus the time an evaluation spends in setup and teardown. That time is
-held back even when no winner has emerged yet, since one still might. The
-budget is checked between trials, so a session can still overrun it by about
-one trial or a misestimate. If the default configuration itself was rejected,
-any configuration that was not rejected is adopted without confirmation. `result.adopted`
-reports the outcome, and `result.confirm_default_cost` and
-`result.confirm_best_cost` report the confirmation medians (`NaN` when that
+held back even when no winner has emerged yet, since one still might. Further
+pairs run only while the budget allows another; a round that the budget ends
+unresolved does not adopt. The budget is checked between trials and between
+pairs, so a session can still overrun it by about one trial or a misestimate.
+If the default configuration itself was rejected, any configuration that was
+not rejected is adopted without confirmation. `result.adopted` reports the
+outcome, `result.confirm_samples` the number of pairs, and
+`result.confirm_default_cost` and `result.confirm_best_cost` the medians of
+the default's and the best configuration's times in the round (`NaN` when that
 round did not run). When nothing is adopted, the call paths this session
 trained replay the defaults, rather than an outdated result from an earlier
 session or a choice trained on only part of the path (for example, the same

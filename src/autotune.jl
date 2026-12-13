@@ -86,6 +86,8 @@ struct AutotuneConfig
     assignments::Vector{Symbol}
     margin::Float64
     confirm_samples::Int
+    confirm_max_samples::Int
+    confirm_confidence::Float64
     max_tiles_per_proc::Int
     min_tile_elements::Int
     deadline_factor::Float64
@@ -94,7 +96,7 @@ struct AutotuneConfig
 end
 const AUTOTUNE_CONFIG = Ref(AutotuneConfig(:random, 32, 3, 1, Inf,
     Vector{Int}[], [0.5, 1.0, 2.0],
-    [:arbitrary, :cyclicrow, :cycliccol, :blockrow, :blockcol], 0.05, 5, 64, 16384,
+    [:arbitrary, :cyclicrow, :cycliccol, :blockrow, :blockcol], 0.05, 5, 30, 0.95, 64, 16384,
     10.0, 10.0, AutotuneBlockCache()))
 const AUTOTUNE_ENABLED = Threads.Atomic{Bool}(false)
 const AUTOTUNE_SESSIONS = Threads.Atomic{Int}(0)
@@ -301,6 +303,7 @@ function _autotune_config(base::AutotuneConfig; strategy=base.strategy,
         seconds=base.seconds, block_sizes=base.block_sizes,
         block_scales=base.block_scales, assignments=base.assignments,
         margin=base.margin, confirm_samples=base.confirm_samples,
+        confirm_max_samples=base.confirm_max_samples, confirm_confidence=base.confirm_confidence,
         max_tiles_per_proc=base.max_tiles_per_proc, min_tile_elements=base.min_tile_elements,
         deadline_factor=base.deadline_factor, compile_allowance=base.compile_allowance)
     strategy in (:grid, :random) || throw(ArgumentError("strategy must be :grid or :random"))
@@ -310,6 +313,16 @@ function _autotune_config(base::AutotuneConfig; strategy=base.strategy,
     seconds > 0 || throw(ArgumentError("seconds must be positive"))
     0 <= margin < 1 || throw(ArgumentError("margin must be in [0, 1)"))
     confirm_samples >= 0 || throw(ArgumentError("confirm_samples must be nonnegative"))
+    0.5 <= confirm_confidence < 1 || throw(ArgumentError("confirm_confidence must be in [0.5, 1)"))
+    confirm_max_samples <= AUTOTUNE_CONFIRM_MAX ||
+        throw(ArgumentError("confirm_max_samples must be at most $AUTOTUNE_CONFIRM_MAX"))
+    if confirm_samples > 0
+        confirm_max_samples >= confirm_samples ||
+            throw(ArgumentError("confirm_max_samples must be at least confirm_samples"))
+        # Every pair a win must be able to resolve the round by the cap.
+        _autotune_confirm_resolvable(confirm_max_samples, confirm_confidence) ||
+            throw(ArgumentError("confirm_max_samples=$confirm_max_samples is too few to reach confirm_confidence=$confirm_confidence"))
+    end
     max_tiles_per_proc > 0 || throw(ArgumentError("max_tiles_per_proc must be positive"))
     min_tile_elements >= 0 || throw(ArgumentError("min_tile_elements must be nonnegative"))
     deadline_factor > 0 || throw(ArgumentError("deadline_factor must be positive (Inf disables it)"))
@@ -325,7 +338,8 @@ function _autotune_config(base::AutotuneConfig; strategy=base.strategy,
         throw(ArgumentError("unsupported assignment"))
     return AutotuneConfig(strategy, trials, samples, warmup, Float64(seconds),
         unique(sizes), unique(scales), unique(assigns), Float64(margin),
-        Int(confirm_samples), Int(max_tiles_per_proc), Int(min_tile_elements),
+        Int(confirm_samples), Int(confirm_max_samples), Float64(confirm_confidence),
+        Int(max_tiles_per_proc), Int(min_tile_elements),
         Float64(deadline_factor), Float64(compile_allowance), AutotuneBlockCache())
 end
 
@@ -335,7 +349,8 @@ end
 Set process-wide defaults for later `Dagger.autotune` sessions and for replay. Accepts
 the configuration keywords of `Dagger.autotune` (`strategy`, `trials`, `samples`,
 `warmup`, `seconds`, `block_sizes`, `block_scales`, `assignments`, `margin`,
-`confirm_samples`, `max_tiles_per_proc`, `min_tile_elements`,
+`confirm_samples`, `confirm_max_samples`, `confirm_confidence`,
+`max_tiles_per_proc`, `min_tile_elements`,
 `deadline_factor`, `compile_allowance`), but not the per-session `rng`, `setup`
 or `teardown`.
 Unspecified keywords keep their current values.
@@ -945,6 +960,8 @@ Measurements from `Dagger.autotune`, in seconds:
   replay uses the defaults on these call paths.
 - `confirm_default_cost`, `confirm_best_cost`: the confirmation round's medians
   for the default and best configurations, or `NaN` when it did not run.
+- `confirm_samples`: the number of default/best pairs the confirmation round
+  evaluated (0 when it did not run).
 """
 struct AutotuneResult
     costs::Vector{Float64}
@@ -954,6 +971,7 @@ struct AutotuneResult
     adopted::Bool
     confirm_default_cost::Float64
     confirm_best_cost::Float64
+    confirm_samples::Int
 end
 
 # Whether `cost` beats `baseline` by the adoption margin. A rejected baseline
@@ -963,25 +981,157 @@ _autotune_beats(cost, baseline, margin) =
 
 # The best of many noisy trials is biased low (the winner's curse), so its
 # training cost alone cannot justify replacing the defaults. Measure both
-# configurations again, alternating so that drift (load, GC, clocks) affects
-# them alike. Each plan is forced completely; sites the plan does not name
-# take their default.
-function _autotune_confirm!(session, f, args, setup, teardown, winner, deadline)
-    n = session.config.confirm_samples
+# configurations again, in pairs that alternate them so that drift (load, GC,
+# clocks) affects them alike, until the pairs resolve whether the winner is
+# faster by the margin: a sequential sign test on the pairs' time ratios. A
+# pair is a win when `winner <= (1 - margin) * default`. The round adopts the
+# winner once the wins are too many to be chance if the median ratio were
+# `1 - margin` or more, and rejects it once the losses are as conclusive the
+# other way, or once neither can happen by `confirm_max_samples` pairs (or by
+# the time budget). Equivalently: a distribution-free confidence interval for
+# the median ratio lies entirely below `1 - margin` (adopt) or entirely above
+# it (reject); an interval still containing it at the cap is not adopted.
+#
+# The test needs no distributional assumption (GC pauses and other heavy
+# tails count once per pair, however large), so noisy work simply takes more
+# pairs. The decision uses only comparisons of costs and integer counts, so
+# under SPMD it is the same on every rank: each cost is the slowest rank's
+# time, which every rank receives in the evaluation's outcome broadcast.
+
+# Probability that Bin(n, 1/2) >= k, by halving and adding only (no library
+# functions whose last bit may differ between machines), so that every rank
+# obtains identical bounds.
+const AUTOTUNE_CONFIRM_MAX = 1000
+function _autotune_binomial_tails(nmax::Int)
+    # tails[n+1][k+1] = P(Bin(n, 1/2) >= k), k in 0:n+1
+    pmf = [1.0]
+    tails = Vector{Vector{Float64}}(undef, nmax + 1)
+    for n in 0:nmax
+        if n > 0
+            next = zeros(n + 1)
+            for i in 0:n-1
+                next[i+1] += pmf[i+1] / 2
+                next[i+2] += pmf[i+1] / 2
+            end
+            pmf = next
+        end
+        t = zeros(n + 2)
+        for k in n:-1:0
+            t[k+1] = t[k+2] + pmf[k+1]
+        end
+        tails[n+1] = t
+    end
+    return tails
+end
+
+# Can `nmax` straight wins reach `confidence`, even with only one look?
+_autotune_confirm_resolvable(nmax, confidence) = nmax >= 1 && 0.5^nmax <= 1 - confidence
+
+# The win counts that resolve the round: `bounds[n]` wins (or losses) out of
+# `n` pairs adopt (or reject) the winner. Each look uses the same per-look
+# level, the largest whose overall chance of adopting, over every look from
+# `nmin` to `nmax` pairs and with the early rejections in place, is at most
+# `1 - confidence` when a pair is a win with probability 1/2 (a median ratio
+# of exactly `1 - margin`). Repeated looks would otherwise inflate the error.
+function _autotune_confirm_bounds(nmin::Int, nmax::Int, confidence::Float64)
+    tails = _autotune_binomial_tails(nmax)
+    bound(n, level) = findfirst(k -> tails[n+1][k+1] <= level, 0:n+1) - 1
+    bounds_at(level) = [n < nmin ? n + 1 : bound(n, level) for n in 1:nmax]
+    passes(level) = _autotune_confirm_error(bounds_at(level), nmin, nmax) <= 1 - confidence
+    # Candidate per-look levels: the tail probabilities, where the bounds
+    # change. Bisect for the largest that passes; the result is always one
+    # that was checked (level 0, which never adopts, passes trivially).
+    levels = sort!(unique!([t for n in nmin:nmax for t in tails[n+1]]))
+    lo, hi = 1, length(levels) + 1
+    while hi - lo > 1
+        mid = (lo + hi) >> 1
+        passes(levels[mid]) ? (lo = mid) : (hi = mid)
+    end
+    return bounds_at(levels[lo])
+end
+# The chance of ever adopting when each pair is a win with probability 1/2.
+function _autotune_confirm_error(bounds, nmin, nmax)
+    dist = [1.0]  # dist[k+1]: still running with k wins
+    err = 0.0
+    for n in 1:nmax
+        next = zeros(n + 1)
+        for k in 0:n-1
+            next[k+1] += dist[k+1] / 2
+            next[k+2] += dist[k+1] / 2
+        end
+        if n >= nmin
+            for k in 0:n
+                if k >= bounds[n]
+                    err += next[k+1]
+                    next[k+1] = 0.0
+                elseif n - k >= bounds[n]
+                    next[k+1] = 0.0
+                end
+            end
+        end
+        dist = next
+    end
+    return err
+end
+
+# The round's state after `n` pairs, `wins` of them wins: `:adopt`, `:reject`,
+# or `:continue`.
+function _autotune_confirm_step(bounds, nmin, nmax, n, wins)
+    n < nmin && return :continue
+    wins >= bounds[n] && return :adopt
+    n - wins >= bounds[n] && return :reject
+    # Reject as soon as adoption is out of reach within the cap.
+    any(m -> wins + (m - n) >= bounds[m], n+1:nmax) || return :reject
+    return :continue
+end
+
+# Run the confirmation round. `next_pair()` evaluates the default and then the
+# winner and returns their costs; `clock()` is the session clock. Returns
+# `(adopted, default_median, winner_median, pairs)`.
+function _autotune_confirm_round(next_pair, clock, config)
+    nmin, nmax = config.confirm_samples, config.confirm_max_samples
+    bounds = _autotune_confirm_bounds(nmin, nmax, config.confirm_confidence)
+    theta = 1 - config.margin
     default_times, winner_times = Float64[], Float64[]
+    wins = 0
+    state = :continue
+    pair_time = 0.0
+    while state === :continue && length(default_times) < nmax
+        n = length(default_times)
+        # The first `confirm_samples` pairs were reserved from the budget;
+        # later ones run only while the budget allows another pair.
+        if n >= nmin && isfinite(config.seconds) && clock() + pair_time > config.seconds
+            break
+        end
+        t0 = clock()
+        d, w = next_pair()
+        pair_time = clock() - t0
+        push!(default_times, d)
+        push!(winner_times, w)
+        # A rejected winner cannot be adopted.
+        isfinite(w) || (state = :reject; break)
+        wins += w <= theta * d
+        state = _autotune_confirm_step(bounds, nmin, nmax, n + 1, wins)
+    end
+    return (state === :adopt, Statistics.median(default_times),
+        Statistics.median(winner_times), length(default_times))
+end
+
+# Each plan is forced completely; sites the plan does not name take their
+# default.
+function _autotune_confirm!(session, f, args, setup, teardown, winner, deadline)
     session.explore = false
-    for _ in 1:n
+    next_pair = function ()
         empty!(session.plan)
         empty!(session.observed)
-        push!(default_times, _autotune_evaluate(session, f, args, setup, teardown))
+        d = _autotune_evaluate(session, f, args, setup, teardown)
         empty!(session.plan)
         merge!(session.plan, winner)
         empty!(session.observed)
-        push!(winner_times, _autotune_evaluate(session, f, args, setup, teardown, deadline))
-        # A rejected winner cannot be adopted; skip the remaining samples.
-        isfinite(last(winner_times)) || break
+        w = _autotune_evaluate(session, f, args, setup, teardown, deadline)
+        return d, w
     end
-    return Statistics.median(default_times), Statistics.median(winner_times)
+    return _autotune_confirm_round(next_pair, () -> _autotune_clock(session), session.config)
 end
 
 # Records every Dagger task submitted while a benchmark phase runs, so that
@@ -1521,7 +1671,8 @@ function _autotune_start_uniform!(session, f, args)
         root.name, ':', root.line)
     config_id = repr((config.strategy, config.trials, config.samples, config.warmup,
         config.seconds, config.block_sizes, config.block_scales, config.assignments,
-        config.margin, config.confirm_samples, config.max_tiles_per_proc,
+        config.margin, config.confirm_samples, config.confirm_max_samples,
+        config.confirm_confidence, config.max_tiles_per_proc,
         config.min_tile_elements, config.deadline_factor, config.compile_allowance,
         session.abort))
     AUTOTUNE_SPMD_RANK[] = autotune_rank(accel)
@@ -1575,7 +1726,8 @@ Keywords:
 - `max_tiles_per_proc=64`, `min_tile_elements=16384`: bounds on automatic
   block-size candidates. The default heuristic and explicit `block_sizes` are
   exempt.
-- `margin=0.05`, `confirm_samples=5`: the adoption rule, below.
+- `margin=0.05`, `confirm_samples=5`, `confirm_max_samples=30`,
+  `confirm_confidence=0.95`: the adoption rule, below.
 - `deadline_factor=10`, `compile_allowance=10.0`: the per-evaluation deadline,
   below.
 
@@ -1584,16 +1736,25 @@ All but `rng`, `setup` and `teardown` can also be set process-wide with
 change the global enable flag.
 
 Adoption: trial 1 measures the default configuration. The best configuration
-replaces it only if its cost is at most `(1 - margin)` times the default's, both
-in training and in a confirmation round that alternates `confirm_samples`
-evaluations of the default and of the best configuration and compares their
-medians (`margin=0.05`, `confirm_samples=5`; `0` skips confirmation). With a
-finite `seconds`, exploration stops early enough for the confirmation round to
-fit in the budget, estimating its cost from the measured costs of the default
-and of the best configuration so far, plus the time trial 1 spent in setup and
-teardown. Time is held back even if no winner emerges. Like the budget itself,
-the estimate is checked between trials, so it can be exceeded by about one
-trial or a misestimate. A rejected default loses to any configuration that was
+replaces it only if its cost is at most `(1 - margin)` times the default's in
+training, and a confirmation round then shows that it is that much faster.
+The round evaluates pairs of the default and the best configuration, in
+alternation, until the pairs settle the question: the best configuration is
+adopted once a distribution-free confidence bound (at level
+`confirm_confidence`, over the whole round) for the median of its time ratio
+to the default lies below `1 - margin`, and rejected once that bound lies
+above it, or once neither can happen within `confirm_max_samples` pairs. It
+runs at least `confirm_samples` pairs (`0` skips confirmation and adopts on the
+training margin alone). A clear, consistent difference resolves in about 6
+pairs; noisy measurements take more, and a difference that the noise does not
+resolve by the cap is not adopted. With a finite `seconds`, exploration stops
+early enough for `confirm_samples` pairs to fit in the budget, estimating
+their cost from the measured costs of the default and of the best
+configuration so far, plus the time trial 1 spent in setup and teardown. Time
+is held back even if no winner emerges. Like the budget itself, the estimate
+is checked between trials, so it can be exceeded by about one trial or a
+misestimate. Further pairs run only while the budget allows; a round the
+budget ends unresolved does not adopt. A rejected default loses to any configuration that was
 not rejected, without confirmation. When nothing is adopted, the call paths
 this session trained replay the defaults, overriding choices learned earlier on
 them or on a shorter part of them. A session in which every configuration was
@@ -1669,6 +1830,7 @@ function autotune(f, args...; setup=nothing, teardown=nothing,
     uniform && _autotune_start_uniform!(session, f, args)
     adopted = false
     confirm_default = confirm_best = NaN
+    confirm_pairs = 0
     Threads.atomic_add!(AUTOTUNE_SESSIONS, 1)
     try
         costs, best, best_values, best_cost = with(AUTOTUNE_SESSION => session) do
@@ -1682,11 +1844,10 @@ function autotune(f, args...; setup=nothing, teardown=nothing,
         if isfinite(best_cost) && !is_default &&
                 _autotune_beats(best_cost, default_cost, config.margin)
             if isfinite(default_cost) && config.confirm_samples > 0
-                confirm_default, confirm_best = with(AUTOTUNE_SESSION => session) do
+                adopted, confirm_default, confirm_best, confirm_pairs = with(AUTOTUNE_SESSION => session) do
                     _autotune_confirm!(session, f, args, setup, teardown, best,
                         _autotune_deadline(config, default_cost))
                 end
-                adopted = _autotune_beats(confirm_best, confirm_default, config.margin)
             else
                 adopted = true
             end
@@ -1724,7 +1885,7 @@ function autotune(f, args...; setup=nothing, teardown=nothing,
             unlock(AUTOTUNE_LOCK)
         end
         return AutotuneResult(costs, best_cost, best, length(session.sites),
-            adopted, confirm_default, confirm_best)
+            adopted, confirm_default, confirm_best, confirm_pairs)
     finally
         Threads.atomic_sub!(AUTOTUNE_SESSIONS, 1)
     end
@@ -2006,6 +2167,7 @@ end
 # precompile workload runs it for the table type TOML produces.
 const AUTOTUNE_CONFIG_KEYS = ("strategy", "trials", "samples", "warmup", "seconds",
     "block_sizes", "block_scales", "assignments", "margin", "confirm_samples",
+    "confirm_max_samples", "confirm_confidence",
     "max_tiles_per_proc", "min_tile_elements", "deadline_factor", "compile_allowance")
 function _autotune_config_from(base::AutotuneConfig, prefs::AbstractDict)
     for k in keys(prefs)
@@ -2025,6 +2187,8 @@ function _autotune_config_from(base::AutotuneConfig, prefs::AbstractDict)
         seconds=get_float("seconds", base.seconds), block_sizes, block_scales, assignments,
         margin=get_float("margin", base.margin),
         confirm_samples=get_int("confirm_samples", base.confirm_samples),
+        confirm_max_samples=get_int("confirm_max_samples", base.confirm_max_samples),
+        confirm_confidence=get_float("confirm_confidence", base.confirm_confidence),
         max_tiles_per_proc=get_int("max_tiles_per_proc", base.max_tiles_per_proc),
         min_tile_elements=get_int("min_tile_elements", base.min_tile_elements),
         deadline_factor=get_float("deadline_factor", base.deadline_factor),

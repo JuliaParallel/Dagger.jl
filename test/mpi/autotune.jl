@@ -117,6 +117,14 @@ function early_error(seen)
     return nothing
 end
 
+# A real win, with timing noise that differs between ranks: confirmation
+# would run a rank-dependent number of pairs unless its decisions used the
+# combined (slowest-rank) costs.
+function noisy_win(rng)
+    x = Dagger.autotune_decide((:a, :b))
+    sleep((x === :b ? 0.01 : 0.02) * exp(0.3 * randn(rng)))
+end
+
 # Every rank fails identically, inside a helper so the logged backtrace can
 # be checked for the place it was thrown.
 autotune_same_error_helper() = error("benchmark failed on every rank")
@@ -246,6 +254,15 @@ if MODE == "main"
         ex = only(logged).kwargs[:exception]
         @test ex isa CapturedException && ex.ex === err
         @test occursin("autotune_same_error_helper", sprint(showerror, ex))
+    end
+
+    @testset "Adaptive confirmation is rank-uniform" begin
+        # Each rank's noise is its own: only the combined costs agree.
+        rng = Random.Xoshiro(2000 + rank)
+        result = Dagger.autotune(noisy_win, rng; quick(trials=2, samples=3)...)
+        @test result.confirm_samples >= 5
+        @test uniform((result.adopted, result.confirm_samples, result.costs,
+                       result.confirm_default_cost, result.confirm_best_cost))
     end
 
     @testset "Decisions off the main task use defaults" begin

@@ -1,4 +1,5 @@
 using Random
+import Statistics
 
 # Keep definitions outside testset closures: replay deliberately invokes these
 # same entry methods from different callers, as a user's main script would.
@@ -572,11 +573,14 @@ end
             replay() = (Dagger.autotune!(true);
                 try autotune_adoption(state) finally Dagger.autotune!(false) end)
 
-            # A clearly faster choice is adopted after confirmation.
+            # A clearly faster choice is adopted after confirmation, which a
+            # clean difference resolves in the minimum number of pairs that
+            # can reach the confidence level.
             result = train()
             @test result.adopted
             @test result.confirm_best_cost < 0.95 * result.confirm_default_cost
-            @test state.calls[] == 2 + 2 * 5
+            @test result.confirm_samples == 6
+            @test state.calls[] == 2 + 2 * result.confirm_samples
             @test replay() === :b
 
             # Training favors :b, but confirmation does not: keep the defaults
@@ -586,11 +590,13 @@ end
             @test result.costs[2] < 0.95 * result.costs[1]
             @test !result.adopted
             @test !(result.confirm_best_cost < 0.95 * result.confirm_default_cost)
+            @test 5 <= result.confirm_samples < 30
             @test replay() === :a
             # Confirmation can be disabled: the training margin alone decides.
             result = train(; confirm_samples=0)
             @test result.adopted
             @test isnan(result.confirm_default_cost) && isnan(result.confirm_best_cost)
+            @test result.confirm_samples == 0
             @test state.calls[] == 2
             @test replay() === :b
 
@@ -606,6 +612,94 @@ end
             result = train(; margin=0.95)
             @test !result.adopted
             @test replay() === :a
+        end
+
+        @testset "Adaptive confirmation" begin
+            config = Dagger._autotune_config(Dagger.AUTOTUNE_CONFIG[]; margin=0.05,
+                confirm_samples=5, confirm_max_samples=30, confirm_confidence=0.95, seconds=Inf)
+            # Feeds scripted (default, winner) costs; each pair takes 1 s of
+            # session clock.
+            function confirm(pairs, config=config)
+                clock = Ref(0.0)
+                i = Ref(0)
+                next_pair() = (clock[] += 1; pairs[i[] += 1])
+                return Dagger._autotune_confirm_round(next_pair, () -> clock[], config)
+            end
+            repeated(ratios, n) = [(1.0, ratios[mod1(i, length(ratios))]) for i in 1:n]
+
+            # The bounds hold the whole round's error at the boundary (a pair
+            # wins with probability 1/2) to 1 - confidence; 6 straight wins
+            # are the fewest that can.
+            bounds = Dagger._autotune_confirm_bounds(5, 30, 0.95)
+            @test Dagger._autotune_confirm_error(bounds, 5, 30) <= 0.05
+            @test bounds[5] == 6 && bounds[6] == 6
+            @test issorted(bounds[5:30])
+
+            # A clean, clear win resolves quickly and is adopted.
+            adopted, d, w, n = confirm(repeated([0.5], 100))
+            @test adopted && n == 6 && d == 1.0 && w == 0.5
+            # Clean equal costs resolve as quickly, and are not adopted.
+            adopted, _, _, n = confirm(repeated([1.0], 100))
+            @test !adopted && n == 6
+            # Equal costs with noise that alternates sides are not adopted;
+            # the round ends once adoption is out of reach, before the cap.
+            adopted, _, _, n = confirm([(1.0 + 0.1x, 1.0 - 0.1x) for x in repeat([1, -1], 50)])
+            @test !adopted && n < 30
+            # Random noise, 10% and 20% per evaluation: rarely adopted.
+            for sigma in (0.1, 0.2)
+                rng = Xoshiro(7)
+                noisy() = [(exp(sigma * randn(rng)), exp(sigma * randn(rng))) for _ in 1:30]
+                rate = count(_ -> first(confirm(noisy())), 1:1000) / 1000
+                @test rate <= 0.03
+            end
+            # A noisy apparent 6% win: the first 5 pairs' medians clear the
+            # margin (the old fixed round adopted this), but the pairs do not.
+            pairs = repeated([0.80, 1.10, 0.85, 1.08, 0.90], 100)
+            @test Dagger._autotune_beats(Statistics.median(last.(pairs[1:5])),
+                Statistics.median(first.(pairs[1:5])), 0.05)
+            adopted, _, w, n = confirm(pairs)
+            @test !adopted && n < 30
+            # A noisy but real 30% win (one pair in five lost) is adopted,
+            # after more pairs than a clean one.
+            adopted, _, _, n = confirm(repeated([0.6, 0.7, 1.1, 0.75, 0.65], 100))
+            @test adopted && n == 15
+            rng = Xoshiro(8)
+            results = [confirm([(exp(0.2randn(rng)), 0.7exp(0.2randn(rng))) for _ in 1:30]) for _ in 1:200]
+            @test count(first, results) / 200 >= 0.95
+            @test sum(r -> r[4], results) / 200 > 6
+            # The cap is respected, and a round unresolved at the cap is not
+            # adopted: win every pair after which the round stays open, lose
+            # the others.
+            cap = 12
+            capped = Dagger._autotune_config(config; confirm_max_samples=cap)
+            b = Dagger._autotune_confirm_bounds(5, cap, 0.95)
+            undecided, wins = Tuple{Float64,Float64}[], 0
+            for i in 1:cap
+                win = Dagger._autotune_confirm_step(b, 5, cap, i, wins + 1) === :continue
+                wins += win
+                push!(undecided, (1.0, win ? 0.5 : 1.0))
+            end
+            adopted, _, _, n = confirm(undecided, capped)
+            @test !adopted && n == cap
+            # So is the time budget: the first `confirm_samples` pairs are
+            # reserved, later ones run only while another fits.
+            budget = Dagger._autotune_config(config; seconds=8.0)
+            adopted, _, _, n = confirm(pairs, budget)
+            @test !adopted && n == 8
+            budget = Dagger._autotune_config(config; seconds=5.5)
+            adopted, _, _, n = confirm(repeated([0.5], 100), budget)
+            @test !adopted && n == 5
+            # A rejected winner ends the round.
+            adopted, _, _, n = confirm([(1.0, Inf); repeated([0.5], 100)])
+            @test !adopted && n == 1
+            # Configuration checks.
+            for kwargs in ((; confirm_max_samples=4), (; confirm_confidence=1.0),
+                           (; confirm_confidence=0.4),
+                           (; confirm_samples=2, confirm_max_samples=3),
+                           (; confirm_max_samples=10_000))
+                @test_throws ArgumentError Dagger._autotune_config(config; kwargs...)
+            end
+            @test Dagger._autotune_config(config; confirm_samples=0, confirm_max_samples=0).confirm_samples == 0
         end
 
         @testset "Block candidate bounds" begin
