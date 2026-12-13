@@ -70,13 +70,13 @@ Grid search stops when the known grid is exhausted; its size grows quickly
 with the number of allocations. Random search is the default.
 
 Decisions are traced by sampling the Julia call stack at each allocation or
-`autotune_decide` call. Identical paths in loops share a decision. An allocation
+`Dagger.autotune_decide` call. Identical paths in loops share a decision. An allocation
 in a helper called by two different algorithm chains can have separate learned
 choices. Replay recognizes the trained entry function even when it is called
 from a different outer function in the real application. This traces decision
 paths, rather than instrumenting every Julia branch or instruction. Branches
 without a decision and iteration numbers do not create separate sites; supply
-`key` to `autotune_decide` when additional semantic context matters.
+`key` to `Dagger.autotune_decide` when additional semantic context matters.
 
 Block-size choices include the usual heuristic, scaled versions of it, square
 or cubic tiles, and stripes along each axis. `block_scales` controls the scaled
@@ -99,8 +99,8 @@ begin with `:arbitrary`. Learned block sizes and placements replay without
 repeating these session keywords. Explicit `Blocks(...)` and named
 assignments such as `assignment=:cyclicrow` remain fixed. `:arbitrary` means
 "no preference", so it is tuned whether it is passed explicitly or used as the
-default. Every `autotune` keyword except `rng`, `setup` and `teardown` can also
-be set for later sessions with `autotune_configure!` or the `autotune_config`
+default. Every `Dagger.autotune` keyword except `rng`, `setup` and `teardown` can also
+be set for later sessions with `Dagger.autotune_configure!` or the `autotune_config`
 preference.
 
 A slow trial does not have to run to completion. After trial 1, an
@@ -179,7 +179,7 @@ clearly faster.
 candidate lists for custom decisions, and unseen allocation dimensions use the
 usual defaults. `Dagger.autotune!(false)` restores the normal `auto_blocks`
 heuristic and arbitrary assignment. Training sessions still explore while the
-global flag is disabled. `autotune_configure!(; kwargs...)` sets process-wide
+global flag is disabled. `Dagger.autotune_configure!(; kwargs...)` sets process-wide
 defaults for later sessions.
 
 Learned choices are stored in the active environment's `LocalPreferences.toml`
@@ -246,7 +246,7 @@ and fall back to defaults. Nested tuning sessions are rejected.
 ## MPI
 
 Under MPI (`Dagger.accelerate!(:mpi)`), every rank runs the same program, so
-every rank also calls `autotune`, `autotune!` and `autotune_save!` at the same
+every rank also calls `Dagger.autotune`, `Dagger.autotune!` and `Dagger.autotune_save!` at the same
 points. Training is replicated: each rank traces its own decisions and runs the
 same search, from one seed that rank 0 shares at the start of the session, so
 every rank allocates the same block sizes and layouts in every evaluation and
@@ -271,7 +271,7 @@ as long as the slowest rank's setup, benchmark and teardown take, so a slow
 candidate configuration must not be mistaken for a hang. Those waits are
 reported as hangs only after the larger of 3 times MPI's deadlock timeout and
 `mpi_wait_factor` times the default configuration's first evaluation (an
-`autotune` keyword, default 20, twice the default `deadline_factor`). Raise it
+`Dagger.autotune` keyword, default 20, twice the default `deadline_factor`). Raise it
 if candidates can be more than that much slower than the default; it must be
 finite, so a rank that really stops still fails its peers.
 
@@ -279,24 +279,24 @@ When the ranks cannot continue uniformly, every rank throws the same
 `Dagger.AutotuneRankError` and the session ends without adopting anything:
 when some but not all ranks fail with an ordinary error (or they fail with
 different errors), when the ranks make different decisions or issue different
-Dagger tasks, or when they call `autotune` or `autotune!` with different
+Dagger tasks, or when they call `Dagger.autotune` or `Dagger.autotune!` with different
 arguments. Treat it as fatal: Dagger's state may no longer be consistent
-across ranks. Pass `mpi_abort=true` to `autotune` to abort the whole job
+across ranks. Pass `mpi_abort=true` to `Dagger.autotune` to abort the whole job
 instead. If every rank fails with the same ordinary error, each rank rethrows
 its own, as without MPI.
 
 Replay is a local lookup on every rank, with no communication per decision.
-`autotune!` is collective: every rank must pass the same value. The first
-`autotune!(true)` restores rank 0's saved choices on every rank (other ranks
+`Dagger.autotune!` is collective: every rank must pass the same value. The first
+`Dagger.autotune!(true)` restores rank 0's saved choices on every rank (other ranks
 need no preferences file of their own) and keeps only the entries that every
 rank can validate against its own sources, so the ranks' tables stay identical.
 Only rank 0 writes `LocalPreferences.toml`. The decision keys contain no
 absolute paths, so ranks may run the application from different directories.
 The hardware facts in each key (CPU name and architecture) are those of every
-rank, gathered at each session and `autotune!` call.
+rank, gathered at each session and `Dagger.autotune!` call.
 
 With `Dagger.check_uniformity!(true)`, every decision is also compared across
-ranks as it is made, and a divergence throws `AutotuneRankError` at that
+ranks as it is made, and a divergence throws `Dagger.AutotuneRankError` at that
 decision; training then warns that the measured costs include the checks'
 traffic. Without the checks, decisions cost no communication, and a
 divergence is detected when the evaluation ends.

@@ -1,5 +1,5 @@
-export autotune, autotune!, autotune_save!, autotune_decide, autotune_configure!
-export AutotuneResult
+# The autotuning API is public but unexported: use it as `Dagger.autotune`,
+# `Dagger.autotune!`, `Dagger.AutotuneResult`, etc.
 import Statistics
 
 """Throw from a benchmark to reject its current configuration with infinite cost."""
@@ -11,7 +11,7 @@ Base.showerror(io::IO, ::AutotuneFailure) = print(io, "autotuning configuration 
 
 Thrown on every rank, with the same message, when autotuning under SPMD (MPI)
 execution cannot continue uniformly: the ranks disagreed (a different
-configuration or `autotune!` flag, or diverging decisions), or some but not
+configuration or `Dagger.autotune!` flag, or diverging decisions), or some but not
 all ranks failed with an ordinary error. The session ends without adopting
 anything. Dagger's SPMD state may no longer be consistent across ranks
 afterwards, so applications should treat it as fatal.
@@ -204,11 +204,11 @@ const AUTOTUNE_SESSION = ScopedValue{Union{Nothing,AutotuneSession}}(nothing)
 
 Enable learned choices in normal application execution. This only exploits;
 unknown call paths retain their defaults. `false` restores normal heuristics.
-Does not affect an explicit `autotune` session.
+Does not affect an explicit `Dagger.autotune` session.
 
 Under SPMD (MPI) execution this is collective: every rank must call it at the
 same point of the program, on its main task, with the same `enabled`, or every
-rank throws an [`AutotuneRankError`](@ref). The first `autotune!(true)` restores
+rank throws an [`Dagger.AutotuneRankError`](@ref). The first `Dagger.autotune!(true)` restores
 rank 0's saved choices on every rank (other ranks need no preferences file),
 keeping only the entries every rank can validate.
 """
@@ -332,8 +332,8 @@ end
 """
     autotune_configure!(; kwargs...)
 
-Set process-wide defaults for later `autotune` sessions and for replay. Accepts
-the configuration keywords of `autotune` (`strategy`, `trials`, `samples`,
+Set process-wide defaults for later `Dagger.autotune` sessions and for replay. Accepts
+the configuration keywords of `Dagger.autotune` (`strategy`, `trials`, `samples`,
 `warmup`, `seconds`, `block_sizes`, `block_scales`, `assignments`, `margin`,
 `confirm_samples`, `max_tiles_per_proc`, `min_tile_elements`,
 `deadline_factor`, `compile_allowance`), but not the per-session `rng`, `setup`
@@ -936,7 +936,7 @@ end
 """
     AutotuneResult
 
-Measurements from `autotune`, in seconds:
+Measurements from `Dagger.autotune`, in seconds:
 - `costs`: the median cost of each trial; `costs[1]` is the default
   configuration (every decision at its first candidate).
 - `best_cost`, `best_choices`: the best trial and its candidate indices.
@@ -1553,7 +1553,7 @@ end
 
 Repeatedly benchmark application code and learn a complete configuration of
 `AutoBlocks()`/implicit block sizes, `assignment=:arbitrary`, and explicit
-`autotune_decide` calls. `setup(args...)` and `teardown(args...)` run outside the
+`Dagger.autotune_decide` calls. `setup(args...)` and `teardown(args...)` run outside the
 timer for every invocation, including warmups; teardown also runs on failure.
 Submitted Dagger tasks are awaited before timing ends. Other asynchronous work
 must be synchronized by `f`.
@@ -1580,7 +1580,7 @@ Keywords:
   below.
 
 All but `rng`, `setup` and `teardown` can also be set process-wide with
-`autotune_configure!` or the `autotune_config` preference. Training doesn't
+`Dagger.autotune_configure!` or the `autotune_config` preference. Training doesn't
 change the global enable flag.
 
 Adoption: trial 1 measures the default configuration. The best configuration
@@ -1620,7 +1620,7 @@ a decision; distinct call chains have independent decisions. Custom candidate
 lists must match during replay; built-in block sizes and placements replay
 without repeating session keywords.
 
-Under SPMD (MPI) execution, every rank calls `autotune` at the same point, on
+Under SPMD (MPI) execution, every rank calls `Dagger.autotune` at the same point, on
 its main task, and runs the same search: decisions on the main task are made
 identically on every rank (one shared seed), and each evaluation's cost is the
 slowest rank's time. Decisions inside Dagger tasks or Julia child tasks use
@@ -1628,7 +1628,7 @@ their defaults. There is no cancellation: an evaluation past its deadline runs
 to completion and is then rejected. `Dagger.AutotuneFailure` on any rank rejects the
 configuration on every rank. If the ranks disagree (different arguments or
 decisions), or some but not all ranks fail with an ordinary error, every rank
-throws the same [`AutotuneRankError`](@ref) and the session ends; with
+throws the same [`Dagger.AutotuneRankError`](@ref) and the session ends; with
 `mpi_abort=true`, the whole job is aborted instead. Ranks wait for each other
 at the start and end of every evaluation; such a wait is reported as a hang
 after the larger of 3 times MPI's deadlock timeout
@@ -1764,7 +1764,7 @@ except in a process that is precompiling (e.g. a package's precompile workload).
 Saved choices are restored on first use (enabling replay, a replayed
 decision, or saving) unless `autotune_restore=false`; choices learned in the
 current process take precedence over restored ones. Under SPMD (MPI)
-execution only rank 0 writes, and only the collective `autotune!(true)`
+execution only rank 0 writes, and only the collective `Dagger.autotune!(true)`
 restores. With
 `autotune_restore=false`, saving still keeps the saved choices this process
 did not learn. A changed Dagger version
