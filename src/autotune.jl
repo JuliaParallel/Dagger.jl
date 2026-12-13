@@ -187,16 +187,96 @@ const AUTOTUNE_SESSION = ScopedValue{Union{Nothing,AutotuneSession}}(nothing)
 Enable learned choices in normal application execution. This only exploits;
 unknown call paths retain their defaults. `false` restores normal heuristics.
 Does not affect an explicit `autotune` session.
+
+Under SPMD (MPI) execution this is collective: every rank must call it at the
+same point of the program, on its main task, with the same `enabled`, or every
+rank throws an [`AutotuneRankError`](@ref). The first `autotune!(true)` restores
+rank 0's saved choices on every rank (other ranks need no preferences file),
+keeping only the entries every rank can validate.
 """
 function autotune!(enabled::Bool)
-    enabled && _autotune_ensure_restored!()
+    accel = current_acceleration()
+    if uniform_execution(accel)
+        _autotune_enable_uniform!(accel, enabled)
+    else
+        AUTOTUNE_UNIFORM_REPLAY[] = false
+        enabled && _autotune_ensure_restored!()
+    end
     AUTOTUNE_ENABLED[] = enabled
     return enabled
 end
 
+# Replay under SPMD is a local lookup on every rank (no messages per decision),
+# so it is only correct while every rank holds the same table and facts: set
+# by the collective `autotune!(true)`, and required by replayed decisions.
+const AUTOTUNE_UNIFORM_REPLAY = Threads.Atomic{Bool}(false)
+# Whether a collective `autotune!(true)` has restored saved choices yet.
+const AUTOTUNE_UNIFORM_RESTORED = Threads.Atomic{Bool}(false)
 # This process's SPMD rank, recorded at every collective entry point.
 const AUTOTUNE_SPMD_RANK = Threads.Atomic{Int}(-1)
 
+function _autotune_enable_uniform!(accel, enabled::Bool)
+    if !_autotune_on_main_task()
+        throw(ArgumentError("under SPMD (MPI) execution, autotune! must be called on the main task, outside any Dagger task"))
+    end
+    AUTOTUNE_SPMD_RANK[] = autotune_rank(accel)
+    gathered = autotune_gather(accel, (enabled, _autotune_local_facts()))
+    verdict = nothing
+    if autotune_rank(accel) == 0
+        differ = [r - 1 for (r, g) in enumerate(gathered) if g[1] != enabled]
+        msg = isempty(differ) ? "" :
+            "autotune!($enabled) on rank 0 but autotune!($(!enabled)) on rank(s) $(join(differ, ", ")); it is collective"
+        # Only rank 0 reads saved choices: other ranks may not even have
+        # them (a node-local environment). Every rank validates them below.
+        restore = isempty(msg) && enabled && !AUTOTUNE_UNIFORM_RESTORED[]
+        data = restore ? _autotune_saved_preference() : nothing
+        verdict = (msg, [g[2] for g in gathered], restore, data)
+    end
+    msg, facts, restore, data = autotune_bcast(accel, verdict)
+    isempty(msg) || throw(AutotuneRankError(msg::String))
+    _autotune_set_facts!(accel, facts)
+    if restore
+        AUTOTUNE_UNIFORM_RESTORED[] = true
+        _autotune_restore_uniform!(accel, data)
+    end
+    AUTOTUNE_UNIFORM_REPLAY[] = enabled
+    return
+end
+
+# The saved choices to restore, or `nothing` when restore is disabled or the
+# preference cannot be read.
+function _autotune_saved_preference()
+    try
+        Preferences.load_preference(@__MODULE__, "autotune_restore", true) || return nothing
+        return Preferences.load_preference(@__MODULE__, "autotune_data", nothing)
+    catch err
+        @warn "Could not restore autotuning preferences" exception=(err, catch_backtrace())
+        return nothing
+    end
+end
+
+# Restore rank 0's saved choices on every rank. Each rank validates every
+# entry against its own sources (by portable name: paths may differ between
+# ranks), and only entries valid on every rank are restored, so that replay
+# tables stay identical. As in a single process, choices learned in this
+# process take precedence (they are identical on every rank too).
+function _autotune_restore_uniform!(accel, data)
+    parsed = @lock AUTOTUNE_LOCK _autotune_parse_data(data)
+    gathered = autotune_gather(accel, sort!(collect(keys(parsed))))
+    common = nothing
+    if autotune_rank(accel) == 0
+        common = gathered[1]
+        for valid in Iterators.drop(gathered, 1)
+            common = intersect(common, valid)
+        end
+    end
+    common = autotune_bcast(accel, common)
+    @lock AUTOTUNE_LOCK for site in common
+        haskey(AUTOTUNE_CHOICES, site) && continue
+        AUTOTUNE_CHOICES[site] = parsed[site]
+    end
+    return
+end
 
 function _autotune_config(base::AutotuneConfig; strategy=base.strategy,
         trials=base.trials, samples=base.samples, warmup=base.warmup,
@@ -638,9 +718,9 @@ function _autotune_decide(choices, kind, context)
     # Callers have already returned the default for a decision off the main
     # task under SPMD; here, `uniform` means a rank-uniform main-task decision.
     uniform = session === nothing ? uniform_execution() : session.uniform
-    # Replay under SPMD needs the same table on every rank, which nothing
-    # establishes yet: use the defaults.
-    session === nothing && uniform && return first(choices)
+    # SPMD replay uses only the table that the collective `autotune!(true)`
+    # made identical on every rank (and the facts it gathered).
+    session === nothing && uniform && !AUTOTUNE_UNIFORM_REPLAY[] && return first(choices)
     # Registry and fingerprint caches are shared and locked internally; a
     # session has its own lock so concurrently called sites cannot race
     # discovery or plan selection.
@@ -1606,7 +1686,8 @@ except in a process that is precompiling (e.g. a package's precompile workload).
 Saved choices are restored on first use (enabling replay, a replayed
 decision, or saving) unless `autotune_restore=false`; choices learned in the
 current process take precedence over restored ones. Under SPMD (MPI)
-execution only rank 0 writes. With
+execution only rank 0 writes, and only the collective `autotune!(true)`
+restores. With
 `autotune_restore=false`, saving still keeps the saved choices this process
 did not learn. A changed Dagger version
 or installed tree, or changed application source on a trained path,
@@ -1634,8 +1715,8 @@ function autotune_save!()
         # `autotune_restore=false` means "do not apply saved choices in this
         # process", not "erase them". Nothing was restored to merge above, so
         # keep the saved entries this process did not learn, as they are.
-        # Under SPMD, restoring here would change rank 0's table alone, so
-        # merge the same way.
+        # Under SPMD, restoring is collective and cannot happen here (rank 0
+        # alone would change its replay table), so merge the same way.
         if uniform || !Preferences.load_preference(@__MODULE__, "autotune_restore", true)
             _autotune_keep_saved!(data, Preferences.load_preference(@__MODULE__, "autotune_data", nothing))
         end
@@ -1701,16 +1782,28 @@ end
 
 _autotune_restore!(data) = @lock AUTOTUNE_LOCK _autotune_restore_locked!(data)
 function _autotune_restore_locked!(data)
-    data isa AbstractDict || return
-    get(data, "version", 0) == AUTOTUNE_DATA_VERSION || return
-    code = _autotune_code_id()
-    code === nothing && return
-    get(data, "code", "") == code || return
-    for (site, entry) in get(data, "entries", Dict())
-        haskey(AUTOTUNE_CHOICES, site) && continue
-        choice = _autotune_parse_entry(site, entry)
-        choice === nothing || (AUTOTUNE_CHOICES[site] = choice)
+    for (site, choice) in _autotune_parse_data(data, AUTOTUNE_CHOICES)
+        AUTOTUNE_CHOICES[site] = choice
     end
+end
+
+# The valid entries of saved data, skipping the sites in `skip`. Caller holds
+# `AUTOTUNE_LOCK`.
+function _autotune_parse_data(data, skip=nothing)
+    parsed = Dict{String,AutotuneChoice}()
+    data isa AbstractDict || return parsed
+    get(data, "version", 0) == AUTOTUNE_DATA_VERSION || return parsed
+    code = _autotune_code_id()
+    code === nothing && return parsed
+    get(data, "code", "") == code || return parsed
+    entries = get(data, "entries", nothing)
+    entries isa AbstractDict || return parsed
+    for (site, entry) in entries
+        skip !== nothing && haskey(skip, site) && continue
+        choice = _autotune_parse_entry(site, entry)
+        choice === nothing || (parsed[site] = choice)
+    end
+    return parsed
 end
 
 # A saved entry as a choice, or `nothing` if it is malformed or no longer valid
@@ -1765,6 +1858,8 @@ function autotune_init!()
     AUTOTUNE_ATEXIT[] = false
     AUTOTUNE_CODE_ID[] = nothing
     AUTOTUNE_CODE_ID_READY[] = false
+    AUTOTUNE_UNIFORM_REPLAY[] = false
+    AUTOTUNE_UNIFORM_RESTORED[] = false
     AUTOTUNE_RANK_FACTS[] = nothing
     AUTOTUNE_SPMD_RANK[] = -1
     try
