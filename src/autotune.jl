@@ -6,6 +6,20 @@ import Statistics
 struct AutotuneFailure <: Exception end
 Base.showerror(io::IO, ::AutotuneFailure) = print(io, "autotuning configuration rejected")
 
+# Collective hooks for SPMD accelerations (MPI), declared here so that every
+# backend extension adds methods to the same generics (AGENTS.md lesson 17).
+# The defaults describe a single participant, so the autotuner's SPMD protocol
+# reduces to local operations. They may only be called from the root task,
+# outside any Dagger task, at points every rank reaches in the same order.
+"Rank of this process among the acceleration's SPMD peers."
+autotune_rank(::Acceleration) = 0
+"Gather one value per rank to rank 0: a vector in rank order there, `nothing` elsewhere."
+autotune_gather(::Acceleration, value) = Any[value]
+"Broadcast rank 0's `value` to every rank (others pass anything) and return it."
+autotune_bcast(::Acceleration, value) = value
+"End the whole SPMD job after a non-uniform failure (opt-in, `mpi_abort=true`)."
+autotune_abort(::Acceleration) = nothing
+
 # A benchmark that fetches a Dagger task receives that task's `AutotuneFailure`
 # wrapped in `DTaskFailedException` (whose `ex` may be a captured/remote
 # exception), and Julia tasks and `@sync` add `TaskFailedException` and

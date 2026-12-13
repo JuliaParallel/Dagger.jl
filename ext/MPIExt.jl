@@ -2657,6 +2657,71 @@ function mpi_execute_body(proc::MPIProcessor, f, args...; kwargs...)
     end
 end
 
+# ---------------------------------------------------------------------------
+# Application autotuner collectives (declared in core: `Dagger.autotune_gather`
+# and friends in src/autotune.jl).
+#
+# The autotuner calls these only on the root task, outside any Dagger task, at
+# sequential points of the SPMD program: session start, `autotune!`, around
+# every training evaluation, and per decision while uniformity checks are on.
+# They are built from the yielding, deadlock-detected P2P primitives on tags
+# reserved for them (never an MPI collective: a blocking call parks its thread,
+# which stalls GC and the broadcast relay). A gather is linear to rank 0; a
+# broadcast is `bcast_yield`'s binomial tree, which is safe here because no
+# other broadcast can overlap a sequential point. Consecutive operations share
+# their tags: messages from one source on one tag are non-overtaking and every
+# rank issues the operations in the same order, and the autotuner numbers its
+# payloads to detect a rank that skipped one.
+#
+# A rank that fails inside a training evaluation reaches the outcome gather
+# early, while its peers may wait inside the benchmark until their own
+# deadlock timers fail them. The gather must outlast those timers, or the
+# failed rank would time out first and throw a different error from the rest.
+const AUTOTUNE_TIMEOUT_SCALE = 3.0
+function with_autotune_timeout(f)
+    old = DEADLOCK_TIMEOUT_PERIOD[]
+    DEADLOCK_TIMEOUT_PERIOD[] = AUTOTUNE_TIMEOUT_SCALE * old
+    try
+        return f()
+    finally
+        DEADLOCK_TIMEOUT_PERIOD[] = old
+    end
+end
+
+Dagger.autotune_rank(accel::MPIAcceleration) = MPI.Comm_rank(accel.comm)
+
+# Payloads travel wrapped in a 1-tuple, so that an array value always takes the
+# serialized path rather than the raw-bytes protocol.
+function Dagger.autotune_gather(accel::MPIAcceleration, value)
+    comm = accel.comm
+    rank = MPI.Comm_rank(comm)
+    sz = MPI.Comm_size(comm)
+    tag = reserved_mpi_tag(MPI_TAG_AUTOTUNE_GATHER)
+    return with_autotune_timeout() do
+        if rank != 0
+            send_yield((value,), comm, 0, tag)
+            return nothing
+        end
+        values = Vector{Any}(undef, sz)
+        values[1] = value
+        for src in 1:(sz-1)
+            values[src+1] = only(recv_yield(comm, src, tag))
+        end
+        return values
+    end
+end
+
+function Dagger.autotune_bcast(accel::MPIAcceleration, value)
+    comm = accel.comm
+    tag = reserved_mpi_tag(MPI_TAG_AUTOTUNE_BCAST)
+    root_value = MPI.Comm_rank(comm) == 0 ? (value,) : nothing
+    return only(with_autotune_timeout(() -> bcast_yield(comm, 0, tag, root_value)))
+end
+
+# Opt-in (`autotune(...; mpi_abort=true)`): end the whole job after a
+# non-uniform failure rather than leave every rank to handle the error.
+Dagger.autotune_abort(accel::MPIAcceleration) = MPI.Abort(accel.comm, 1)
+
 accelerate!(::Val{:mpi}) = accelerate!(MPIAcceleration())
 
 # Comms with an active MPI acceleration. Guards `initialize_acceleration!`
