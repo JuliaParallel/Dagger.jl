@@ -244,8 +244,10 @@ Workers which do not have Reactant loaded run their tasks without it.
   matrices are also still baked in.
 - In `:inner` mode, each `view` (and reshape, reinterpretation or
   `PermutedDimsArray`) becomes a buffer of its own, and is copied back after the
-  call. Tasks which write to overlapping views of one array within a single call
-  therefore see the last write win, rather than both. Wrappers which carry
+  call. Separate buffers cannot share writes, so a call whose arguments overlap
+  in storage without being the same array (two overlapping views, or an array
+  and a view of it) is run without Reactant, with a warning (or an error, under
+  `must_opt=true`). Disjoint views are compiled as usual. Wrappers which carry
   meaning - `transpose`, `adjoint`, triangular, `Symmetric`, `Hermitian` and
   `Diagonal` - are instead rebuilt around a buffer of their parent, which they
   share with the parent itself, and only the part of the parent they expose (one

@@ -435,6 +435,17 @@ function (rc::ReactantCall)(args...; kwargs...)
     rf = convert_function(adaptor, rc.f)
     rargs = to_reactant(args, adaptor)
     rkwargs = to_reactant((; kwargs...), adaptor)
+    # Distinct buffers cannot share writes, so arguments whose storage overlaps
+    # (two overlapping views, or an array and a view of it) would silently lose
+    # all but the last of their writes. Run such a call without Reactant; the
+    # function itself is not at fault, so later calls are still attempted.
+    overlap = overlapping_arguments(writebacks)
+    if overlap !== nothing
+        err = ArgumentError("arguments of types $(typeof(first(overlap))) and $(typeof(last(overlap))) share storage, which separate Reactant buffers cannot preserve")
+        rc.must_opt && throw(ReactantOptimizationError(describe_callable(typeof(rc.f)), err))
+        warn_overlapping_arguments(typeof(rc.f), err)
+        return rc.f(args...; kwargs...)
+    end
     # Rebuilding a closure whose captures are all left alone gives back an equal
     # (`===`) closure, so this is only set when something was actually converted
     f_input = rf !== rc.f
@@ -464,6 +475,35 @@ function (rc::ReactantCall)(args...; kwargs...)
     Dagger.@dagdebug nothing :reactant "Ran $(typeof(rc.f)), returning $(typeof(result)) as $(typeof(converted))"
     return converted
 end
+
+# The buffer that writes to a converted argument land in: a structured wrapper
+# shares its parent's
+root_buffer(@nospecialize(x)) = x isa StructuredWrapper ? root_buffer(parent(x)) : x
+
+"""
+    overlapping_arguments(writebacks) -> Union{Tuple,Nothing}
+
+Two of the arrays recorded in `writebacks` which were converted into different
+buffers although their storage overlaps, or `nothing`. Overlap is decided by
+Datadeps' aliasing analysis, as for full-mode region inputs; an array passed
+twice, or a wrapper and its parent, share one buffer and so are fine.
+"""
+function overlapping_arguments(writebacks::Vector{Pair{Any,Any}})
+    length(writebacks) < 2 && return nothing
+    ainfos = map(writeback -> Dagger.AliasingWrapper(Dagger.aliasing(first(writeback), identity)),
+                 writebacks)
+    for i in eachindex(writebacks), j in (i + 1):lastindex(writebacks)
+        root_buffer(last(writebacks[i])) === root_buffer(last(writebacks[j])) && continue
+        if Dagger.will_alias(ainfos[i], ainfos[j])
+            return (first(writebacks[i]), first(writebacks[j]))
+        end
+    end
+    return nothing
+end
+
+warn_overlapping_arguments(@nospecialize(F::Type), err) =
+    @warn """Reactant cannot run $(describe_callable(F)) on arguments which share storage, so this call will be run without Reactant.
+             Pass `must_opt=true` to make this an error instead.""" exception=err maxlog=1
 
 function Dagger.reactant_execute!(mode::ReactantInner, to_proc::Processor, f, args...; kwargs...)
     @nospecialize f args kwargs
