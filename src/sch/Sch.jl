@@ -1186,10 +1186,14 @@ concurrently across threads.
     # Keep the thunk alive until its execution spec has copied all inputs and
     # options. Cancellation can finish and recycle a running thunk under this
     # same lock, so publishing `running` before releasing it is insufficient.
+    fire = nothing
     lock(state.lock)
     try
         if scheduled
-            fire_tasks!(ctx, best_loc, [best_spec], state, restore_ready)
+            # The spec is built (and the thunk marked running) here, under the
+            # lock; only starting the pooled task that delivers it is done
+            # after the unlock, so that the lock is not held for it.
+            fire = fire_tasks!(ctx, best_loc, [best_spec], state, restore_ready, true)
         else
             ex = SchedulingException("No processors available, try widening scope" * no_proc_diag)
             set_failed!(state, task; ex)
@@ -1203,6 +1207,7 @@ concurrently across threads.
     finally
         unlock(state.lock)
     end
+    fire === nothing || launch_fire!(fire::FireTaskSpec)
     schedule_ready!(state, restore_ready, procs)
 end
 
@@ -1411,7 +1416,18 @@ function reset_task_spec!(task::TaskSpec)
 end
 
 # The caller holds state.lock until every spec owns its inputs and options.
-@reuse_scope function fire_tasks!(ctx, task_loc::ScheduleTaskLocation, task_specs::Vector{ScheduleTaskSpec}, state, ready::Vector{Thunk})
+#
+# With `defer=true` (exactly one task spec) the specs are still built, and the
+# thunk marked running, by this call, but the pooled task that hands them to the
+# processor is not started: the `FireTaskSpec` is returned instead (`nothing`
+# if the task completed through its `restore` callback) and the caller starts
+# it with `launch_fire!` once it has released `state.lock`. Only the capture of
+# the thunk's inputs and options has to be protected from cancellation; the
+# launch is asynchronous either way, so a thunk is marked running but not yet
+# registered at its processor for a while whether or not the lock is held.
+@reuse_scope function fire_tasks!(ctx, task_loc::ScheduleTaskLocation, task_specs::Vector{ScheduleTaskSpec}, state, ready::Vector{Thunk}, defer::Bool=false)
+    defer && @assert length(task_specs) == 1
+    fire = nothing
     gproc, proc = task_loc.gproc, task_loc.proc
     to_send = @reusable_vector :fire_tasks!_to_send Union{TaskSpec,Nothing} nothing 1024
 
@@ -1563,13 +1579,16 @@ end
     # overlap submission.
     if !isempty(to_send)
         if root_worker_id(gproc) == myid()
-            @reusable_tasks :fire_tasks!_task_cache 32 Dagger.set_task_migratable! "fire_tasks!" FireTaskSpec(proc, state.chan, to_send)
+            ets = FireTaskSpec(proc, state.chan, to_send)
+            defer ? (fire = ets) : launch_fire!(ets)
+        elseif defer
+            fire = FireTaskSpec(proc, state.chan, first(to_send)::TaskSpec)
         else
             # N.B. We don't batch these because we might get a deserialization
             # error due to something not being defined on the worker, and then we don't
             # know which task failed.
             for task_spec in to_send
-                @reusable_tasks :fire_tasks!_task_cache 32 Dagger.set_task_migratable! "fire_tasks!" FireTaskSpec(proc, state.chan, task_spec)
+                launch_fire!(FireTaskSpec(proc, state.chan, task_spec))
             end
         end
     end
@@ -1588,6 +1607,7 @@ end
     end
     empty!(pooled)
     empty!(to_send)
+    return fire
 end
 
 struct FireTaskSpec
@@ -1597,6 +1617,11 @@ struct FireTaskSpec
 end
 FireTaskSpec(init_proc::Processor, return_chan::RemoteChannel, task::TaskSpec) =
     FireTaskSpec(init_proc, return_chan, [task])
+
+# Hand a built `FireTaskSpec` to a pooled task (see `fire_tasks!`). Needs no lock.
+# N.B. These must be migratable (see the comment in `fire_tasks!`).
+launch_fire!(ets::FireTaskSpec) =
+    (@reusable_tasks :fire_tasks!_task_cache 32 Dagger.set_task_migratable! "fire_tasks!" ets; nothing)
 function (ets::FireTaskSpec)()
     tasks = ets.tasks
     first_task = first(tasks)
