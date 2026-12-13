@@ -1391,12 +1391,18 @@ this section verbatim). Each entry is one bullet starting with `- `.
    not matter. Count visited entries with an opt-in `@opcounter` to test
    scaling without timing anything.
 
-126. **A forced cancellation is delivered by a cross-thread `throwto`, which
-   may never land.** `cancel!(t; force=true)` spawns a task that calls
-   `Base.throwto` on the running Julia task; on master, escalating a
-   graceful cancellation this way interrupted a sleeping task in only 1 of
-   4 trials. Test that a forced cancellation *reaches* its task (it is
-   reported by the warning), not that the interrupt arrives. Also, when a
+126. **Escalating a graceful cancellation to `force=true` is not
+   deterministic, in two ways.** First, it must find the task: a graceful
+   cancellation finishes the thunk, which clears `running_on`, while its
+   Julia task keeps running. `cancel!` then contacts every worker running
+   *some* task. That always includes worker 1, which runs the eager root
+   thunk, but misses a remote worker whose only occupant is the cancelled
+   Julia task; there the escalation is neither delivered nor reported (as of
+   PR #879, and on master before it). Second, even once found, it is a
+   cross-thread `Base.throwto` from a spawned task, which interrupted a
+   sleeping task in only 1 of 4 trials on master. A test on worker 1 can
+   assert that the escalation is *reported* (by the warning), not that the
+   interrupt arrives; do not generalize it to other workers. Also, when a
    test fixture blocks worker 1's first thread with gated tasks, create any
    unpinned task it needs first: the scheduler may queue it behind the gate,
    and the test then hangs in `fetch` with no error.

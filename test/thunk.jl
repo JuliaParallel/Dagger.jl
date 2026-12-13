@@ -236,9 +236,13 @@ end
     @testset "a forced cancellation reaches a gracefully cancelled task" begin
         # A graceful cancellation finishes the task in the scheduler but
         # leaves its Julia task running; a forced one must still find it,
-        # although its thunk no longer says where it runs. (It is found, and
-        # reported, deterministically; whether the deferred `throwto` then
-        # lands in the sleeping task is up to the Julia runtime.)
+        # although its thunk no longer says where it runs. It is found by
+        # contacting every worker that runs some task, which always includes
+        # worker 1 (it runs the scheduler's root task), so this test pins the
+        # task there. On another worker whose only occupant is this Julia
+        # task, the escalation is neither delivered nor reported, as before
+        # targeted cancellation. And even when it is found, whether the
+        # deferred `throwto` lands in the sleeping task is up to the runtime.
         started = Base.Event()
         t = Dagger.spawn(Dagger.Options(; scope=Dagger.scope(worker=1))) do
             notify(started)
