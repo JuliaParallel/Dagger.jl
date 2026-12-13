@@ -1893,7 +1893,11 @@ function autotune_init!()
     AUTOTUNE_RANK_FACTS[] = nothing
     AUTOTUNE_SPMD_RANK[] = -1
     try
-        _autotune_load_config!(Preferences.load_preference(@__MODULE__, "autotune_config", Dict()))
+        # Absent in the common case: then nothing is parsed, so loading Dagger
+        # compiles nothing here (the parser for a `Dict{Any,Any}` default cost
+        # ~0.2 s of every `using Dagger`).
+        prefs = Preferences.load_preference(@__MODULE__, "autotune_config", nothing)
+        prefs === nothing || _autotune_load_config!(prefs)
     catch err
         @warn "Could not load autotuning configuration preferences" exception=(err, catch_backtrace())
     end
@@ -1904,20 +1908,51 @@ end
 # invalid entry must neither fail `using Dagger` nor discard the valid ones:
 # apply the whole table if it validates, otherwise each entry on its own,
 # warning about (and skipping) those that do not.
-_autotune_config_pair(k, v) =
-    Symbol(k) => (k == "strategy" ? Symbol(v) : k == "assignments" ? Symbol.(v) : v)
-function _autotune_load_config!(prefs)
+#
+# This runs in `__init__` whenever the preference is set, so it must not
+# compile anything there: every keyword is passed, converted to its field's
+# type, in one fixed call (a splat of the table's own keys compiled a new
+# keyword call for every combination of keys and value types), and the
+# precompile workload runs it for the table type TOML produces.
+const AUTOTUNE_CONFIG_KEYS = ("strategy", "trials", "samples", "warmup", "seconds",
+    "block_sizes", "block_scales", "assignments", "margin", "confirm_samples",
+    "max_tiles_per_proc", "min_tile_elements", "deadline_factor", "compile_allowance")
+function _autotune_config_from(base::AutotuneConfig, prefs::AbstractDict)
+    for k in keys(prefs)
+        String(k) in AUTOTUNE_CONFIG_KEYS || throw(ArgumentError("unknown autotune_config key \"$k\""))
+    end
+    get_int(k, default) = haskey(prefs, k) ? Int(prefs[k])::Int : default
+    get_float(k, default) = haskey(prefs, k) ? Float64(prefs[k])::Float64 : default
+    strategy = haskey(prefs, "strategy") ? Symbol(prefs["strategy"]::AbstractString) : base.strategy
+    block_sizes = haskey(prefs, "block_sizes") ?
+        Vector{Int}[Int[x for x in bs] for bs in prefs["block_sizes"]] : base.block_sizes
+    block_scales = haskey(prefs, "block_scales") ?
+        Float64[x for x in prefs["block_scales"]] : base.block_scales
+    assignments = haskey(prefs, "assignments") ?
+        Symbol[Symbol(a::AbstractString) for a in prefs["assignments"]] : base.assignments
+    return _autotune_config(base; strategy, trials=get_int("trials", base.trials),
+        samples=get_int("samples", base.samples), warmup=get_int("warmup", base.warmup),
+        seconds=get_float("seconds", base.seconds), block_sizes, block_scales, assignments,
+        margin=get_float("margin", base.margin),
+        confirm_samples=get_int("confirm_samples", base.confirm_samples),
+        max_tiles_per_proc=get_int("max_tiles_per_proc", base.max_tiles_per_proc),
+        min_tile_elements=get_int("min_tile_elements", base.min_tile_elements),
+        deadline_factor=get_float("deadline_factor", base.deadline_factor),
+        compile_allowance=get_float("compile_allowance", base.compile_allowance))
+end
+function _autotune_load_config!(@nospecialize(prefs))
     if !(prefs isa AbstractDict)
         @warn "Ignoring the `autotune_config` preference: expected a table" prefs
         return nothing
     end
+    isempty(prefs) && return nothing
     config = AUTOTUNE_CONFIG[]
     try
-        config = _autotune_config(config; (_autotune_config_pair(k, v) for (k, v) in prefs)...)
+        config = _autotune_config_from(config, prefs)
     catch
         for k in sort!(collect(keys(prefs)))
             try
-                config = _autotune_config(config; (_autotune_config_pair(k, prefs[k]),)...)
+                config = _autotune_config_from(config, Dict{String,Any}(String(k) => prefs[k]))
             catch err
                 @warn "Ignoring invalid `autotune_config` preference entry" key=k value=prefs[k] exception=err
             end

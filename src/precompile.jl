@@ -1,5 +1,13 @@
 @compile_workload begin
     system_uuid()
+    # `__init__` parses a set `autotune_config` preference: compile the parser
+    # here (all keywords go through one fixed call, whatever the table holds),
+    # or every load with the preference set pays ~0.1 s for it. A `precompile`
+    # statement alone did not cache the keyword call.
+    let config = AUTOTUNE_CONFIG[]
+        _autotune_load_config!(Dict{String,Any}("strategy" => "random"))
+        AUTOTUNE_CONFIG[] = config
+    end
     add_processor_callback!("__cpu_thread_1__") do
         ThreadProc(1, 1)
     end
