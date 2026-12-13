@@ -1395,10 +1395,4 @@ this section verbatim). Each entry is one bullet starting with `- `.
    The count is rank-uniform only because every rank builds every rank's
    `MPIProcessor`s from its *own* children list, i.e. it assumes homogeneous
    ranks; do not add a collective to check it there, since `num_processors`
-   may be called from rank-dependent code. When benchmarking a change that
-   makes tiles larger, watch the 32 MiB boundary: glibc never reuses freed
-   heap memory for allocations at or above that size (its maximum mmap
-   threshold), so each new tile is page-faulted afresh. Measured
-   single-process, `rand(4096, 1000)` (31 MiB) took 3 ms and
-   `rand(4096, 1024)` (32 MiB) 16 ms, which made 2-rank `rand` and broadcast
-   at 4096x4096 look 10-30% slower after this fix for that reason alone.
+   may be called from rank-dependent code.
