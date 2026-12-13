@@ -196,6 +196,13 @@ end
         @test A.partitioning.blocksize == ntuple(i -> i == N ? bs : dims[i], N)
         @test length(A.chunks) == cld(1000, bs)
     end
+
+    # A Distributed-style scope names no MPI processor, so there is nothing to
+    # tile over; that is a scheduling error, not a division by zero
+    Dagger.with_options(scope=Dagger.scope(worker=1)) do
+        @test Dagger.num_processors() == 0
+        @test_throws Dagger.Sch.SchedulingException rand(Dagger.AutoBlocks(), 10, 10)
+    end
 end
 
 include("spawn.jl")

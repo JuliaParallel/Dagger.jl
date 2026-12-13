@@ -154,6 +154,11 @@ end
     # One block per default-enabled processor of every process
     @test Dagger.num_processors() ==
           sum(w -> count(Dagger.default_enabled, Dagger.get_processors(Dagger.OSProc(w))), procs())
+    # A scope that admits no processor has nothing to tile over
+    Dagger.with_options(scope=Dagger.ExactScope(Dagger.ThreadProc(1, typemax(Int)))) do
+        @test Dagger.num_processors() == 0
+        @test_throws Dagger.Sch.SchedulingException rand(AutoBlocks(), 10, 10)
+    end
     function test_auto_blocks(DA, dims)
         np = Dagger.num_processors()
         part = DA.partitioning
