@@ -948,7 +948,11 @@ function Dagger.reactant_spawn_datadeps(mode::ReactantFull, f; kwargs...)
     if !may_bypass(upper)
         err = RegionUnsupported("the region was launched within a $(nameof(typeof(upper))), which would not see its tasks under full mode")
         mode.must_opt && throw(ReactantOptimizationError("a Datadeps region", err))
-        warn_fall_back(err)
+        # Not a warning: this is how full mode is meant to behave under such a
+        # queue (every gradient taken through Enzyme's autodiff queue, say), and
+        # a warning here would use up the once-per-session warning that a real
+        # failure to compile a region needs
+        Dagger.@dagdebug nothing :reactant "Running a Datadeps region without Reactant: $(err.reason)"
         return Dagger._spawn_datadeps(f; kwargs...)
     end
     return with(FULL_ACTIVE => true) do

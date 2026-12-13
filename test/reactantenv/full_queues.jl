@@ -28,10 +28,10 @@ end
         recorder = RecordingQueue()
         C = zeros(4, 4)
         B = ones(4, 4)
-        Logging.with_logger(Logging.NullLogger()) do
-            Dagger.with_options(; task_queue=recorder) do
-                Dagger.@reactant mode=:full queue_region(C, B)
-            end
+        # Expected behavior, so not a warning: one here would use up the
+        # once-per-session warning that a region failing to compile needs
+        @test_logs min_level=Logging.Warn Dagger.with_options(; task_queue=recorder) do
+            Dagger.@reactant mode=:full queue_region(C, B)
         end
         @test length(recorder.seen) == 1
         @test C == B

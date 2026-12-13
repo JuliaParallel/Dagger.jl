@@ -87,7 +87,12 @@ have been without Reactant, and a warning is issued.
   path: converting them to independent buffers would lose their shared writes.
   Repeated identical inputs and disjoint views remain eligible for compilation.
   Regions with explicit nonempty `syncdeps` also fall back, so their waits and
-  dependency failures retain ordinary Datadeps behavior.
+  dependency failures retain ordinary Datadeps behavior. So do regions launched
+  within a task queue that needs to see their tasks, such as the one Enzyme uses
+  to record a computation it differentiates (or `spawn_sequential`, or another
+  Datadeps region): full mode runs a region's tasks itself, which would hide them
+  from that queue. This fallback is expected, so it is reported only under the
+  `:reactant` debug category, not as a warning.
   With `must_opt=true`, an overlapping-input region instead errors before any
   input is mutated. Nothing in the region has
   run at that point (Reactant works on copies of the region's data), so the
