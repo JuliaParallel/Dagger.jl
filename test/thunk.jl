@@ -4,6 +4,9 @@ import Dagger: Chunk
 @everywhere begin
     checkwid() = myid()==1
 
+    # Blocks until something is put into `gate` (a `RemoteChannel`)
+    wait_remote_gate(gate) = (wait(gate); 1)
+
     function dynamic_fib(n)
         n <= 1 && return n
         t = Dagger.@spawn dynamic_fib(n-1)
@@ -326,6 +329,38 @@ end
         end
         @test all(is_interrupted, targets)
         @test all(t -> fetch(t) == 1, others)
+    end
+    @testset "cancelling tasks on a remote worker" begin
+        # A targeted cancellation contacts only the worker each task was fired
+        # to. Worker 1 always runs the scheduler's root task, so this needs
+        # tasks on other workers: targets on one, bystanders on another.
+        if length(workers()) >= 2 && !(1 in workers())
+            target_wid, other_wid = workers()[1], workers()[2]
+            gate = RemoteChannel(() -> Channel{Bool}(1))
+            gated(wid, n) = [Dagger.@spawn scope=Dagger.scope(worker=wid, thread=1) wait_remote_gate(gate) for _ in 1:n]
+            bystanders = gated(other_wid, 3)
+            # The first occupies the target worker's first thread, the rest
+            # are queued
+            targets = gated(target_wid, 6)
+            try
+                @test timedwait(() -> all(is_fired, targets) && all(is_fired, bystanders), 120) == :ok
+                @test all(t -> Dagger.root_worker_id(cancel_thunk(t).running_on) == target_wid, targets)
+                # One at a time (the first of these is the running one, unless
+                # the worker started them out of order), then as a batch
+                for t in targets[1:3]
+                    @test_logs (:warn, Regex("^Cancelled Dagger task $(Int(t.uid)) \\(`cancel!`\\)\$")) Dagger.cancel!(t)
+                end
+                @test_logs (:warn, r"^Cancelled one or more of 3 Dagger tasks \(`cancel!`\)$") Dagger.cancel!(targets[4:6])
+                @test all(is_interrupted, targets)
+                # The other worker's tasks are untouched
+                @test !any(istaskdone, bystanders)
+            finally
+                put!(gate, true)
+            end
+            @test all(t -> fetch(t) == 1, bystanders)
+        else
+            @test_skip "needs two workers other than worker 1"
+        end
     end
     @testset "per-call" begin
         x = 2
