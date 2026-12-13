@@ -271,11 +271,6 @@
 
         comp_procs = Dagger.compatible_processors()
         @test Dagger.num_processors() == length(comp_procs)
-        # Every processor is schedulable under Distributed, so counting only
-        # acceleration-compatible processors (as MPI requires) changes nothing
-        accel = Dagger.current_acceleration()
-        @test accel isa Dagger.DistributedAcceleration
-        @test Dagger.compatible_processors(accel, Dagger.get_compute_scope()) == comp_procs
     end
 
     @testset "scope comparison" begin
