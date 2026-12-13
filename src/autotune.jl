@@ -78,7 +78,9 @@ const AUTOTUNE_CODE_ID_READY = Threads.Atomic{Bool}(false)
 
 # Version of the saved-data format, including the content of decision keys.
 # 2: the processor set is a digest in a cached environment prefix.
-const AUTOTUNE_DATA_VERSION = 2
+# 3: portable frame names (no absolute paths or file hashes in keys); `files`
+#    maps portable names to content hashes, and `paths` holds location hints.
+const AUTOTUNE_DATA_VERSION = 3
 
 # `contexts` maps (environment, kind, context) to the keys of every prefix. For
 # built-in kinds the context is the dimensions tuple itself; for `:user`
@@ -358,6 +360,123 @@ function _autotune_base_file(file::String)
     end
 end
 
+# Decision keys must be identical wherever the same program runs: on every
+# MPI rank (which compute their keys independently and must agree), and after
+# the application or a depot moves. So a frame's identity is its *portable*
+# source name, function and line, never an absolute path or a file's contents:
+#
+# - a file inside a named project (a package, or an application with a named
+#   `Project.toml`) is `"<name>/<path relative to the project>"`;
+# - otherwise, a file under the directory of the running script
+#   (`PROGRAM_FILE`) is `"@program/<relative path>"`;
+# - otherwise its base name, `"@file/<name>"` (also for source-less frames such
+#   as `REPL[1]`).
+#
+# Content hashes remain a validity check on saved choices (keyed by these
+# names), not part of the identity. The module is deliberately absent: inlined
+# frames have none, and the same source must have the same identity whether it
+# was inlined or not. The package name in the path stands in for it.
+#
+# Caches, each guarded by `AUTOTUNE_LOCK`: a file's portable name, the local
+# file behind every portable name seen in this process, and the named project
+# root (if any) enclosing a directory.
+const AUTOTUNE_PORTABLE_NAMES = Dict{String,String}()
+const AUTOTUNE_LOCAL_FILES = Dict{String,String}()
+const AUTOTUNE_PROJECT_ROOTS = Dict{String,Union{Nothing,Tuple{String,String}}}()
+const AUTOTUNE_MAX_FILE_CACHE = 4096
+
+# The nearest enclosing directory with a named project file. Caller holds
+# `AUTOTUNE_LOCK`.
+function _autotune_project_root(dir::String)
+    cached = get(AUTOTUNE_PROJECT_ROOTS, dir, false)
+    cached === false || return cached
+    root = nothing
+    for name in Base.project_names
+        project = joinpath(dir, name)
+        isfile(project) || continue
+        pkg = try
+            get(Base.parsed_toml(project), "name", nothing)
+        catch
+            nothing
+        end
+        if pkg isa String && !isempty(pkg)
+            root = (dir, pkg)
+            break
+        end
+    end
+    if root === nothing
+        parent = dirname(dir)
+        root = parent == dir ? nothing : _autotune_project_root(parent)
+    end
+    length(AUTOTUNE_PROJECT_ROOTS) >= AUTOTUNE_MAX_FILE_CACHE && empty!(AUTOTUNE_PROJECT_ROOTS)
+    AUTOTUNE_PROJECT_ROOTS[dir] = root
+    return root
+end
+_autotune_relpath(file, dir) = join(splitpath(relpath(file, dir)), '/')
+_autotune_under(file, dir) = startswith(file, rstrip(dir, '/') * '/')
+function _autotune_program_dir()
+    isempty(PROGRAM_FILE) && return nothing
+    path = abspath(PROGRAM_FILE)
+    return isfile(path) ? dirname(path) : nothing
+end
+
+# `file` is the absolute path of an existing file, or a frame's raw name for a
+# source-less one. Caller holds `AUTOTUNE_LOCK`.
+function _autotune_portable_name(file::String)
+    name = get(AUTOTUNE_PORTABLE_NAMES, file, nothing)
+    name === nothing || return name
+    if isabspath(file) && isfile(file)
+        root = _autotune_project_root(dirname(file))
+        program = _autotune_program_dir()
+        name = if root !== nothing
+            string(root[2], '/', _autotune_relpath(file, root[1]))
+        elseif program !== nothing && _autotune_under(file, program)
+            string("@program/", _autotune_relpath(file, program))
+        else
+            string("@file/", basename(file))
+        end
+        if length(AUTOTUNE_LOCAL_FILES) >= AUTOTUNE_MAX_FILE_CACHE
+            empty!(AUTOTUNE_LOCAL_FILES)
+        end
+        AUTOTUNE_LOCAL_FILES[name] = file
+    else
+        name = string("@file/", basename(file))
+    end
+    length(AUTOTUNE_PORTABLE_NAMES) >= AUTOTUNE_MAX_FILE_CACHE && empty!(AUTOTUNE_PORTABLE_NAMES)
+    AUTOTUNE_PORTABLE_NAMES[file] = name
+    return name
+end
+
+# The local file behind a portable name in a saved choice, for validation, or
+# `nothing` when it cannot be found. `hint` is the absolute path the file had
+# where the choice was saved; it is used only if it still names a file with
+# the same portable name. Caller holds `AUTOTUNE_LOCK`.
+function _autotune_local_file(name::String, hint)
+    file = get(AUTOTUNE_LOCAL_FILES, name, nothing)
+    file === nothing || return file
+    candidates = String[]
+    if startswith(name, "@program/")
+        program = _autotune_program_dir()
+        program === nothing || push!(candidates, joinpath(program, name[length("@program/")+1:end]))
+    elseif !startswith(name, "@file/") && occursin('/', name)
+        pkg, rel = split(name, '/'; limit=2)
+        for (id, mod) in Base.loaded_modules
+            id.name == pkg || continue
+            dir = pkgdir(mod)
+            dir === nothing || push!(candidates, joinpath(dir, rel))
+        end
+        active = Base.active_project()
+        active === nothing || push!(candidates, joinpath(dirname(active), rel))
+    end
+    hint isa String && push!(candidates, hint)
+    for candidate in candidates
+        isfile(candidate) || continue
+        candidate = abspath(candidate)
+        _autotune_portable_name(candidate) == name && return candidate
+    end
+    return nothing
+end
+
 function _autotune_resolve_trace(bt, session)
     frames = stacktrace(bt)
     io = IOBuffer()
@@ -384,12 +503,12 @@ function _autotune_resolve_trace(bt, session)
         # Inlined frames have linfo=nothing. Use the same source identity for
         # inline and physical frames: optimizer decisions differ between the
         # benchmark wrapper and normal execution (and across fresh processes).
-        print(io, file, ':', frame.func, ':', frame.line, ':')
-        if isfile(file)
-            files[file] = @lock AUTOTUNE_LOCK _autotune_file_hash(file)
-            print(io, files[file])
+        name = @lock AUTOTUNE_LOCK begin
+            portable = _autotune_portable_name(file)
+            isfile(file) && (files[portable] = _autotune_file_hash(file))
+            portable
         end
-        print(io, ';')
+        print(io, name, ':', frame.func, ':', frame.line, ';')
         push!(prefixes, String(take!(copy(io))))
         if session !== nothing
             if m === session.root || (frame.func === session.root.name && file == session.rootfile)
@@ -1096,6 +1215,14 @@ function _autotune_saved_data()
         # but cannot be safely validated in a subsequent Julia session.
         (isempty(choice.files) || haskey(choice.files, "__source_unavailable__")) && continue
         entry = Dict{String,Any}("index" => choice.index, "cost" => choice.cost, "files" => choice.files)
+        # Where each file was found when saving: a hint for validation if the
+        # portable name cannot be resolved otherwise (never part of a key).
+        paths = Dict{String,String}()
+        for name in keys(choice.files)
+            file = get(AUTOTUNE_LOCAL_FILES, name, nothing)
+            file === nothing || (paths[name] = file)
+        end
+        isempty(paths) || (entry["paths"] = paths)
         if choice.value isa Symbol
             entry["assignment"] = String(choice.value)
         elseif choice.value isa Tuple
@@ -1204,27 +1331,42 @@ function _autotune_restore_locked!(data)
     get(data, "code", "") == code || return
     for (site, entry) in get(data, "entries", Dict())
         haskey(AUTOTUNE_CHOICES, site) && continue
-        try
-            files = Dict{String,String}(entry["files"])
-            isempty(files) && continue
-            all(p -> isfile(p.first) && _autotune_file_hash(p.first) == p.second, files) || continue
-            index, cost = Int(entry["index"]), Float64(entry["cost"])
-            index > 0 && isfinite(cost) || continue
-            value = if haskey(entry, "assignment")
-                a = Symbol(entry["assignment"])
-                a in (:arbitrary, :cyclicrow, :cycliccol, :blockrow, :blockcol) || continue
-                a
-            elseif haskey(entry, "blocks")
-                bs = Tuple(Int.(entry["blocks"]))
-                all(>(0), bs) || continue
-                bs
-            else
-                nothing
-            end
-            AUTOTUNE_CHOICES[site] = AutotuneChoice(index, value, cost, files)
-        catch err
-            @warn "Ignoring invalid autotuning entry" site exception=(err, catch_backtrace())
+        choice = _autotune_parse_entry(site, entry)
+        choice === nothing || (AUTOTUNE_CHOICES[site] = choice)
+    end
+end
+
+# A saved entry as a choice, or `nothing` if it is malformed or no longer valid
+# here: every source file it records must be found locally (by its portable
+# name) with unchanged contents. Caller holds `AUTOTUNE_LOCK`.
+function _autotune_parse_entry(site, entry)
+    try
+        files = Dict{String,String}(entry["files"])
+        isempty(files) && return nothing
+        hints = get(entry, "paths", nothing)
+        for (name, digest) in files
+            hint = hints isa AbstractDict ? get(hints, name, nothing) : nothing
+            file = _autotune_local_file(name, hint)
+            file === nothing && return nothing
+            _autotune_file_hash(file) == digest || return nothing
         end
+        index, cost = Int(entry["index"]), Float64(entry["cost"])
+        index > 0 && isfinite(cost) || return nothing
+        value = if haskey(entry, "assignment")
+            a = Symbol(entry["assignment"])
+            a in (:arbitrary, :cyclicrow, :cycliccol, :blockrow, :blockcol) || return nothing
+            a
+        elseif haskey(entry, "blocks")
+            bs = Tuple(Int.(entry["blocks"]))
+            all(>(0), bs) || return nothing
+            bs
+        else
+            nothing
+        end
+        return AutotuneChoice(index, value, cost, files)
+    catch err
+        @warn "Ignoring invalid autotuning entry" site exception=(err, catch_backtrace())
+        return nothing
     end
 end
 
@@ -1235,6 +1377,9 @@ function autotune_init!()
     empty!(AUTOTUNE_CHOICES)
     empty!(AUTOTUNE_FILE_HASHES)
     empty!(AUTOTUNE_BASE_FILES)
+    empty!(AUTOTUNE_PORTABLE_NAMES)
+    empty!(AUTOTUNE_LOCAL_FILES)
+    empty!(AUTOTUNE_PROJECT_ROOTS)
     empty!(AUTOTUNE_TRACES)
     empty!(AUTOTUNE_ENVIRONMENTS)
     AUTOTUNE_ENABLED[] = false

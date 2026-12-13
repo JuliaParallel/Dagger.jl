@@ -788,7 +788,15 @@ end
             @test isempty(Dagger.AUTOTUNE_CHOICES)
             invalid = deepcopy(saved)
             for entry in values(invalid["entries"])
-                entry["files"] = Dict((@__FILE__) => "changed source")
+                entry["files"] = Dict(name => "changed source" for name in keys(entry["files"]))
+            end
+            Dagger._autotune_restore!(invalid)
+            @test isempty(Dagger.AUTOTUNE_CHOICES)
+            # A file that cannot be found by its portable name invalidates too.
+            invalid = deepcopy(saved)
+            for entry in values(invalid["entries"])
+                entry["files"] = Dict("@file/autotune_missing_source.jl" => "h")
+                delete!(entry, "paths")
             end
             Dagger._autotune_restore!(invalid)
             @test isempty(Dagger.AUTOTUNE_CHOICES)
@@ -801,6 +809,31 @@ end
             @test length(Dagger.AUTOTUNE_CHOICES) == length(saved["entries"])
             empty!(Dagger.AUTOTUNE_CHOICES)
             merge!(Dagger.AUTOTUNE_CHOICES, before)
+        end
+        @testset "Portable source names" begin
+            # Keys never contain absolute paths: files in named projects are
+            # named relative to the project, others by base name.
+            lock(Dagger.AUTOTUNE_LOCK) do
+                src = joinpath(pkgdir(Dagger), "src", "autotune.jl")
+                @test Dagger._autotune_portable_name(src) == "Dagger/src/autotune.jl"
+                @test Dagger._autotune_local_file("Dagger/src/autotune.jl", nothing) == src
+                @test Dagger._autotune_portable_name("REPL[1]") == "@file/REPL[1]"
+                mktempdir() do dir
+                    file = joinpath(dir, "loose.jl")
+                    write(file, "")
+                    @test Dagger._autotune_portable_name(file) == "@file/loose.jl"
+                end
+                mktempdir() do dir
+                    write(joinpath(dir, "Project.toml"), "name = \"AutotuneApp\"\n")
+                    sub = mkpath(joinpath(dir, "src", "inner"))
+                    nested = joinpath(sub, "a.jl")
+                    write(nested, "")
+                    @test Dagger._autotune_portable_name(nested) == "AutotuneApp/src/inner/a.jl"
+                end
+            end
+            prefixes = Dagger._autotune_resolve_trace(backtrace(), nothing).prefixes
+            @test !isempty(prefixes)
+            @test !any(p -> occursin(pkgdir(Dagger), p), prefixes)
         end
         @testset "Source-less entry points are learned but not saved" begin
             # Only Base's own relative files are skipped as Base frames.
@@ -961,6 +994,20 @@ end
                 data["code"] = code
                 prefs.set_preferences!(target, "Dagger", "autotune_data" => data; force=true)
                 @test run_mode("replay")
+                # Saved choices survive moving the application: keys and
+                # file validation use names relative to the script directory.
+                mktempdir() do moved
+                    cp(dirname(file), moved; force=true)
+                    mv(file, file * ".moved")
+                    try
+                        load_path = join([moved; Base.load_path()], Sys.iswindows() ? ';' : ':')
+                        cmd = addenv(`$(Base.julia_cmd()) --startup-file=no --project=$moved $(joinpath(moved, "application.jl")) replay`,
+                            "JULIA_LOAD_PATH" => load_path)
+                        @test success(pipeline(cmd; stdout=stdout, stderr=stderr))
+                    finally
+                        mv(file * ".moved", file)
+                    end
+                end
                 # So does changed application source on the trained path.
                 open(file, "a") do io
                     write(io, "\n# changed application source\n")
