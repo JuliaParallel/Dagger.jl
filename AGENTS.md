@@ -1565,3 +1565,20 @@ this section verbatim). Each entry is one bullet starting with `- `.
     every rank. In test code, note that `@test_logs` turns an exception from
     its expression into a test error instead of propagating it: catch inside
     the expression when the exception itself is under test.
+
+140. **A fixed-size comparison of medians is not a confirmation, and a
+    sequential test has two traps of its own.** Autotuning's old confirmation
+    adopted a winner whose median over 5 alternating pairs beat the default's
+    by the 5% margin. Simulated with lognormal noise per evaluation, that
+    adopted *equally fast* configurations in 25% of sessions at 10% noise and
+    37% at 20%, which matches the noise adopted on AWS. Testing the pairs'
+    ratios sequentially (sign test, stop when resolved) fixes that, but
+    checking after every pair at a nominal 5% level gives ~13% error over a
+    30-pair round: derive the per-check level from the whole-round error,
+    computed exactly over the sequential procedure (`_autotune_confirm_bounds`).
+    And once a round stops early because adoption is out of reach, the cap
+    may never be reached at all (with the defaults every round resolves by
+    pair 29), so a test that expects "unresolved at the cap" must construct
+    a sequence that stays open, from the bounds themselves. Verify such
+    rules with the real implementation fed scripted or seeded pairs, not
+    with end-to-end timing, which is too noisy to assert on.
