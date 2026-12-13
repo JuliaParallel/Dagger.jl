@@ -185,6 +185,24 @@ end
     @test Dagger.with_context(()->Array(X), proc) == fill(2f0, 4, 4)
 end
 
+@testset "copyto! from a host array into device tiles ($name)" for (name, scope) in GPU_SCOPES
+    # Each source tile is a view of the host array, and a GPU backend's
+    # host-to-device `move!` must upload it in bulk rather than element by
+    # element (which scalar indexing forbids). Vectors give contiguous views,
+    # uneven 2D tiles strided ones.
+    v = Float32.(1:8)
+    U = reshape(Float32.(1:35), 7, 5)
+    Dagger.with_options(; scope) do
+        vd = zeros(Blocks(4), Float32, 8)
+        copyto!(vd, v)
+        @test collect(vd) == v
+        Ud = zeros(Blocks(3, 2), Float32, 7, 5)
+        copyto!(Ud, U)
+        @test collect(Ud) == U
+        @test all(c -> !(Dagger.chunktype(fetch(c; raw=true)) <: Array), Ud.chunks)
+    end
+end
+
 function generate_thunks()
     as = [Dagger.spawn(x->x+1, 1) for i in 1:10]
     Dagger.spawn((xs...)->[sum(xs)], as...)
