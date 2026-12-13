@@ -259,7 +259,7 @@ Each evaluation's cost is the slowest rank's time. Before an evaluation's
 timer starts, every rank waits until all have finished setup, so one rank's
 teardown or garbage collection is not charged to the next sample. There is no
 cancellation under MPI: an evaluation past its deadline runs to completion and
-is then rejected on every rank. `AutotuneFailure` on any rank rejects the
+is then rejected on every rank. `Dagger.AutotuneFailure` on any rank rejects the
 configuration on every rank. To reject a configuration without risk, raise it
 uniformly (for example from a Dagger task that every rank fetches) or after the
 benchmark's Dagger work: a rank that leaves the benchmark early can strand its

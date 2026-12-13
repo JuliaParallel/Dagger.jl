@@ -1,5 +1,5 @@
 export autotune, autotune!, autotune_save!, autotune_decide, autotune_configure!
-export AutotuneFailure, AutotuneResult
+export AutotuneResult
 import Statistics
 
 """Throw from a benchmark to reject its current configuration with infinite cost."""
@@ -1573,7 +1573,7 @@ running, and work on the calling task itself, run to completion. Before
 teardown and the next evaluation, training waits (untimed) for such bodies,
 so they cannot slow down later measurements.
 
-Ordinary errors propagate; throwing `AutotuneFailure()` rejects a configuration,
+Ordinary errors propagate; throwing `Dagger.AutotuneFailure()` rejects a configuration,
 also from inside a Dagger task that `f` fetches. Failed Dagger tasks whose errors
 do not escape `f` are ignored. Explicit `Blocks(...)` and named assignments such
 as `:cyclicrow` are respected; `assignment=:arbitrary` means "no preference" and
@@ -1587,7 +1587,7 @@ its main task, and runs the same search: decisions on the main task are made
 identically on every rank (one shared seed), and each evaluation's cost is the
 slowest rank's time. Decisions inside Dagger tasks or Julia child tasks use
 their defaults. There is no cancellation: an evaluation past its deadline runs
-to completion and is then rejected. `AutotuneFailure` on any rank rejects the
+to completion and is then rejected. `Dagger.AutotuneFailure` on any rank rejects the
 configuration on every rank. If the ranks disagree (different arguments or
 decisions), or some but not all ranks fail with an ordinary error, every rank
 throws the same [`AutotuneRankError`](@ref) and the session ends; with
