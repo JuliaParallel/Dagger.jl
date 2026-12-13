@@ -90,6 +90,14 @@ end
 # comes back as one of its own array types
 _treered_to_array(x::AbstractArray, N) = x
 _treered_f(op, x, y, N) = _treered_to_array(op.(x, y), N)
+# A partition's reduction is wrapped the same way, so that every step of the
+# tree combines arrays: a whole-array reduction would otherwise hand the first
+# step bare scalars, which anything keyed on argument values (such as Reactant,
+# which compiles a scalar into its program as a constant) sees as all different
+_reduce_part(op_inner, f, part, N; kwargs...) =
+    _treered_to_array(op_inner(f, part; kwargs...), N)
+_mapreduce_part(f, op, part, N; kwargs...) =
+    _treered_to_array(mapreduce(f, op, part; kwargs...), N)
 
 function stage(ctx::Context, r::MapReduce{T,N}) where {T,N}
     inp = stage(ctx, r.input)
@@ -101,9 +109,9 @@ function stage(ctx::Context, r::MapReduce{T,N}) where {T,N}
     nreduced = length(dims_materialized)
     reduced_parts = map(chunks(inp)) do part
         if r.op_inner !== nothing
-            Dagger.@spawn r.op_inner(r.f, part; kwargs...)
+            Dagger.@spawn _reduce_part(r.op_inner, r.f, part, nreduced; kwargs...)
         else
-            Dagger.@spawn mapreduce(r.f, r.op_outer, part; kwargs...)
+            Dagger.@spawn _mapreduce_part(r.f, r.op_outer, part, nreduced; kwargs...)
         end
     end
 
