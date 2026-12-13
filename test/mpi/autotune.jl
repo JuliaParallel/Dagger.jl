@@ -1,0 +1,370 @@
+# MPI tests for the application autotuner. Each mode runs as its own MPI job
+# (a failure case must not share a job with later tests: it may leave Dagger's
+# SPMD state desynchronized). `test/mpi/run_autotune.jl` drives every mode;
+# run one directly with
+#
+#   julia --project=test/mpi/env test/mpi/run.jl <nranks> 2 test/mpi/autotune.jl <mode>
+#
+# The persistence modes run as MPMD jobs with a copy of this file and its own
+# project directory per rank (see run_autotune.jl), so this file must stay
+# self-contained.
+#
+# Modes:
+#   main          replicated training, max-cost, replay, post-hoc deadline,
+#                 rejections, decisions off the main task, collective enable
+#   error         an ordinary error on one rank after the benchmark's Dagger work
+#   error-early   an ordinary error on one rank while its peers still need it
+#   diverge       rank-local divergence: debug check, outcome check, replay
+#   persist-train / persist-replay   MPMD, per-rank project and script paths
+
+using Dagger, MPI, Test, Random, LinearAlgebra
+const MPIExt = Base.get_extension(Dagger, :MPIExt)
+
+const MODE = isempty(ARGS) ? "main" : ARGS[1]
+Dagger.accelerate!(:mpi)
+const comm = MPI.COMM_WORLD
+const rank = MPI.Comm_rank(comm)
+const nranks = MPI.Comm_size(comm)
+const last_rank = nranks - 1
+
+# True on every rank iff `x` is the same on every rank.
+uniform(x) = MPIExt.compare_all(hash(x), comm)
+say(args...) = rank == 0 && (println(args...); flush(stdout))
+choices_table() = sort!([(site, c.index, c.value) for (site, c) in Dagger.AUTOTUNE_CHOICES])
+tile_owners(A) = [(p.rank, p.innerProc.tid) for p in
+                  (fetch(c; raw=true).processor for c in A.chunks)]
+
+# --- Workloads. Each is a separate method so that its call path is a site. ---
+
+# A user decision whose default is slow everywhere, plus a real allocation
+# whose block size and layout are tuned too. Records what every evaluation
+# actually allocated.
+function workload(seen)
+    x = Dagger.autotune_decide((:slow, :fast))
+    A = rand(AutoBlocks(), Float64, 256, 256)
+    B = A * A
+    wait(B)
+    push!(seen, (x, A.partitioning.blocksize, tile_owners(A), B.partitioning.blocksize))
+    x === :slow && sleep(0.1)
+    return nothing
+end
+
+# `:b` is fastest on rank 0 but slow on the last rank: the cost of a
+# configuration is its slowest rank's time, so `:c` must win.
+function maxcost(seen)
+    x = Dagger.autotune_decide((:a, :b, :c))
+    push!(seen, x)
+    t = x === :a ? 0.12 : x === :b ? (rank == last_rank ? 0.25 : 0.005) : 0.03
+    sleep(t)
+end
+
+# Only the last rank runs past the deadline, and only on the main task: no
+# rank cancels anything, and the configuration is rejected on every rank.
+# (The late configuration's first evaluation is held to 5x the default's first,
+# which may include compilation: keep the delay well above that.)
+function deadline(seen)
+    x = Dagger.autotune_decide((:quick, :late))
+    t0 = time_ns()
+    rank == last_rank && x === :late && sleep(2.0)
+    push!(seen, (x, (time_ns() - t0) / 1e9))
+end
+
+# The default is rejected on one rank only, after all Dagger work.
+function reject_local(seen)
+    x = Dagger.autotune_decide((:bad, :good))
+    push!(seen, x)
+    A = ones(Blocks(64, 64), 128, 128)
+    wait(A)
+    rank == last_rank && x === :bad && throw(Dagger.AutotuneFailure())
+    return nothing
+end
+
+reject_bad(x) = x === :bad ? throw(Dagger.AutotuneFailure()) : x
+# The default is rejected inside a task on the last rank, which every rank fetches.
+function reject_task(seen)
+    x = Dagger.autotune_decide((:bad, :good))
+    push!(seen, x)
+    return fetch(Dagger.@spawn scope=Dagger.scope(mpi_rank=last_rank) reject_bad(x))
+end
+
+decide_ab() = Dagger.autotune_decide((:a, :b))
+blocks_of(dims) = Dagger.auto_blocks(dims).blocksize
+# Decisions inside a Dagger task body, or on a Julia child task, are not
+# rank-uniform points: they must return the default without communicating.
+function off_main(seen)
+    in_dagger = fetch(Dagger.@spawn scope=Dagger.scope(mpi_rank=last_rank) decide_ab())
+    in_child = fetch(Threads.@spawn decide_ab())
+    child_blocks = fetch(Threads.@spawn blocks_of((512, 512)))
+    push!(seen, (in_dagger, in_child, child_blocks))
+    return nothing
+end
+
+function local_error(seen)
+    x = Dagger.autotune_decide((:a, :b))
+    A = ones(Blocks(64, 64), 128, 128)
+    wait(A)
+    push!(seen, x)
+    rank == last_rank && error("benchmark failed on rank $rank")
+    return nothing
+end
+
+# The last rank fails before Dagger work that its peers then wait for.
+function early_error(seen)
+    x = Dagger.autotune_decide((:a, :b))
+    rank == last_rank && error("early failure on rank $rank")
+    A = ones(Blocks(64, 64), 256, 256)
+    push!(seen, sum(collect(A)))
+    return nothing
+end
+
+function diverging(seen)
+    key = rank == last_rank ? :odd : :even
+    push!(seen, Dagger.autotune_decide((1, 2); key))
+end
+
+function app(seen)
+    x = Dagger.autotune_decide((:slow, :fast))
+    A = ones(AutoBlocks(), Float64, 256, 256)
+    wait(A)
+    push!(seen, (x, A.partitioning.blocksize))
+    x === :slow && sleep(0.1)
+    return x
+end
+
+quick(; kwargs...) = (; strategy=:grid, samples=1, warmup=0, kwargs...)
+
+if MODE == "main"
+@testset "MPI autotuning ($nranks ranks)" begin
+    Dagger.check_uniformity!(false)
+
+    @testset "Replicated training" begin
+        seen = Any[]
+        # A different generator on every rank: the session must still search
+        # identically everywhere (rank 0's draw seeds every rank's stream).
+        result = Dagger.autotune(workload, seen; strategy=:random, trials=4,
+            samples=1, warmup=0, confirm_samples=1, rng=Random.Xoshiro(1000 + rank))
+        @test result.sites >= 3        # user decision, blocks, layouts
+        @test first(seen)[1] === :slow # trial 1 is the default configuration
+        @test uniform(seen)
+        @test uniform((result.costs, result.best_cost, sort!(collect(result.best_choices)),
+                       result.sites, result.adopted, result.confirm_default_cost,
+                       result.confirm_best_cost))
+        @test uniform(choices_table())
+        @test !isempty(Dagger.AUTOTUNE_CHOICES)
+
+        @testset "Replay on every rank" begin
+            Dagger.autotune!(true)
+            replayed = Any[]
+            workload(replayed)
+            Dagger.autotune!(false)
+            x, bs, owners, _ = only(replayed)
+            @test uniform(replayed)
+            if result.adopted
+                # Replay allocated what training adopted: one of the trained
+                # evaluations made exactly these choices.
+                @test any(s -> s[1] === x && s[2] == bs && s[3] == owners, seen)
+            else
+                @test (x, bs) == first(seen)[1:2]
+            end
+            # Disabled again: defaults.
+            plain = Any[]
+            workload(plain)
+            @test only(plain)[1] === :slow
+            @test only(plain)[2] == Dagger.default_auto_blocks((256, 256)).blocksize
+        end
+    end
+
+    @testset "Cost is the slowest rank's" begin
+        seen = Symbol[]
+        result = Dagger.autotune(maxcost, seen; quick(trials=3, confirm_samples=1)...)
+        @test result.costs[2] >= 0.25
+        @test result.adopted
+        @test collect(values(result.best_choices)) == [3]
+        @test uniform(result.costs)
+    end
+
+    @testset "Deadlines reject after the fact" begin
+        seen = Any[]
+        result = Dagger.autotune(deadline, seen; quick(trials=2, confirm_samples=0)...,
+            deadline_factor=5, compile_allowance=0)
+        @test isinf(result.costs[2])
+        @test !result.adopted
+        @test uniform(result.costs)
+        # Nothing was cancelled: the late rank's evaluation ran to completion.
+        late = filter(s -> s[1] === :late, seen)
+        @test !isempty(late)
+        rank == last_rank && @test all(s -> s[2] >= 2.0, late)
+    end
+
+    @testset "AutotuneFailure on one rank rejects everywhere" begin
+        for f in (reject_local, reject_task)
+            seen = Symbol[]
+            result = Dagger.autotune(f, seen; quick(trials=2)...)
+            @test isinf(result.costs[1])
+            @test isfinite(result.costs[2])
+            @test result.adopted
+            @test uniform(result.costs)
+        end
+    end
+
+    @testset "Decisions off the main task use defaults" begin
+        seen = Any[]
+        result = Dagger.autotune(off_main, seen; quick(trials=2)...)
+        @test result.sites == 0
+        default_bs = Dagger.default_auto_blocks((512, 512)).blocksize
+        @test all(==((:a, :a, default_bs)), seen)
+        Dagger.autotune!(true)
+        try
+            replay = Any[]
+            off_main(replay)
+            @test only(replay) == (:a, :a, default_bs)
+        finally
+            Dagger.autotune!(false)
+        end
+    end
+
+    @testset "autotune! is collective and checked" begin
+        err = try
+            Dagger.autotune!(rank == 0)
+            nothing
+        catch err
+            err
+        end
+        @test err isa Dagger.AutotuneRankError
+        @test uniform(sprint(showerror, err))
+        @test !Dagger.AUTOTUNE_ENABLED[]
+        # The failed call left every rank usable.
+        @test Dagger.autotune!(false) == false
+    end
+
+    @testset "Layouts use the canonical processor order" begin
+        ps = Dagger.compatible_processors(Dagger.current_acceleration())
+        ordered = Dagger.sort_processors_canonical!(collect(Dagger.Processor, ps),
+                                                     Dagger.current_acceleration())
+        @test [p.rank for p in ordered] == sort!([p.rank for p in ordered])
+        @test uniform(string.(ordered))
+    end
+end
+
+elseif MODE == "error" || MODE == "error-early"
+@testset "Non-uniform ordinary error ($MODE, $nranks ranks)" begin
+    seen = Any[]
+    f = MODE == "error" ? local_error : early_error
+    t0 = time_ns()
+    err = try
+        Dagger.autotune(f, seen; quick(trials=2)...)
+        nothing
+    catch err
+        err
+    end
+    elapsed = (time_ns() - t0) / 1e9
+    say("session ended after $(round(elapsed; digits=1)) s: ", sprint(showerror, err))
+    @test err isa Dagger.AutotuneRankError
+    msg = sprint(showerror, err)
+    @test uniform(msg)
+    @test occursin("rank $last_rank", msg)
+    @test isempty(Dagger.AUTOTUNE_CHOICES)
+end
+
+elseif MODE == "diverge"
+@testset "Rank-local divergence ($nranks ranks)" begin
+    @testset "Debug check at the decision" begin
+        Dagger.check_uniformity!(true)
+        seen = Int[]
+        caught = Ref{Any}(nothing)
+        run() = try
+            Dagger.autotune(diverging, seen; quick(trials=2)...)
+        catch err
+            caught[] = err
+        end
+        # Training with checks on warns (once, on rank 0) that it measures them.
+        if rank == 0
+            @test_logs (:warn, r"uniformity checks") match_mode=:any run()
+        else
+            run()
+        end
+        err = caught[]
+        @test err isa Dagger.AutotuneRankError
+        @test occursin("decision", sprint(showerror, err))
+        @test uniform(sprint(showerror, err))
+        @test isempty(seen)        # caught before the decision returned
+        Dagger.check_uniformity!(false)
+    end
+    @testset "Outcome check without debug checks" begin
+        seen = Int[]
+        err = try
+            Dagger.autotune(diverging, seen; quick(trials=2)...)
+            nothing
+        catch err
+            err
+        end
+        @test err isa Dagger.AutotuneRankError
+        @test uniform(sprint(showerror, err))
+        @test isempty(Dagger.AUTOTUNE_CHOICES)
+    end
+    @testset "Debug check in replay" begin
+        result = Dagger.autotune(app, Any[]; quick(trials=2, confirm_samples=1)...)
+        @test result.adopted
+        # Corrupt one rank's table: replay would silently diverge.
+        if rank == last_rank
+            for (site, c) in Dagger.AUTOTUNE_CHOICES
+                c.value === nothing &&
+                    (Dagger.AUTOTUNE_CHOICES[site] = Dagger.AutotuneChoice(1, nothing, c.cost, c.files))
+            end
+        end
+        Dagger.check_uniformity!(true)
+        Dagger.autotune!(true)
+        err = try
+            app(Any[])
+            nothing
+        catch err
+            err
+        end
+        Dagger.autotune!(false)
+        Dagger.check_uniformity!(false)
+        @test err isa Dagger.AutotuneRankError
+        @test uniform(sprint(showerror, err))
+    end
+end
+
+elseif MODE == "persist-train"
+@testset "Persistence: training ($nranks ranks)" begin
+    seen = Any[]
+    result = Dagger.autotune(app, seen; quick(trials=2, confirm_samples=1)...)
+    @test result.adopted
+    @test uniform(choices_table())
+    # Every rank asks to save; only rank 0 writes (the others hold the same
+    # choices). The exit hook must not write on other ranks either.
+    Dagger.autotune_save!()
+    prefs = joinpath(dirname(Base.active_project()), "LocalPreferences.toml")
+    has_data = isfile(prefs) && haskey(get(Dagger.Preferences.TOML.parsefile(prefs), "Dagger", Dict()), "autotune_data")
+    @test has_data == (rank == 0)
+    # The keys contain no rank-local paths, though every rank runs its own
+    # copy of this file from its own directory.
+    @test !uniform(abspath(PROGRAM_FILE))
+    @test uniform(sort!(collect(keys(Dagger.AUTOTUNE_CHOICES))))
+end
+
+elseif MODE == "persist-replay"
+@testset "Persistence: replay ($nranks ranks)" begin
+    prefs = joinpath(dirname(Base.active_project()), "LocalPreferences.toml")
+    has_data = isfile(prefs) && haskey(get(Dagger.Preferences.TOML.parsefile(prefs), "Dagger", Dict()), "autotune_data")
+    @test has_data == (rank == 0)
+    @test isempty(Dagger.AUTOTUNE_CHOICES)
+    Dagger.autotune!(true)
+    # Restored on every rank from rank 0's preferences.
+    @test !isempty(Dagger.AUTOTUNE_CHOICES)
+    @test uniform(choices_table())
+    seen = Any[]
+    @test app(seen) === :fast
+    @test uniform(seen)
+    Dagger.autotune!(false)
+end
+
+else
+    error("unknown mode $MODE")
+end
+
+# Leave together: a rank exiting early could abort its peers' last messages.
+MPIExt.compare_all(UInt64(0), comm)
+say("done: $MODE")
