@@ -785,30 +785,51 @@ end
             @test !isempty(saved["entries"])
             before = copy(Dagger.AUTOTUNE_CHOICES)
             empty!(Dagger.AUTOTUNE_CHOICES)
-            Dagger._autotune_restore!(saved)
+            # Valid data restores silently.
+            Dagger.AUTOTUNE_INVALID_WARNED[] = false
+            @test_logs min_level=Base.CoreLogging.Warn Dagger._autotune_restore!(saved)
             @test Set(keys(Dagger.AUTOTUNE_CHOICES)) == Set(keys(saved["entries"]))
             Dagger.autotune!(true)
             autotune_pair(Tuple{Int,Int}[])
             Dagger.autotune!(false)
-            empty!(Dagger.AUTOTUNE_CHOICES)
+            n = length(saved["entries"])
+            file = first(keys(first(values(saved["entries"]))["files"]))
+            # Invalid entries replay defaults: one warning per process names
+            # their files and the reason.
+            function restore_warns(invalid, reason)
+                empty!(Dagger.AUTOTUNE_CHOICES)
+                Dagger.AUTOTUNE_INVALID_WARNED[] = false
+                logger = Test.TestLogger(; min_level=Base.CoreLogging.Warn)
+                Base.CoreLogging.with_logger(() -> Dagger._autotune_restore!(invalid), logger)
+                @test isempty(Dagger.AUTOTUNE_CHOICES)
+                record = only(logger.logs)
+                @test startswith(record.message, "Ignoring $n saved autotuning choice")
+                @test occursin(reason, record.message)
+                return record.kwargs[:files]
+            end
             invalid = deepcopy(saved)
             invalid["code"] = "changed"
-            Dagger._autotune_restore!(invalid)
-            @test isempty(Dagger.AUTOTUNE_CHOICES)
+            files = restore_warns(invalid, "different code identity")
+            @test file in files
+            # Once per process.
+            @test_logs min_level=Base.CoreLogging.Warn Dagger._autotune_restore!(invalid)
+            invalid = deepcopy(saved)
+            invalid["version"] = 1
+            @test file in restore_warns(invalid, "another format")
             invalid = deepcopy(saved)
             for entry in values(invalid["entries"])
                 entry["files"] = Dict(name => "changed source" for name in keys(entry["files"]))
             end
-            Dagger._autotune_restore!(invalid)
-            @test isempty(Dagger.AUTOTUNE_CHOICES)
+            @test "$file (changed)" in restore_warns(invalid, "changed or are missing")
             # A file that cannot be found by its portable name invalidates too.
             invalid = deepcopy(saved)
             for entry in values(invalid["entries"])
                 entry["files"] = Dict("@file/autotune_missing_source.jl" => "h")
                 delete!(entry, "paths")
             end
-            Dagger._autotune_restore!(invalid)
-            @test isempty(Dagger.AUTOTUNE_CHOICES)
+            @test restore_warns(invalid, "changed or are missing") ==
+                ["@file/autotune_missing_source.jl (missing)"]
+            Dagger.AUTOTUNE_INVALID_WARNED[] = false
             # Choices learned in this process win over restored ones: restore
             # is lazy and may run after training.
             site = first(keys(saved["entries"]))

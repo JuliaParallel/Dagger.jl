@@ -112,6 +112,8 @@ const AUTOTUNE_DIRTY = Ref(false)
 # Saved choices are restored on first use, not in `__init__`: see
 # `_autotune_ensure_restored!`.
 const AUTOTUNE_RESTORED = Threads.Atomic{Bool}(false)
+# Whether this process has warned about saved choices that failed validation.
+const AUTOTUNE_INVALID_WARNED = Threads.Atomic{Bool}(false)
 const AUTOTUNE_ATEXIT = Threads.Atomic{Bool}(false)
 # Identity of the running Dagger code; see `_autotune_code_id`.
 const AUTOTUNE_CODE_ID = Ref{Union{Nothing,String}}(nothing)
@@ -1864,27 +1866,43 @@ function _autotune_restore_locked!(data)
 end
 
 # The valid entries of saved data, skipping the sites in `skip`. Caller holds
-# `AUTOTUNE_LOCK`.
+# `AUTOTUNE_LOCK`. Entries that fail validation are reported once per process
+# (`_autotune_warn_invalid`); nothing is collected while every entry is valid.
 function _autotune_parse_data(data, skip=nothing)
     parsed = Dict{String,AutotuneChoice}()
     data isa AbstractDict || return parsed
-    get(data, "version", 0) == AUTOTUNE_DATA_VERSION || return parsed
-    code = _autotune_code_id()
-    code === nothing && return parsed
-    get(data, "code", "") == code || return parsed
     entries = get(data, "entries", nothing)
     entries isa AbstractDict || return parsed
+    if get(data, "version", 0) != AUTOTUNE_DATA_VERSION
+        _autotune_warn_invalid(entries, skip, "they were saved in another format (version $(repr(get(data, "version", nothing))), now $AUTOTUNE_DATA_VERSION)")
+        return parsed
+    end
+    code = _autotune_code_id()
+    code === nothing && return parsed
+    if get(data, "code", "") != code
+        _autotune_warn_invalid(entries, skip, "they were trained with a different code identity (Dagger version or source tree: saved $(repr(get(data, "code", nothing))), now $(repr(code)))")
+        return parsed
+    end
+    invalid = nothing
+    count = 0
     for (site, entry) in entries
         skip !== nothing && haskey(skip, site) && continue
         choice = _autotune_parse_entry(site, entry)
-        choice === nothing || (parsed[site] = choice)
+        if choice isa AutotuneChoice
+            parsed[site] = choice
+        elseif choice !== nothing
+            invalid === nothing && (invalid = Dict{String,String}())
+            name, reason = choice
+            invalid[name] = reason
+            count += 1
+        end
     end
+    invalid === nothing ||
+        _autotune_warn_invalid(count, invalid, "the source files they were trained against changed or are missing")
     return parsed
 end
-
-# A saved entry as a choice, or `nothing` if it is malformed or no longer valid
-# here: every source file it records must be found locally (by its portable
-# name) with unchanged contents. Caller holds `AUTOTUNE_LOCK`.
+# An entry's choice, `(file, "changed" | "missing")` for the first of its files
+# that no longer validates, or `nothing` if it is malformed.
 function _autotune_parse_entry(site, entry)
     try
         files = Dict{String,String}(entry["files"])
@@ -1893,8 +1911,8 @@ function _autotune_parse_entry(site, entry)
         for (name, digest) in files
             hint = hints isa AbstractDict ? get(hints, name, nothing) : nothing
             file = _autotune_local_file(name, hint)
-            file === nothing && return nothing
-            _autotune_file_hash(file) == digest || return nothing
+            file === nothing && return (name, "missing")
+            _autotune_file_hash(file) == digest || return (name, "changed")
         end
         index, cost = Int(entry["index"]), Float64(entry["cost"])
         index > 0 && isfinite(cost) || return nothing
@@ -1916,6 +1934,31 @@ function _autotune_parse_entry(site, entry)
     end
 end
 
+# Saved choices that fail validation replay defaults, which is otherwise
+# indistinguishable from never having trained: say so, once per process.
+function _autotune_warn_invalid(entries::AbstractDict, skip, reason)
+    AUTOTUNE_INVALID_WARNED[] && return
+    files = Dict{String,String}()
+    count = 0
+    for (site, entry) in entries
+        skip !== nothing && haskey(skip, site) && continue
+        count += 1
+        names = entry isa AbstractDict ? get(entry, "files", nothing) : nothing
+        names isa AbstractDict && for name in keys(names)
+            files[String(name)] = ""
+        end
+    end
+    count == 0 || _autotune_warn_invalid(count, files, reason)
+    return
+end
+function _autotune_warn_invalid(count::Int, files::Dict{String,String}, reason)
+    Threads.atomic_xchg!(AUTOTUNE_INVALID_WARNED, true) && return
+    names = sort!([isempty(why) ? name : "$name ($why)" for (name, why) in files])
+    length(names) > 10 && (names = push!(names[1:10], "… and $(length(names) - 10) more"))
+    @warn "Ignoring $count saved autotuning choice$(count == 1 ? "" : "s"): $reason. Their call sites use defaults until retrained." files=names
+    return
+end
+
 # Called from `__init__`: reset state a precompile workload may have left in
 # the image. Nothing here may read the source tree, which can be absent, or
 # compute the code identity; restore and the exit hook are lazy too.
@@ -1931,6 +1974,7 @@ function autotune_init!()
     AUTOTUNE_ENABLED[] = false
     AUTOTUNE_DIRTY[] = false
     AUTOTUNE_RESTORED[] = false
+    AUTOTUNE_INVALID_WARNED[] = false
     AUTOTUNE_ATEXIT[] = false
     AUTOTUNE_CODE_ID[] = nothing
     AUTOTUNE_CODE_ID_READY[] = false
