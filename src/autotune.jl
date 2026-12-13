@@ -28,10 +28,13 @@ Base.showerror(io::IO, err::AutotuneRankError) = print(io, "AutotuneRankError: "
 # points every rank reaches in the same order (see `_autotune_on_main_task`).
 "Rank of this process among the acceleration's SPMD peers."
 autotune_rank(::Acceleration) = 0
+# `wait` is the shortest time (in seconds) a rank must be willing to wait for
+# its peers before calling the collective a hang: evaluations make peers wait
+# for each other's benchmark, so the bound must scale with the application.
 "Gather one value per rank to rank 0: a vector in rank order there, `nothing` elsewhere."
-autotune_gather(::Acceleration, value) = Any[value]
+autotune_gather(::Acceleration, value, wait::Float64=0.0) = Any[value]
 "Broadcast rank 0's `value` to every rank (others pass anything) and return it."
-autotune_bcast(::Acceleration, value) = value
+autotune_bcast(::Acceleration, value, wait::Float64=0.0) = value
 "End the whole SPMD job after a non-uniform failure (opt-in, `mpi_abort=true`)."
 autotune_abort(::Acceleration) = nothing
 
@@ -172,10 +175,23 @@ mutable struct AutotuneSession
     digest::UInt64
     # A divergence found by the start barrier, reported at the outcome.
     divergence::String
+    # How long an evaluation's collectives wait for slow peers before calling
+    # it a hang: `wait_factor` times `default_total`, the default
+    # configuration's first evaluation (slowest rank, setup to teardown; `NaN`
+    # until measured). See `_autotune_collective_wait`.
+    wait_factor::Float64
+    default_total::Float64
 end
 AutotuneSession(root, rootfile, config, rng, explore, sites, counts, plan, observed, values, files, lock) =
     AutotuneSession(root, rootfile, config, rng, explore, sites, counts, plan, observed, values,
-        files, lock, false, current_acceleration(), false, time_ns(), 0, 0.0, 0.0, 0, UInt64(0), "")
+        files, lock, false, current_acceleration(), false, time_ns(), 0, 0.0, 0.0, 0, UInt64(0), "",
+        AUTOTUNE_MPI_WAIT_FACTOR, NaN)
+# The default `mpi_wait_factor`: twice the default `deadline_factor`. Under MPI
+# a configuration past its deadline still runs to completion (there is no
+# cancellation), and its peers wait for it in the outcome collective; this
+# leaves room for candidates up to twice the deadline before the wait is
+# called a hang, while still bounding it.
+const AUTOTUNE_MPI_WAIT_FACTOR = 20.0
 const AUTOTUNE_SESSION = ScopedValue{Union{Nothing,AutotuneSession}}(nothing)
 # The global gate keeps the disabled allocation path free of TLS, traces and
 # candidate construction. Other tasks do not explore an unrelated session.
@@ -1191,7 +1207,7 @@ function _autotune_evaluate_uniform(session, f, args, setup, teardown, deadline:
     catch e
         status, err = :error, CapturedException(e, catch_backtrace())
     end
-    if _autotune_start_barrier!(session, status === :ok)
+    if _autotune_start_barrier!(session, status === :ok, _autotune_collective_wait(session, t0))
         queue = AutotuneTaskQueue(upper)
         try
             start = time_ns()
@@ -1221,16 +1237,33 @@ function _autotune_evaluate_uniform(session, f, args, setup, teardown, deadline:
         status === :error || ((status, err) = (:error, CapturedException(e, catch_backtrace())))
     end
     total = Float64(time_ns() - t0) / 1e9
-    return _autotune_outcome!(session, status, elapsed, total, err, deadline)
+    cost = _autotune_outcome!(session, status, elapsed, total, err, deadline,
+        _autotune_collective_wait(session, t0))
+    # The first evaluation of a session measures the default configuration.
+    isnan(session.default_total) && (session.default_total = session.total)
+    return cost
+end
+
+# The wait bound for an evaluation's collectives: `wait_factor` times the
+# default configuration's measured evaluation time, which every rank agrees
+# on. The MPI hooks use the larger of this and their usual bound, so short
+# applications keep the usual hang detection and long ones get time in
+# proportion. Before the default has been measured (its first evaluation), a
+# rank uses its own time in the evaluation so far, the only measurement of
+# the default there is; the bound need not be uniform, only finite.
+function _autotune_collective_wait(session, t0)
+    base = session.default_total
+    isnan(base) && (base = Float64(time_ns() - t0) / 1e9)
+    return session.wait_factor * base
 end
 
 # The next collective's number. Every payload carries it, and rank 0 checks it.
 _autotune_next_seq!(session) = (session.seq += 1)
 
-function _autotune_start_barrier!(session, ok::Bool)
+function _autotune_start_barrier!(session, ok::Bool, wait::Float64)
     accel = session.accel
     seq = _autotune_next_seq!(session)
-    gathered = autotune_gather(accel, (seq, ok, ID_COUNTER[]))
+    gathered = autotune_gather(accel, (seq, ok, ID_COUNTER[]), wait)
     verdict = nothing
     if autotune_rank(accel) == 0
         problems = String[]
@@ -1240,7 +1273,7 @@ function _autotune_start_barrier!(session, ok::Bool)
             push!(problems, "the ranks have issued different numbers of Dagger tasks ($(join(ids, ", ")))")
         verdict = (all(g -> g[2], gathered) && isempty(problems), join(problems, "; "))
     end
-    proceed, divergence = autotune_bcast(accel, verdict)::Tuple{Bool,String}
+    proceed, divergence = autotune_bcast(accel, verdict, wait)::Tuple{Bool,String}
     session.divergence = divergence
     return proceed
 end
@@ -1261,18 +1294,18 @@ function _autotune_error_summary(err)
     return length(msg) > 300 ? first(msg, 300) * "…" : msg
 end
 
-function _autotune_outcome!(session, status, elapsed, total, err, deadline)
+function _autotune_outcome!(session, status, elapsed, total, err, deadline, wait::Float64)
     accel = session.accel
     seq = _autotune_next_seq!(session)
     summary = err === nothing ? "" : _autotune_error_summary(err)
     gathered = autotune_gather(accel, (seq, status, elapsed, total, session.decisions,
-        session.digest, ID_COUNTER[], summary))
+        session.digest, ID_COUNTER[], summary), wait)
     verdict = nothing
     if autotune_rank(accel) == 0
         clock = Float64(time_ns() - session.started) / 1e9
         verdict = _autotune_verdict(gathered, deadline, clock, session.divergence)
     end
-    kind, cost, maxtotal, clock, msg = autotune_bcast(accel, verdict)::Tuple{Symbol,Float64,Float64,Float64,String}
+    kind, cost, maxtotal, clock, msg = autotune_bcast(accel, verdict, wait)::Tuple{Symbol,Float64,Float64,Float64,String}
     session.total = maxtotal
     session.clock = clock
     if kind === :error
@@ -1594,10 +1627,19 @@ to completion and is then rejected. `Dagger.AutotuneFailure` on any rank rejects
 configuration on every rank. If the ranks disagree (different arguments or
 decisions), or some but not all ranks fail with an ordinary error, every rank
 throws the same [`AutotuneRankError`](@ref) and the session ends; with
-`mpi_abort=true`, the whole job is aborted instead.
+`mpi_abort=true`, the whole job is aborted instead. Ranks wait for each other
+at the start and end of every evaluation; such a wait is reported as a hang
+after the larger of 3 times MPI's deadlock timeout
+(`JULIA_DAGGER_MPI_TIMEOUT_PERIOD`) and `mpi_wait_factor` (default 20) times
+the default configuration's first evaluation, so that slow candidates are not
+mistaken for hangs and real hangs are still reported.
 """
 function autotune(f, args...; setup=nothing, teardown=nothing,
-        rng::AbstractRNG=copy(Random.default_rng()), mpi_abort::Bool=false, kwargs...)
+        rng::AbstractRNG=copy(Random.default_rng()), mpi_abort::Bool=false,
+        mpi_wait_factor::Real=AUTOTUNE_MPI_WAIT_FACTOR, kwargs...)
+    # A finite factor: an infinite wait would turn a real hang into silence.
+    isfinite(mpi_wait_factor) && mpi_wait_factor >= 0 ||
+        throw(ArgumentError("mpi_wait_factor must be finite and nonnegative"))
     AUTOTUNE_SESSION[] === nothing || throw(ArgumentError("nested autotune sessions are unsupported"))
     accel = current_acceleration()
     uniform = uniform_execution(accel)
@@ -1620,7 +1662,8 @@ function autotune(f, args...; setup=nothing, teardown=nothing,
     session = AutotuneSession(root, rootfile, config, rng, false, String[], Dict{String,Int}(),
         Dict{String,Int}(), Dict{String,Int}(),
         Dict{String,Union{Nothing,Symbol,Tuple{Vararg{Int}}}}(), files, ReentrantLock(),
-        uniform, accel, mpi_abort, time_ns(), 0, 0.0, 0.0, 0, UInt64(0), "")
+        uniform, accel, mpi_abort, time_ns(), 0, 0.0, 0.0, 0, UInt64(0), "",
+        Float64(mpi_wait_factor), NaN)
     uniform && _autotune_start_uniform!(session, f, args)
     adopted = false
     confirm_default = confirm_best = NaN

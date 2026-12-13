@@ -266,6 +266,15 @@ benchmark's Dagger work: a rank that leaves the benchmark early can strand its
 peers, which then wait until MPI's deadlock timeout
 (`JULIA_DAGGER_MPI_TIMEOUT_PERIOD`) fails them.
 
+Ranks also wait for each other at the start and end of every evaluation, for
+as long as the slowest rank's setup, benchmark and teardown take, so a slow
+candidate configuration must not be mistaken for a hang. Those waits are
+reported as hangs only after the larger of 3 times MPI's deadlock timeout and
+`mpi_wait_factor` times the default configuration's first evaluation (an
+`autotune` keyword, default 20, twice the default `deadline_factor`). Raise it
+if candidates can be more than that much slower than the default; it must be
+finite, so a rank that really stops still fails its peers.
+
 When the ranks cannot continue uniformly, every rank throws the same
 `Dagger.AutotuneRankError` and the session ends without adopting anything:
 when some but not all ranks fail with an ordinary error (or they fail with

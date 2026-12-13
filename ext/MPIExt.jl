@@ -2678,9 +2678,12 @@ end
 # deadlock timers fail them. The gather must outlast those timers, or the
 # failed rank would time out first and throw a different error from the rest.
 const AUTOTUNE_TIMEOUT_SCALE = 3.0
-function with_autotune_timeout(f)
+# `wait` is the autotuner's application-scaled bound (`mpi_wait_factor` times
+# the default configuration's evaluation time): the larger of the two applies.
+# Both are finite, so a real hang is still reported.
+function with_autotune_timeout(f, wait::Float64)
     old = DEADLOCK_TIMEOUT_PERIOD[]
-    DEADLOCK_TIMEOUT_PERIOD[] = AUTOTUNE_TIMEOUT_SCALE * old
+    DEADLOCK_TIMEOUT_PERIOD[] = max(AUTOTUNE_TIMEOUT_SCALE * old, wait)
     try
         return f()
     finally
@@ -2692,12 +2695,12 @@ Dagger.autotune_rank(accel::MPIAcceleration) = MPI.Comm_rank(accel.comm)
 
 # Payloads travel wrapped in a 1-tuple, so that an array value always takes the
 # serialized path rather than the raw-bytes protocol.
-function Dagger.autotune_gather(accel::MPIAcceleration, value)
+function Dagger.autotune_gather(accel::MPIAcceleration, value, wait::Float64=0.0)
     comm = accel.comm
     rank = MPI.Comm_rank(comm)
     sz = MPI.Comm_size(comm)
     tag = reserved_mpi_tag(MPI_TAG_AUTOTUNE_GATHER)
-    return with_autotune_timeout() do
+    return with_autotune_timeout(wait) do
         if rank != 0
             send_yield((value,), comm, 0, tag)
             return nothing
@@ -2711,11 +2714,11 @@ function Dagger.autotune_gather(accel::MPIAcceleration, value)
     end
 end
 
-function Dagger.autotune_bcast(accel::MPIAcceleration, value)
+function Dagger.autotune_bcast(accel::MPIAcceleration, value, wait::Float64=0.0)
     comm = accel.comm
     tag = reserved_mpi_tag(MPI_TAG_AUTOTUNE_BCAST)
     root_value = MPI.Comm_rank(comm) == 0 ? (value,) : nothing
-    return only(with_autotune_timeout(() -> bcast_yield(comm, 0, tag, root_value)))
+    return only(with_autotune_timeout(() -> bcast_yield(comm, 0, tag, root_value), wait))
 end
 
 # Opt-in (`autotune(...; mpi_abort=true)`): end the whole job after a

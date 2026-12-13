@@ -127,6 +127,15 @@ function same_error(seen)
     autotune_same_error_helper()
 end
 
+# The default is quick; the candidate keeps the last rank busy (with no MPI
+# traffic) for longer than the usual collective wait bound.
+function slow_peer(seen)
+    x = Dagger.autotune_decide((:fast, :slow))
+    push!(seen, x)
+    sleep(x === :slow && rank == last_rank ? 8.0 : 0.5)
+    return nothing
+end
+
 function diverging(seen)
     key = rank == last_rank ? :odd : :even
     push!(seen, Dagger.autotune_decide((1, 2); key))
@@ -275,6 +284,46 @@ if MODE == "main"
                                                      Dagger.current_acceleration())
         @test [p.rank for p in ordered] == sort!([p.rank for p in ordered])
         @test uniform(string.(ordered))
+    end
+end
+
+elseif MODE == "wait"
+@testset "Collective waits ($nranks ranks)" begin
+    timeout = MPIExt.DEADLOCK_TIMEOUT_PERIOD
+    old = timeout[]
+    try
+        # The usual bound would be 3 x 2 = 6 s; the candidate keeps rank 0
+        # waiting ~8 s in its outcome. 20 x the default's ~0.5 s allows it.
+        timeout[] = 2.0
+        @test MPIExt.with_autotune_timeout(() -> timeout[], 0.0) == 6.0
+        @test MPIExt.with_autotune_timeout(() -> timeout[], 30.0) == 30.0
+        @test timeout[] == 2.0
+        seen = Symbol[]
+        result = Dagger.autotune(slow_peer, seen; quick(trials=2, confirm_samples=0)...,
+            compile_allowance=0)
+        # The slow candidate's outcome was waited for, not reported as a hang.
+        @test :slow in seen
+        @test isfinite(result.costs[1])
+        @test !result.adopted
+        @test uniform(result.costs)
+        # The bound is still finite: a factor of 0 restores the usual one,
+        # and the same wait is then reported as a hang. Rank 0 gives up on
+        # the last rank's outcome before it is sent, so this is last in its
+        # own job, and rank 0 drains that message afterwards (MPI_Finalize
+        # fails on an unmatched message).
+        err = try
+            Dagger.autotune(slow_peer, Symbol[]; quick(trials=2, confirm_samples=0)...,
+                compile_allowance=0, mpi_wait_factor=0)
+            nothing
+        catch err
+            err
+        end
+        @test err !== nothing
+        @test occursin("hang", sprint(showerror, err))
+        rank == 0 && MPIExt.recv_yield(comm, last_rank,
+            MPIExt.reserved_mpi_tag(MPIExt.MPI_TAG_AUTOTUNE_GATHER))
+    finally
+        timeout[] = old
     end
 end
 

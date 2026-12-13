@@ -306,7 +306,8 @@ end
         for kwargs in ((; margin=-0.1), (; margin=1), (; confirm_samples=-1),
                        (; max_tiles_per_proc=0), (; min_tile_elements=-1),
                        (; deadline_factor=0), (; deadline_factor=NaN),
-                       (; compile_allowance=-1))
+                       (; compile_allowance=-1), (; mpi_wait_factor=-1),
+                       (; mpi_wait_factor=Inf), (; mpi_wait_factor=NaN))
             @test_throws ArgumentError Dagger.autotune(identity, 1; kwargs...)
         end
         @test_throws ArgumentError Dagger.autotune(() -> Dagger.autotune(identity, 1);

@@ -14,7 +14,7 @@
 
 using MPI
 
-const ALL_MODES = ["main", "error", "error-early", "diverge", "persist"]
+const ALL_MODES = ["main", "wait", "error", "error-early", "diverge", "persist"]
 nranks = parse(Int, ARGS[1])
 modes = length(ARGS) > 1 ? ARGS[2:end] : ALL_MODES
 threads = "2"
