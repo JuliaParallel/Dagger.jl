@@ -138,7 +138,8 @@ function autotune_handled_task_failure(seen)
     Dagger.@spawn error("discarded failure")
     return x
 end
-# Stands in for MPI: only `uniform_execution` matters to the replay guard.
+# Stands in for MPI: only `uniform_execution` matters to the guard that makes
+# decisions off the main task return defaults under SPMD.
 struct AutotuneFakeUniformAccel <: Dagger.Acceleration end
 Dagger.uniform_execution(::AutotuneFakeUniformAccel) = true
 function autotune_uniform_guard()
@@ -526,9 +527,10 @@ end
         end
 
         @testset "SPMD replay guard" begin
-            # Replay costs nothing beyond the default heuristic: no stack
-            # trace, no candidate list. Run in a fresh task, whose
-            # acceleration is task-local.
+            # Under SPMD, a decision off the main task (here, a fresh task,
+            # whose acceleration is task-local) is not a rank-uniform point:
+            # it returns the default and costs nothing beyond the default
+            # heuristic (no stack trace, no candidate list).
             Dagger.autotune!(true)
             try
                 choice, decide_bytes, same, blocks_bytes, default_bytes =

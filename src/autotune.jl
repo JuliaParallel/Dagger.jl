@@ -6,11 +6,26 @@ import Statistics
 struct AutotuneFailure <: Exception end
 Base.showerror(io::IO, ::AutotuneFailure) = print(io, "autotuning configuration rejected")
 
+"""
+    AutotuneRankError(msg)
+
+Thrown on every rank, with the same message, when autotuning under SPMD (MPI)
+execution cannot continue uniformly: the ranks disagreed (a different
+configuration or `autotune!` flag, or diverging decisions), or some but not
+all ranks failed with an ordinary error. The session ends without adopting
+anything. Dagger's SPMD state may no longer be consistent across ranks
+afterwards, so applications should treat it as fatal.
+"""
+struct AutotuneRankError <: Exception
+    msg::String
+end
+Base.showerror(io::IO, err::AutotuneRankError) = print(io, "AutotuneRankError: ", err.msg)
+
 # Collective hooks for SPMD accelerations (MPI), declared here so that every
 # backend extension adds methods to the same generics (AGENTS.md lesson 17).
 # The defaults describe a single participant, so the autotuner's SPMD protocol
-# reduces to local operations. They may only be called from the root task,
-# outside any Dagger task, at points every rank reaches in the same order.
+# reduces to local operations. They are only called from the main task, at
+# points every rank reaches in the same order (see `_autotune_on_main_task`).
 "Rank of this process among the acceleration's SPMD peers."
 autotune_rank(::Acceleration) = 0
 "Gather one value per rank to rank 0: a vector in rank order there, `nothing` elsewhere."
@@ -19,6 +34,15 @@ autotune_gather(::Acceleration, value) = Any[value]
 autotune_bcast(::Acceleration, value) = value
 "End the whole SPMD job after a non-uniform failure (opt-in, `mpi_abort=true`)."
 autotune_abort(::Acceleration) = nothing
+
+# Under SPMD (`uniform_execution()`), every rank runs the same program and
+# makes its autotuning decisions on its own, so a decision may only differ
+# from the default where every rank is guaranteed to reach it, in the same
+# order: on the root task, outside any Dagger task. That is the rule
+# `take_ref_id!` already applies to allocations. A Dagger task body runs on its
+# owner rank only, and Julia child tasks interleave differently on each rank,
+# so their decisions return defaults, and communicate nothing.
+@inline _autotune_on_main_task() = current_task() === Base.roottask && !in_task()
 
 # A benchmark that fetches a Dagger task receives that task's `AutotuneFailure`
 # wrapped in `DTaskFailedException` (whose `ex` may be a captured/remote
@@ -129,7 +153,29 @@ mutable struct AutotuneSession
     values::Dict{String,Union{Nothing,Symbol,Tuple{Vararg{Int}}}}
     files::Dict{String,String}
     lock::ReentrantLock
+    # SPMD (uniform) sessions: every rank runs the same search, and each
+    # evaluation ends with a collective outcome. See `_autotune_evaluate_uniform`.
+    uniform::Bool
+    accel::Acceleration
+    abort::Bool
+    started::UInt64
+    # Number of the last collective, to detect a rank that skipped one.
+    seq::Int
+    # The session clock and the evaluation's wall time (setup to teardown), as
+    # agreed by every rank at the last outcome. The search reads these, never
+    # rank-local clocks, so that every rank takes the same branches.
+    clock::Float64
+    total::Float64
+    # Main-task decisions in the current evaluation, and a digest of their
+    # sites and choices: compared across ranks at the outcome.
+    decisions::Int
+    digest::UInt64
+    # A divergence found by the start barrier, reported at the outcome.
+    divergence::String
 end
+AutotuneSession(root, rootfile, config, rng, explore, sites, counts, plan, observed, values, files, lock) =
+    AutotuneSession(root, rootfile, config, rng, explore, sites, counts, plan, observed, values,
+        files, lock, false, current_acceleration(), false, time_ns(), 0, 0.0, 0.0, 0, UInt64(0), "")
 const AUTOTUNE_SESSION = ScopedValue{Union{Nothing,AutotuneSession}}(nothing)
 # The global gate keeps the disabled allocation path free of TLS, traces and
 # candidate construction. Other tasks do not explore an unrelated session.
@@ -147,6 +193,10 @@ function autotune!(enabled::Bool)
     AUTOTUNE_ENABLED[] = enabled
     return enabled
 end
+
+# This process's SPMD rank, recorded at every collective entry point.
+const AUTOTUNE_SPMD_RANK = Threads.Atomic{Int}(-1)
+
 
 function _autotune_config(base::AutotuneConfig; strategy=base.strategy,
         trials=base.trials, samples=base.samples, warmup=base.warmup,
@@ -345,8 +395,36 @@ end
 # the processor fingerprint could change.
 function _autotune_environment(accel, entry::Sch.CompatEntry)
     ps = sort!([string(p) for p in entry.compat])
-    return string(something(_autotune_code_id(), ""), ':', VERSION, ':', Sys.ARCH, ':',
-        Sys.CPU_NAME, ':', typeof(accel), ':', _autotune_digest(join(ps, ',')))
+    return string(something(_autotune_code_id(), ""), ':', VERSION, ':', _autotune_facts(accel),
+        ':', typeof(accel), ':', _autotune_digest(join(ps, ',')))
+end
+
+# The hardware a choice was learned on. One process describes itself; under
+# SPMD, rank 0 alone would describe only its own node, so every rank's facts
+# are gathered at each collective entry point (a session's start and
+# `autotune!`) and the whole vector, in rank order, is the environment. The
+# processor digest above already covers every rank's processors. Add device
+# names here when they participate in decisions: they are gathered the same way.
+_autotune_local_facts() = String[string(Sys.ARCH), Sys.CPU_NAME]
+# `(accel, facts)` from the last collective entry point.
+const AUTOTUNE_RANK_FACTS = Ref{Any}(nothing)
+function _autotune_facts(accel)
+    if uniform_execution(accel)
+        gathered = AUTOTUNE_RANK_FACTS[]
+        gathered !== nothing && gathered[1] == accel && return gathered[2]::String
+    end
+    return join(_autotune_local_facts(), ':')
+end
+function _autotune_set_facts!(accel, all_facts)
+    facts = join((join(f, ':') for f in all_facts), ',')
+    previous = AUTOTUNE_RANK_FACTS[]
+    previous !== nothing && previous[1] == accel && previous[2] == facts && return
+    @lock AUTOTUNE_LOCK begin
+        AUTOTUNE_RANK_FACTS[] = (accel, facts)
+        # Environment prefixes cached under the previous facts are stale.
+        empty!(AUTOTUNE_ENVIRONMENTS)
+    end
+    return
 end
 
 # Whether an (inlined, so module-less) frame's file is one of Base's sources.
@@ -548,9 +626,7 @@ serialized or evaluated from preferences.
 Base.@noinline function autotune_decide(choices; key=nothing)
     isempty(choices) && throw(ArgumentError("autotune_decide requires at least one choice"))
     _autotune_active() || return first(choices)
-    # Nothing can be learned under SPMD (training refuses it), so don't pay
-    # for tracing a decision that replay can never find.
-    uniform_execution() && return first(choices)
+    uniform_execution() && !_autotune_on_main_task() && return first(choices)
     # The registry also stores built-in tuple/symbol layouts. Keep those
     # unrelated value types out of inference for custom thresholds/kernels.
     return _autotune_decide(choices, :user, key)::eltype(choices)
@@ -559,32 +635,27 @@ end
 function _autotune_decide(choices, kind, context)
     session = AUTOTUNE_SESSION[]
     session === nothing && !AUTOTUNE_ENABLED[] && return first(choices)
+    # Callers have already returned the default for a decision off the main
+    # task under SPMD; here, `uniform` means a rank-uniform main-task decision.
+    uniform = session === nothing ? uniform_execution() : session.uniform
+    # Replay under SPMD needs the same table on every rank, which nothing
+    # establishes yet: use the defaults.
+    session === nothing && uniform && return first(choices)
     # Registry and fingerprint caches are shared and locked internally; a
     # session has its own lock so concurrently called sites cannot race
     # discovery or plan selection.
     keys, files, found_root = _autotune_path_keys(kind, context, choices, session)
-    isempty(keys) && return first(choices)
     if session !== nothing
+        idx = 1
         # A Julia child task's stack omits its spawning frame. Such decisions
         # fall back rather than learning a key that cannot be replayed later.
-        found_root || return first(choices)
-        site = last(keys)
-        idx = lock(session.lock) do
-            if !haskey(session.counts, site)
-                session.counts[site] = length(choices)
-                push!(session.sites, site)
-            end
-            merge!(session.files, files)
-            i = get!(session.plan, site) do
-                session.config.strategy == :random && session.explore ? rand(session.rng, 1:length(choices)) : 1
-            end
-            session.observed[site] = i
-            session.values[site] = kind === :user ? nothing : choices[firstindex(choices) + i - 1]
-            i
+        if !isempty(keys) && found_root
+            idx = _autotune_session_choice!(session, last(keys), files, choices, kind)
         end
+        uniform && _autotune_note_decision!(session, keys, idx, kind, context)
         return choices[firstindex(choices) + idx - 1]
     end
-    _autotune_ensure_restored!()
+    uniform || _autotune_ensure_restored!()
     learned = nothing
     lock(AUTOTUNE_LOCK)
     try
@@ -604,6 +675,33 @@ function _autotune_decide(choices, kind, context)
     learned === nothing && return first(choices)
     learned.value === nothing || return learned.value
     return choices[firstindex(choices) + learned.index - 1]
+end
+
+function _autotune_session_choice!(session, site, files, choices, kind)
+    return lock(session.lock) do
+        if !haskey(session.counts, site)
+            session.counts[site] = length(choices)
+            push!(session.sites, site)
+        end
+        merge!(session.files, files)
+        i = get!(session.plan, site) do
+            session.config.strategy == :random && session.explore ? rand(session.rng, 1:length(choices)) : 1
+        end
+        session.observed[site] = i
+        session.values[site] = kind === :user ? nothing : choices[firstindex(choices) + i - 1]
+        i
+    end
+end
+
+# Record a main-task decision of an SPMD session. Every rank computes its own
+# keys and draws from its own (identically seeded) generator, so the search
+# stays uniform only while every rank makes the same decisions in the same
+# order: the outcome of each evaluation compares the count and digest.
+function _autotune_note_decision!(session, keys, idx, kind, context)
+    session.decisions += 1
+    site = isempty(keys) ? "" : last(keys)
+    session.digest = hash(idx, hash(site, session.digest))
+    return
 end
 
 function _autotune_block_choices(dims::Dims{N}, config::AutotuneConfig, np::Int) where N
@@ -661,9 +759,8 @@ function _autotune_push_bounded!(choices, bs::NTuple{N,Int}, dims::NTuple{N,Int}
     return
 end
 function autotune_blocks(dims::Dims{N}) where N
-    # See `autotune_decide`: replay is inert under SPMD until training is
-    # rank-uniform, so skip the candidate list and path tracing entirely.
-    uniform_execution() && return default_auto_blocks(dims)
+    # See `_autotune_on_main_task`: no candidate list or tracing off it.
+    uniform_execution() && !_autotune_on_main_task() && return default_auto_blocks(dims)
     session = AUTOTUNE_SESSION[]
     session === nothing && !AUTOTUNE_ENABLED[] && return default_auto_blocks(dims)
     config = session === nothing ? AUTOTUNE_CONFIG[] : session.config
@@ -685,8 +782,9 @@ _autotune_layout_processors(accel) =
     sort_processors_canonical!(collect(Processor, compatible_processors(accel)), accel)
 
 function autotune_procgrid(dims::Dims{N}, bs::Dims{N}, accel) where N
-    # Checked first, like `autotune_blocks`: no tracing under SPMD.
-    uniform_execution(accel) && return _build_procgrid(:arbitrary, dims, bs, accel)
+    # Checked first, like `autotune_blocks`.
+    uniform_execution(accel) && !_autotune_on_main_task() &&
+        return _build_procgrid(:arbitrary, dims, bs, accel)
     session = AUTOTUNE_SESSION[]
     if N == 0 || (session === nothing && !AUTOTUNE_ENABLED[])
         return _build_procgrid(:arbitrary, dims, bs, accel)
@@ -747,11 +845,11 @@ function _autotune_confirm!(session, f, args, setup, teardown, winner, deadline)
     for _ in 1:n
         empty!(session.plan)
         empty!(session.observed)
-        push!(default_times, _autotune_evaluate(f, args, setup, teardown))
+        push!(default_times, _autotune_evaluate(session, f, args, setup, teardown))
         empty!(session.plan)
         merge!(session.plan, winner)
         empty!(session.observed)
-        push!(winner_times, _autotune_evaluate(f, args, setup, teardown, deadline))
+        push!(winner_times, _autotune_evaluate(session, f, args, setup, teardown, deadline))
         # A rejected winner cannot be adopted; skip the remaining samples.
         isfinite(last(winner_times)) || break
     end
@@ -883,30 +981,43 @@ end
 const AUTOTUNE_MIN_DEADLINE = 0.01
 _autotune_deadline(config, base) = max(AUTOTUNE_MIN_DEADLINE, config.deadline_factor * base)
 
+# Run setup or teardown, untimed. They can submit asynchronous Dagger work too:
+# finish it before the timer starts, and keep teardown after all submitted work.
+function _autotune_run_untimed(phase, args, upper)
+    queue = AutotuneTaskQueue(upper)
+    try
+        with_options(; task_queue=queue) do
+            phase === nothing || phase(args...)
+        end
+        for task in queue.tasks
+            fetch(task; move_value=false)
+        end
+    finally
+        _autotune_finish!(queue)
+    end
+    return
+end
+
 # Wait for all work submitted by f, including discarded asynchronous outputs,
 # before stopping the clock or running teardown. Drain on failure as well.
 # Only exceptions escaping f decide the outcome: a benchmark may handle (or
 # deliberately discard) a failed task, so those tasks are waited, not fetched.
 # An evaluation exceeding `deadline` seconds is rejected; when the deadline
-# passes, the Dagger tasks it submitted are cancelled rather than awaited.
-function _autotune_evaluate(f, args, setup, teardown, deadline::Float64=Inf)
+# passes, the Dagger tasks it submitted are cancelled rather than awaited
+# (except under SPMD: see `_autotune_evaluate_uniform`).
+function _autotune_evaluate(session, f, args, setup, teardown, deadline::Float64=Inf)
+    session.uniform && return _autotune_evaluate_uniform(session, f, args, setup, teardown, deadline)
+    t0 = time_ns()
+    cost = _autotune_evaluate_local(f, args, setup, teardown, deadline)
+    session.total = Float64(time_ns() - t0) / 1e9
+    return cost
+end
+function _autotune_evaluate_local(f, args, setup, teardown, deadline::Float64)
     upper = get_options(:task_queue, DefaultTaskQueue())
     queue = AutotuneTaskQueue(upper)
     cost = Inf
     try
-        # Setup can submit asynchronous Dagger initializers too. Finish them
-        # before the timer starts, and keep teardown after all submitted work.
-        setup_queue = AutotuneTaskQueue(upper)
-        try
-            with_options(; task_queue=setup_queue) do
-                setup === nothing || setup(args...)
-            end
-            for task in setup_queue.tasks
-                fetch(task; move_value=false)
-            end
-        finally
-            _autotune_finish!(setup_queue)
-        end
+        _autotune_run_untimed(setup, args, upper)
         timer = nothing
         try
             start = time_ns()
@@ -935,20 +1046,182 @@ function _autotune_evaluate(f, args, setup, teardown, deadline::Float64=Inf)
         try
             _autotune_finish!(queue)
         finally
-            teardown_queue = AutotuneTaskQueue(upper)
-            try
-                with_options(; task_queue=teardown_queue) do
-                    teardown === nothing || teardown(args...)
-                end
-                for task in teardown_queue.tasks
-                    fetch(task; move_value=false)
-                end
-            finally
-                _autotune_finish!(teardown_queue)
-            end
+            _autotune_run_untimed(teardown, args, upper)
         end
     end
     return cost
+end
+
+# One evaluation under SPMD (MPI). Every rank runs it, in the same order, and
+# they agree on its result before the search reads it:
+#
+# 1. Setup runs on every rank. Errors are recorded, not thrown: a rank that
+#    left now would strand the others in the collectives below.
+# 2. A start barrier: no rank starts its clock before every rank has finished
+#    setup (and the previous teardown and GC), or the slowest rank's leftovers
+#    would be charged to the next sample (AGENTS.md lesson 31). It also checks
+#    that the ranks are at the same collective and have issued the same Dagger
+#    task IDs, and skips the benchmark everywhere if any rank's setup failed.
+# 3. The benchmark runs and its tasks are awaited. There is no deadline timer:
+#    cancelling on one rank but not another (each rank's timer fires at its own
+#    time) would desynchronize Dagger's SPMD state. A slow configuration runs
+#    to completion and is rejected after the fact.
+# 4. Teardown, then the outcome: rank 0 gathers every rank's status and time,
+#    and broadcasts one verdict (`_autotune_verdict`). The cost is the slowest
+#    rank's time.
+function _autotune_evaluate_uniform(session, f, args, setup, teardown, deadline::Float64)
+    t0 = time_ns()
+    upper = get_options(:task_queue, DefaultTaskQueue())
+    session.decisions = 0
+    session.digest = UInt64(0)
+    session.divergence = ""
+    status, err, elapsed = :ok, nothing, Inf
+    try
+        _autotune_run_untimed(setup, args, upper)
+    catch e
+        status, err = :error, CapturedException(e, catch_backtrace())
+    end
+    if _autotune_start_barrier!(session, status === :ok)
+        queue = AutotuneTaskQueue(upper)
+        try
+            start = time_ns()
+            with_options(; task_queue=queue) do
+                f(args...)
+            end
+            _autotune_wait_all(queue)
+            elapsed = Float64(time_ns() - start) / 1e9
+        catch e
+            if _autotune_is_failure(e)
+                status = :failure
+            else
+                status, err = :error, CapturedException(e, catch_backtrace())
+            end
+        end
+        try
+            _autotune_finish!(queue)
+        catch e
+            status === :error || ((status, err) = (:error, CapturedException(e, catch_backtrace())))
+        end
+    elseif status === :ok
+        status = :skipped
+    end
+    try
+        _autotune_run_untimed(teardown, args, upper)
+    catch e
+        status === :error || ((status, err) = (:error, CapturedException(e, catch_backtrace())))
+    end
+    total = Float64(time_ns() - t0) / 1e9
+    return _autotune_outcome!(session, status, elapsed, total, err, deadline)
+end
+
+# The next collective's number. Every payload carries it, and rank 0 checks it.
+_autotune_next_seq!(session) = (session.seq += 1)
+
+function _autotune_start_barrier!(session, ok::Bool)
+    accel = session.accel
+    seq = _autotune_next_seq!(session)
+    gathered = autotune_gather(accel, (seq, ok, ID_COUNTER[]))
+    verdict = nothing
+    if autotune_rank(accel) == 0
+        problems = String[]
+        _autotune_check_seq!(problems, gathered)
+        ids = [g[3] for g in gathered]
+        all(==(ids[1]), ids) ||
+            push!(problems, "the ranks have issued different numbers of Dagger tasks ($(join(ids, ", ")))")
+        verdict = (all(g -> g[2], gathered) && isempty(problems), join(problems, "; "))
+    end
+    proceed, divergence = autotune_bcast(accel, verdict)::Tuple{Bool,String}
+    session.divergence = divergence
+    return proceed
+end
+
+function _autotune_check_seq!(problems, gathered)
+    seqs = [g[1] for g in gathered]
+    if !all(==(seqs[1]), seqs)
+        push!(problems, "the ranks are at different autotuning collectives ($(join(seqs, ", ")))")
+    end
+    return problems
+end
+
+# A short, rank-independent description of an error, for comparing failures
+# across ranks and reporting them.
+function _autotune_error_summary(err)
+    ex = err isa CapturedException ? err.ex : err
+    msg = sprint(showerror, ex; context=:limit => true)
+    return length(msg) > 300 ? first(msg, 300) * "…" : msg
+end
+
+function _autotune_outcome!(session, status, elapsed, total, err, deadline)
+    accel = session.accel
+    seq = _autotune_next_seq!(session)
+    summary = err === nothing ? "" : _autotune_error_summary(err)
+    gathered = autotune_gather(accel, (seq, status, elapsed, total, session.decisions,
+        session.digest, ID_COUNTER[], summary))
+    verdict = nothing
+    if autotune_rank(accel) == 0
+        clock = Float64(time_ns() - session.started) / 1e9
+        verdict = _autotune_verdict(gathered, deadline, clock, session.divergence)
+    end
+    kind, cost, maxtotal, clock, msg = autotune_bcast(accel, verdict)::Tuple{Symbol,Float64,Float64,Float64,String}
+    session.total = maxtotal
+    session.clock = clock
+    if kind === :error
+        # Every rank failed with the same error: each throws its own, as
+        # without SPMD.
+        throw(err.ex)
+    elseif kind === :nonuniform
+        session.abort && autotune_abort(accel)
+        throw(AutotuneRankError(msg))
+    end
+    return cost
+end
+
+# Rank 0 combines one evaluation's outcomes into a verdict for every rank:
+# `(kind, cost, total, clock, message)`, where `kind` is
+# - `:ok`: cost = the slowest rank's time, or `Inf` (a rejection) past the
+#   deadline;
+# - `:reject`: `AutotuneFailure` on some rank, and no other problem;
+# - `:error`: every rank failed with the same ordinary error;
+# - `:nonuniform`: anything else that cannot be continued uniformly (some
+#   ranks failed, or the ranks diverged), reported by `message`.
+function _autotune_verdict(gathered, deadline, clock, divergence)
+    nr = length(gathered)
+    total = maximum(g -> g[4], gathered)
+    problems = String[]
+    isempty(divergence) || push!(problems, divergence)
+    _autotune_check_seq!(problems, gathered)
+    statuses = [g[2] for g in gathered]
+    if isempty(problems) && any(==(:error), statuses)
+        summaries = [g[8] for g in gathered]
+        if all(==(:error), statuses) && all(==(summaries[1]), summaries)
+            return (:error, Inf, total, clock, "")
+        end
+        failed = [r - 1 for r in 1:nr if statuses[r] === :error]
+        what = length(failed) == nr ? "on every rank, but not with the same error" :
+            "on rank(s) $(join(failed, ", ")) but not on every rank"
+        push!(problems, "the benchmark failed $what: " *
+            join(("rank $(r - 1): $(summaries[r])" for r in 1:nr if statuses[r] === :error), "; "))
+    elseif isempty(problems)
+        counts = [g[5] for g in gathered]
+        digests = [g[6] for g in gathered]
+        ids = [g[7] for g in gathered]
+        if !all(==(counts[1]), counts) || !all(==(digests[1]), digests)
+            push!(problems, "the ranks made different autotuning decisions " *
+                "(decisions per rank: $(join(counts, ", ")); same count but different " *
+                "call paths or choices if equal). Every rank must reach the same " *
+                "decisions in the same order on its main task")
+        end
+        all(==(ids[1]), ids) ||
+            push!(problems, "the ranks have issued different numbers of Dagger tasks ($(join(ids, ", ")))")
+    end
+    if !isempty(problems)
+        return (:nonuniform, Inf, total, clock, join(problems, "; "))
+    end
+    # An `AutotuneFailure` on any rank rejects the configuration everywhere,
+    # like an infinite cost would.
+    any(==(:failure), statuses) && return (:reject, Inf, total, clock, "")
+    cost = maximum(g -> g[3], gathered)
+    return (:ok, cost > deadline ? Inf : cost, total, clock, "")
 end
 
 function _autotune_next_grid!(session, visited)
@@ -973,10 +1246,17 @@ function _autotune_next_grid!(session, visited)
     end
 end
 
-# The smallest per-evaluation time spent outside the timer so far. The minimum
-# excludes evaluations that also compiled setup or teardown.
-_autotune_overhead(overhead, t0, measurement) = isfinite(measurement) ?
-    min(overhead, max(0.0, Float64(time_ns() - t0) / 1e9 - measurement)) : overhead
+# The smallest per-evaluation time spent outside the timer so far, from the
+# last evaluation's wall time (`session.total`: under SPMD, the slowest rank's,
+# so that every rank computes the same value). The minimum excludes
+# evaluations that also compiled setup or teardown.
+_autotune_overhead(overhead, total, measurement) = isfinite(measurement) ?
+    min(overhead, max(0.0, total - measurement)) : overhead
+
+# Seconds since the session started, as every rank agrees (rank 0's clock at
+# the last outcome) under SPMD; the local clock otherwise.
+_autotune_clock(session) = session.uniform ? session.clock :
+    Float64(time_ns() - session.started) / 1e9
 
 # Exploration time to hold back so that the confirmation round fits in a finite
 # `seconds` budget: it alternates `confirm_samples` evaluations of the default
@@ -994,7 +1274,11 @@ end
 # closure `autotune` passes to `with`: `autotune` also assigns these results,
 # and a closure capturing a reassigned local boxes it (`Core.Box`), making
 # every use of it dynamically typed.
-function _autotune_explore(session, f, args, setup, teardown, started)
+#
+# Under SPMD every branch here reads only values all ranks agree on (costs from
+# the collective outcome, `_autotune_clock`, `session.total`), so every rank
+# runs the same trials in the same order.
+function _autotune_explore(session, f, args, setup, teardown)
     config = session.config
     costs = Float64[]
     best = Dict{String,Int}()
@@ -1008,7 +1292,7 @@ function _autotune_explore(session, f, args, setup, teardown, started)
     for trial in 1:config.trials
         if trial > 1 && isfinite(config.seconds)
             reserve = _autotune_confirm_reserve(config, costs[1], best_cost, overhead)
-            Float64(time_ns() - started) / 1e9 + reserve >= config.seconds && break
+            _autotune_clock(session) + reserve >= config.seconds && break
         end
         empty!(session.observed)
         session.explore = trial > 1
@@ -1031,10 +1315,9 @@ function _autotune_explore(session, f, args, setup, teardown, started)
         # Discover new sites and compile each configuration untimed.
         rejected = false
         for _ in 1:config.warmup
-            t0 = time_ns()
-            measurement = _autotune_evaluate(f, args, setup, teardown,
+            measurement = _autotune_evaluate(session, f, args, setup, teardown,
                 evaluations == 0 ? first_deadline : deadline)
-            trial == 1 && (overhead = _autotune_overhead(overhead, t0, measurement))
+            trial == 1 && (overhead = _autotune_overhead(overhead, session.total, measurement))
             trial == 1 && evaluations == 0 && (default_first = measurement)
             evaluations += 1
             if !isfinite(measurement)
@@ -1045,10 +1328,9 @@ function _autotune_explore(session, f, args, setup, teardown, started)
         measurements = Float64[]
         if !rejected
             for _ in 1:config.samples
-                t0 = time_ns()
-                measurement = _autotune_evaluate(f, args, setup, teardown,
+                measurement = _autotune_evaluate(session, f, args, setup, teardown,
                     evaluations == 0 ? first_deadline : deadline)
-                trial == 1 && (overhead = _autotune_overhead(overhead, t0, measurement))
+                trial == 1 && (overhead = _autotune_overhead(overhead, session.total, measurement))
                 trial == 1 && evaluations == 0 && (default_first = measurement)
                 evaluations += 1
                 push!(measurements, measurement)
@@ -1073,6 +1355,49 @@ function _autotune_explore(session, f, args, setup, teardown, started)
         end
     end
     return costs, best, best_values, best_cost
+end
+
+# Start an SPMD session (every rank calls `autotune` at the same point). Each
+# rank runs the whole search itself, from the same plans, so check that every
+# rank tunes the same benchmark with the same configuration, and replace each
+# rank's generator with one seeded from rank 0's: a benchmark may legitimately
+# see a different default RNG on each rank. Every rank draws once, so a
+# supplied `rng` advances identically everywhere. Also gather the hardware
+# facts that become part of every key.
+function _autotune_start_uniform!(session, f, args)
+    accel = session.accel
+    config = session.config
+    seed = rand(session.rng, UInt64)
+    root = session.root
+    root_id = string(@lock(AUTOTUNE_LOCK, _autotune_portable_name(session.rootfile)), ':',
+        root.name, ':', root.line)
+    config_id = repr((config.strategy, config.trials, config.samples, config.warmup,
+        config.seconds, config.block_sizes, config.block_scales, config.assignments,
+        config.margin, config.confirm_samples, config.max_tiles_per_proc,
+        config.min_tile_elements, config.deadline_factor, config.compile_allowance,
+        session.abort))
+    AUTOTUNE_SPMD_RANK[] = autotune_rank(accel)
+    seq = _autotune_next_seq!(session)
+    gathered = autotune_gather(accel, (seq, root_id, config_id, seed, _autotune_local_facts()))
+    verdict = nothing
+    if autotune_rank(accel) == 0
+        problems = _autotune_check_seq!(String[], gathered)
+        differ = [r - 1 for (r, g) in enumerate(gathered)
+                  if g[2] != gathered[1][2] || g[3] != gathered[1][3]]
+        isempty(differ) || push!(problems, "autotune was called with a different benchmark or " *
+            "configuration on rank(s) $(join(differ, ", ")) than on rank 0")
+        verdict = (join(problems, "; "), seed, [g[5] for g in gathered])
+    end
+    msg, shared_seed, facts = autotune_bcast(accel, verdict)::Tuple{String,UInt64,Vector{Vector{String}}}
+    isempty(msg) || throw(AutotuneRankError(msg))
+    session.rng = Random.Xoshiro(shared_seed)
+    _autotune_set_facts!(accel, facts)
+    if CHECK_UNIFORMITY[] && autotune_rank(accel) == 0
+        # AGENTS.md lesson 53: checks inflated a short benchmark 19x.
+        @warn "Autotuning with uniformity checks enabled (`check_uniformity!(true)`): the measured costs include the checks' cross-rank traffic, so they may not reflect production runs"
+    end
+    session.started = time_ns()
+    return
 end
 
 """
@@ -1142,16 +1467,30 @@ Ordinary errors propagate; throwing `AutotuneFailure()` rejects a configuration,
 also from inside a Dagger task that `f` fetches. Failed Dagger tasks whose errors
 do not escape `f` are ignored. Explicit `Blocks(...)` and named assignments such
 as `:cyclicrow` are respected; `assignment=:arbitrary` means "no preference" and
-is tuned whether passed explicitly or by default. Exploration is
-currently supported on the calling task with Distributed (including GPUs),
-not SPMD/MPI. Repeated sites in loops share a decision; distinct call chains
-have independent decisions. Custom candidate lists must match during replay;
-built-in block sizes and placements replay without repeating session keywords.
+is tuned whether passed explicitly or by default. Repeated sites in loops share
+a decision; distinct call chains have independent decisions. Custom candidate
+lists must match during replay; built-in block sizes and placements replay
+without repeating session keywords.
+
+Under SPMD (MPI) execution, every rank calls `autotune` at the same point, on
+its main task, and runs the same search: decisions on the main task are made
+identically on every rank (one shared seed), and each evaluation's cost is the
+slowest rank's time. Decisions inside Dagger tasks or Julia child tasks use
+their defaults. There is no cancellation: an evaluation past its deadline runs
+to completion and is then rejected. `AutotuneFailure` on any rank rejects the
+configuration on every rank. If the ranks disagree (different arguments or
+decisions), or some but not all ranks fail with an ordinary error, every rank
+throws the same [`AutotuneRankError`](@ref) and the session ends; with
+`mpi_abort=true`, the whole job is aborted instead.
 """
 function autotune(f, args...; setup=nothing, teardown=nothing,
-        rng::AbstractRNG=copy(Random.default_rng()), kwargs...)
+        rng::AbstractRNG=copy(Random.default_rng()), mpi_abort::Bool=false, kwargs...)
     AUTOTUNE_SESSION[] === nothing || throw(ArgumentError("nested autotune sessions are unsupported"))
-    uniform_execution() && throw(ArgumentError("autotune exploration requires the Distributed backend"))
+    accel = current_acceleration()
+    uniform = uniform_execution(accel)
+    if uniform && !_autotune_on_main_task()
+        throw(ArgumentError("under SPMD (MPI) execution, autotune must be called on the main task, outside any Dagger task"))
+    end
     config = _autotune_config(AUTOTUNE_CONFIG[]; kwargs...)
     root = which(f, Tuple{map(typeof, args)...})
     rootfile = String(root.file)
@@ -1167,14 +1506,15 @@ function autotune(f, args...; setup=nothing, teardown=nothing,
     end
     session = AutotuneSession(root, rootfile, config, rng, false, String[], Dict{String,Int}(),
         Dict{String,Int}(), Dict{String,Int}(),
-        Dict{String,Union{Nothing,Symbol,Tuple{Vararg{Int}}}}(), files, ReentrantLock())
+        Dict{String,Union{Nothing,Symbol,Tuple{Vararg{Int}}}}(), files, ReentrantLock(),
+        uniform, accel, mpi_abort, time_ns(), 0, 0.0, 0.0, 0, UInt64(0), "")
+    uniform && _autotune_start_uniform!(session, f, args)
     adopted = false
     confirm_default = confirm_best = NaN
-    started = time_ns()
     Threads.atomic_add!(AUTOTUNE_SESSIONS, 1)
     try
         costs, best, best_values, best_cost = with(AUTOTUNE_SESSION => session) do
-            _autotune_explore(session, f, args, setup, teardown, started)
+            _autotune_explore(session, f, args, setup, teardown)
         end
         # Trial 1 measured the default configuration. A winner replaces it
         # only if it beats it by `margin` in training and again in an
@@ -1265,15 +1605,26 @@ local preference. Also called on Julia exit when training changed the data,
 except in a process that is precompiling (e.g. a package's precompile workload).
 Saved choices are restored on first use (enabling replay, a replayed
 decision, or saving) unless `autotune_restore=false`; choices learned in the
-current process take precedence over restored ones. With
+current process take precedence over restored ones. Under SPMD (MPI)
+execution only rank 0 writes. With
 `autotune_restore=false`, saving still keeps the saved choices this process
 did not learn. A changed Dagger version
 or installed tree, or changed application source on a trained path,
 invalidates saved choices.
 """
 function autotune_save!()
-    # Merge saved choices first, or saving would discard those not yet restored.
-    _autotune_ensure_restored!()
+    accel = current_acceleration()
+    uniform = uniform_execution(accel)
+    if uniform
+        # Every rank holds the same choices, and the ranks may share one
+        # environment: only rank 0 writes. The rank recorded at the last
+        # collective serves the exit hook even if MPI was finalized first.
+        rank = AUTOTUNE_SPMD_RANK[] >= 0 ? AUTOTUNE_SPMD_RANK[] : autotune_rank(accel)
+        rank == 0 || return nothing
+    else
+        # Merge saved choices first, or saving would discard those not yet restored.
+        _autotune_ensure_restored!()
+    end
     if _autotune_code_id() === nothing
         @warn "Dagger's version is unknown; learned autotuning choices were not saved" maxlog=1
         return nothing
@@ -1283,7 +1634,9 @@ function autotune_save!()
         # `autotune_restore=false` means "do not apply saved choices in this
         # process", not "erase them". Nothing was restored to merge above, so
         # keep the saved entries this process did not learn, as they are.
-        if !Preferences.load_preference(@__MODULE__, "autotune_restore", true)
+        # Under SPMD, restoring here would change rank 0's table alone, so
+        # merge the same way.
+        if uniform || !Preferences.load_preference(@__MODULE__, "autotune_restore", true)
             _autotune_keep_saved!(data, Preferences.load_preference(@__MODULE__, "autotune_data", nothing))
         end
         Preferences.set_preferences!(@__MODULE__, "autotune_data" => data; force=true)
@@ -1412,6 +1765,8 @@ function autotune_init!()
     AUTOTUNE_ATEXIT[] = false
     AUTOTUNE_CODE_ID[] = nothing
     AUTOTUNE_CODE_ID_READY[] = false
+    AUTOTUNE_RANK_FACTS[] = nothing
+    AUTOTUNE_SPMD_RANK[] = -1
     try
         _autotune_load_config!(Preferences.load_preference(@__MODULE__, "autotune_config", Dict()))
     catch err
