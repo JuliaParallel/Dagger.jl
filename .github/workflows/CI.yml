@@ -469,10 +469,6 @@ jobs:
         run: julia --project=test/mpi/env -e 'using Pkg; Pkg.develop([PackageSpec(path=pwd()), PackageSpec(path="lib/TimespanLogging")]); Pkg.instantiate()'
       - name: Run CPU MPI tests
         run: julia ${{ matrix.coverage && '--code-coverage=user' || '' }} --project=test/mpi/env test/mpi/run.jl ${{ matrix.ranks }} 2 test/mpi/cpu.jl
-      # One MPI job per mode (failure cases must not share a job), plus MPMD
-      # jobs with per-rank projects and script paths for persistence.
-      - name: Run MPI autotuning tests
-        run: julia ${{ matrix.coverage && '--code-coverage=user' || '' }} --project=test/mpi/env test/mpi/run_autotune.jl ${{ matrix.ranks }}
       - uses: julia-actions/julia-processcoverage@v1
         if: matrix.coverage
       - uses: codecov/codecov-action@v7
@@ -481,6 +477,38 @@ jobs:
           files: lcov.info
           token: ${{ secrets.CODECOV_TOKEN }}
           fail_ci_if_error: false
+
+  # MPI autotuning runs many short MPI jobs (one per mode, plus MPMD jobs with
+  # per-rank projects for persistence), so it is a separate job that only runs
+  # when requested: label the pull request `autotune`, or put `[run autotune]`
+  # in the pushed commit's message. Adding a label does not start a run, so
+  # push a commit (an empty one is enough) after labeling.
+  mpi-autotune:
+    name: MPI autotuning - Julia ${{ matrix.version }} / ${{ matrix.ranks }} ranks
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    if: ${{ !contains(github.event.head_commit.message, '[skip tests]') && (contains(github.event.pull_request.labels.*.name, 'autotune') || contains(github.event.head_commit.message, '[run autotune]')) }}
+    strategy:
+      fail-fast: false
+      matrix:
+        version:
+          - '1.10'   # LTS
+          - '1'      # latest stable
+        ranks:
+          - 2
+          - 4
+    steps:
+      - uses: actions/checkout@v7
+      - uses: julia-actions/setup-julia@v3
+        with:
+          version: ${{ matrix.version }}
+          arch: x64
+      - uses: julia-actions/cache@v3
+      # As in mpi-cpu: develop the checkout, since 1.10 ignores `[sources]`.
+      - name: Instantiate CPU MPI environment
+        run: julia --project=test/mpi/env -e 'using Pkg; Pkg.develop([PackageSpec(path=pwd()), PackageSpec(path="lib/TimespanLogging")]); Pkg.instantiate()'
+      - name: Run MPI autotuning tests
+        run: julia --project=test/mpi/env test/mpi/run_autotune.jl ${{ matrix.ranks }}
 
   mpi-opencl:
     # OpenCL runs against a CPU-backed ICD (no physical GPU required), unlike
