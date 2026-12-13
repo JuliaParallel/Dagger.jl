@@ -1276,8 +1276,11 @@ function _autotune_outcome!(session, status, elapsed, total, err, deadline)
     session.total = maxtotal
     session.clock = clock
     if kind === :error
-        # Every rank failed with the same error: each throws its own, as
-        # without SPMD.
+        # Every rank failed with the same error: each throws its own, of the
+        # same type as without SPMD. Rethrowing it here, after the outcome
+        # collective, replaces its backtrace with this one, so first log the
+        # one captured where it was thrown.
+        @error "Autotuning evaluation failed with the same error on every rank (this is rank $(autotune_rank(accel))); rethrowing it" exception=err
         throw(err.ex)
     elseif kind === :nonuniform
         session.abort && autotune_abort(accel)

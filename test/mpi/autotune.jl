@@ -117,6 +117,16 @@ function early_error(seen)
     return nothing
 end
 
+# Every rank fails identically, inside a helper so the logged backtrace can
+# be checked for the place it was thrown.
+autotune_same_error_helper() = error("benchmark failed on every rank")
+function same_error(seen)
+    Dagger.autotune_decide((:a, :b))
+    A = ones(Blocks(64, 64), 128, 128)
+    wait(A)
+    autotune_same_error_helper()
+end
+
 function diverging(seen)
     key = rank == last_rank ? :odd : :even
     push!(seen, Dagger.autotune_decide((1, 2); key))
@@ -205,6 +215,28 @@ if MODE == "main"
             @test result.adopted
             @test uniform(result.costs)
         end
+    end
+
+    @testset "The same error on every rank is rethrown" begin
+        logger = Test.TestLogger()
+        err = Base.CoreLogging.with_logger(logger) do
+            try
+                Dagger.autotune(same_error, Any[]; quick(trials=2)...)
+                nothing
+            catch err
+                err
+            end
+        end
+        # The original exception, not an `AutotuneRankError`.
+        @test err isa ErrorException
+        @test err.msg == "benchmark failed on every rank"
+        # Its original backtrace was logged on this rank first.
+        logged = filter(l -> l.level == Base.CoreLogging.Error, logger.logs)
+        @test length(logged) == 1
+        @test occursin("same error on every rank", only(logged).message)
+        ex = only(logged).kwargs[:exception]
+        @test ex isa CapturedException && ex.ex === err
+        @test occursin("autotune_same_error_helper", sprint(showerror, ex))
     end
 
     @testset "Decisions off the main task use defaults" begin
