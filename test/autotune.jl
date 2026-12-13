@@ -751,7 +751,13 @@ end
         end
 
         @testset "Tuned layouts in 1, 2 and 3 dimensions" begin
-            np = length(Dagger.compatible_processors(Dagger.current_acceleration()))
+            accel = Dagger.current_acceleration()
+            np = length(Dagger.compatible_processors(accel))
+            # Canonical order: grouped by worker, the same wherever computed.
+            ps = Dagger._autotune_layout_processors(accel)
+            @test length(ps) == np
+            @test issorted([Dagger.processor_order_key(accel, p) for p in ps])
+            @test issorted([Dagger.root_worker_id(p) for p in ps])
             T = 2np + 1
             for tiles in ((T,), (T, T), (T, 2, T))
                 bs = ntuple(_ -> 2, length(tiles))

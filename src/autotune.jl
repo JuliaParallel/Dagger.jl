@@ -658,6 +658,18 @@ function autotune_blocks(dims::Dims{N}) where N
     return Blocks(_autotune_decide(choices, :blocks, dims)::NTuple{N,Int})
 end
 
+# The processors a tuned layout distributes tiles over, in the acceleration's
+# canonical order. Scope-aware: named layouts must include GPU processors (the
+# historical symbolic-grid API filters to ThreadProc; do not send GPU trials to
+# CPUs). The order matters as much as the set: it is identical on every rank
+# and groups each worker's or rank's processors together, so `:blockrow` gives
+# each owner one contiguous band. Sorting by `string` interleaved them (MPI
+# processor strings order by thread before rank, and rank 10 before rank 2): at
+# 4 ranks x 2 threads with 4 tile rows, `:cyclicrow` used only thread 1 of
+# every rank.
+_autotune_layout_processors(accel) =
+    sort_processors_canonical!(collect(Processor, compatible_processors(accel)), accel)
+
 function autotune_procgrid(dims::Dims{N}, bs::Dims{N}, accel) where N
     # Checked first, like `autotune_blocks`: no tracing under SPMD.
     uniform_execution(accel) && return _build_procgrid(:arbitrary, dims, bs, accel)
@@ -668,9 +680,7 @@ function autotune_procgrid(dims::Dims{N}, bs::Dims{N}, accel) where N
     config = session === nothing ? AUTOTUNE_CONFIG[] : session.config
     assignment = _autotune_decide(config.assignments, :assignment, dims)::Symbol
     assignment === :arbitrary && return _build_procgrid(:arbitrary, dims, bs, accel)
-    # Scope-aware named layouts must include GPU processors. The historical
-    # symbolic-grid API filters to ThreadProc; do not send GPU trials to CPUs.
-    ps = sort!(collect(Processor, compatible_processors(accel)); by=string)
+    ps = _autotune_layout_processors(accel)
     isempty(ps) && return _build_procgrid(:arbitrary, dims, bs, accel)
     np = length(ps)
     axis = assignment in (:cyclicrow, :blockrow) ? 1 : N
