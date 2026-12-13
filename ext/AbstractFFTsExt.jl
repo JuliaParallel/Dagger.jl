@@ -5,6 +5,12 @@ import Dagger: DArray, DVector, DMatrix, Blocks, AutoBlocks, InOut
 import AbstractFFTs
 import LinearAlgebra
 
+# Number of processors to spread each FFT stage over. Must count only the
+# processors the current acceleration schedules onto: the accel-less
+# `compatible_processors()` also counts each MPI rank's own ThreadProcs next
+# to the MPIProcessors wrapping them (AGENTS.md lesson 125).
+fft_nprocs() = Dagger.num_processors()
+
 abstract type Decomposition end
 struct Pencil <: Decomposition end
 struct Slab <: Decomposition end
@@ -97,7 +103,7 @@ end
 ## 2D
 function _fft!(output::DMatrix{T}, input::DMatrix{T}, dims=(1, 2)) where T
     N = size(input, 1)
-    np = length(Dagger.compatible_processors())
+    np = fft_nprocs()
     A = zeros(Blocks(N, cld(N, np)), T, size(input))
     copyto!(A, input)
     B = zeros(Blocks(cld(N, np), N), T, size(input))
@@ -107,7 +113,7 @@ function _fft!(output::DMatrix{T}, input::DMatrix{T}, dims=(1, 2)) where T
 end
 function _ifft!(output::DMatrix{T}, input::DMatrix{T}, dims=(1, 2)) where T
     N = size(input, 1)
-    np = length(Dagger.compatible_processors())
+    np = fft_nprocs()
     A = zeros(Blocks(N, cld(N, np)), T, size(input))
     copyto!(A, input)
     B = zeros(Blocks(cld(N, np), N), T, size(input))
@@ -119,7 +125,7 @@ end
 ## 3D
 function _fft!(output::DArray{T,3}, input::DArray{T,3}, dims=(1, 2, 3); decomp::Decomposition=Pencil()) where T
     N = size(input, 1)
-    np = length(Dagger.compatible_processors())
+    np = fft_nprocs()
     if decomp isa Pencil
         A = zeros(Blocks(N, cld(N, np), cld(N, np)), T, size(input))
         B = zeros(Blocks(cld(N, np), N, cld(N, np)), T, size(input))
@@ -141,7 +147,7 @@ function _fft!(output::DArray{T,3}, input::DArray{T,3}, dims=(1, 2, 3); decomp::
 end
 function _ifft!(output::DArray{T,3}, input::DArray{T,3}, dims=(1, 2, 3); decomp::Decomposition=Pencil()) where T
     N = size(input, 1)
-    np = length(Dagger.compatible_processors())
+    np = fft_nprocs()
     if decomp isa Pencil
         A = zeros(Blocks(cld(N, np), cld(N, np), N), T, size(input))
         B = zeros(Blocks(cld(N, np), N, cld(N, np)), T, size(input))
