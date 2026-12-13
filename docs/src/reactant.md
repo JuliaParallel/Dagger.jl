@@ -149,12 +149,20 @@ program compiled for it earlier. Sizes participate because XLA compiles a progra
 for fixed shapes, which is also why a heterogeneously-blocked `DArray` will
 compile a program per distinct block shape.
 
-Anything that Reactant bakes into a program as a constant has to match exactly for
-a cached program to be reused, which is why a task function that *captures a
-mutable object* is compiled afresh every time it is called: whatever was baked in
-could have been written to since. This is worth knowing about, because it is the
-difference between a task that compiles once and one that compiles on every call
-(see [Performance](@ref) below).
+Arrays are passed to a compiled program as device buffers, wherever Dagger finds
+them: as a task's arguments, behind wrappers such as `transpose`, `view`,
+`UpperTriangular` or `Symmetric`, inside tuples, or captured by the task's
+function (a closure over an array, such as `x -> x .+ B`). This matters, because
+an array that Reactant is not given as a buffer is baked into the program as a
+constant, contents and all: compiling a program around a 2048x2048 constant
+takes tens of seconds, rising faster than the array's size does.
+
+Anything that *is* baked into a program as a constant has to match exactly for a
+cached program to be reused, which is why a task function that *captures another
+mutable object* (a `DArray`, or a `Ref`) is compiled afresh every time it is
+called: whatever was baked in could have been written to since. This is worth
+knowing about, because it is the difference between a task that compiles once
+and one that compiles on every call.
 
 The cache is per-process, and can be inspected and emptied:
 
@@ -178,9 +186,9 @@ better):
 
 | Algorithm | `:inner` | `:full` |
 |:--|--:|--:|
-| `cholesky(::DMatrix)` | 0.17x | 0.19x |
-| Blocked matmul, as a Datadeps region | 1.41x | 2.01x |
-| `sum(sqrt.(abs.(A) .+ 1) .* 2)` over a `DArray` | 0.01x | 2.58x |
+| `cholesky(::DMatrix)` | 0.30x | 0.34x |
+| Blocked matmul, as a Datadeps region | 1.07x | 1.32x |
+| `sum(sqrt.(abs.(A) .+ 1) .* 2)` over a `DArray` | 0.46x | 2.20x |
 
 The pattern behind them:
 
@@ -192,18 +200,22 @@ The pattern behind them:
   Reactant and its results back, and each task's program is optimized alone, so
   it only pays off when a task's own computation is large enough to absorb that.
 - **XLA's CPU backend is not competitive with LAPACK for dense factorizations.**
-  Compiling `cholesky` of a 1024x1024 matrix with Reactant alone - no Dagger
-  involved - takes 0.18s against LAPACK's 0.023s, which is the whole of the
-  slowdown above. `A * B` for the same size is 0.024s against BLAS's 0.022s, so
+  Running `cholesky` of a 1024x1024 matrix with Reactant alone - no Dagger
+  involved - takes 0.110s against LAPACK's 0.009s, which is the whole of the
+  slowdown above. `A * B` for the same size is 0.012s against BLAS's 0.014s, so
   matrix multiplication is at parity and the gains above come from fusion. This
   is a property of the backend rather than of this integration, and a GPU backend
   changes the picture entirely.
-- **A task whose program cannot be cached is very slow.** The `0.01x` above is
-  that: the stage closures which `DArray` broadcasting and reductions build
-  capture the `DArray` itself, and a captured mutable object makes the program
-  ineligible for caching (see [Compiled programs are cached](@ref)), so every task
-  of every call compiles from scratch. Full mode compiles the region once, and so
-  is unaffected.
+- **A task whose program cannot be cached is very slow.** Every task of every
+  call then compiles from scratch, and a single compilation takes far longer than
+  the tasks above do. The `DArray` broadcast and reduction stages are written so
+  that their programs are cached (three programs serve the pipeline above,
+  whatever its number of blocks); task functions of your own should avoid
+  capturing mutable objects other than arrays (see
+  [Compiled programs are cached](@ref)).
+- **The first call is dominated by compilation.** These figures are best-of-N;
+  the first call of each also compiles Dagger's and Reactant's own Julia code,
+  and then the XLA programs, which can take tens of seconds.
 
 ## Distributed use
 
@@ -220,14 +232,19 @@ Workers which do not have Reactant loaded run their tasks without it.
 
 ## Limitations
 
-- Reactant only holds strided arrays of numbers (and `Bool`) as device buffers.
-  Other arguments are baked into the compiled program as constants, so in `:full`
-  mode a task which writes to a mutable non-array argument (a `Ref` used as a
-  scalar output, say) makes the region fall back to Datadeps.
-- In `:inner` mode, each array argument becomes a buffer of its own, `view`s
-  included, and is copied back after the call. Tasks which write to overlapping
-  views of one array within a single call therefore see the last write win, rather
-  than both.
+- Reactant only holds arrays of numbers (and `Bool`) in host memory as device
+  buffers. Other arguments are baked into the compiled program as constants, so in
+  `:full` mode a task which writes to a mutable non-array argument (a `Ref` used
+  as a scalar output, say) makes the region fall back to Datadeps. `Tridiagonal`
+  matrices are also still baked in.
+- In `:inner` mode, each `view` (and reshape, reinterpretation or
+  `PermutedDimsArray`) becomes a buffer of its own, and is copied back after the
+  call. Tasks which write to overlapping views of one array within a single call
+  therefore see the last write win, rather than both. Wrappers which carry
+  meaning - `transpose`, `adjoint`, triangular, `Symmetric`, `Hermitian` and
+  `Diagonal` - are instead rebuilt around a buffer of their parent, which they
+  share with the parent itself, and only the part of the parent they expose (one
+  triangle, say) is copied back.
 - In `:full` mode, a task's result may only be `fetch`ed after its region has
   finished, not from within the region: the region's tasks have not run yet while
   it is being recorded. Regions which do fetch their own tasks' results (such as

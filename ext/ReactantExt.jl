@@ -31,21 +31,109 @@ const RElType = Union{Bool,
                       Float16, Float32, Float64,
                       ComplexF32, ComplexF64}
 
+#
+# Anything which is *not* converted is left alone, and Reactant then bakes it into
+# the program it compiles as a constant. For an array that means its entire
+# contents: compile time grows faster than the array does (a 2048x2048 `Float64`
+# matrix takes ~25s to compile as a constant, against ~0.1s as a buffer), and the
+# program cannot be cached (see `cache_key`), so that cost is paid on every call.
+# Every array whose data lives in host memory is therefore converted, however it
+# is wrapped, and wherever it is found: in a task's arguments, or captured by its
+# function.
+
+"""
+Array wrappers which only change how their parent is indexed. These are converted
+into a buffer of their own, holding just the elements they expose: Datadeps runs
+tasks which write to disjoint `view`s of one array concurrently, and writing the
+whole parent back on behalf of each of them would lose all but one of their
+updates.
+"""
+const MaterializedWrapper = Union{SubArray, PermutedDimsArray, Base.ReshapedArray,
+                                  Base.NonReshapedReinterpretArray, Base.ReshapedReinterpretArray}
+const MATERIALIZED_WRAPPERS = Base.uniontypes(MaterializedWrapper)
+
+"""
+Array wrappers whose type means something to the functions they are passed to (a
+solve with an `UpperTriangular` matrix is a triangular solve). These are rebuilt
+around a converted parent, which Reactant traces as it would the wrapper itself.
+"""
+const StructuredWrapper = Union{LinearAlgebra.Adjoint, LinearAlgebra.Transpose,
+                                LinearAlgebra.LowerTriangular, LinearAlgebra.UnitLowerTriangular,
+                                LinearAlgebra.UpperTriangular, LinearAlgebra.UnitUpperTriangular,
+                                LinearAlgebra.Symmetric, LinearAlgebra.Hermitian,
+                                LinearAlgebra.Diagonal}
+const STRUCTURED_WRAPPERS = Base.uniontypes(StructuredWrapper)
+
+"Whether the data behind array `x` is in host memory that Reactant can copy from."
+function host_backed(@nospecialize(x))
+    # Reactant's own arrays are `DenseArray`s too, so this has to come first
+    x isa Reactant.RArray && return false
+    x isa StridedArray && return true
+    x isa Union{MaterializedWrapper,StructuredWrapper} && return host_backed(parent(x))
+    return false
+end
+
 """
     is_traceable(x) -> Bool
 
-Whether `x` is an array which should be handed to Reactant as a device buffer,
-and thus traced. Everything else is left alone, which means Reactant treats it as
-a constant of the program it compiles.
+Whether `x` is an array which should be handed to Reactant as a device buffer of
+its own, and thus traced. [`StructuredWrapper`](@ref)s are not, as their parent
+is converted instead (see [`is_rewrappable`](@ref)). Anything else that is not an
+array is left alone, which means Reactant treats it as a constant of the program
+it compiles; so is an array whose data Reactant cannot reach (a `DArray`, say).
 """
 function is_traceable(@nospecialize(x))
-    x isa Reactant.RArray && return false
     x isa AbstractArray || return false
+    x isa StructuredWrapper && return false
     eltype(x) <: RElType || return false
-    return x isa StridedArray
+    return host_backed(x)
 end
 
-to_reactant_array(x::StridedArray) = Reactant.to_rarray(x isa Array ? x : Array(x))
+"Whether `x` is a [`StructuredWrapper`](@ref) whose parent can be converted."
+is_rewrappable(@nospecialize(x)) =
+    x isa StructuredWrapper && eltype(x) <: RElType && host_backed(x)
+
+to_reactant_array(x::AbstractArray) = Reactant.to_rarray(x isa Array ? x : Array(x))
+
+"`x`'s wrapper around a different parent, `p`."
+rewrap(::LinearAlgebra.Adjoint, p) = LinearAlgebra.Adjoint(p)
+rewrap(::LinearAlgebra.Transpose, p) = LinearAlgebra.Transpose(p)
+rewrap(::LinearAlgebra.LowerTriangular, p) = LinearAlgebra.LowerTriangular(p)
+rewrap(::LinearAlgebra.UnitLowerTriangular, p) = LinearAlgebra.UnitLowerTriangular(p)
+rewrap(::LinearAlgebra.UpperTriangular, p) = LinearAlgebra.UpperTriangular(p)
+rewrap(::LinearAlgebra.UnitUpperTriangular, p) = LinearAlgebra.UnitUpperTriangular(p)
+rewrap(x::LinearAlgebra.Symmetric, p) = LinearAlgebra.Symmetric(p, Symbol(x.uplo))
+rewrap(x::LinearAlgebra.Hermitian, p) = LinearAlgebra.Hermitian(p, Symbol(x.uplo))
+rewrap(::LinearAlgebra.Diagonal, p) = LinearAlgebra.Diagonal(p)
+
+"""
+    copy_covered!(dest, src)
+
+Copies into `dest` the elements of `src` that `dest` exposes, and no others. For
+most arrays that is all of them, but a triangular or symmetric wrapper exposes
+only one triangle of its parent, and the other may belong to a task running
+concurrently (Datadeps tracks triangles separately).
+"""
+copy_covered!(dest, src) = (copyto!(dest, src); dest)
+function copy_triangle!(dest::AbstractMatrix, src::AbstractMatrix, upper::Bool, diagonal::Bool)
+    for j in axes(dest, 2), i in axes(dest, 1)
+        if (upper ? i < j : i > j) || (diagonal && i == j)
+            dest[i, j] = src[i, j]
+        end
+    end
+    return dest
+end
+copy_covered!(dest::LinearAlgebra.UpperTriangular, src::LinearAlgebra.UpperTriangular) =
+    (copy_triangle!(parent(dest), parent(src), true, true); dest)
+copy_covered!(dest::LinearAlgebra.UnitUpperTriangular, src::LinearAlgebra.UnitUpperTriangular) =
+    (copy_triangle!(parent(dest), parent(src), true, false); dest)
+copy_covered!(dest::LinearAlgebra.LowerTriangular, src::LinearAlgebra.LowerTriangular) =
+    (copy_triangle!(parent(dest), parent(src), false, true); dest)
+copy_covered!(dest::LinearAlgebra.UnitLowerTriangular, src::LinearAlgebra.UnitLowerTriangular) =
+    (copy_triangle!(parent(dest), parent(src), false, false); dest)
+const SymmetricWrapper = Union{LinearAlgebra.Symmetric,LinearAlgebra.Hermitian}
+copy_covered!(dest::SymmetricWrapper, src::SymmetricWrapper) =
+    (copy_triangle!(parent(dest), parent(src), dest.uplo == 'U', true); dest)
 
 """
     ToReactant()
@@ -64,39 +152,82 @@ to those buffers visible again.
 struct ToReactant
     writebacks::Union{Vector{Pair{Any,Any}},Nothing}
     # An array passed twice must stay one buffer, or a task which writes to it
-    # through one argument would not see the write through the other
+    # through one argument would not see the write through the other. This holds
+    # for the parent of a wrapper, too, so the table is shared with `unrecorded`.
     converted::IdDict{Any,Any}
+    # The arrays whose write-back is already in `writebacks`
+    recorded::Base.IdSet{Any}
 
-    ToReactant(writebacks=nothing) = new(writebacks, IdDict{Any,Any}())
+    ToReactant(writebacks=nothing, converted=IdDict{Any,Any}(), recorded=Base.IdSet{Any}()) =
+        new(writebacks, converted, recorded)
+end
+
+# The same conversions, without recording their write-backs: what a wrapper's
+# parent is converted with, since only what the wrapper exposes is written back
+unrecorded(to::ToReactant) = ToReactant(nothing, to.converted, to.recorded)
+
+function record_writeback!(to::ToReactant, @nospecialize(x), @nospecialize(converted))
+    to.writebacks === nothing && return
+    x in to.recorded && return
+    push!(to.recorded, x)
+    push!(to.writebacks, x => converted)
+    return
 end
 
 function convert_array(to::ToReactant, @nospecialize(x::AbstractArray))
     is_traceable(x) || return x
-    return get!(to.converted, x) do
-        converted = to_reactant_array(x)
-        if to.writebacks !== nothing
-            push!(to.writebacks, x => converted)
-        end
-        return converted
+    converted = get!(() -> to_reactant_array(x), to.converted, x)
+    record_writeback!(to, x, converted)
+    return converted
+end
+
+function convert_wrapper(to::ToReactant, @nospecialize(x::StructuredWrapper))
+    is_rewrappable(x) || return x
+    converted = get(to.converted, x, nothing)
+    if converted === nothing
+        converted = rewrap(x, Adapt.adapt(unrecorded(to), parent(x)))
+        to.converted[x] = converted
     end
+    record_writeback!(to, x, converted)
+    return converted
 end
 
 Adapt.adapt_storage(to::ToReactant, @nospecialize(x::AbstractArray)) = convert_array(to, x)
 
-# Adapt would convert an array wrapper by rebuilding it around its converted
-# parent, which is not what a task's argument should become: Datadeps runs tasks
-# which write to disjoint `view`s of one array concurrently, and writing the whole
-# parent back on behalf of each of them would lose all but one of their updates.
-# Each array argument therefore becomes a buffer of its own, whatever it wraps.
-for Wrapper in (SubArray, PermutedDimsArray, Base.ReshapedArray, Base.LogicalIndex,
-                Base.NonReshapedReinterpretArray, Base.ReshapedReinterpretArray,
-                LinearAlgebra.Adjoint, LinearAlgebra.Transpose,
-                LinearAlgebra.LowerTriangular, LinearAlgebra.UnitLowerTriangular,
-                LinearAlgebra.UpperTriangular, LinearAlgebra.UnitUpperTriangular,
-                LinearAlgebra.Diagonal, LinearAlgebra.Tridiagonal, LinearAlgebra.Symmetric)
+# Adapt's own rules would rebuild these around their converted parents; see
+# `MaterializedWrapper` and `StructuredWrapper` for why they are not
+for Wrapper in (MATERIALIZED_WRAPPERS..., Base.LogicalIndex,
+                # Not a wrapper, and left alone as before
+                LinearAlgebra.Tridiagonal)
     @eval Adapt.adapt_structure(to::ToReactant, @nospecialize(x::$Wrapper)) =
         convert_array(to, x)
 end
+for Wrapper in STRUCTURED_WRAPPERS
+    @eval Adapt.adapt_structure(to::ToReactant, @nospecialize(x::$Wrapper)) =
+        convert_wrapper(to, x)
+end
+
+"""
+    is_closure(f) -> Bool
+
+Whether `f` is a closure that captures something, whose captures Adapt can convert
+by rebuilding it. Adapt's rule for that assumes that a function type's parameters
+are its captures' types, which holds for closures but not for an arbitrary
+callable struct, so it is not applied to anything else.
+"""
+is_closure(@nospecialize(f)) =
+    f isa Function && fieldcount(typeof(f)) > 0 &&
+    startswith(String(nameof(typeof(f))), '#')
+
+"""
+    convert_function(adaptor, f) -> f′
+
+`f`, with the arrays it captures converted by `adaptor`: a task function which
+captures an array (as a broadcast or `map` kernel commonly does) would otherwise
+have it baked into its program as a constant.
+"""
+convert_function(adaptor, @nospecialize(f)) =
+    is_closure(f) || f isa Union{Base.Fix1,Base.Fix2} ? Adapt.adapt(adaptor, f) : f
 
 "An Adapt.jl adaptor which replaces Reactant values by plain Julia ones."
 struct FromReactant end
@@ -127,7 +258,7 @@ into the buffers it was given, so this is what makes in-place task functions
 """
 function write_back!(writebacks::Vector{Pair{Any,Any}})
     for (orig, converted) in writebacks
-        copyto!(orig, Array(converted))
+        copy_covered!(orig, from_reactant(converted))
     end
     return
 end
@@ -159,8 +290,9 @@ according to which arguments were identical during compilation.
 
 A mutable value is summarized as [`Uncacheable`](@ref), since whatever was baked
 into the program could since have been written to. That is what makes a task
-function which captures a `DArray` - as the stages of a `DArray` broadcast do -
-compile afresh on every call.
+function which captures a `DArray` compile afresh on every call. (Arrays in host
+memory are converted to Reactant arrays before this is asked, wherever they
+are, so only values Reactant cannot hold in a buffer are baked in this way.)
 """
 cache_key(x) = cache_key(x, nothing)
 cache_key(x::Reactant.AbstractConcreteArray, ::Nothing) = (typeof(x), size(x))
@@ -195,29 +327,48 @@ struct KeywordCall{F}
 end
 (call::KeywordCall)(args::Tuple, kwargs::NamedTuple) = call.f(args...; kwargs...)
 
-function compile_program(f, args::Tuple, kwargs::NamedTuple)
+# Likewise, a program reads the buffers that a closure captures from the closure
+# it was compiled for. A function whose captures were converted is therefore
+# passed as an input too, so that a cached program reads the captures of the
+# closure it is called with.
+struct InputCall end
+(::InputCall)(f, args::Tuple, kwargs::NamedTuple) = f(args...; kwargs...)
+
+function compile_program(f, args::Tuple, kwargs::NamedTuple, f_input::Bool=false)
     Dagger.@dagdebug nothing :reactant "Compiling $(typeof(f)) for Reactant"
-    if isempty(kwargs)
+    if f_input
+        return Reactant.compile(InputCall(), (f, args, kwargs); sync=true)
+    elseif isempty(kwargs)
         return Reactant.compile(f, args; sync=true)
     end
     return Reactant.compile(KeywordCall(f), (args, kwargs); sync=true)
 end
 
+"Calls `program`, as compiled by `compile_program(f, args, kwargs, f_input)`."
+function run_program(program, f, args::Tuple, kwargs::NamedTuple, f_input::Bool)
+    if f_input
+        return program(f, args, kwargs)
+    elseif isempty(kwargs)
+        return program(args...)
+    end
+    return program(args, kwargs)
+end
+
 """
-    compiled_program(key, f, args, kwargs) -> program
+    compiled_program(key, f, args, kwargs, f_input) -> program
 
 Returns a Reactant-compiled version of `f(args...; kwargs...)`, reusing a
 previously compiled one when `key` says that it is safe to do so. A `key` which
 is not [`is_cacheable`](@ref) forces a fresh compilation.
 """
-function compiled_program(key, f, args::Tuple, kwargs::NamedTuple)
+function compiled_program(key, f, args::Tuple, kwargs::NamedTuple, f_input::Bool)
     # Compilation happens under the lock even when its result cannot be cached,
     # since what the lock is for is keeping Reactant from compiling on several
     # threads at once
     return Base.@lock REACTANT_COMPILE_LOCK begin
-        is_cacheable(key) || return compile_program(f, args, kwargs)
+        is_cacheable(key) || return compile_program(f, args, kwargs, f_input)
         get!(REACTANT_COMPILE_CACHE, key) do
-            compile_program(f, args, kwargs)
+            compile_program(f, args, kwargs, f_input)
         end
     end
 end
@@ -281,15 +432,19 @@ function (rc::ReactantCall)(args...; kwargs...)
     end
     writebacks = Pair{Any,Any}[]
     adaptor = ToReactant(writebacks)
+    rf = convert_function(adaptor, rc.f)
     rargs = to_reactant(args, adaptor)
     rkwargs = to_reactant((; kwargs...), adaptor)
+    # Rebuilding a closure whose captures are all left alone gives back an equal
+    # (`===`) closure, so this is only set when something was actually converted
+    f_input = rf !== rc.f
     # Identity labels are assigned by first occurrence, preserving reuse across
     # fresh buffers while distinguishing f(A, A) from f(B, C).
-    key = cache_key((rc.f, rargs, rkwargs), IdDict{Any,Int}())
+    key = (f_input, cache_key((rf, rargs, rkwargs), IdDict{Any,Int}()))
     # Tracing failures are recoverable: the arguments Reactant was given are
     # copies, so nothing the task was passed has been touched yet
     program, failure = try
-        compiled_program(key, rc.f, rargs, rkwargs), nothing
+        compiled_program(key, rf, rargs, rkwargs, f_input), nothing
     catch err
         nothing, (err, catch_backtrace())
     end
@@ -301,8 +456,9 @@ function (rc::ReactantCall)(args...; kwargs...)
         mark_untraceable!(typeof(rc.f), err, bt)
         return rc.f(args...; kwargs...)
     end
-    result = isempty(rkwargs) ? program(rargs...) : program(rargs, rkwargs)
-    # Reflect any writes the compiled program made to its arguments
+    result = run_program(program, rf, rargs, rkwargs, f_input)
+    # Reflect any writes the compiled program made to its arguments (and to the
+    # arrays its function captures)
     write_back!(writebacks)
     converted = from_reactant(result)
     Dagger.@dagdebug nothing :reactant "Ran $(typeof(rc.f)), returning $(typeof(result)) as $(typeof(converted))"
@@ -356,6 +512,18 @@ struct FromTask
 end
 struct FromConstant
     value::Any
+end
+"""
+    FromTemplate(template)
+
+A value with region inputs inside it: a closure which captures an array, or a
+tuple of arrays. `template` is the value with each of those arrays replaced by
+its `FromInput`, and is rebuilt around the traced inputs while tracing (see
+[`ResolveInputs`](@ref)). Were the value a `FromConstant` instead, Reactant would
+bake the arrays' contents into the program.
+"""
+struct FromTemplate
+    template::Any
 end
 
 struct RegionCall
@@ -416,8 +584,7 @@ recover the parallelism from the data flow it can see.
 """
 function build_program(pairs::Vector{DTaskPair})
     program = RegionProgram()
-    input_indices = Dict{Any,Int}()
-    input_aliases = Dagger.AliasingLookup()
+    collector = InputCollector(program)
     task_indices = IdDict{DTask,Int}()
 
     for pair in pairs
@@ -434,10 +601,10 @@ function build_program(pairs::Vector{DTaskPair})
                 if value isa DTask
                     throw(RegionUnsupported("a task's function is itself the result of a task"))
                 end
-                f = value isa Chunk ? pull_local(value) : value
+                f = describe_function!(collector, value isa Chunk ? pull_local(value) : value)
                 continue
             end
-            source = describe_argument!(program, input_indices, input_aliases, task_indices, value)
+            source = describe_argument!(collector, task_indices, value)
             if Dagger.ispositional(arg)
                 push!(args, source)
             else
@@ -451,7 +618,39 @@ function build_program(pairs::Vector{DTaskPair})
     return program
 end
 
-function describe_argument!(program::RegionProgram, input_indices, input_aliases, task_indices, value)
+"The region's inputs, as [`build_program`](@ref) finds them."
+struct InputCollector
+    program::RegionProgram
+    input_indices::Dict{Any,Int}
+    input_aliases::Dagger.AliasingLookup
+end
+InputCollector(program::RegionProgram) =
+    InputCollector(program, Dict{Any,Int}(), Dagger.AliasingLookup())
+
+"Whether `x` becomes a region input: an array that Reactant can hold in a buffer."
+is_convertible(@nospecialize(x)) = is_traceable(x) || is_rewrappable(x)
+
+"""
+    register_input!(collector, source, data) -> FromInput
+
+Makes `data` (pulled from `source`) an input of the region, unless `source`
+already is one.
+"""
+function register_input!(collector::InputCollector, @nospecialize(source), @nospecialize(data))
+    key = input_key(source)
+    idx = get(collector.input_indices, key, nothing)
+    if idx === nothing
+        check_input_aliasing!(collector.input_aliases, source)
+        program = collector.program
+        push!(program.sources, source)
+        push!(program.data, data)
+        idx = length(program.data)
+        collector.input_indices[key] = idx
+    end
+    return FromInput(idx)
+end
+
+function describe_argument!(collector::InputCollector, task_indices, value)
     value = unwrap_dep(value)
 
     if value isa DTask
@@ -465,23 +664,81 @@ function describe_argument!(program::RegionProgram, input_indices, input_aliases
         value = fetch(value; raw=true)
     end
 
-    if value isa Chunk || is_traceable(value)
-        key = input_key(value)
-        idx = get(input_indices, key, nothing)
-        if idx === nothing
-            data = pull_local(value)
-            is_traceable(data) || return as_constant(data)
-            check_input_aliasing!(input_aliases, value)
-            push!(program.sources, value)
-            push!(program.data, data)
-            idx = length(program.data)
-            input_indices[key] = idx
-        end
-        return FromInput(idx)
+    if value isa Chunk
+        idx = get(collector.input_indices, input_key(value), nothing)
+        idx === nothing || return FromInput(idx)
+        data = pull_local(value)
+        is_convertible(data) || return describe_value!(collector, data)
+        return register_input!(collector, value, data)
+    elseif is_convertible(value)
+        return register_input!(collector, value, value)
     end
 
+    return describe_value!(collector, value)
+end
+
+"""
+    CollectInputs(collector)
+
+An Adapt.jl adaptor which makes each array within a value an input of the region
+(see [`register_input!`](@ref)), replacing it by its `FromInput`.
+"""
+struct CollectInputs
+    collector::InputCollector
+    found::Base.RefValue{Bool}
+end
+CollectInputs(collector::InputCollector) = CollectInputs(collector, Ref(false))
+
+function collect_input!(to::CollectInputs, @nospecialize(x::AbstractArray))
+    is_convertible(x) || return x
+    to.found[] = true
+    return register_input!(to.collector, x, x)
+end
+Adapt.adapt_storage(to::CollectInputs, @nospecialize(x::AbstractArray)) = collect_input!(to, x)
+# Each wrapper is an input of its own, rather than being rebuilt around one
+for Wrapper in (MATERIALIZED_WRAPPERS..., STRUCTURED_WRAPPERS...)
+    @eval Adapt.adapt_structure(to::CollectInputs, @nospecialize(x::$Wrapper)) =
+        collect_input!(to, x)
+end
+
+"Values within which [`CollectInputs`](@ref) looks for arrays."
+has_parts(@nospecialize(x)) =
+    x isa Union{Tuple,NamedTuple,Base.Fix1,Base.Fix2} || is_closure(x)
+
+"""
+    describe_template!(collector, value) -> template or nothing
+
+`value` with the arrays within it made inputs of the region (see
+[`FromTemplate`](@ref)), or `nothing` if it has none.
+"""
+function describe_template!(collector::InputCollector, @nospecialize(value))
+    has_parts(value) || return nothing
+    adaptor = CollectInputs(collector)
+    template = Adapt.adapt(adaptor, value)
+    return adaptor.found[] ? template : nothing
+end
+
+function describe_value!(collector::InputCollector, @nospecialize(value))
+    template = describe_template!(collector, value)
+    template === nothing || return FromTemplate(template)
     return as_constant(value)
 end
+
+# A task's function is a constant as before, unless it captures arrays. Unlike an
+# argument it may be a mutable callable: it is not written to by being called.
+function describe_function!(collector::InputCollector, @nospecialize(f))
+    template = describe_template!(collector, f)
+    return template === nothing ? f : FromTemplate(template)
+end
+
+"An Adapt.jl adaptor which rebuilds a [`FromTemplate`](@ref) around `inputs`."
+struct ResolveInputs{I<:Tuple}
+    inputs::I
+end
+Adapt.adapt_storage(to::ResolveInputs, x::FromInput) = to.inputs[x.idx]
+
+resolve_template(to::ResolveInputs, @nospecialize(x)) = x
+resolve_template(to::ResolveInputs, x::FromTemplate) = Adapt.adapt(to, x.template)
 
 # Independently converted inputs cannot preserve distinct overlapping views.
 # Inspect source storage, including Chunk owners: pulling two remote aliases
@@ -509,10 +766,12 @@ function as_constant(@nospecialize(value))
     return FromConstant(value)
 end
 
-program_cache_key(program::RegionProgram) =
+# Keyed on the converted inputs, which carry what a wrapper input's type does not
+# (which triangle a `Symmetric` refers to, say)
+program_cache_key(program::RegionProgram, inputs::Tuple) =
     (:reactant_full,
      Tuple(map(call_cache_key, program.calls)),
-     Tuple(map(data -> (typeof(data), size(data)), program.data)))
+     map(cache_key, inputs))
 call_cache_key(call::RegionCall) =
     (cache_key(call.f),
      Tuple(map(argument_cache_key, call.args)),
@@ -520,6 +779,8 @@ call_cache_key(call::RegionCall) =
 argument_cache_key(arg::FromInput) = arg
 argument_cache_key(arg::FromTask) = arg
 argument_cache_key(arg::FromConstant) = cache_key(arg.value)
+# A template's inputs are `FromInput`s, so this is a summary of its structure
+argument_cache_key(arg::FromTemplate) = cache_key(arg)
 
 """
     TracedTask(value)
@@ -567,7 +828,8 @@ struct CompiledRegion
 end
 CompiledRegion(compiled, trace::RegionTrace) = CompiledRegion(compiled, trace.results)
 
-is_traced(@nospecialize(x)) = x isa Reactant.TracedRArray || x isa Reactant.TracedRNumber
+is_traced(@nospecialize(x)) = x isa Reactant.TracedRArray || x isa Reactant.TracedRNumber ||
+                              (x isa StructuredWrapper && is_traced(parent(x)))
 contains_traced(@nospecialize(x)) = is_traced(x)
 contains_traced(x::Union{Tuple,NamedTuple}) = any(contains_traced, x)
 
@@ -615,10 +877,12 @@ const CURRENT_TRACE = ScopedValue{Union{RegionTrace,Nothing}}(nothing)
 resolve_argument(arg::FromInput, inputs, results) = inputs[arg.idx]
 resolve_argument(arg::FromTask, inputs, results) = results[arg.idx]
 resolve_argument(arg::FromConstant, inputs, results) = arg.value
+resolve_argument(arg::FromTemplate, inputs, results) = resolve_template(ResolveInputs(inputs), arg)
 
 function trace_region(inputs::Vararg{Any,N}) where N
     trace = CURRENT_TRACE[]::RegionTrace
     program = trace.program
+    resolver = ResolveInputs(inputs)
 
     # Reactant may trace a program more than once, so start from a clean slate
     empty!(trace.outputs)
@@ -632,7 +896,7 @@ function trace_region(inputs::Vararg{Any,N}) where N
         args = Any[resolve_argument(arg, inputs, results) for arg in call.args]
         kwargs = NamedTuple(key => resolve_argument(arg, inputs, results)
                             for (key, arg) in call.kwargs)
-        result = call.f(args...; kwargs...)
+        result = resolve_template(resolver, call.f)(args...; kwargs...)
         results[idx] = result
         # Note where each task's result will be found, so that the task it came
         # from can be completed with it and thus be `fetch`ed as usual
@@ -652,7 +916,7 @@ function compiled_region(program::RegionProgram, inputs::Tuple)
     compile() = with(CURRENT_TRACE => trace) do
         CompiledRegion(compile_program(trace_region, inputs, NamedTuple()), trace)
     end
-    key = program_cache_key(program)
+    key = program_cache_key(program, inputs)
     return Base.@lock REACTANT_COMPILE_LOCK begin
         is_cacheable(key) || return compile()
         get!(compile, REACTANT_COMPILE_CACHE, key)::CompiledRegion
@@ -682,11 +946,11 @@ function run_full_region(f, must_opt::Bool)
     try
         program = build_program(pairs)
         Dagger.@dagdebug nothing :reactant "Tracing $(length(program.calls)) task(s) over $(length(program.data)) input(s)"
-        inputs = ntuple(idx -> to_reactant_array(program.data[idx]), length(program.data))
+        inputs = ntuple(idx -> to_reactant_input(program.data[idx]), length(program.data))
         region = compiled_region(program, inputs)
         outputs = region.program(inputs...)
         # Publish the results back to where the region's arguments live
-        updated = map(Array, inputs)
+        updated = map(from_reactant, inputs)
         for idx in 1:length(program.sources)
             writeback_input!(program.sources[idx], updated[idx])
         end
@@ -739,12 +1003,16 @@ end
 
 function writeback_input!(source::Chunk, updated)
     MemPool.access_ref(source.handle, updated) do stored, updated
-        stored === updated || copyto!(stored, updated)
+        stored === updated || copy_covered!(stored, updated)
         return
     end
     return
 end
-writeback_input!(source, updated) = (copyto!(source, updated); nothing)
+writeback_input!(source, updated) = (copy_covered!(source, updated); nothing)
+
+# A wrapper input is rebuilt around its converted parent, as in inner mode
+to_reactant_input(@nospecialize(x)) =
+    is_rewrappable(x) ? convert_wrapper(ToReactant(), x) : to_reactant_array(x)
 
 #############################################################################
 # Overlays: how Dagger's API behaves within Reactant-traced code
