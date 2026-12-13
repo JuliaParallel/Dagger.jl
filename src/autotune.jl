@@ -752,6 +752,12 @@ function _autotune_decide(choices, kind, context)
     finally
         unlock(AUTOTUNE_LOCK)
     end
+    # Debug only: replay is a local lookup on every rank, so a rank whose
+    # table or key differs would silently choose differently.
+    if uniform && CHECK_UNIFORMITY[]
+        _autotune_check_decision(current_acceleration(), keys,
+            learned === nothing ? 1 : learned.index, kind, context)
+    end
     learned === nothing && return first(choices)
     learned.value === nothing || return learned.value
     return choices[firstindex(choices) + learned.index - 1]
@@ -776,11 +782,35 @@ end
 # Record a main-task decision of an SPMD session. Every rank computes its own
 # keys and draws from its own (identically seeded) generator, so the search
 # stays uniform only while every rank makes the same decisions in the same
-# order: the outcome of each evaluation compares the count and digest.
+# order: the outcome of each evaluation compares the count and digest. With
+# uniformity checks on, each decision is also compared as it is made, so a
+# divergence is reported where it happens.
 function _autotune_note_decision!(session, keys, idx, kind, context)
     session.decisions += 1
     site = isempty(keys) ? "" : last(keys)
     session.digest = hash(idx, hash(site, session.digest))
+    CHECK_UNIFORMITY[] && _autotune_check_decision(session.accel, keys, idx, kind, context)
+    return
+end
+
+# Debug check (`check_uniformity!(true)`): compare one decision's key and
+# choice across ranks, throwing the same `AutotuneRankError` on every rank if
+# they differ. Costs a gather and a broadcast per decision, and nothing (one
+# flag test at the caller) when checks are off.
+function _autotune_check_decision(accel, keys, idx, kind, context)
+    site = isempty(keys) ? "" : last(keys)
+    gathered = autotune_gather(accel, (site, idx, string(kind, ' ', repr(context))))
+    msg = nothing
+    if autotune_rank(accel) == 0
+        msg = ""
+        if !all(g -> g[1] == gathered[1][1] && g[2] == gathered[1][2], gathered)
+            msg = "autotuning decision diverged across ranks (uniformity check): " *
+                join(("rank $(r - 1): $(g[3]) at site $(first(g[1], 12)), choice $(g[2])"
+                      for (r, g) in enumerate(gathered)), "; ")
+        end
+    end
+    msg = autotune_bcast(accel, msg)::String
+    isempty(msg) || throw(AutotuneRankError(msg))
     return
 end
 
