@@ -1455,3 +1455,23 @@ this section verbatim). Each entry is one bullet starting with `- `.
     lost requirement such as Reactant's `must_load`. Check actual spawned
     tasks, keyword signatures, memo reuse and explicit-option precedence;
     constructor or direct-default tests alone miss the integration gap.
+
+133. **Under Reactant, an unconverted array is compiled into the program.**
+    Reactant bakes any plain `Array` it is not handed as a buffer into the MLIR
+    module as a constant, contents and all. Compile time then grows faster than
+    the array (CPU, Reactant 0.2.314: a captured 2048x2048 `Float64` took
+    22-30 s, against 0.1 s as a buffer), and the program is uncacheable
+    because its key contains a mutable `Array`, so that cost is paid on every
+    task of every call. `DA .+ B` with a plain 1024x1024 `B` took 305 s per
+    call at 64 tiles, because every tile's task baked all of `B`. Arrays reach
+    Reactant unconverted through wrappers outside `StridedArray`
+    (`transpose`, triangular, `Symmetric`), through closure captures, and
+    through stage closures that capture more than they use: the DArray
+    broadcast captured the whole `Broadcasted`, and `MapReduce`'s local
+    two-method `to_array` was captured in a `Core.Box`. Separately, numbers
+    are compile-time constants keyed by value, so a whole-array reduction that
+    passes bare scalar partials into its tree compiles once per distinct value.
+    To diagnose, count compilations per call and print the cache keys of the
+    uncached ones; look for `Uncacheable`, `Core.Box` fields, or float values
+    in the key. A test that a program is cached *and* correct when reused with
+    fresh data proves that the data was not baked in.
