@@ -1380,3 +1380,25 @@ this section verbatim). Each entry is one bullet starting with `- `.
    retaining `memory_spans` as the extension fallback. Preserve its exact
    emptiness semantics: a zero-length contiguous span is still one span, but
    a strided view with an empty outer dimension has none.
+
+125. **A processor query without the acceleration counts MPI processors
+   twice.** Under MPI the scheduler context holds this rank's `OSProc` next to
+   one `MPIOSProc` per rank, so `compatible_processors(scope)` returns the
+   rank's own `ThreadProc`s *and* the `MPIProcessor`s wrapping every rank's
+   copies of them; only the latter can be scheduled. `num_processors` used
+   that form and reported 6 processors for 2 ranks x 2 threads (10 for 4 x 2),
+   so `auto_blocks` gave every default-tiled MPI array more tiles than
+   processors. `A * B` re-tiles column strips to square tiles of the strip
+   width, so it ran 6^3 = 216 tile products instead of 4^3 = 64 and was 2-3x
+   slower at 2 ranks. Count or iterate schedulable processors through
+   `compatible_processors(accel, scope)` (or filter with `accel_matches_proc`).
+   The count is rank-uniform only because every rank builds every rank's
+   `MPIProcessor`s from its *own* children list, i.e. it assumes homogeneous
+   ranks; do not add a collective to check it there, since `num_processors`
+   may be called from rank-dependent code. When benchmarking a change that
+   makes tiles larger, watch the 32 MiB boundary: glibc never reuses freed
+   heap memory for allocations at or above that size (its maximum mmap
+   threshold), so each new tile is page-faulted afresh. Measured
+   single-process, `rand(4096, 1000)` (31 MiB) took 3 ms and
+   `rand(4096, 1024)` (32 MiB) 16 ms, which made 2-rank `rand` and broadcast
+   at 4096x4096 look 10-30% slower after this fix for that reason alone.
