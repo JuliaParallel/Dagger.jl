@@ -183,6 +183,10 @@ Dagger.cancel!(ts)
 
 Tasks in the vector that have already finished are left alone, so a job's
 tasks can be cancelled without first checking which of them are still running.
+This behaves like `Dagger.cancel!()` restricted to the given tasks: each task
+that has not started yet is failed with its own `InterruptException`, even if it
+depends on another task in the vector. (Cancelling the tasks one at a time,
+upstream first, would instead make such a dependent fail through its upstream.)
 
 If it's desired to cancel all tasks that are scheduled or running, one can call
 `Dagger.cancel!()`, and all tasks will be abandoned (or force-cancelled, if

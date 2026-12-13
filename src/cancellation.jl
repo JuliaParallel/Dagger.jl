@@ -123,6 +123,12 @@ the same keyword arguments. The tasks are cancelled together, in one request to
 the scheduler, which is much cheaper for a large job than calling
 `cancel!(task)` for each of its tasks.
 
+It behaves like `cancel!()` restricted to `tasks`: every task in `tasks` that
+has not started yet is failed first, each with its own `InterruptException`.
+So a task in `tasks` that depends on another task in `tasks` records its own
+`InterruptException`, whereas calling `cancel!(task)` on the upstream task
+first would make the dependent fail through its upstream instead.
+
 Tasks that have already finished (successfully or not) are left alone, and a
 task listed more than once is cancelled once. With `halt_sch=true` the
 scheduler is halted once, after the tasks are cancelled, even if `tasks` is
