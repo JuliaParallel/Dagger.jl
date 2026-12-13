@@ -130,7 +130,11 @@ function stage(ctx::Context, node::BCast{B,T,N,D}) where {B,T,N,D}
         end
         return node.dest
     else
-        thunks = broadcast((args3...)->Dagger.spawn((args...)->broadcast(bc.f, args...), args3...), args2...)
+        # Pass only the broadcast function: a closure over `bc` would capture all
+        # of the original arguments, i.e. the whole DArray and any non-distributed
+        # array operand, in every tile's task
+        f = bc.f
+        thunks = broadcast((args3...)->Dagger.spawn(broadcast, f, args3...), args2...)
         return DArray(eltype(node), domain(node), blcks, thunks, part)
     end
 end
