@@ -395,6 +395,23 @@ EnzymeRules.inactive(::typeof(Dagger.get_tls)) = nothing
 
 _zeros_chunk(::Type{T}, sz) where {T} = zeros(T, sz)
 
+# Tasks that `spawn_enzyme` creates for its own bookkeeping (snapshots, zero
+# and seed buffers, frees, gradient assembly) and the whole reverse pass never
+# run through Reactant, even inside a `Dagger.@reactant` block: the `reactant`
+# task option propagates to every task spawned in its dynamic scope, and these
+# kernels (try/catch, `IdDict` staging, runtime dispatch) are not meant to be
+# traced. The reverse pass also opens its own Datadeps region, which full mode
+# would otherwise take over. The user's own forward tasks keep the option.
+# `Options` only has a `reactant` field when Dagger's Reactant support is
+# present, so this is a no-op without it.
+function _without_reactant(f)
+    if hasfield(Dagger.Options, :reactant)
+        return Dagger.with_options(f; reactant=nothing)
+    else
+        return f()
+    end
+end
+
 function Enzyme.EnzymeCore.make_zero(::Type{DT}, seen::IdDict, prev::DT,
                                       ::Val{copy_if_inactive}=Val(false)) where {DT<:DArrayLike, copy_if_inactive}
     haskey(seen, prev) && return seen[prev]::DT
@@ -402,8 +419,10 @@ function Enzyme.EnzymeCore.make_zero(::Type{DT}, seen::IdDict, prev::DT,
     cs = Dagger.chunks(prev)
     dcs = Dagger.domainchunks(prev)
     newchunks = similar(cs, Any)
-    for i in eachindex(cs)
-        newchunks[i] = Dagger.@spawn _zeros_chunk(T, size(dcs[i]))
+    _without_reactant() do
+        for i in eachindex(cs)
+            newchunks[i] = Dagger.@spawn _zeros_chunk(T, size(dcs[i]))
+        end
     end
     z = Dagger.DArray(T, Dagger.domain(prev), dcs, newchunks, prev.partitioning, prev.concat)
     seen[prev] = z
@@ -561,8 +580,10 @@ function _record!(q::EnzymeTaskQueue, pair::DTaskPair, out::Vector{DTaskPair})
     if mutating
         snaps = Dagger.DTask[]
         captured = Dagger.LazyTaskQueue()
-        Dagger.with_options(; task_queue=captured) do
-            _preserve_overwritten!(q, entry, spec, snaps)
+        _without_reactant() do
+            Dagger.with_options(; task_queue=captured) do
+                _preserve_overwritten!(q, entry, spec, snaps)
+            end
         end
         append!(out, captured.tasks)
         if spec.options.syncdeps === nothing
@@ -726,20 +747,22 @@ function Dagger.spawn_enzyme(f; seed=nothing)
     end
 
     # Reverse pass, then the frees the forward pass asked for.
-    try
-        rscope = _reverse_scope()
-        Dagger.wait_all(; check_errors=true) do
-            if rscope === nothing
-                build_reverse!(q, primal)
-            else
-                Dagger.with_options(; scope=rscope, compute_scope=rscope) do
+    _without_reactant() do
+        try
+            rscope = _reverse_scope()
+            Dagger.wait_all(; check_errors=true) do
+                if rscope === nothing
                     build_reverse!(q, primal)
+                else
+                    Dagger.with_options(; scope=rscope, compute_scope=rscope) do
+                        build_reverse!(q, primal)
+                    end
                 end
             end
-        end
-    finally
-        for (val, scope) in q.deferred_frees
-            Dagger.@spawn scope=scope Dagger.unsafe_free!(val)
+        finally
+            for (val, scope) in q.deferred_frees
+                Dagger.@spawn scope=scope Dagger.unsafe_free!(val)
+            end
         end
     end
 
@@ -1256,17 +1279,19 @@ function gradient_darray(A::DArrayLike, adjoints::IdDict)
     dcs = Dagger.domainchunks(A)
     T = float(eltype(A))
     newchunks = similar(cs, Any)
-    for i in eachindex(cs)
-        adj = get(adjoints, _akey(cs[i]), nothing)
-        proc = _chunk_processor(cs[i])
-        if proc === nothing || _is_host_proc(proc)
-            newchunks[i] = adj !== nothing ? adj : Dagger.@spawn make_zero_buffer(cs[i])
-        else
-            # The reverse pass ran on the host (`_reverse_scope`); put the
-            # gradient where the input lives.
-            scope = Dagger.ExactScope(proc)
-            newchunks[i] = adj !== nothing ? (Dagger.@spawn scope=scope copy(adj)) :
-                                             (Dagger.@spawn scope=scope make_zero_buffer(cs[i]))
+    _without_reactant() do
+        for i in eachindex(cs)
+            adj = get(adjoints, _akey(cs[i]), nothing)
+            proc = _chunk_processor(cs[i])
+            if proc === nothing || _is_host_proc(proc)
+                newchunks[i] = adj !== nothing ? adj : Dagger.@spawn make_zero_buffer(cs[i])
+            else
+                # The reverse pass ran on the host (`_reverse_scope`); put the
+                # gradient where the input lives.
+                scope = Dagger.ExactScope(proc)
+                newchunks[i] = adj !== nothing ? (Dagger.@spawn scope=scope copy(adj)) :
+                                                 (Dagger.@spawn scope=scope make_zero_buffer(cs[i]))
+            end
         end
     end
     return Dagger.DArray(T, Dagger.domain(A), dcs, newchunks, A.partitioning, A.concat)
