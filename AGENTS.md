@@ -760,9 +760,9 @@ this section verbatim). Each entry is one bullet starting with `- `.
    copies on the *calling task's* device. A green CUDA run therefore does not
    prove the wait exists. Before reading a tile on the host, call
    `gpu_synchronize(chunk.processor)` and copy under `with_context`, on the
-   chunk's owner (as `collect` does via `_collect_host_tile`). Note that
-   IntelExt's hooks sync only the calling task's stream, and each oneAPI
-   `execute!` runs on a fresh task, so oneAPI's own hook is not sufficient yet.
+   chunk's owner (as `collect` does via `_collect_host_tile`). IntelExt used
+   to sync only the calling task's stream, which made this pattern fail on
+   oneAPI too; see lesson 128 for how its queues are ordered now.
 
 71. **Never unregister host memory from a finalizer that can block.**
    `CUDA.pin` unregisters in a GC finalizer that takes a `ReentrantLock`
@@ -1421,3 +1421,31 @@ this section verbatim). Each entry is one bullet starting with `- `.
    test fixture blocks worker 1's first thread with gated tasks, create any
    unpinned task it needs first: the scheduler may queue it behind the gate,
    and the test then hangs in `fetch` with no error.
+
+128. **oneAPI.jl's queue belongs to a Julia task, so a fresh task per Dagger
+   task means a throwaway queue nothing waits on.** In oneAPI.jl 2.9 each task
+   gets its own in-order immediate command list (task-local key
+   `(:oneStream, ctx, dev)`), and nothing orders one task's copy after another
+   task's kernel: `copyto!` to the host synchronizes only the calling task's
+   list. `execute!` runs every task on a `Threads.@spawn`, so on master every
+   host read path, including `gpu_synchronize(proc)` + `with_context(Array)`,
+   could read a tile before its kernel finished. It was invisible in CI until
+   load changed the timing (two oneAPI jobs on one machine); a kernel that
+   spins for a few milliseconds before writing makes it fail 19-20 of 20
+   times, and `gpu_synchronize` returning in 0.3 ms after a 200 ms kernel is
+   the tell. Do not fix it by synchronizing before each task returns, which
+   stops the host from enqueueing ahead of the GPU. IntelExt now leases
+   Dagger-owned queues per device (exclusively: Level Zero command lists are
+   not thread-safe), appends an event signal when a task ends, and makes any
+   other queue append a wait on those events: at task start, in every
+   `with_context!`, and in `gpu_order_caller` (region exit, `wait`/`fetch`).
+   Two traps: Dagger used a private `ZeContext`, so the caller's queue for a
+   Dagger-allocated array was not its queue for its own arrays, and events
+   cannot be waited on across contexts (use oneAPI.jl's context); and a
+   Level Zero event may be destroyed only after every queue that waits on it
+   has passed the wait, so each wait is followed by a signal of the waiter's
+   own event that keeps the waited-on events alive. A oneMKL `A * B` in 2.9
+   already blocks the host and returns with `mkl_dirty` clear, so a GEMM test
+   does not exercise the companion-queue path. oneAPI.jl 2.11 restructures
+   its streams; the slot design is gated on the 2.9 layout and other versions
+   fall back to synchronizing at task end.
