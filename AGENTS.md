@@ -1421,3 +1421,13 @@ this section verbatim). Each entry is one bullet starting with `- `.
    test fixture blocks worker 1's first thread with gated tasks, create any
    unpinned task it needs first: the scheduler may queue it behind the gate,
    and the test then hangs in `fetch` with no error.
+
+128. **One passing rectangular factorization shape says little about the
+    next.** LU re-tiles non-square tiles into square ones, but a non-square
+    *matrix* still ends in a non-square diagonal tile whenever its final row
+    or column block is short. Its triangular solves threw `matrix is not
+    square` only when that tile also had a neighbor to solve against, i.e.
+    when the tile grid had more blocks along the longer dimension: 1009×1013
+    with 253-row tiles failed, while 250-row tiles passed. Square-matrix tests
+    cannot reach that tile at all. Compare against `lu(collect(A))` over tall,
+    wide, and short-final-block layouts, for both pivoting modes.
