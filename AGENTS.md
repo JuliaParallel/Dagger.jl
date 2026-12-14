@@ -1582,3 +1582,15 @@ this section verbatim). Each entry is one bullet starting with `- `.
     a sequence that stays open, from the bounds themselves. Verify such
     rules with the real implementation fed scripted or seeded pairs, not
     with end-to-end timing, which is too noisy to assert on.
+
+141. **A batch `cancel!` is targeted only while the scheduler knows every
+    task in it.** `cancel!(tasks)` looks each task up by id, but a task it
+    cannot find (not submitted yet, or already collected from the thunk
+    table) makes it fall back to scanning every task and every worker, which
+    is the quadratic cost the batch exists to avoid when a caller cancels in
+    pieces. Filter to `istaskstarted(t) && !isready(t)` first, as the
+    autotuner's deadline does; a task recorded by a task queue before its
+    upstream queue submits it is exactly such an unknown task. And when you
+    time a cancellation, separate its first use: compiling the batch path
+    took ~1 s, against ~30 ms to cancel 4000 queued tasks once compiled, so
+    a single cold cut-off reads as "cancellation is still slow".
