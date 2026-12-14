@@ -1421,3 +1421,15 @@ this section verbatim). Each entry is one bullet starting with `- `.
    test fixture blocks worker 1's first thread with gated tasks, create any
    unpinned task it needs first: the scheduler may queue it behind the gate,
    and the test then hangs in `fetch` with no error.
+
+128. **A DArray's `partitioning` is a promise about every tile, and tile
+    lookups trust it.** Slicing, `copyto!` and matmul locate tiles by dividing
+    indices by `partitioning.blocksize`; they do not read `subdomains`. `cat`
+    used to glue its inputs' chunk grids and label the result with the first
+    input's `Blocks`, so an input whose length along the joined dimension was
+    not a multiple of the block size left a short tile in the interior.
+    `collect`, `sum` and broadcast walk the chunks and stayed correct, which
+    is what the tests checked, while slicing, `copyto!` and `*` silently read
+    the wrong tiles. When building a DArray from existing chunks, check that
+    the grid is exactly what its `Blocks` describes, and test the result with
+    an operation that looks tiles up by index, not only `collect`.
