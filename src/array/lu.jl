@@ -88,8 +88,7 @@ function search_and_update_ipiv!(ipiv_chunk::AbstractVector{Int}, info::Ref{Int}
         end
     end
 
-    Tf = real(float(T))
-    if info[] == 0 && best_mag <= eps(Tf)
+    if info[] == 0 && iszero(best_mag)
         info[] = (k-1)*mb + p
     end
 
@@ -377,7 +376,7 @@ function LinearAlgebra.lu!(A::DMatrix{T}, ::LinearAlgebra.RowMaximum; check::Boo
             @static if VERSION >= v"1.11-"
                 LinearAlgebra._check_lu_success(panel_info, allowsingular)
             else
-                LinearAlgebra.checknonsingular(panel_info)
+                allowsingular || LinearAlgebra.checknonsingular(panel_info)
             end
         end
         return panel_info

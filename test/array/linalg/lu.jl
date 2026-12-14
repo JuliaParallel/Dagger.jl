@@ -13,6 +13,48 @@ function factorization_rtol(T, pivot)
     end
 end
 
+@testset "Fallback LU pivot singularity" begin
+    for T in (Float32, Float64, ComplexF32, ComplexF64)
+        for tiny in (T(eps(real(T)) / 100), T(eps(real(T))))
+            # Exercise the non-LAPACK search directly: a CPU compute scope
+            # normally selects the panel fast path and hides this fallback.
+            for off_diagonal in (false, true)
+                info = Ref(0)
+                ipiv = zeros(Int, 2)
+                diagonal = T[tiny 0; 0 1]
+                if off_diagonal
+                    diagonal[1, 1] = 0
+                    off = T[tiny 0; 0 1]
+                    Dagger.search_and_update_ipiv!(ipiv, info, diagonal, 1, 1, 2, 4, 1, off)
+                    @test ipiv[1] == 3
+                else
+                    Dagger.search_and_update_ipiv!(ipiv, info, diagonal, 1, 1, 2, 2, 0)
+                    @test ipiv[1] == 1
+                end
+                @test info[] == 0
+            end
+        end
+
+        # A true zero records its global column once, including later panels.
+        for (k, p, initial, expected) in ((1, 1, 0, 1), (1, 2, 0, 2),
+                                        (2, 1, 0, 3), (2, 2, 0, 4), (2, 1, 1, 1))
+            info = Ref(initial)
+            ipiv = zeros(Int, 2)
+            Dagger.search_and_update_ipiv!(ipiv, info, zeros(T, 2, 2), k, p, 2, 4, 0)
+            @test info[] == expected
+        end
+    end
+end
+
+@testset "Pivoted LU allowsingular across Julia versions" begin
+    for T in (Float32, Float64, ComplexF32, ComplexF64)
+        matrix = Matrix(Diagonal(T[1, 0, 2, 0]))
+        @test_throws LinearAlgebra.SingularException lu(distribute(matrix, Blocks(2, 2)), RowMaximum())
+        @test lu(distribute(matrix, Blocks(2, 2)), RowMaximum(); check=false).info == 2
+        @test lu(distribute(matrix, Blocks(2, 2)), RowMaximum(); allowsingular=true).info == 2
+    end
+end
+
 function test_lu_pivot_blocks(::Type{T}, part, pivot) where T
     A = Matrix{T}(I, 13, 13) + rand(T, 13, 13) / 20
     F = lu(distribute(A, part), pivot)

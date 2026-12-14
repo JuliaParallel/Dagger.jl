@@ -116,3 +116,11 @@ end
         end
     end
 end
+
+@testset "inv ($T)" for T in (Float64, ComplexF64)
+    A = rand(T, 64, 64)
+    for M in (A + 64I, A + A' + 64I, triu(A) + 64I, tril(A) + 64I, Matrix(Diagonal(A)) + I)
+        DM = DArray(M, Blocks(16, 16))
+        @test collect(inv(DM)) ≈ inv(M)
+    end
+end

@@ -30,6 +30,7 @@ using Dates, Random, Statistics, LinearAlgebra, InteractiveUtils
 import JSON3
 
 include(joinpath(@__DIR__, "common.jl"))
+include(joinpath(@__DIR__, "threadpools.jl"))
 
 const WORKDIR = abspath(ARGS[1])
 
@@ -51,7 +52,9 @@ else
     const nt = 1
 end
 
-const worker_exeflags = `--project=$(Base.active_project()) -t $nt`
+# Keep physical thread IDs and the requested compute-thread count aligned even
+# on Julia versions that otherwise add an interactive thread by default.
+const worker_exeflags = `--project=$(Base.active_project()) --threads=$(benchmark_thread_spec(nt))`
 if np > 0
     addprocs(np; exeflags=worker_exeflags)
 end
@@ -60,6 +63,15 @@ if haskey(ENV, "BENCHMARK_REMOTES")
     if !isempty(remotes)
         addprocs(remotes; exeflags=worker_exeflags)
     end
+end
+
+# The flag spelling is selected by this driver's Julia version. Check the
+# actual children too, especially when BENCHMARK_REMOTES names SSH hosts.
+for worker in procs()
+    worker == myid() && continue
+    worker_version = remotecall_fetch(getfield, worker, Base, :VERSION)
+    worker_version == VERSION ||
+        error("Benchmark worker $worker runs Julia $worker_version; driver runs $VERSION")
 end
 
 @everywhere using Dagger

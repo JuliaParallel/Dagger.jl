@@ -312,7 +312,7 @@ end
             @testset "Remove all workers throws" begin
                 ps = []
                 try
-                    ps1 = addprocs(2, exeflags=`--project=$(Base.active_project())`)
+                    ps1 = add_test_workers(Distributed, 2)
                     append!(ps, ps1)
 
                     @everywhere vcat(ps1, myid()) $setup

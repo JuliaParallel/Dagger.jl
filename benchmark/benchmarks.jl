@@ -94,8 +94,9 @@
 #   operators (keeps tile counts bounded at large N). Defaults to "16".
 # - BENCHMARK_PROCS: Worker/thread topology, as "numprocs:numthreads". This
 #   starts `numprocs` Distributed workers *inside the benchmark worker process*,
-#   each with `numthreads` threads. Defaults to no extra workers (everything
-#   runs on the worker process, which uses the orchestrator's thread count).
+#   each with `numthreads` default-pool threads and no interactive pool.
+#   Defaults to no extra workers (everything runs on the worker process,
+#   which uses the orchestrator's default-pool thread count).
 #   On Distributed CPU, the array and linalg suites also run addition into a
 #   cyclic destination and LU! on a fresh cyclic workspace. Their matching
 #   allocating leaves retain the scheduler's placement choices. Run the
@@ -171,6 +172,7 @@
 
 using BenchmarkTools
 import JSON3
+include(joinpath(@__DIR__, "threadpools.jl"))
 
 # --- AirspeedVelocity integration ------------------------------------------
 # AirspeedVelocity calls `run(SUITE)` and serializes whatever it returns. We run
@@ -204,7 +206,7 @@ const PROC_TIMEOUT = parse(Float64, get(ENV, "BENCHMARK_PROC_TIMEOUT", "3600"))
 const POLL = 0.05
 
 worker_cmd() =
-    `$JULIA_BIN --project=$(Base.active_project()) --startup-file=no -t$NTHREADS $WORKER_SCRIPT $WORKDIR`
+    `$JULIA_BIN --project=$(Base.active_project()) --startup-file=no --threads=$(benchmark_thread_spec(NTHREADS)) $WORKER_SCRIPT $WORKDIR`
 
 function _atomic_write(path, data)
     tmp = path * ".tmp"

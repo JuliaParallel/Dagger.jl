@@ -224,7 +224,17 @@ std(f::Function, x::DArray; dims=nothing) =
 # cannot do. Scan each partition on its own instead, then combine the running
 # last slice of the partitions before it along `dims` into it. Like `reduce`,
 # this assumes `op` is associative.
-_accumulate_part(op, x, RT, dims, kw) = accumulate(op, _widen(x, RT); dims, kw...)
+function _accumulate_part(op, x, RT, dims, kw)
+    part = _widen(x, RT)
+    # Some array backends default generic accumulate to a zero initializer,
+    # including for multiplication. Their native product scan supplies the
+    # correct operation-specific initialization. An explicit init still belongs
+    # to the first partition; later partitions use the ordinary product scan.
+    if op === Base.mul_prod && isempty(kw)
+        return cumprod(part; dims)
+    end
+    return accumulate(op, part; dims, kw...)
+end
 # Only the first partition along `dims` starts from `init`. When `init` widens
 # the eltype, the others would scan in the narrower one and could overflow or
 # lose precision before the carry reaches them, so widen the partitions first.

@@ -125,3 +125,36 @@ end
     attach_sample_counts!(flat, raw)
     @test flat["suite/op"]["samples"] == 4
 end
+
+@testset "Existing confirmation reconciles explicit allocation conflicts" begin
+    stats(; allocs=100, memory=1000, samples=2) =
+        Dict("allocs"=>allocs, "memory"=>memory, "samples"=>samples)
+    baseline = Dict("op"=>stats())
+    first = compare_benchmarks(baseline, Dict("op"=>stats(; allocs=150, memory=500)))
+    opposite = compare_benchmarks(baseline, Dict("op"=>stats(; allocs=50, memory=1500)))
+    result = confirm_timing_regressions(first, opposite)
+    @test isempty(result.regressions)
+    @test isempty(result.improvements)
+    @test Set(result.insufficient) == Set([("op", "allocs", 1.5), ("op", "memory", 0.5)])
+    @test first.regressions == [("op", "allocs", 1.5)]
+    @test first.improvements == [("op", "memory", 0.5)]
+    @test isempty(first.insufficient)
+    @test opposite.regressions == [("op", "memory", 1.5)]
+    @test opposite.improvements == [("op", "allocs", 0.5)]
+
+    # Preserve standalone allocation policy for neutral/missing repeat data,
+    # agreement, and changes on another benchmark or another metric.
+    for repeat in (compare_benchmarks(baseline, baseline),
+                   compare_benchmarks(baseline, Dict()), first,
+                   compare_benchmarks(Dict("other"=>stats()), Dict("other"=>stats(; allocs=50))))
+        unchanged = confirm_timing_regressions(first, repeat)
+        @test unchanged.regressions == first.regressions
+        @test unchanged.improvements == first.improvements
+        @test isempty(unchanged.insufficient)
+    end
+    only_memory = compare_benchmarks(baseline, Dict("op"=>stats(; memory=1500)))
+    unchanged_count = confirm_timing_regressions((; first..., improvements=Tuple{String,String,Float64}[]), only_memory)
+    @test unchanged_count.regressions == first.regressions
+    @test isempty(unchanged_count.insufficient)
+    @test isempty(result.advisory_allocations)
+end

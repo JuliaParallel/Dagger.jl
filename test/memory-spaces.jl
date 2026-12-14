@@ -83,3 +83,5 @@
         @test fetch(Dagger.@spawn kernel_lock_proc_is_task_proc(1.0))
     end
 end
+
+include("span-copy-address.jl")
