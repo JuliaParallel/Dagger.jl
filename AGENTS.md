@@ -1430,4 +1430,10 @@ this section verbatim). Each entry is one bullet starting with `- `.
     when the tile grid had more blocks along the longer dimension: 1009×1013
     with 253-row tiles failed, while 250-row tiles passed. Square-matrix tests
     cannot reach that tile at all. Compare against `lu(collect(A))` over tall,
-    wide, and short-final-block layouts, for both pivoting modes.
+    wide, and short-final-block layouts, for both pivoting modes. Fix such a
+    tile by changing the *argument* (a view chosen while planning), never by
+    wrapping the BLAS call in a helper task function: GPU extensions get
+    device BLAS by translating the task function itself in `move`
+    (`BLAS.trsm!` becomes rocBLAS `trsm!`), so a wrapper sends device arrays
+    to host OpenBLAS, which segfaults on every tile, square ones included.
+    CPU tests cannot see this; run the GPU LU tests.
