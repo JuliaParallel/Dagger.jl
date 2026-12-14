@@ -3,8 +3,8 @@
 # Unlike the Enzyme backend (see `enzyme.jl`), these backends are NOT integrated
 # with Dagger's distributed task-graph AD: there is no `DArray`-aware method, so
 # DI drives them generically over the `DArray`. We don't expect all of these to
-# pass yet -- this file exists to track which backends/operations work, and runs
-# in its own non-blocking CI job. Each case is wrapped so an exception (e.g. a
+# pass yet -- this file exists to track which backends/operations work (see
+# `BROKEN_BACKENDS` below), and runs in its own non-blocking CI job. Each case is wrapped so an exception (e.g. a
 # backend that can't push duals/perturbations through a `DArray`) surfaces as a
 # clean test failure rather than aborting the file.
 
@@ -64,8 +64,21 @@ backends = [
     ("FiniteDifferences", AutoFiniteDifferences(; fdm=FiniteDifferences.central_fdm(5, 1))),
 ]
 
+# Backends that can't differentiate over a `DArray` at all yet, and why. Their
+# cases are `@test_broken`, so this job stays green and reports an unexpected
+# pass as soon as one starts working.
+# - ReverseDiff: `TrackedArray` requires `IndexStyle(x) === IndexLinear()`, and
+#   a `DArray` is `IndexCartesian`.
+# - FiniteDifferences: `to_vec` has no `DArray` method, so its struct fallback
+#   flattens the `DArray`'s fields (including integer ids) and perturbs those.
+const BROKEN_BACKENDS = ("ReverseDiff", "FiniteDifferences")
+
 @testset "DI backend: $bname" for (bname, backend) in backends
     @testset "$opname" for (opname, fdag, fref) in operations
-        @test backend_matches_fd(backend, fdag, fref, A0, BLOCKS)
+        if bname in BROKEN_BACKENDS
+            @test_broken backend_matches_fd(backend, fdag, fref, A0, BLOCKS)
+        else
+            @test backend_matches_fd(backend, fdag, fref, A0, BLOCKS)
+        end
     end
 end
