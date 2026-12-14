@@ -246,6 +246,26 @@ end
       (!USE_ONEAPI || Dagger.gpu_can_compute(:oneAPI)) &&
       (!USE_METAL || Dagger.gpu_can_compute(:Metal))
 
+# A rectangular matrix whose final diagonal tile is not square solves against
+# a view of that tile's leading square, which must still reach device BLAS.
+# Pivoted only (NoPivot LU scalar-indexes device tiles); Metal and OpenCL do
+# not run GPU LU.
+@testset "Rectangular LU with a non-square diagonal tile ($name)" for (name, scope) in GPU_SCOPES
+    name in (:CUDA, :ROCm, :oneAPI) || continue
+    for (m, n, part) in ((6, 10, Blocks(4, 4)), (10, 6, Blocks(4, 4)),
+                         (9, 13, Blocks(4, 5)), (13, 9, Blocks(5, 4)))
+        A = rand(m, n)
+        DA = DArray(A, part)
+        Fr = lu(A, RowMaximum())
+        Dagger.with_options(; scope) do
+            F = lu(DA, RowMaximum())
+            @test collect(F.L) ≈ Fr.L
+            @test collect(F.U) ≈ Fr.U
+            @test F.p == Fr.p
+        end
+    end
+end
+
 @testset "CPU" begin
     @testset "KernelAbstractions" begin
         A = rand(Float32, 8)
