@@ -1380,3 +1380,18 @@ this section verbatim). Each entry is one bullet starting with `- `.
    retaining `memory_spans` as the extension fallback. Preserve its exact
    emptiness semantics: a zero-length contiguous span is still one span, but
    a strided view with an empty outer dimension has none.
+
+125. **A Chunk's space label describes the wrapping process, not the data a
+   handle points at.** Datadeps takes an argument's origin space from
+   `memory_space` of the Chunk it tracks. `tochunk(x)` labels that Chunk with
+   the *wrapping* process's space, which is right for a value but wrong for a
+   handle to data elsewhere: a `ChunkView` of a chunk on worker 2, wrapped on
+   worker 1, claimed worker 1's space. Two failures were stacked. Slot
+   generation unwrapped the inner chunk on worker 1 (an ownership assertion);
+   routing that unwrap to the right worker alone turned the crash into a
+   silent wrong answer, because the planner still treated worker 1 as home,
+   so the write-back landed in a copy there and the original never changed.
+   Keep such handles raw (`datadeps_arg_wrap`) so their own `memory_space`
+   answers. Test them with data owned by a worker *other than the spawner*,
+   and check the original afterwards: with owner = spawner both labels agree
+   and every version passes.

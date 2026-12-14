@@ -185,6 +185,39 @@ end
     @test Dagger.with_context(()->Array(X), proc) == fill(2f0, 4, 4)
 end
 
+@everywhere begin
+    chunkview_gpu_inc!(x) = (x .+= 1f0; nothing)
+    chunkview_gpu_dbl!(x) = (x .*= 2f0; nothing)
+    chunkview_gpu_sum(x) = sum(Array(x))
+end
+@testset "Datadeps views of a device-resident chunk ($name, hierarchical=$hier)" for (name, scope) in GPU_SCOPES, hier in (false, true)
+    # A `ChunkView` reports the memory space of the chunk it views, here a
+    # device. Overlapping device writes and a host read through views must
+    # be ordered, and the writes must land in the original device tile.
+    host = Dagger.scope(worker=1, thread=1)
+    Dagger.with_options(; scope=Dagger.UnionScope(host, scope)) do
+        D = Dagger.with_options(; scope) do
+            zeros(Blocks(4, 4), Float32, 4, 4)
+        end
+        c = fetch(only(D.chunks); raw=true)
+        @test !(Dagger.chunktype(c) <: Array)
+        local r1, r2
+        Dagger.with(Dagger.DATADEPS_HIERARCHICAL => hier) do
+            Dagger.spawn_datadeps() do
+                Dagger.@spawn scope=scope chunkview_gpu_inc!(InOut(view(c, 1:2, :)))
+                r1 = Dagger.@spawn scope=host chunkview_gpu_sum(In(view(c, 2:3, :)))
+                Dagger.@spawn scope=scope chunkview_gpu_dbl!(InOut(view(c, 2:4, :)))
+                r2 = Dagger.@spawn scope=scope chunkview_gpu_sum(In(c))
+            end
+        end
+        expected = Float32[1 1 1 1; 2 2 2 2; 0 0 0 0; 0 0 0 0]
+        @test fetch(r1) == 4f0
+        @test fetch(r2) == sum(expected)
+        @test collect(D) == expected
+        @test !(Dagger.chunktype(fetch(only(D.chunks); raw=true)) <: Array)
+    end
+end
+
 function generate_thunks()
     as = [Dagger.spawn(x->x+1, 1) for i in 1:10]
     Dagger.spawn((xs...)->[sum(xs)], as...)
