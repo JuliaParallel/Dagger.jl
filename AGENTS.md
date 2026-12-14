@@ -1380,3 +1380,11 @@ this section verbatim). Each entry is one bullet starting with `- `.
    retaining `memory_spans` as the extension fallback. Preserve its exact
    emptiness semantics: a zero-length contiguous span is still one span, but
    a strided view with an empty outer dimension has none.
+
+125. **Publishing `running` does not pin a pooled thunk for launch.** A
+     cancellation fallback can complete a running thunk before its processor
+     has registered the launch. If its DTask is then released, completion can
+     recycle its inputs and options. Build the execution spec under the same
+     scheduler lock that protects cancellation completion, or introduce an
+     explicit lifetime pin before dropping that lock; an ordinary Julia
+     reference keeps the object alive but does not prevent pool recycling.
