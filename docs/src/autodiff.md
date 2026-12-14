@@ -71,12 +71,13 @@ differences by the test suite (`test/enzyme.jl`), with multiple threads and with
 multiple worker processes, and (`test/mpi/enzyme.jl`) under MPI:
 
 - Allocation and copies (`copy`, `map`-based scaling).
-- Reductions: `sum`, `prod`, and user-specified `mapreduce` operators.
+- Reductions: `sum`, `prod`, and user-specified `mapreduce` operators;
+  `mean`, `var`, `std` and `norm`.
 - User-specified `map` functions (e.g. `map(sin, x)`, custom polynomials).
 - Broadcasting (element-wise `.*`, `.^`, etc.).
 - `GEMM` (`A * B`, `B * A`) and `GEMV` (`A * v`).
 - LU factorization, with and without pivoting (`lu(A)`, `lu(A, NoPivot())`).
-- Cholesky factorization (`cholesky`).
+- Cholesky factorization (`cholesky`, including `cholesky(Hermitian(A, :L))`).
 - QR factorization (`qr`). Note that Dagger's tiled QR may choose different
   signs for the rows of `R` than LAPACK does; both are valid factorizations.
 - Linear solves (`A \ b`) and inverses (`inv`).
@@ -118,10 +119,13 @@ solves are not, because Dagger can't yet run those on Metal tiles at all.
 - If Enzyme cannot differentiate a task's function, `value_and_gradient` throws
   a `TaskVJPError` naming that function. (Dagger never substitutes a guessed
   derivative.)
-- Values computed on the host from fetched results (rather than inside Dagger
-  tasks) are invisible to the AD tape. A scalar result is assumed to be built
-  from the region's floating-point "dead-end" task results, as Dagger's
-  reductions are.
+- Only work done inside Dagger tasks is differentiated. A scalar result must
+  be the result of one Dagger task (as `sum`, `prod`, `mapreduce`, `mean`,
+  `var`, `std` and `norm` are); arithmetic on fetched results, such as
+  `2 * sum(x)` or `sum(x) + sum(abs2, x)`, throws an `UntracedScalarError`
+  instead of returning a wrong gradient. Write it on the `DArray` instead
+  (`sum(2 .* x)`). Results that `f` computes but does not return carry no
+  derivative.
 
 ## How it works
 

@@ -19,6 +19,7 @@ using DifferentiationInterface
 @everywhere import Dagger: Pad
 
 using LinearAlgebra
+using Statistics
 using Random
 import Dagger: @stencil, Pad
 Random.seed!(1234)
@@ -137,6 +138,11 @@ end
     # Only the factor's triangle is output; the other triangle is scratch.
     fref(x) = (F = copy(x); LinearAlgebra._chol!(F, UpperTriangular); sum(UpperTriangular(F)))
     @test grad_matches_fd(x -> cholesky(x), fref, SPD, Blocks(4, 4))
+    # The lower factor, through `Hermitian` (whose `cholcopy` copies one
+    # triangle with `copytrito!`).
+    fref_l(x) = (F = copy(x); LinearAlgebra._chol!(F, LowerTriangular); sum(LowerTriangular(F)))
+    @test grad_matches_fd(x -> cholesky(Hermitian(x, :L)), fref_l, SPD, Blocks(4, 4))
+    @test grad_matches_fd(x -> cholesky(Hermitian(x, :L)), fref_l, SPD, Blocks(8, 8))
 end
 
 @testset "QR factorization" begin
@@ -252,6 +258,58 @@ end
     end
     A = rand(6, 4)
     @test grad_matches_fd(f, fref, A, Blocks(6, 4))
+end
+
+@testset "Statistics and norms" begin
+    A = rand(8, 8)
+    # Their final arithmetic runs in Dagger tasks, so it is differentiated too.
+    @test value_matches(x -> mean(x), x -> sum(x) / length(x), A, Blocks(4, 4))
+    @test grad_matches_fd(x -> mean(x), x -> sum(x) / length(x), A, Blocks(4, 4))
+    @test grad_matches_fd(x -> mean(sin, x), x -> sum(sin, x) / length(x), A, Blocks(4, 4))
+    @test grad_matches_fd(x -> mean(x; dims=1), x -> sum(sum(x; dims=1) ./ size(x, 1)),
+                          A, Blocks(4, 4))
+    vref(x) = (m = sum(x) / length(x); sum(abs2, x .- m) / (length(x) - 1))
+    @test grad_matches_fd(x -> var(x), vref, A, Blocks(4, 4))
+    @test grad_matches_fd(x -> std(x), x -> sqrt(vref(x)), A, Blocks(4, 4))
+    @test value_matches(x -> norm(x), x -> norm(x), A, Blocks(4, 4))
+    @test grad_matches_fd(x -> norm(x), x -> norm(x), A, Blocks(4, 4))
+end
+
+@testset "Only the returned result is differentiated" begin
+    A = rand(8, 8)
+    # Results the caller computes but doesn't return carry no derivative.
+    @test grad_matches_fd(x -> (y = x .* 2; wait(y); sum(x)), x -> sum(x), A, Blocks(4, 4))
+    @test grad_matches_fd(x -> (y = sin.(x); wait(y); sum(abs2, x)), x -> sum(abs2, x),
+                          A, Blocks(4, 4))
+    # A branch on another reduction picks which result is returned.
+    @test grad_matches_fd(x -> sum(x) > 0 ? sum(abs2, x) : 0.0, x -> sum(abs2, x),
+                          A, Blocks(4, 4))
+end
+
+@testset "Scalars finished on the host fail loudly" begin
+    # The tape only sees Dagger tasks; arithmetic on fetched results must raise
+    # rather than yield the gradient of some other function.
+    x = distribute(rand(8, 8), Blocks(4, 4))
+    for f in (x -> 2 * sum(x), x -> sum(x) + sum(abs2, x), x -> sum(x)^2)
+        err = try
+            value_and_gradient(f, AutoEnzyme(), x)
+            nothing
+        catch e
+            e
+        end
+        @test err !== nothing
+        @test occursin("UntracedScalarError", sprint(showerror, err))
+    end
+end
+
+@testset "Gradients are ordinary DArrays" begin
+    A = rand(8, 8)
+    Bd = distribute(rand(8, 8), Blocks(4, 4))
+    # Gradients assembled from Datadeps adjoints hold finished chunks.
+    for f in (x -> x * Bd, x -> lu(x, NoPivot()), x -> sum(abs2, x))
+        _, g = value_and_gradient(f, AutoEnzyme(), distribute(A, Blocks(4, 4)))
+        @test (wait(g); true)
+    end
 end
 
 @testset "Undifferentiable tasks fail loudly" begin

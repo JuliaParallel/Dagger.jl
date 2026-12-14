@@ -1037,10 +1037,14 @@ _is_seedable(::AbstractArray{<:AbstractFloat}) = true
 _is_seedable(_) = false
 
 # Seed the output adjoint.
-#  * Scalar result (e.g. `sum`): seed the functional *sinks* -- taped tasks
-#    with floating-point results that no other taped task consumes. (Dead ends
-#    with other results, e.g. the `Bool` of a symmetry check, carry no
-#    derivative.)
+#  * Scalar result (e.g. `sum`): seed the one functional *sink* -- a taped task
+#    whose floating-point result no other taped task consumes -- that holds the
+#    returned number (as a scalar, or as the only element of an array, which is
+#    what Dagger's full reductions produce before `collect`). The tape only sees
+#    Dagger tasks, so a scalar finished on the host (`2 * sum(x)`, or a sum of
+#    several fetched results) matches no sink. That is an error, not a guess:
+#    seeding every sink instead silently differentiated the wrong function
+#    (and also seeded results the caller never used).
 #  * Array/factorization result: seed exactly its output entries.
 function seed_outputs!(q::EnzymeTaskQueue, rt::ResolvedTape, primal)
     if primal isa Number
@@ -1048,20 +1052,49 @@ function seed_outputs!(q::EnzymeTaskQueue, rt::ResolvedTape, primal)
         for ks in rt.keys, k in ks
             push!(consumed, _basekey(k))
         end
+        matches = Tuple{Any,Any}[]
+        nsinks = 0
         for e in rt.entries
             e.mutating && continue
             k = _akey(e.task)
             (k in consumed || haskey(q.adjoints, k)) && continue
             out = _materialize(e.task)
             _is_seedable(out) || continue
-            q.adjoints[k] = _seed_like(q.seed, out)
+            nsinks += 1
+            _holds_value(out, primal) && push!(matches, (k, out))
         end
+        length(matches) == 1 || throw(UntracedScalarError(primal, nsinks, length(matches)))
+        k, out = only(matches)
+        q.adjoints[k] = _seed_like(q.seed, out)
     else
         for (c, mask) in _output_seeds(primal)
             q.adjoints[_akey(c)] = Dagger.@spawn seed_buffer(c, q.seed, mask)
         end
     end
     return
+end
+
+_holds_value(out::Number, primal) = isequal(out, primal)
+_holds_value(out::AbstractArray, primal) =
+    length(out) == 1 && isequal(only(Array(out)), primal)
+
+struct UntracedScalarError <: Exception
+    primal::Any
+    nsinks::Int
+    nmatches::Int
+end
+function Base.showerror(io::IO, e::UntracedScalarError)
+    print(io, "UntracedScalarError: cannot differentiate the returned scalar ", e.primal, ": ")
+    if e.nmatches == 0
+        print(io, "it is not the result of any Dagger task (", e.nsinks,
+              " unused floating-point task result(s) were candidates), so part of it ",
+              "was computed on the host after fetching, where the autodiff tape cannot ",
+              "see it. Do the final arithmetic on a DArray or inside a Dagger task, ",
+              "e.g. `sum(2 .* x)` instead of `2 * sum(x)`.")
+    else
+        print(io, e.nmatches, " unused Dagger task results equal it, so which one it ",
+              "came from is ambiguous.")
+    end
 end
 
 # --- Functional / dataflow path ----------------------------------------------
