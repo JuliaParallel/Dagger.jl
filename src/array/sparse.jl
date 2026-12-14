@@ -235,8 +235,16 @@ _sparse_host_side(A) = _sparse_off_host(A) ? Adapt.adapt(Array, A) : A
 LinearAlgebra.norm2(M::DSparseArray) = LinearAlgebra.norm2(M.mat)
 
 # Matrix-specific operations dispatch on the 2-D alias `DSparseMatrix`.
+#
+# Unwrap sparse operands to their inner storage so each backend can provide an
+# efficient tile kernel (SpGEMM, or sparse x dense into a dense `C`). Left
+# wrapped, a mixed sparse/dense tile product reaches the generic
+# `matmatmul!`, whose `LinearAlgebra.generic_matmatmul!` is a dense triple
+# loop of scalar `getindex` calls on the sparse tile -- each one a dynamic
+# dispatch through the untyped `mat` and a binary search. A `DSparseMatrix` `C`
+# is passed through as-is, since sparse output is updated by reassigning `mat`.
 function matmatmul!(
-    C::DSparseMatrix,
+    C,
     transA::Char,
     transB::Char,
     A::DSparseMatrix,
@@ -244,9 +252,12 @@ function matmatmul!(
     alpha,
     beta
 )
-    # Forward to sparse matmatmul!, but allow in-place update of C
     return matmatmul!(C, transA, transB, A.mat, B.mat, alpha, beta)
 end
+matmatmul!(C, transA::Char, transB::Char, A::DSparseMatrix, B, alpha, beta) =
+    matmatmul!(C, transA, transB, A.mat, B, alpha, beta)
+matmatmul!(C, transA::Char, transB::Char, A, B::DSparseMatrix, alpha, beta) =
+    matmatmul!(C, transA, transB, A, B.mat, alpha, beta)
 
 # Sparse matrix-vector multiply: `C = alpha*op(A)*B + beta*C` with a sparse
 # matrix tile `A` and dense vectors `B`/`C`. Unwrap to the inner storage so each

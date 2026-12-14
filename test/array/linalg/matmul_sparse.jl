@@ -187,3 +187,42 @@ end
     Dx = distribute(x, Blocks(500))
     @test collect(DS * Dx) ≈ S * x
 end
+
+# Mixed sparse/dense tile products must reach SparseArrays' CSC kernels. The
+# generic `matmatmul!` would call `LinearAlgebra.generic_matmatmul!`, which
+# SparseArrays does not specialize: a dense triple loop of scalar `getindex`
+# calls on the sparse tile (each boxed through the wrapper's untyped `mat`).
+@testset "Sparse x dense tile kernels" begin
+    Random.seed!(1234)
+    ap(X, t) = t == 'N' ? X : t == 'T' ? transpose(X) : adjoint(X)
+    S = sprand(ComplexF64, 12, 12, 0.3)
+    D = rand(ComplexF64, 12, 12)
+    W = Dagger.DSparseMatrix{ComplexF64}(copy(S))
+    alpha, beta = ComplexF64(2, 1), ComplexF64(3, -1)
+    @testset "$tA$tB" for tA in ('N', 'T', 'C'), tB in ('N', 'T', 'C')
+        C0 = rand(ComplexF64, 12, 12)
+        C = copy(C0)
+        Dagger.matmatmul!(C, tA, tB, W, D, alpha, beta)
+        @test C ≈ alpha * (ap(Matrix(S), tA) * ap(D, tB)) + beta * C0
+        C = copy(C0)
+        Dagger.matmatmul!(C, tA, tB, D, W, alpha, beta)
+        @test C ≈ alpha * (ap(D, tA) * ap(Matrix(S), tB)) + beta * C0
+    end
+
+    # A scalar path would allocate once per inner-product term (~10^6 here).
+    big = Dagger.DSparseMatrix{Float64}(sprand(Float64, 1000, 200, 1e-2))
+    B = rand(200, 50)
+    C = zeros(1000, 50)
+    tile_allocs(C, big, B) = @allocations Dagger.matmatmul!(C, 'N', 'N', big, B, 1.0, 0.0)
+    tile_allocs(C, big, B)
+    @test tile_allocs(C, big, B) < 50
+    @test C ≈ big.mat * B
+
+    # End to end, with operands already tiled compatibly.
+    S = sprand(Float64, 256, 256, 1e-2)
+    D = rand(256, 64)
+    DS = distribute(S, Blocks(64, 64))
+    DD = distribute(D, Blocks(64, 64))
+    @test collect(DS * DD) ≈ S * D
+    @test collect(distribute(Matrix(D'), Blocks(64, 64)) * DS) ≈ D' * S
+end

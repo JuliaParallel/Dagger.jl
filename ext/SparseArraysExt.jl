@@ -225,6 +225,24 @@ function Dagger.matmatmul!(
     return C
 end
 
+# Sparse x dense and dense x sparse tile kernels into a dense `C`. Without these
+# the generic `matmatmul!` calls `LinearAlgebra.generic_matmatmul!`, which
+# SparseArrays does not specialize: it is a dense triple loop of scalar
+# `getindex` calls on the CSC tile (0.43 s vs 0.3 ms for a 4096x256 tile at
+# 0.1% density times 256x64). `mul!` dispatches to SparseArrays' CSC kernels,
+# including for transposed and adjoint operands. Restricted to CPU `Matrix`
+# tiles, as the dense BLAS method in `array/mul.jl` is.
+function Dagger.matmatmul!(C::Matrix, transA::Char, transB::Char,
+                           A::SparseMatrixCSC, B::Matrix, alpha, beta)
+    LinearAlgebra.mul!(C, _apply_trans(A, transA), _apply_trans(B, transB), alpha, beta)
+    return C
+end
+function Dagger.matmatmul!(C::Matrix, transA::Char, transB::Char,
+                           A::Matrix, B::SparseMatrixCSC, alpha, beta)
+    LinearAlgebra.mul!(C, _apply_trans(A, transA), _apply_trans(B, transB), alpha, beta)
+    return C
+end
+
 # Sparse matrix-vector multiply tile kernel: `C = alpha*op(A)*B + beta*C` with a
 # `SparseMatrixCSC` `A` and dense vectors `B`/`C`. SparseArrays provides an
 # efficient 5-arg `mul!` (SpMV) into a dense output, including for transposed and
