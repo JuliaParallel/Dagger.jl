@@ -198,25 +198,39 @@ _extrema_outer(x::Extrema, y::Extrema) =
 _mapped_type(f, ::typeof(_extrema_inner), ::Type{T}) where T =
     Extrema{Base._return_type(f, Tuple{T})}
 
-# Built from `sum`, so these run wherever `sum` does (GPU partitions included)
+# Built from `sum`, so these run wherever `sum` does (GPU partitions included).
+# Their final scaling runs in Dagger tasks, on the reduction's (lazy) result,
+# rather than on the host after fetching it, so it is part of the task graph:
+# autodiff (EnzymeExt) can only differentiate what happens inside tasks.
+_lazy_dims(dims::Union{Nothing,Colon}) = nothing
+_lazy_dims(dims::Int) = (dims,)
+_lazy_dims(dims) = Tuple(dims)
+_sum_lazy(f, x::DArray, dims) =
+    _to_darray(MapReduce(f, sum, Base.add_sum, x, _lazy_dims(dims), Base._InitialValue()))
+_scalar_or_array(r::DArray, dims) = dims isa Union{Nothing,Colon} ? only(collect(r)) : r
+
 mean(x::DArray; dims=nothing) = mean(identity, x; dims)
 function mean(f::Function, x::DArray; dims=nothing)
     n = dims isa Union{Nothing,Colon} ? length(x) : prod(d->size(x, d), dims)
-    return map(s->s / n, sum(f, x; dims))
+    return _scalar_or_array(map(s->s / n, _sum_lazy(f, x, dims)), dims)
 end
 
-var(x::DArray; dims=nothing) = var(identity, x; dims)
-function var(f::Function, x::DArray; dims=nothing)
+_var_lazy(f, x::DArray, dims) = begin
     n = dims isa Union{Nothing,Colon} ? length(x) : prod(d->size(x, d), dims)
     m = mean(f, x; dims)
-    # A scalar mean needs no temporary; per-slice means broadcast against `x`
-    ss = dims isa Union{Nothing,Colon} ? sum(y->abs2(f(y) - m), x) : sum(abs2, f.(x) .- m; dims)
-    return map(s->s / (n - 1), ss)
+    # A scalar mean needs no temporary; per-slice means broadcast against `x`.
+    # (A host scalar `m` is invisible to autodiff, but the derivative of the
+    # sum of squared deviations with respect to the mean is zero.)
+    ss = dims isa Union{Nothing,Colon} ? _sum_lazy(y->abs2(f(y) - m), x, dims) :
+                                         sum(abs2, f.(x) .- m; dims)
+    map(s->s / (n - 1), ss)
 end
+var(x::DArray; dims=nothing) = var(identity, x; dims)
+var(f::Function, x::DArray; dims=nothing) = _scalar_or_array(_var_lazy(f, x, dims), dims)
 
 std(x::DArray; dims=nothing) = std(identity, x; dims)
 std(f::Function, x::DArray; dims=nothing) =
-    map(sqrt, var(f, x; dims))
+    _scalar_or_array(map(sqrt, _var_lazy(f, x, dims)), dims)
 
 #### Accumulate
 

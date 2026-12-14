@@ -1,9 +1,11 @@
 function LinearAlgebra.norm2(A::DArray{T,N}) where {T,N}
     Ac = A.chunks
     norms = [Dagger.@spawn mapreduce(LinearAlgebra.norm_sqr, +, chunk) for chunk in Ac]::Array{DTask,N}
-    zeroRT = zero(real(T))
-    return sqrt(sum(map(norm->fetch(norm)::real(T), norms); init=zeroRT))
+    # Combine in a task rather than on the host, so the whole norm is part of
+    # the task graph (autodiff can only differentiate what runs in tasks).
+    return fetch(Dagger.@spawn _sqrt_sum(real(T), norms...))::real(T)
 end
+_sqrt_sum(::Type{RT}, xs...) where RT = sqrt(sum(xs; init=zero(RT)))
 
 function _diag_chunk!(Bpart, Brange, Apart, row, col)
     Ainds = range(LinearIndices(Apart)[row, col]; step=size(Apart, 1)+1, length=length(Brange))
