@@ -78,6 +78,16 @@ function stage_broadcast_arg(::Context, x::SubArray{T,N,<:DArray}) where {T,N}
     return DArray(T, domain(x), dc, reshape(cs, map(i -> size(cs, i), kept)), part)
 end
 
+# The partitioning to stage a broadcast operand with. An operand with fewer
+# dimensions than the result (a vector added to each column of a matrix) is
+# split along the result's leading dimensions only, so the result's
+# partitioning describes it only when the dimension counts agree. Otherwise,
+# describe the operand by the splits it is staged with: each split vector holds
+# cumulative block ends starting from index 1, so its first entry is the
+# block size along that dimension.
+broadcast_arg_partitioning(part::AbstractBlocks{N}, splits::Tuple) where N =
+    length(splits) == N ? part : Blocks(map(first, splits)...)
+
 function stage(ctx::Context, node::BCast{B,T,N,D}) where {B,T,N,D}
     bc = Broadcast.flatten(node.bcasted)
     args = bc.args
@@ -115,7 +125,7 @@ function stage(ctx::Context, node::BCast{B,T,N,D}) where {B,T,N,D}
                 end
             end |> Tuple
             dmn = DomainBlocks(ntuple(_->1, length(s)), splits)
-            stage(ctx, Distribute(dmn, part, arg, nothing)).chunks
+            stage(ctx, Distribute(dmn, broadcast_arg_partitioning(part, splits), arg, nothing)).chunks
         else
             arg
         end

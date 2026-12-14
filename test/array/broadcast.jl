@@ -22,6 +22,38 @@ Dagger.allowscalar!(false)
         @test collect(E) == fill(2.0, 10, 10)
     end
 
+    @testset "Mixed dimensions with mismatched blocking" begin
+        # A lower-dimensional operand whose blocks do not line up with the
+        # result's is re-blocked to the result's splits. That re-blocking was
+        # given the result's (higher-dimensional) partitioning and threw a
+        # `MethodError` constructing the operand's `DArray`. Nonuniform values
+        # check that every element lands in the right place.
+        a = reshape(collect(1.0:120.0), 10, 12)
+        v = collect(1.0:10.0)
+        r = collect(1.0:12.0)'
+        A = distribute(a, Blocks(4, 5))
+        for vpart in (Blocks(3), Blocks(10), Blocks(7))
+            V = distribute(v, vpart)
+            @test collect(A .+ V) == a .+ v
+            @test collect(V .+ A) == v .+ a
+            @test collect(A .* V .+ 1) == a .* v .+ 1
+            # A plain `Vector` operand is distributed with the same splits.
+            @test collect(A .+ v) == a .+ v
+
+            dest = distribute(zeros(10, 12), Blocks(5, 6))
+            dest .= A .+ V
+            @test collect(dest) == a .+ v
+        end
+        R = distribute(r, Blocks(1, 7))
+        @test collect(A .+ R) == a .+ r
+        @test collect(A .+ distribute(v, Blocks(3)) .+ R) == a .+ v .+ r
+
+        a3 = reshape(collect(1.0:(6 * 5 * 4)), 6, 5, 4)
+        A3 = distribute(a3, Blocks(4, 2, 3))
+        @test collect(A3 .+ distribute(a[1:6, 1:5], Blocks(5, 5))) == a3 .+ a[1:6, 1:5]
+        @test collect(A3 .- distribute(v[1:6], Blocks(5))) == a3 .- v[1:6]
+    end
+
     @testset "Distributed view operands" begin
         # Nonuniform values expose misplaced slices; offset ranges cross tile
         # boundaries in the second layout. Keep scalar indexing disabled.
