@@ -508,9 +508,20 @@ const DEVICES = Dict{Int, ZeDevice}()
 const DRIVERS = Dict{Int, ZeDriver}()
 const CONTEXTS = IdDict{ZeDriver, ZeContext}()
 
+# Use oneAPI.jl's own context for each driver rather than a private one, so
+# that arrays allocated inside and outside Dagger share a context. oneAPI.jl
+# keys each task's queue by `(context, device)`, and Level Zero events can be
+# waited on only within their own context. With a private context, a caller's
+# queue for a Dagger-allocated array is not its queue for its own arrays, and
+# Dagger's work cannot be ordered before it with events.
 function _get_context(driver::ZeDriver)
     return get!(CONTEXTS, driver) do
-        ZeContext(driver)
+        # `context()` reads the calling task's driver selection, so ask from a
+        # fresh task rather than changing this one's
+        fetch(Threads.@spawn begin
+            driver!(driver)
+            context()
+        end)
     end
 end
 
