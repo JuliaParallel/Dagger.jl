@@ -18,6 +18,7 @@ else
 end
 import oneAPI: ZeDevice, ZeDriver, ZeContext, oneArray, oneAPIBackend
 import oneAPI: driver, driver!, device, device!, context, context!
+const oneL0 = oneAPI.oneL0
 #import oneAPI: CUBLAS, CUSOLVER
 
 # oneArrayDeviceProc is defined in Dagger so IntelSparseArraysExt can dispatch
@@ -98,10 +99,23 @@ function to_device(proc::oneArrayDeviceProc)
     return DEVICES[proc.device_id]
 end
 
-function with_context!(device_id::Integer)
+function _set_context!(device_id::Integer)
     driver!(DRIVERS[device_id])
     device!(DEVICES[device_id])
     context!(_get_context(DRIVERS[device_id]))
+end
+# Entering a device's context also orders the calling task's queue for that
+# device after the work Dagger tasks have submitted to it (see "Queue
+# ordering" below), so that whatever the caller does next on the device
+# (a copy to the host, a copy to another device, a `synchronize`) sees that
+# work. This appends a wait to the queue; it does not block the host.
+function with_context!(device_id::Integer)
+    _set_context!(device_id)
+    if ORDERED_QUEUES
+        st = device_order(device_id)
+        order_stream!(st, oneAPI.global_stream(st.ctx, st.dev))
+    end
+    return
 end
 function with_context!(proc::oneArrayDeviceProc)
     @assert Dagger.root_worker_id(proc) == myid()
@@ -129,6 +143,27 @@ function with_context(f, x)
     end
 end
 
+# Like `with_context`, without ordering the caller's queue after Dagger's work.
+# For work that only writes memory it just allocated (uploads): such a write
+# has no hazard with Dagger's queued kernels, and the uploads synchronize their
+# own queue, which would otherwise wait for every kernel queued on the device.
+function with_context_unordered(f, device_id::Integer)
+    old_drv = driver()
+    old_dev = device()
+    old_ctx = context()
+
+    _set_context!(device_id)
+    try
+        f()
+    finally
+        driver!(old_drv)
+        device!(old_dev)
+        context!(old_ctx)
+    end
+end
+with_context_unordered(f, proc::oneArrayDeviceProc) =
+    with_context_unordered(f, proc.device_id)
+
 function _ensure_device(x::oneArray, device_id::Int)
     dev = DEVICES[device_id]
     if oneAPI.device(x) === dev
@@ -141,7 +176,8 @@ function _ensure_device(x::oneArray, device_id::Int)
     with_context(src_dev_id) do
         oneAPI.synchronize()
     end
-    return with_context(device_id) do
+    # The source's queues were drained above
+    return with_context_unordered(device_id) do
         arr = similar(x)
         copyto!(arr, x)  # direct DtoD within shared context
         oneAPI.synchronize()
@@ -160,6 +196,317 @@ function sync_with_context(x::Union{Dagger.Processor,Dagger.MemorySpace})
     else
         # Do nothing, as we have received our value over a serialization
         # boundary, which should synchronize for us
+    end
+end
+
+## Queue ordering
+#
+# oneAPI.jl (2.9) submits all of a Julia task's GPU work -- kernels, copies,
+# fills -- to a queue that belongs to that task: an in-order immediate command
+# list, kept in the task's task-local storage under `(:oneStream, ctx, dev)`.
+# Queues of different tasks run concurrently, and nothing orders one task's
+# copy after another task's kernel: a device-to-host `copyto!` waits only for
+# the *calling* task's queue. `execute!` runs each Dagger task on a fresh Julia
+# task, so before this, every Dagger task's kernels went to a throwaway queue
+# that nothing ever waited on, and host reads (`fetch`, `collect`,
+# `gpu_synchronize` + `Array`) could see a tile before its kernel finished.
+#
+# Instead, Dagger owns a set of queues per device ("slots"). A Dagger task
+# leases one for its duration and installs it as its task's queue, so the
+# task's kernels go to a long-lived queue. Slots are leased exclusively, because
+# Level Zero command lists must not be appended to from two threads at once;
+# with the default (full) task occupancy there is usually one slot per device,
+# and consecutive tasks are ordered simply by sharing it. When a task finishes,
+# it appends a signal of a fresh event to its slot (it does not wait for its
+# work). Any other queue that must see Dagger's work -- another slot, or the
+# queue of a task that enters the device's context through `with_context!` to
+# read data -- appends a wait on each slot's latest unsignaled event. That is the
+# same ordering CUDAExt gets from its single per-device stream: work is
+# ordered after all of Dagger's earlier work on the device, never after a host
+# synchronization.
+#
+# Event lifetime: an event may be destroyed only once it has signaled *and*
+# every queue that waits on it has passed that wait. A queue that appends a
+# wait therefore also appends a signal of its own event, which holds the
+# waited-on events (`keep`) until it signals. A slot's end event likewise holds
+# its predecessor until it signals, and the oneMKL command list it submitted.
+#
+# Other oneAPI.jl versions keep their queues differently (2.11 batches
+# submissions and tracks buffer ownership itself), so this is only enabled for
+# the layout it was written against; otherwise `execute!` falls back to
+# synchronizing the task's queue before returning, which is correct but not
+# asynchronous.
+const ORDERED_QUEUES = isdefined(oneAPI, :global_stream) &&
+                       isdefined(oneAPI, :create_stream) &&
+                       isdefined(oneAPI, :oneStream) &&
+                       hasfield(oneAPI.oneStream, :list) &&
+                       hasfield(oneAPI.oneStream, :queue) &&
+                       hasfield(oneAPI.oneStream, :mkl_dirty) &&
+                       !hasfield(oneAPI.oneStream, :batch)
+const StreamT = ORDERED_QUEUES ? oneAPI.oneStream : Any
+
+const EVENT_POOL_SIZE = 256
+
+# A Level Zero event pool, destroyed when its last event is (and it is no longer
+# the pool new events come from). No finalizer of its own: Julia does not order
+# finalizers, and a pool must outlive its events.
+mutable struct OrderEventPool
+    const handle::oneL0.ze_event_pool_handle_t
+    @atomic live::Int
+end
+function OrderEventPool(ctx::ZeContext)
+    desc = Ref(oneL0.ze_event_pool_desc_t(;
+        flags=oneL0.ZE_EVENT_POOL_FLAG_HOST_VISIBLE, count=EVENT_POOL_SIZE))
+    handle = Ref{oneL0.ze_event_pool_handle_t}()
+    oneL0.zeEventPoolCreate(ctx, desc, 0, C_NULL, handle)
+    return OrderEventPool(handle[], 1)
+end
+function release_pool!(pool::OrderEventPool)
+    if (@atomic pool.live -= 1) == 0
+        oneL0.unchecked_zeEventPoolDestroy(pool.handle)
+    end
+    return
+end
+
+mutable struct OrderEvent
+    const handle::oneL0.ze_event_handle_t
+    const pool::OrderEventPool
+    # Objects the device may still use until this event signals; emptied then
+    const keep::Vector{Any}
+    done::Bool
+end
+# Finalizer-safe: no locks, no yields (lesson 71)
+function destroy_event!(ev::OrderEvent)
+    oneL0.unchecked_zeEventDestroy(ev.handle)
+    release_pool!(ev.pool)
+    return
+end
+
+# Caller holds the device's order lock
+function isdone!(ev::OrderEvent)
+    ev.done && return true
+    res = oneL0.unchecked_zeEventQueryStatus(ev.handle)
+    if res == oneL0.RESULT_NOT_READY
+        return false
+    elseif res == oneL0.RESULT_SUCCESS
+        ev.done = true
+        empty!(ev.keep)
+        return true
+    end
+    throw(oneL0.ZeError(res))
+end
+
+mutable struct QueueSlot
+    const stream::StreamT
+    # The latest event appended to `stream` (by a finishing task), if any
+    last::Union{Nothing,OrderEvent}
+end
+
+mutable struct DeviceOrder
+    const lock::ReentrantLock
+    const ctx::ZeContext
+    const dev::ZeDevice
+    const slots::Vector{QueueSlot}
+    const free::Vector{QueueSlot}
+    # Signals appended after waits, kept until they signal (see `keep`)
+    const waits::Vector{OrderEvent}
+    pool::OrderEventPool
+    pool_next::Int
+    const pending::Vector{OrderEvent}
+    const handles::Vector{oneL0.ze_event_handle_t}
+end
+DeviceOrder(ctx::ZeContext, dev::ZeDevice) =
+    DeviceOrder(ReentrantLock(), ctx, dev, QueueSlot[], QueueSlot[], OrderEvent[],
+                OrderEventPool(ctx), 1, OrderEvent[], oneL0.ze_event_handle_t[])
+
+const DEVICE_ORDERS = Dict{Int,DeviceOrder}()
+const DEVICE_ORDERS_LOCK = ReentrantLock()
+function device_order(device_id::Integer)
+    @lock DEVICE_ORDERS_LOCK begin
+        st = get(DEVICE_ORDERS, device_id, nothing)
+        if st === nothing
+            st = DeviceOrder(_get_context(DRIVERS[device_id]), DEVICES[device_id])
+            DEVICE_ORDERS[device_id] = st
+        end
+        return st::DeviceOrder
+    end
+end
+
+# Caller holds `st.lock`
+function new_event!(st::DeviceOrder)
+    if st.pool_next > EVENT_POOL_SIZE
+        old = st.pool
+        st.pool = OrderEventPool(st.ctx)
+        st.pool_next = 1
+        release_pool!(old)
+    end
+    pool = st.pool
+    desc = Ref(oneL0.ze_event_desc_t(; index=st.pool_next - 1,
+                                     signal=oneL0.ZE_EVENT_SCOPE_FLAG_HOST,
+                                     wait=oneL0.ZE_EVENT_SCOPE_FLAG_HOST))
+    handle = Ref{oneL0.ze_event_handle_t}()
+    oneL0.zeEventCreate(pool.handle, desc, handle)
+    st.pool_next += 1
+    @atomic pool.live += 1
+    ev = OrderEvent(handle[], pool, Any[], false)
+    finalizer(destroy_event!, ev)
+    return ev
+end
+
+# Collect into `st.pending` the latest unsignaled event of every slot other
+# than `exclude`'s, and drop the wait records that have signaled. Caller holds
+# `st.lock`.
+function collect_pending!(st::DeviceOrder, exclude)
+    pending = st.pending
+    empty!(pending)
+    for slot in st.slots
+        slot.stream === exclude && continue
+        ev = slot.last
+        ev === nothing && continue
+        if isdone!(ev)
+            slot.last = nothing
+        else
+            push!(pending, ev)
+        end
+    end
+    waits = st.waits
+    i = 1
+    while i <= length(waits)
+        if isdone!(waits[i])
+            waits[i] = waits[end]
+            pop!(waits)
+        else
+            i += 1
+        end
+    end
+    return pending
+end
+
+# Make `stream` (owned by the calling task) wait on the device for every
+# Dagger task's work submitted to `st`'s device so far, except work on
+# `stream` itself. Does not block the host.
+function order_stream!(st::DeviceOrder, stream::StreamT)
+    @lock st.lock begin
+        pending = collect_pending!(st, stream)
+        isempty(pending) && return
+        handles = st.handles
+        resize!(handles, length(pending))
+        for i in eachindex(pending)
+            handles[i] = pending[i].handle
+        end
+        ev = new_event!(st)
+        append!(ev.keep, pending)
+        oneL0.zeCommandListAppendWaitOnEvents(stream.list, length(handles), handles)
+        oneL0.zeCommandListAppendSignalEvent(stream.list, ev.handle)
+        push!(st.waits, ev)
+        empty!(pending)
+    end
+    return
+end
+
+function has_pending(st::DeviceOrder)
+    @lock st.lock begin
+        pending = collect_pending!(st, nothing)
+        result = !isempty(pending)
+        empty!(pending)
+        return result
+    end
+end
+
+function acquire_slot!(st::DeviceOrder)
+    @lock st.lock begin
+        isempty(st.free) || return pop!(st.free)
+    end
+    # Not via `global_stream`: that would cache the stream in this task's
+    # storage, under a key we set ourselves anyway
+    slot = QueueSlot(oneAPI.create_stream(st.ctx, st.dev), nothing)
+    @lock st.lock push!(st.slots, slot)
+    return slot
+end
+function release_slot!(st::DeviceOrder, slot::QueueSlot)
+    @lock st.lock push!(st.free, slot)
+    return
+end
+
+# Mark the end of a task's work on its slot, without waiting for it. Called by
+# the slot's leaseholder.
+function record_end!(st::DeviceOrder, slot::QueueSlot)
+    stream = slot.stream
+    @lock st.lock begin
+        ev = new_event!(st)
+        old = slot.last
+        if old !== nothing && !isdone!(old)
+            # Holds `old`'s own `keep` until we know the slot passed it
+            push!(ev.keep, old)
+        end
+        queue = stream.queue
+        if stream.mkl_dirty && queue !== nothing
+            # oneMKL work runs on the stream's companion command queue, which
+            # the list does not wait for on its own (oneAPI.jl only drains it
+            # from the host, at the next Julia-side submission). Signal an
+            # event from the queue and make the list wait for it.
+            mkl_ev = new_event!(st)
+            cmds = oneL0.ZeCommandList(stream.ctx, stream.dev, queue.ordinal) do list
+                oneL0.zeCommandListAppendSignalEvent(list, mkl_ev.handle)
+            end
+            oneL0.execute!(queue, [cmds])
+            handles = st.handles
+            resize!(handles, 1)
+            handles[1] = mkl_ev.handle
+            oneL0.zeCommandListAppendWaitOnEvents(stream.list, 1, handles)
+            stream.mkl_dirty = false
+            push!(ev.keep, mkl_ev)
+            push!(ev.keep, cmds)
+        end
+        oneL0.zeCommandListAppendSignalEvent(stream.list, ev.handle)
+        slot.last = ev
+    end
+    return
+end
+
+# Run a Dagger task's function on a leased slot of `proc`'s device
+function run_ordered(proc::oneArrayDeviceProc, @nospecialize(f), @nospecialize(args), @nospecialize(kwargs))
+    if !ORDERED_QUEUES
+        with_context!(proc)
+        result = Base.@invokelatest f(args...; kwargs...)
+        oneAPI.synchronize()
+        return result
+    end
+    @assert Dagger.root_worker_id(proc) == myid()
+    st = device_order(proc.device_id)
+    _set_context!(proc.device_id)
+    slot = acquire_slot!(st)
+    try
+        task_local_storage((:oneStream, st.ctx, st.dev), slot.stream)
+        order_stream!(st, slot.stream)
+        return Base.@invokelatest f(args...; kwargs...)
+    finally
+        try
+            record_end!(st, slot)
+        finally
+            release_slot!(st, slot)
+        end
+    end
+end
+
+# Order the calling task's queue for each device after Dagger's work there
+# (see `Dagger.gpu_order_caller`). Only touches devices with unsignaled work,
+# so a caller that never used a device does not get a queue for it.
+function Dagger.gpu_order_caller(::Val{:oneAPI})
+    ORDERED_QUEUES || return
+    @lock DEVICE_ORDERS_LOCK begin
+        for st in values(DEVICE_ORDERS)
+            has_pending(st) || continue
+            order_stream!(st, oneAPI.global_stream(st.ctx, st.dev))
+        end
+    end
+    return
+end
+
+# Host-blocking: wait for all of Dagger's work on a device so far
+function sync_device(device_id::Integer)
+    with_context(device_id) do
+        oneAPI.synchronize()
     end
 end
 
@@ -219,7 +566,7 @@ end
 
 # Out-of-place HtoD
 function Dagger.move(from_proc::CPUProc, to_proc::oneArrayDeviceProc, x)
-    with_context(to_proc) do
+    with_context_unordered(to_proc) do
         if x isa DenseArray && isbitstype(eltype(x))
             Dagger.pin_buffer!(:oneAPI, x)
         end
@@ -237,7 +584,7 @@ function Dagger.move(from_proc::CPUProc, to_proc::oneArrayDeviceProc, x::Chunk)
     # Datadeps rebuilding a view of a host array on a GPU passes the parent
     # it already moved there. Treating that as host memory throws.
     cpu_data isa oneArray && return Dagger.move(from_proc, to_proc, cpu_data)
-    with_context(to_proc) do
+    with_context_unordered(to_proc) do
         if cpu_data isa DenseArray && isbitstype(eltype(cpu_data))
             Dagger.pin_buffer!(:oneAPI, cpu_data)
         end
@@ -281,10 +628,9 @@ end
 # Out-of-place DtoD
 function Dagger.move(from_proc::oneArrayDeviceProc, to_proc::oneArrayDeviceProc, x::Dagger.Chunk{T}) where T<:oneArray
     if from_proc == to_proc
-        # Same process and GPU, no change
-        arr = unwrap(x)
-        with_context(oneAPI.synchronize, from_proc)
-        return arr
+        # Same process and GPU, no change. The consumer runs on one of Dagger's
+        # queues for this device, which are ordered after the producer.
+        return unwrap(x)
     elseif Dagger.root_worker_id(from_proc) == Dagger.root_worker_id(to_proc)
         # Same process but different GPUs, rehome to target device
         from_arr = unwrap(x)
@@ -297,7 +643,7 @@ function Dagger.move(from_proc::oneArrayDeviceProc, to_proc::oneArrayDeviceProc,
                 Dagger.pinned_host_array(unwrap(x))
             end
         end
-        return with_context(to_proc) do
+        return with_context_unordered(to_proc) do
             Dagger.pin_buffer!(:oneAPI, host_copy)
             return oneArray(host_copy)
         end
@@ -306,7 +652,6 @@ end
 
 function Dagger.move(from_proc::oneArrayDeviceProc, to_proc::oneArrayDeviceProc, x::oneArray)
     if from_proc == to_proc
-        with_context(oneAPI.synchronize, from_proc)
         return x
     elseif Dagger.root_worker_id(from_proc) == Dagger.root_worker_id(to_proc)
         return _ensure_device(x, to_proc.device_id)
@@ -314,7 +659,7 @@ function Dagger.move(from_proc::oneArrayDeviceProc, to_proc::oneArrayDeviceProc,
         host_copy = with_context(from_proc) do
             return Dagger.pinned_host_array(x)
         end
-        return with_context(to_proc) do
+        return with_context_unordered(to_proc) do
             Dagger.pin_buffer!(:oneAPI, host_copy)
             return oneArray(host_copy)
         end
@@ -350,10 +695,9 @@ function Dagger.execute!(proc::oneArrayDeviceProc, f, args...; kwargs...)
     tls = Dagger.get_tls()
     task = Threads.@spawn begin
         Dagger.set_tls!(tls)
-        with_context!(proc)
-        result = Base.@invokelatest f(args...; kwargs...)
-        # N.B. Synchronization must be done when accessing result or args
-        return result
+        # N.B. Returns without waiting for the task's GPU work; readers order
+        # themselves after it (see "Queue ordering")
+        run_ordered(proc, f, args, kwargs)
     end
 
     try
@@ -452,8 +796,10 @@ function mpi_gpu_direct_enabled()
     return v
 end
 Dagger.mpi_device_direct(x::oneAPI.oneStridedArray) = mpi_gpu_direct_enabled()
-Dagger.mpi_device_sync(x::oneArray) = oneAPI.synchronize()
-Dagger.mpi_device_sync(::IntelVRAMMemorySpace) = oneAPI.synchronize()
+# MPI reads the buffer outside of any queue, so wait on the host for Dagger's
+# work on the device (the calling task's own queue alone does not hold it)
+Dagger.mpi_device_sync(x::oneArray) = sync_device(_device_id(x))
+Dagger.mpi_device_sync(space::IntelVRAMMemorySpace) = sync_device(space.device_id)
 
 # Level Zero export/import primitives. Stage into a dedicated device allocation
 # so an imported mapping does not depend on the original array's lifetime.
@@ -463,7 +809,6 @@ Dagger.mpi_device_sync(::IntelVRAMMemorySpace) = oneAPI.synchronize()
 # the transport supports descriptor passing; DAGGER_IPC cannot make this safe.
 Dagger.ipc_eligible(::IntelVRAMMemorySpace, ::IntelVRAMMemorySpace) = false
 
-const oneL0 = oneAPI.oneL0
 
 struct ZeIpcInfo{T,N}
     handle::oneL0.ze_ipc_mem_handle_t
