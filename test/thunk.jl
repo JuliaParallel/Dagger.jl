@@ -268,7 +268,79 @@ end
             else
                 @test_logs (:warn, Regex("^Cancelled Dagger task $(Int(t.uid)) \\(`cancel!`\\)\$")) Dagger.cancel!(t; force=true)
             end
+            # ...and the interrupt arrives (it used to in about 1 of 4 trials)
+            @test timedwait(() -> isready(interrupted), 10) == :ok
         end
+    end
+    @testset "a forced cancellation interrupts a running task ($where)" for where in (:local, :remote)
+        wid = where === :local ? 1 : (1 in workers() ? 0 : first(workers()))
+        if wid == 0
+            @test_skip "needs a worker other than worker 1"
+        else
+            # Repeated: a cross-thread `throwto` used to land only sometimes
+            for _ in 1:8
+                started = RemoteChannel(() -> Channel{Bool}(1))
+                interrupted = RemoteChannel(() -> Channel{Bool}(1))
+                t = Dagger.@spawn scope=Dagger.scope(worker=wid, thread=1) sleep_until_interrupted(started, interrupted, 30)
+                @test take!(started)
+                @test_logs (:warn, Regex("^Cancelled Dagger task $(Int(t.uid)) \\(`cancel!`\\)\$")) Dagger.cancel!(t; force=true)
+                @test is_interrupted(t)
+                @test timedwait(() -> isready(interrupted), 10) == :ok
+            end
+        end
+    end
+    @testset "forced interrupt delivery" begin
+        # A Julia task blocked on `ev` until interrupted; returns how it ended
+        function blocked_task(ev; sticky::Bool)
+            t = Task() do
+                try
+                    wait(ev)
+                    return :woken
+                catch err
+                    err isa InterruptException || rethrow()
+                    return :interrupted
+                end
+            end
+            if sticky
+                Dagger.set_task_tid!(t, Threads.threadid())
+            else
+                Dagger.set_task_migratable!(t)
+            end
+            schedule(t)
+            yield()
+            return t
+        end
+        for sticky in (true, false)
+            # While its function runs, a blocked task is interrupted
+            ev = Base.Event()
+            t = blocked_task(ev; sticky)
+            token = Dagger.CancelToken()
+            Dagger.enter_interruptible!(token)
+            Dagger.interrupt_task!(t, token)
+            @test timedwait(() -> istaskdone(t), 10) == :ok
+            @test fetch(t) === :interrupted
+
+            # Once its function has returned, the Julia task (a pooled one runs
+            # other Dagger tasks next) is left alone
+            ev = Base.Event()
+            t = blocked_task(ev; sticky)
+            token = Dagger.CancelToken()
+            Dagger.enter_interruptible!(token)
+            Dagger.leave_interruptible!(token)
+            Dagger.interrupt_task!(t, token)
+            @test timedwait(() -> istaskdone(t), 1) == :timed_out
+            notify(ev)
+            @test fetch(t) === :woken
+        end
+        # Before its function starts, the function never starts
+        ev = Base.Event()
+        t = blocked_task(ev; sticky=true)
+        token = Dagger.CancelToken()
+        Dagger.interrupt_task!(t, token)
+        @test timedwait(() -> (@atomic token.phase) == Dagger.PHASE_INTERRUPTED, 10) == :ok
+        @test_throws InterruptException Dagger.enter_interruptible!(token)
+        notify(ev)
+        @test fetch(t) === :woken
     end
     @testset "cancelling a batch of tasks" begin
         # (Finished before the gated tasks start: the scheduler may queue an

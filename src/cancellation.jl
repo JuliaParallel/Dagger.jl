@@ -6,6 +6,10 @@ mutable struct CancelToken
     # Lazily created on first `wait` — most tokens are never waited on, and a
     # `Base.Event` costs ~5 allocations (Event + condition + lock chain)
     @atomic event::Union{Base.Event,Nothing}
+    # For the Dagger task owning this token, whether its function has started,
+    # is running, or has returned: where a forced cancellation may interrupt it
+    # (see `interrupt_task!`)
+    @atomic phase::UInt8
 end
 # N.B. `graceful` starts `true`: an as-yet-uncancelled token is considered
 # graceful, and `cancel!(; graceful=true)` (the default, e.g. the cleanup
@@ -14,7 +18,118 @@ end
 # If this started `false`, every cancellation (including normal task-completion
 # cleanup) would be seen as forced by `is_cancelled(; must_force=true)`,
 # interrupting streaming drain threads mid-flight and dropping buffered values.
-CancelToken() = CancelToken(false, true, nothing)
+CancelToken() = CancelToken(false, true, nothing, PHASE_BEFORE)
+
+# `CancelToken.phase` values
+const PHASE_BEFORE = 0x00       # the task's function has not started yet
+const PHASE_RUNNING = 0x01      # its function is running
+const PHASE_AFTER = 0x02        # its function has returned or thrown
+const PHASE_INTERRUPTED = 0x03  # a forced cancellation came before its function started
+
+"""
+    enter_interruptible!(token::CancelToken)
+
+Called by a Dagger task right before it calls its function: from here on, a
+forced cancellation interrupts the task (see `interrupt_task!`). Throws an
+`InterruptException` instead if a forced cancellation came first.
+"""
+function enter_interruptible!(token::CancelToken)
+    _, ok = @atomicreplace token.phase PHASE_BEFORE => PHASE_RUNNING
+    ok || throw(InterruptException())
+    return
+end
+
+"""
+    leave_interruptible!(token::CancelToken)
+
+Called by a Dagger task right after its function returned or threw: a forced
+cancellation no longer interrupts it. The task's own cleanup, and whatever its
+Julia task runs next (pooled Julia tasks run one Dagger task after another),
+must never receive an `InterruptException` meant for its function.
+"""
+function leave_interruptible!(token::CancelToken)
+    @atomic token.phase = PHASE_AFTER
+    return
+end
+
+"""
+    interrupt_task!(task::Task, token::CancelToken)
+
+Throws an `InterruptException` into the function of the Dagger task owning
+`token`, which runs on the Julia task `task`, for `cancel!(...; force=true)`.
+Returns at once; the interrupt is delivered asynchronously:
+
+- before the function starts: it never starts (`enter_interruptible!` throws)
+- while the function runs: at its next yield point (`sleep`, `wait`, `fetch`,
+  `take!`, I/O, a contended lock). Julia tasks are not preemptive, so a
+  function that computes without yielding is interrupted only when it next
+  yields, if it ever does.
+- after the function returned or threw: never
+
+The interrupt is delivered by a Julia task running on `task`'s own thread when
+`task` is sticky (all tasks on a `ThreadProc` are): there, `task` is
+necessarily not running, so it can be removed from whichever queue it waits in
+and rescheduled with the exception. A task on another thread cannot be resumed
+from here at all: `Base.throwto` across threads fails ("cannot switch to task
+running on another thread"), and when the target is not bound to a thread, it
+runs the target on the caller's thread while it may also be queued elsewhere.
+
+A task that is not sticky (on processors other than `ThreadProc`) may be
+running on any thread, and nothing tells whether it is; it is interrupted only
+once it is seen waiting in a wait queue, so delivery is best-effort there.
+"""
+function interrupt_task!(task::Task, token::CancelToken)
+    istaskdone(task) && return
+    interrupter = Task(() -> _deliver_interrupt!(task, token))
+    if task.sticky
+        set_task_tid!(interrupter, Threads.threadid(task))
+    else
+        set_task_migratable!(interrupter)
+    end
+    # Short-lived, but not to run under the scope of whichever `cancel!` call
+    # created it (see AGENTS.md lesson 7)
+    clear_task_scope!(interrupter)
+    schedule(interrupter)
+    return
+end
+function _deliver_interrupt!(task::Task, token::CancelToken)
+    delay = 0.001
+    try
+        while !istaskdone(task)
+            phase = @atomic token.phase
+            if phase == PHASE_BEFORE
+                # Its function will not start
+                _, ok = @atomicreplace token.phase PHASE_BEFORE => PHASE_INTERRUPTED
+                ok && return
+                continue
+            end
+            # Its function returned, or will not start
+            phase == PHASE_RUNNING || return
+            q = task.queue
+            if task.sticky
+                # This runs on `task`'s own thread, so `task` is not running:
+                # it is blocked, or queued to run on this thread. Only this
+                # thread takes tasks out of its own run queue.
+                if q isa Base.IntrusiveLinkedListSynchronized{Task}
+                    Base.list_deletefirst!(q, task)
+                end
+                schedule(task, InterruptException(); error=true)
+                return
+            elseif q isa Base.IntrusiveLinkedList{Task}
+                # Blocked in a wait queue, so not running
+                schedule(task, InterruptException(); error=true)
+                return
+            end
+            # Running, or runnable: look again later
+            sleep(delay)
+            delay = min(2delay, 0.1)
+        end
+    catch err
+        # Nothing waits for this task: a failure is reported, not lost
+        @error "Failed to interrupt a cancelled Dagger task" exception=(err, catch_backtrace())
+    end
+    return
+end
 function cancel!(token::CancelToken; graceful::Bool=true)
     if !graceful
         @atomic token.graceful = false
@@ -78,7 +193,7 @@ Cancels `task` at any point in its lifecycle, causing the scheduler to abandon
 it.
 
 # Keyword arguments
-- `force`: If `true`, the task will be interrupted with an `InterruptException` (not recommended, this is unsafe).
+- `force`: If `true`, the task is also interrupted: an `InterruptException` is thrown inside its running function (not recommended, this is unsafe). Julia tasks are not preemptive, so the exception arrives only where the function yields to Julia's scheduler (`sleep`, `wait`, `fetch`, `take!`, I/O, a contended lock); a function that computes without yielding is interrupted only when it next yields, if it ever does. A task whose function has not started yet never starts it, and one whose function has already returned is left alone. For a task on a CPU thread (`Dagger.ThreadProc`, the default) the interrupt is always delivered at the next yield; on other processors (such as GPUs) delivery is best-effort. Either way, the task is cancelled as without `force`.
 - `graceful`: If `true`, the task will be allowed to finish its current execution before being cancelled; otherwise, it will be cancelled as soon as possible.
 - `halt_sch`: If `true`, the scheduler will be halted after the task is cancelled (it will restart automatically upon the next `@spawn`/`spawn` call).
 - `warn`: If `true` (the default), log a warning saying what was cancelled, and that the scheduler was halted (with `halt_sch`, which halts it even when there was nothing to cancel). Nothing is logged when there was nothing to cancel and the scheduler was not halted.
@@ -719,10 +834,7 @@ function _cancel_running!(istate, tid::Int, task::Task, force::Bool, graceful::B
     end
     if force
         @dagdebug tid :cancel "Interrupting running task ($Tf)"
-        # Guard against the task finishing before the deferred throwto runs:
-        # throwing into an exited task is a fatal "attempt to switch to exited
-        # task" error.
-        Threads.@spawn istaskdone(task) || Base.throwto(task, InterruptException())
+        interrupt_task!(task, istate.cancel_tokens[tid])
         did = true
     end
     return did

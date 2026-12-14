@@ -2558,18 +2558,25 @@ Executes a single task specified by `task` on `to_proc`.
 
     result_meta = try
         # Set TLS variables (positional form: no NamedTuple per task)
+        cancel_token = Dagger.DTASK_CANCEL_TOKEN[]
         Dagger.set_tls!(to_proc, task.sch_uid, task.sch_handle::SchedulerHandle, task,
-                        Dagger.DTASK_CANCEL_TOKEN[], logging_enabled,
+                        cancel_token, logging_enabled,
                         Dagger.current_acceleration())
 
         result = Dagger.with_options(propagated) do
-            # Execute
-            # N.B. Splatting an empty kwargs Vector still materializes a
-            # NamedTuple via merge; skip it in the common no-kwargs case
-            if isempty(fetched_kwargs)
-                execute!(to_proc, f, fetched_args...)
-            else
-                execute!(to_proc, f, fetched_args...; fetched_kwargs...)
+            # Execute, interruptibly by a forced cancellation (see
+            # `Dagger.interrupt_task!`)
+            cancel_token === nothing || Dagger.enter_interruptible!(cancel_token)
+            try
+                # N.B. Splatting an empty kwargs Vector still materializes a
+                # NamedTuple via merge; skip it in the common no-kwargs case
+                if isempty(fetched_kwargs)
+                    execute!(to_proc, f, fetched_args...)
+                else
+                    execute!(to_proc, f, fetched_args...; fetched_kwargs...)
+                end
+            finally
+                cancel_token === nothing || Dagger.leave_interruptible!(cancel_token)
             end
         end
 

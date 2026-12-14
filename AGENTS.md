@@ -1416,9 +1416,8 @@ this section verbatim). Each entry is one bullet starting with `- `.
    (through PR #879). The thunk now records the worker its cancellation was
    posted on (`cancelled_on`), which outlives `running_on` and is reset with
    `cancel_pending`. A test on worker 1 cannot catch this; pin one to a
-   remote worker with nothing else running on it. Second, even once found,
-   the interrupt was a cross-thread `Base.throwto` from a spawned task,
-   which interrupted a sleeping task in only 1 of 4 trials on master. Also,
+   remote worker with nothing else running on it. (Delivering the interrupt
+   once found was a separate bug; see lesson 129.) Also,
    when a test fixture blocks worker 1's first thread with gated tasks,
    create any unpinned task it needs first: the scheduler may queue it
    behind the gate, and the test then hangs in `fetch` with no error.
@@ -1444,3 +1443,27 @@ this section verbatim). Each entry is one bullet starting with `- `.
    by holding a task in it (take it out of its queue in the test, cancel,
    then run the runner's admission step), not by hoping a stress test hits
    it: a 10,000-task storm reaches the second look only a few times.
+
+129. **`Base.throwto` cannot interrupt a task on another thread.** Forced
+   cancellation used `Threads.@spawn Base.throwto(task, InterruptException())`.
+   `throwto` *switches* to the target from the calling task. For a sticky
+   target (every task on a `ThreadProc`) bound to another thread, the switch
+   fails with "cannot switch to task running on another thread", inside a
+   spawned task nobody fetches, so nothing is reported (lesson 9); it worked
+   only when the spawned task happened to land on the target's thread, about
+   1 in 4 trials with 4 threads. Even then the calling task is never
+   rescheduled, and for an unpinned target the switch can run it while it is
+   also queued elsewhere. Deliver from the target's own thread instead: a
+   task pinned there runs only while the target is off the CPU, so it can
+   take the target out of whichever queue it waits in
+   (`Base.list_deletefirst!` on its run queue, or `schedule(t, ex;
+   error=true)`, which removes it from a wait queue) and reschedule it with
+   the exception. Two more traps: a pooled Julia task runs one Dagger task
+   after another, so an interrupt meant for one function must be fenced to
+   that function (`CancelToken.phase`, set around `execute!`), or it lands
+   in cleanup or in the next task; and an interrupt that arrives before the
+   function starts must stop it from starting, which a compare-and-swap on
+   the same phase does. A task that is not sticky can be running on any
+   thread with nothing saying so; it is interrupted only once it is seen in
+   a wait queue, so delivery there is best-effort, and the documentation of
+   `force` says so.

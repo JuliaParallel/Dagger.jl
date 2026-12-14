@@ -169,7 +169,13 @@ task to stop; instead, Dagger will simply "abandon" the task and allow it to
 finish on its own in the background, and it will not block the execution of
 other `DTask`s that are queued to run. It is possible to force-cancel a task by
 doing `Dagger.cancel!(t; force=true)`, but this is generally discouraged, as it
-can cause memory leaks, hangs, and segfaults.
+can cause memory leaks, hangs, and segfaults. A forced cancellation throws an
+`InterruptException` inside the task's running function, which arrives only
+where that function yields to Julia's scheduler (such as `sleep`, `wait`,
+`fetch`, or I/O): Julia tasks are not preemptive, so a function that computes
+without yielding is interrupted only when it next yields, if it ever does. On
+a CPU thread the interrupt is always delivered at that point; on other
+processors (such as GPUs), delivery is best-effort.
 
 To cancel many tasks, such as every task of a large job, pass them all to
 `Dagger.cancel!` at once, as a vector. This takes the same keyword arguments,
