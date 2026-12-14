@@ -4,7 +4,7 @@ Dagger can differentiate through task graphs built from `DArray` operations
 using reverse-mode automatic differentiation (AD), powered by
 [Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl). This works for both
 *functional* code (e.g. `sum`, `map`, broadcasting, reductions) and *mutating*
-code that runs inside [Datadeps](@ref) regions (e.g. tiled linear algebra such
+code that runs inside [Datadeps](datadeps.md) regions (e.g. tiled linear algebra such
 as `lu`), without requiring you to write any AD-specific kernels: ordinary
 Dagger code is differentiated as-is.
 
