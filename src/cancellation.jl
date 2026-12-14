@@ -547,7 +547,6 @@ function _cancel_on_worker(targets, sch_uid::UInt64, force::Bool, graceful::Bool
                     @opcounter :cancel_visits length(raw_queue)
                     queued_to_cancel = Sch.TaskSpec[]
                     for (task_spec, _) in raw_queue
-                        task_spec.thunk_id in istate.cancelled && continue
                         push!(queued_to_cancel, task_spec)
                     end
                     for task_spec in queued_to_cancel
@@ -560,7 +559,6 @@ function _cancel_on_worker(targets, sch_uid::UInt64, force::Bool, graceful::Bool
                     for tid in targets
                         probe.thunk_id = tid
                         haskey(raw_queue, probe) || continue
-                        tid in istate.cancelled && continue
                         _cancel_queued!(istate, raw_queue, probe, tid)
                         any_cancelled = true
                         acted = true
@@ -624,10 +622,14 @@ function _cancel_token!(istate, tid::Int, token::CancelToken, graceful::Bool)
 end
 
 # Removes task `tid` (queued under `key`) from `raw_queue`, the processor queue
-# of `istate`, before its runner starts it
+# of `istate`, before its runner starts it.
+#
+# N.B. Not recorded in `istate.cancelled`: that set is drained by `DoTaskSpec`
+# when the task's Julia task finishes, which a task removed from its queue never
+# has. Recording it leaked one entry per queued task cancelled, for the life of
+# the processor.
 function _cancel_queued!(istate, raw_queue, key, tid::Int)
     @dagdebug tid :cancel "Cancelling queued (not-yet-running) task"
-    push!(istate.cancelled, tid)
     delete!(raw_queue, key)
     # Clean up TASKS_RUNNING so re-submission works if needed
     lock(Sch.TASK_SYNC) do
