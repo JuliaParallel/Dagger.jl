@@ -256,6 +256,28 @@ if get(cfg, :subarray_depmod, false)
     end
 end
 
+@testset "copyto! from a host array into device tiles" begin
+    # Each source tile is a view of the host array. A view is not dense, but
+    # the device tile receiving it is: both ends must agree on the raw-bytes
+    # transfer protocol. Vectors exercise contiguous views; uneven 2D tiles
+    # exercise strided views, for which a slot's declared type is a loose
+    # inferred `Union` while the buffer allocated for it is dense.
+    v = elt.(1:8)
+    M = reshape(elt.(1:64), 8, 8)
+    U = reshape(elt.(1:35), 7, 5)
+    Dagger.with_options(; scope=all_gpu_scope()) do
+        vd = zeros(Blocks(4), elt, 8)
+        copyto!(vd, v)
+        @test collect(vd) == v
+        Md = zeros(Blocks(4, 4), elt, 8, 8)
+        copyto!(Md, M)
+        @test collect(Md) == M
+        Ud = zeros(Blocks(3, 2), elt, 7, 5)
+        copyto!(Ud, U)
+        @test collect(Ud) == U
+    end
+end
+
 if get(cfg, :matmul, false)
     @testset "GPU matvec (DArray)" begin
         Dagger.with_options(; scope=all_gpu_scope()) do

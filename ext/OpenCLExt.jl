@@ -195,7 +195,9 @@ end
 function Dagger.move!(to_space::CLMemorySpace, from_space::Dagger.CPURAMMemorySpace, to::AbstractArray{T,N}, from::AbstractArray{T,N}) where {T,N}
     with_context!(to_space)
     if to isa DenseArray
-        copyto!(to, from)
+        # A host view (e.g. one tile of a host array being copied into a
+        # device-tiled DArray): `copyto!` would write it element by element.
+        copyto!(to, from isa DenseArray ? from : collect(from))
     else
         # A strided device view: upload densely, then scatter with a kernel
         dense = CLArray{T,N}(undef, size(from))
