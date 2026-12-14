@@ -96,6 +96,30 @@ end
     @testset "maximum" test_mapreduce_type((X; dims)->maximum(x->x>0.95, X; dims), A; cmp=Base.:(==))
 end
 
+# Searching the whole array must not scalar-index it
+@testset "findmax/findmin without scalar indexing" begin
+    # Ties within and across partitions: in element order, the first 0 is at
+    # (6, 1), in a later partition than the 0 at (2, 4)
+    M = Float64[3 9 1 9 4 2 8; 7 5 6 0 9 2 1; 3 4 8 8 7 6 5; 4 3 2 1 0 9 8; 7 6 5 4 3 2 1;
+                0 9 8 7 6 5 4; 3 2 1 0 9 8 7; 6 5 4 3 2 1 0; 9 8 7 6 5 4 3]
+    Mnan = copy(M); Mnan[6, 2] = NaN; Mnan[2, 7] = NaN
+    v = [5, 1, 9, 3, 9, 0, 0, 7, 9]
+    Dagger.allowscalar(false) do
+        @testset "$name" for (name, A, blocks) in (("matrix", M, Blocks(4, 4)),
+                                                   ("NaN", Mnan, Blocks(4, 4)),
+                                                   ("vector", v, Blocks(4)))
+            X = distribute(A, blocks)
+            @testset "$find" for find in (findmax, findmin)
+                @test isequal(find(X), find(A))
+                @test isequal(find(x->-x, X), find(x->-x, A))
+            end
+            @test argmax(X) == argmax(A)
+            @test argmin(X) == argmin(A)
+        end
+        @test_throws ArgumentError findmax(distribute(Float64[], Blocks(4)))
+    end
+end
+
 @testset "accumulate" begin
     @testset "$(size(A)) in $bs" for (A, bs) in ((rand(1:9, 10), (3,)),
                                                  (rand(1:9, 10, 9), (3, 4)),
