@@ -158,3 +158,26 @@ end
         end
     end
 end
+
+@testset "copytrito!" begin
+    @testset "$T $(sz) A=$(pa.blocksize) B=$(pb.blocksize) $uplo" for T in (Float64, ComplexF64),
+            (sz, pa, pb) in (((16, 16), Blocks(4, 4), Blocks(4, 4)),
+                             ((17, 17), Blocks(5, 3), Blocks(5, 3)),   # diagonal cuts tiles
+                             ((12, 20), Blocks(4, 5), Blocks(4, 5)),   # wide
+                             ((20, 12), Blocks(7, 4), Blocks(7, 4)),   # tall
+                             ((16, 16), Blocks(4, 4), Blocks(6, 5))),  # different blocking
+            uplo in ('L', 'U')
+        A = rand(T, sz...)
+        B0 = rand(T, sz...)
+        DB = distribute(B0, pb)
+        # Entries outside the triangle keep `B`'s values, as for a `Matrix`
+        Dagger.allowscalar(false) do
+            @test copytrito!(DB, distribute(A, pa), uplo) === DB
+        end
+        @test collect(DB) == copytrito!(copy(B0), A, uplo)
+    end
+    # Reached through `cholcopy` by a factorization of a lower `Hermitian`
+    A = rand(12, 12); SPD = A'A + 12I
+    @test collect(cholesky(Hermitian(distribute(SPD, Blocks(4, 4)), :L)).L) ≈
+          cholesky(Hermitian(SPD, :L)).L
+end

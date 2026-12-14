@@ -119,6 +119,52 @@ function LinearAlgebra.triu!(A::DMatrix{T}, k::Integer=0) where T
     return A
 end
 
+# `LinearAlgebra`'s generic `copytrito!` copies element by element through
+# scalar indexing, which for a `DArray` is one host round trip per element (and
+# work done outside Dagger tasks, which autodiff cannot see).
+# `cholesky(Hermitian(A, :L))` reaches it through `cholcopy`. Copy one tile per
+# task instead; entries of `B` outside the triangle are left as they were.
+function LinearAlgebra.copytrito!(B::DMatrix, A::DMatrix, uplo::AbstractChar)
+    LinearAlgebra.BLAS.chkuplo(uplo)
+    m, n = size(A)
+    uplo == 'U' ? LinearAlgebra.LAPACK.lacpy_size_check(size(B), (min(m, n), n)) :
+                  LinearAlgebra.LAPACK.lacpy_size_check(size(B), (m, min(m, n)))
+    if size(B) != size(A) || B.partitioning != A.partitioning
+        # Different shapes (copying into a larger `B`) keep the generic method.
+        size(B) == size(A) || return invoke(LinearAlgebra.copytrito!,
+                                            Tuple{AbstractMatrix,AbstractMatrix,AbstractChar}, B, A, uplo)
+        # Different blocking: bring `A` to `B`'s, so tiles line up.
+        A = repartition(A, B.partitioning)
+    end
+    Bsd = B.subdomains
+    Dagger.spawn_datadeps() do
+        for idx in CartesianIndices(B.chunks)
+            rows, cols = indexes(Bsd[idx])
+            # Local diagonal offset of the global main diagonal in this tile.
+            d = first(rows) - first(cols)
+            if uplo == 'L'
+                first(cols) - last(rows) > 0 && continue  # wholly above
+                Dagger.@spawn _copytri_tile!(InOut(B.chunks[idx]), In(A.chunks[idx]), 'L', d)
+            else
+                first(rows) - last(cols) > 0 && continue  # wholly below
+                Dagger.@spawn _copytri_tile!(InOut(B.chunks[idx]), In(A.chunks[idx]), 'U', d)
+            end
+        end
+    end
+    return B
+end
+# Copy the entries of `A` on or below (`'L'`) / above (`'U'`) its `d`-th
+# diagonal into `B`, keeping the rest of `B`. Whole-array operations only, so
+# this also runs on GPU arrays.
+function _copytri_tile!(B, A, uplo, d)
+    if uplo == 'L'
+        B .= LinearAlgebra.tril(A, d) .+ LinearAlgebra.triu(B, d + 1)
+    else
+        B .= LinearAlgebra.triu(A, d) .+ LinearAlgebra.tril(B, d - 1)
+    end
+    return B
+end
+
 # `Base`'s out-of-place `tril`/`triu` allocate the result with `similar`, which
 # for a `DArray` re-blocks to `auto_blocks(size)` instead of keeping `A`'s own
 # partitioning, and then fill it either with `copytrito!` (which has no `DArray`
