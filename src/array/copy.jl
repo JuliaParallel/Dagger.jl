@@ -8,19 +8,26 @@ function maybe_copy_buffered(f, args...)
         return f(map(first, args)...)
     end
 end
+# Only the arguments whose partitioning differs are buffered: an argument that
+# is already tiled as requested is passed through as itself. Buffering it too
+# would copy the whole array in and back out again for nothing -- for a sparse
+# operator that is two full re-tiling copies per call, e.g. every SpMV whose
+# output vector needs re-tiling paid for copying the matrix twice.
 function copy_buffered(f, args...)
-    real_args = map(arg_part->arg_part[1], args)
-    buffered_args = map(arg_part->allocate_copy_buffer(arg_part[2], arg_part[1]), args)
+    real_args = map(first, args)
+    buffered_args = map(_copy_buffer_or_self, args)
     for (buf_arg, arg) in zip(buffered_args, real_args)
-        copyto!(buf_arg, arg)
+        buf_arg === arg || copyto!(buf_arg, arg)
     end
     result = f(buffered_args...)
     for (buf_arg, arg) in zip(buffered_args, real_args)
-        copyto!(arg, buf_arg)
+        buf_arg === arg || copyto!(arg, buf_arg)
     end
 
-    # Free the buffers
-    foreach(unsafe_free!, buffered_args)
+    # Free the buffers (never an argument that was passed through)
+    for (buf_arg, arg) in zip(buffered_args, real_args)
+        buf_arg === arg || unsafe_free!(buf_arg)
+    end
 
     # If the result is one of the buffered args, return the corresponding
     # original arg instead (since we've already copied data back to it,
@@ -32,6 +39,8 @@ function copy_buffered(f, args...)
 
     return result
 end
+_copy_buffer_or_self((A, part)::Pair{<:DArray,<:Blocks}) =
+    A.partitioning == part ? A : allocate_copy_buffer(part, A)
 """
     allocate_tiled(::Type{TT}, ::Type{T}, part::Blocks{N}, dims::Dims{N}) -> DArray
 
