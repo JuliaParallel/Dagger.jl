@@ -143,6 +143,12 @@ function slow_peer(seen)
     sleep(x === :slow && rank == last_rank ? 8.0 : 0.5)
     return nothing
 end
+# The same session shape with no slow rank, to compile the session first.
+function quick_peer(seen)
+    push!(seen, Dagger.autotune_decide((:fast, :slow)))
+    sleep(0.01)
+    return nothing
+end
 
 function diverging(seen)
     key = rank == last_rank ? :odd : :even
@@ -308,6 +314,11 @@ elseif MODE == "wait"
 @testset "Collective waits ($nranks ranks)" begin
     timeout = MPIExt.DEADLOCK_TIMEOUT_PERIOD
     old = timeout[]
+    # Compile a session's collectives under the usual bound first. With the
+    # 2 s bound below, a rank still compiling `autotune` reached the first
+    # session's start gather more than 6 s after rank 0 (4 ranks, loaded
+    # host), which the test then reported as a hang.
+    Dagger.autotune(quick_peer, Symbol[]; quick(trials=2, confirm_samples=0)...)
     try
         # The usual bound would be 3 x 2 = 6 s; the candidate keeps rank 0
         # waiting ~8 s in its outcome. 20 x the default's ~0.5 s allows it.
