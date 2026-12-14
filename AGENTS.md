@@ -1406,21 +1406,23 @@ this section verbatim). Each entry is one bullet starting with `- `.
    not matter. Count visited entries with an opt-in `@opcounter` to test
    scaling without timing anything.
 
-127. **Escalating a graceful cancellation to `force=true` is not
-   deterministic, in two ways.** First, it must find the task: a graceful
-   cancellation finishes the thunk, which clears `running_on`, while its
-   Julia task keeps running. `cancel!` then contacts every worker running
+127. **A cancelled task's Julia task outlives its thunk's record of where it
+   runs.** A graceful cancellation finishes the thunk, which clears
+   `running_on`, while its Julia task keeps running; a forced cancellation
+   must still reach it. `cancel!` used to look on every worker running
    *some* task. That always includes worker 1, which runs the eager root
    thunk, but misses a remote worker whose only occupant is the cancelled
-   Julia task; there the escalation is neither delivered nor reported (as of
-   PR #879, and on master before it). Second, even once found, it is a
-   cross-thread `Base.throwto` from a spawned task, which interrupted a
-   sleeping task in only 1 of 4 trials on master. A test on worker 1 can
-   assert that the escalation is *reported* (by the warning), not that the
-   interrupt arrives; do not generalize it to other workers. Also, when a
-   test fixture blocks worker 1's first thread with gated tasks, create any
-   unpinned task it needs first: the scheduler may queue it behind the gate,
-   and the test then hangs in `fetch` with no error.
+   Julia task, where the escalation was neither delivered nor reported
+   (through PR #879). The thunk now records the worker its cancellation was
+   posted on (`cancelled_on`), which outlives `running_on` and is reset with
+   `cancel_pending`. A test on worker 1 cannot catch this; pin one to a
+   remote worker with nothing else running on it. Second, even once found,
+   the interrupt was a cross-thread `Base.throwto` from a spawned task,
+   which interrupted a sleeping task in only 1 of 4 trials on master. Also,
+   when a test fixture blocks worker 1's first thread with gated tasks,
+   create any unpinned task it needs first: the scheduler may queue it
+   behind the gate, and the test then hangs in `fetch` with no error.
+
 128. **A pass that visits one processor at a time cannot see a task in
    flight between two of them.** `cancel!` searched each processor's queue
    and registration tables under that processor's lock. A runner takes a task

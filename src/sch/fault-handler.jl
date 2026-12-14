@@ -29,6 +29,7 @@ function handle_fault(ctx, state, deadproc, ready_out::Vector{Thunk})
                 push!(deadlist, t)
                 clear_result!(state, t)
                 t.cancel_pending = false
+                t.cancelled_on = 0
             end
         end
     end

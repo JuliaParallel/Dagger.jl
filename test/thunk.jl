@@ -7,6 +7,18 @@ import Dagger: Chunk
     # Blocks until something is put into `gate` (a `RemoteChannel`)
     wait_remote_gate(gate) = (wait(gate); 1)
 
+    # Sleeps for up to `secs`, unless interrupted first, which it reports
+    function sleep_until_interrupted(started, interrupted, secs)
+        put!(started, true)
+        try
+            sleep(secs)
+        catch err
+            err isa InterruptException || rethrow()
+            put!(interrupted, true)
+        end
+        return
+    end
+
     function dynamic_fib(n)
         n <= 1 && return n
         t = Dagger.@spawn dynamic_fib(n-1)
@@ -233,29 +245,30 @@ end
         @test all(is_interrupted, targets)
         @test all(t -> fetch(t) == 1, others)
     end
-    @testset "a forced cancellation reaches a gracefully cancelled task" begin
+    @testset "a forced cancellation reaches a gracefully cancelled task ($where)" for where in (:local, :remote, :every)
         # A graceful cancellation finishes the task in the scheduler but
         # leaves its Julia task running; a forced one must still find it,
-        # although its thunk no longer says where it runs. It is found by
-        # contacting every worker that runs some task, which always includes
-        # worker 1 (it runs the scheduler's root task), so this test pins the
-        # task there. On another worker whose only occupant is this Julia
-        # task, the escalation is neither delivered nor reported, as before
-        # targeted cancellation. And even when it is found, whether the
-        # deferred `throwto` lands in the sleeping task is up to the runtime.
-        started = Base.Event()
-        t = Dagger.spawn(Dagger.Options(; scope=Dagger.scope(worker=1))) do
-            notify(started)
-            try
-                sleep(5)
-            catch err
-                err isa InterruptException || rethrow()
+        # although its thunk no longer says where it runs. It used to be found
+        # only on a worker running some other task, which always includes
+        # worker 1 (it runs the scheduler's root task), and never on another
+        # worker whose only occupant is this Julia task. With `:every`, the
+        # forced cancellation is `cancel!()`.
+        wid = where === :local ? 1 : (1 in workers() ? 0 : first(workers()))
+        if wid == 0
+            @test_skip "needs a worker other than worker 1"
+        else
+            started = RemoteChannel(() -> Channel{Bool}(1))
+            interrupted = RemoteChannel(() -> Channel{Bool}(1))
+            t = Dagger.@spawn scope=Dagger.scope(worker=wid, thread=1) sleep_until_interrupted(started, interrupted, 30)
+            @test take!(started)
+            @test_logs (:warn, Regex("^Cancelled Dagger task $(Int(t.uid)) \\(`cancel!`\\)\$")) Dagger.cancel!(t)
+            @test is_interrupted(t)
+            if where === :every
+                @test_logs (:warn, r"^Cancelled every Dagger task \(`cancel!`\)$") Dagger.cancel!(; force=true)
+            else
+                @test_logs (:warn, Regex("^Cancelled Dagger task $(Int(t.uid)) \\(`cancel!`\\)\$")) Dagger.cancel!(t; force=true)
             end
         end
-        wait(started)
-        @test_logs (:warn, Regex("^Cancelled Dagger task $(Int(t.uid)) \\(`cancel!`\\)\$")) Dagger.cancel!(t)
-        @test is_interrupted(t)
-        @test_logs (:warn, Regex("^Cancelled Dagger task $(Int(t.uid)) \\(`cancel!`\\)\$")) Dagger.cancel!(t; force=true)
     end
     @testset "cancelling a batch of tasks" begin
         # (Finished before the gated tasks start: the scheduler may queue an

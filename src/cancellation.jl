@@ -353,7 +353,14 @@ function _cancel!(state, targets::Union{Nothing,Tuple{Int},AbstractVector{Int}},
                 t = Dagger.unwrap_weak(wt)
                 t === nothing && continue
                 ron = t.running_on
-                ron === nothing && continue
+                if ron === nothing
+                    # A gracefully cancelled task's Julia task may still be
+                    # running where it was cancelled, for a forced
+                    # cancellation to interrupt
+                    force && t.cancel_pending && t.cancelled_on != 0 &&
+                        get!(Vector{Int}, by_worker, t.cancelled_on)
+                    continue
+                end
                 # Every worker running some task is contacted, also for none of
                 # its tasks to cancel (it may hold a gracefully cancelled task)
                 ids = get!(Vector{Int}, by_worker, Dagger.root_worker_id(ron))
@@ -372,25 +379,35 @@ function _cancel!(state, targets::Union{Nothing,Tuple{Int},AbstractVector{Int}},
                     # (processors steal only from their own worker's queues)
                     ron = t.running_on::Processor
                     push!(get!(Vector{Int}, by_worker, Dagger.root_worker_id(ron)), tid)
-                elseif (@atomic t.finished) && t.cancel_pending
+                elseif force && (@atomic t.finished) && t.cancel_pending
                     # Finished by an earlier cancellation, while its Julia
-                    # task may still be registered with its processor; and
-                    # finishing it cleared the record of which worker that is
-                    # on. A task that finished on its own has already left its
-                    # processor (`DoTaskSpec` unregisters it before posting its
-                    # result), and one never fired was never on one.
-                    push!(elsewhere, tid)
+                    # task may still be registered with its processor, for a
+                    # forced cancellation to interrupt. (Nothing else is left
+                    # to do for it. A task that finished on its own has
+                    # already left its processor, as `DoTaskSpec` unregisters
+                    # it before posting its result, and one never fired was
+                    # never on one.)
+                    if t.cancelled_on != 0
+                        push!(get!(Vector{Int}, by_worker, t.cancelled_on), tid)
+                    else
+                        push!(elsewhere, tid)
+                    end
                 end
             end
             if !isempty(elsewhere)
-                # Every worker running some task
+                # Every worker this scheduler uses: a task may be on one
+                # where nothing else runs
+                wids = Set{Int}(keys(state.worker_chans))
                 @opcounter :cancel_visits length(d)
                 for (_, wt) in d
                     t = Dagger.unwrap_weak(wt)
                     t === nothing && continue
                     ron = t.running_on
                     ron === nothing && continue
-                    ids = get!(Vector{Int}, by_worker, Dagger.root_worker_id(ron))
+                    push!(wids, Dagger.root_worker_id(ron))
+                end
+                for wid in wids
+                    ids = get!(Vector{Int}, by_worker, wid)
                     for tid in elsewhere
                         tid in ids || push!(ids, tid)
                     end
@@ -398,14 +415,16 @@ function _cancel!(state, targets::Union{Nothing,Tuple{Int},AbstractVector{Int}},
             end
         end
     end
-    handled = Int[]
+    handled = Pair{Int,Int}[]
     unaccounted = Pair{Int,Int}[]
     for wid in sort!(collect(keys(by_worker)))
         result = remotecall_fetch(_cancel_on_worker, wid, by_worker[wid], targets === nothing,
                                   sch_uid, force, graceful, admitted)
         wid_cancelled, wid_handled, wid_unaccounted = result::Tuple{Bool,Vector{Int},Vector{Int}}
         cancelled |= wid_cancelled
-        append!(handled, wid_handled)
+        for tid in wid_handled
+            push!(handled, tid => wid)
+        end
         for tid in wid_unaccounted
             push!(unaccounted, tid => wid)
         end
@@ -417,11 +436,14 @@ function _cancel!(state, targets::Union{Nothing,Tuple{Int},AbstractVector{Int}},
         # handled task. The scheduler cannot consume it until it takes
         # `state.lock`; until then, another cancellation must not post or
         # count it again.
+        # Where each one was cancelled is recorded too: finishing it clears
+        # `running_on`, while its Julia task may still run there.
         @opcounter :cancel_visits length(handled)
-        for tid in handled
+        for (tid, wid) in handled
             t = _cancel_lookup(d, tid)
             t === nothing && continue
             t.cancel_pending = true
+            t.cancelled_on = wid
         end
 
         # Fallback, only when fired tasks were still in transit after
@@ -442,6 +464,7 @@ function _cancel!(state, targets::Union{Nothing,Tuple{Int},AbstractVector{Int}},
             _put_sched_signal!(state.chan, Sch.TaskResult(
                 wid, ron, tid, InterruptException(), nothing))
             t.cancel_pending = true
+            t.cancelled_on = wid
             posted = true
         end
         return posted
