@@ -200,6 +200,30 @@ function gpu_synchronize(kind::Symbol)
 end
 gpu_synchronize(::Val{:CPU}) = nothing
 
+"""
+    gpu_order_caller()
+
+Order the calling task's own GPU queues after the GPU work that Dagger tasks
+have already submitted on this process, without blocking the host.
+
+GPU tasks return without waiting for their kernels. Backends whose queues are
+per-task, and whose arrays do not record which queue last wrote them
+(oneAPI.jl), need this before the caller touches device memory a Dagger task
+wrote: otherwise the caller's next copy or kernel runs on its own queue,
+concurrently with Dagger's. Called when a `spawn_datadeps` region returns,
+and by `wait`/`fetch` of a `DTask`. Backends extend
+`gpu_order_caller(::Val{kind})`.
+"""
+function gpu_order_caller()
+    gpu_order_caller(Val(:CUDA))
+    gpu_order_caller(Val(:ROC))
+    gpu_order_caller(Val(:oneAPI))
+    gpu_order_caller(Val(:Metal))
+    gpu_order_caller(Val(:OpenCL))
+    return
+end
+gpu_order_caller(::Val) = nothing
+
 with_context!(proc::Processor) = nothing
 with_context!(space::MemorySpace) = nothing
 

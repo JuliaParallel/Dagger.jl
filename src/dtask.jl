@@ -89,13 +89,17 @@ function Base.wait(t::DTask)
         throw(ConcurrencyViolationError("Cannot `wait` on an unlaunched `DTask`"))
     end
     wait(t.future)
+    # The task may have written device memory the caller can reach
+    gpu_order_caller()
     return
 end
 function Base.fetch(t::DTask; raw=false, move_value=!raw, unwrap=!raw, uniform=false)
     if !istaskstarted(t)
         throw(ConcurrencyViolationError("Cannot `fetch` an unlaunched `DTask`"))
     end
-    return fetch(t.future; move_value, unwrap, uniform)
+    value = fetch(t.future; move_value, unwrap, uniform)
+    gpu_order_caller()
+    return value
 end
 function waitany(tasks::Vector{DTask})
     if isempty(tasks)
