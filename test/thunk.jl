@@ -366,6 +366,129 @@ end
             @test_skip "needs two workers other than worker 1"
         end
     end
+    # Cancellation bookkeeping of the current scheduler on worker `wid`:
+    # tasks marked for their runners, tasks recorded as cancelled while
+    # running, and tasks admitted to a processor queue and not yet finished
+    function cancel_bookkeeping(wid, uid)
+        return remotecall_fetch(wid, uid) do uid
+            states = Dagger.Sch.proc_states(uid)
+            pre = lock(() -> copy(states.pre_cancelled), states.pre_cancelled_lock)
+            cancelled = Int[]
+            Dagger.MemPool.lock_read(states.lock) do
+                for (_, ps) in states.dict
+                    lock(ps.state.queue) do _
+                        append!(cancelled, ps.state.cancelled)
+                    end
+                end
+            end
+            running = lock(() -> copy(Dagger.Sch.TASKS_RUNNING), Dagger.Sch.TASK_SYNC)
+            return (; pre, cancelled, running)
+        end
+    end
+    @testset "a task between its queue and its registration is cancelled ($where)" for where in (:local, :remote)
+        # A processor runner takes a task out of a queue (its own, or another
+        # processor's, when it steals) and only then registers it, under its
+        # processor's lock. `cancel!` looks at one processor at a time, so a
+        # task can be in neither place when it is looked for; about 1 in 10,000
+        # queued tasks escaped a batch cancellation that way. This holds one
+        # such task in that state: it is taken out of its queue here, as its
+        # runner would, and only registered after `cancel!` has returned.
+        wid = where === :local ? 1 : (1 in workers() ? 0 : first(workers()))
+        if wid == 0
+            @test_skip "needs a worker other than worker 1"
+        else
+        gate = RemoteChannel(() -> Channel{Bool}(1))
+        ran = RemoteChannel(() -> Channel{Int}(10))
+        # The first occupies the worker's first thread, the target is queued
+        blocker = Dagger.@spawn scope=Dagger.scope(worker=wid, thread=1) wait_remote_gate(gate)
+        target = Dagger.@spawn scope=Dagger.scope(worker=wid, thread=1) put!(ran, 1)
+        tid = Int(target.uid)
+        uid = Dagger.Sch.EAGER_STATE[].uid
+        @test timedwait(() -> is_fired(blocker) && is_fired(target), 60) == :ok
+        # Take the target out of its queue, as its runner does just before
+        # registering it
+        taken = remotecall_fetch(wid, uid, tid) do uid, tid
+            proc = Dagger.ThreadProc(myid(), 1)
+            probe = Dagger.Sch.TaskSpec()
+            probe.thunk_id = tid
+            # (A fired task may still be on its way to the worker)
+            queued() = (ps = Dagger.Sch.maybe_proc_state(uid, proc)) !== nothing &&
+                       lock(q -> haskey(q, probe), ps.state.queue)
+            timedwait(queued, 60) == :ok || return nothing
+            istate = Dagger.Sch.proc_state(uid, proc).state
+            return lock(istate.queue) do q
+                # (`q.xs`: its entries, unordered)
+                idx = findfirst(kv -> kv.first.thunk_id == tid, q.xs)
+                spec, occupancy = q.xs[idx]
+                delete!(q, probe)
+                return (spec, occupancy)
+            end
+        end
+        @test taken !== nothing
+        try
+            # Found nowhere, but still in flight: marked for its runner, and
+            # reported as cancelled
+            @test_logs (:warn, Regex("^Cancelled Dagger task $tid \\(`cancel!`\\)\$")) Dagger.cancel!(target)
+            @test tid in cancel_bookkeeping(wid, uid).pre
+            # A second cancellation does not report it again
+            @test_logs Dagger.cancel!(target)
+            # The runner's registration step refuses it, consuming the mark,
+            # and the runner reports the cancellation
+            admitted = remotecall_fetch(wid, uid, taken) do uid, (spec, occupancy)
+                proc = Dagger.ThreadProc(myid(), 1)
+                istate = Dagger.Sch.proc_state(uid, proc).state
+                states = Dagger.Sch.proc_states(uid)
+                admitted = Dagger.Sch.admit_dequeued_task!(istate, states, spec, occupancy, Dagger.CancelToken())
+                admitted || Dagger.Sch.skip_pre_cancelled_task!(istate.return_queue, proc, spec.thunk_id)
+                return admitted
+            end
+            @test !admitted
+            @test is_interrupted(target)
+        finally
+            put!(gate, true)
+        end
+        @test fetch(blocker) == 1
+        # The target never ran, and nothing is left behind
+        @test !isready(ran)
+        books = cancel_bookkeeping(wid, uid)
+        @test isempty(books.pre)
+        @test !(tid in books.running)
+        @test !(tid in books.cancelled)
+        end
+    end
+    @testset "cancelling a finished task leaves no mark" begin
+        # A task asked about that is found nowhere, and is no longer admitted,
+        # has finished: its mark is removed again at once
+        t = Dagger.@spawn 1+1
+        @test fetch(t) == 2
+        uid = Dagger.Sch.EAGER_STATE[].uid
+        acted, handled, unaccounted = Dagger._cancel_on_worker([Int(t.uid)], false, uid, false, true, true)
+        @test !acted
+        @test isempty(handled)
+        @test isempty(unaccounted)
+        @test isempty(cancel_bookkeeping(1, uid).pre)
+    end
+    @testset "a cancellation storm leaves no bookkeeping behind" begin
+        # Many queued tasks on every thread of every worker, cancelled as a
+        # batch and released at once: each must be cancelled, and every entry
+        # cancellation added along the way must have been removed again
+        gate = RemoteChannel(() -> Channel{Bool}(1))
+        ts = [Dagger.@spawn wait_remote_gate(gate) for _ in 1:2000]
+        uid = Dagger.Sch.EAGER_STATE[].uid
+        @test timedwait(() -> all(is_fired, ts), 120) == :ok
+        Dagger.cancel!(ts; warn=false)
+        put!(gate, true)
+        @test all(is_interrupted, ts)
+        ids = Set(Int(t.uid) for t in ts)
+        for wid in procs()
+            # Running tasks unregister after their results were posted
+            drained = timedwait(120) do
+                books = cancel_bookkeeping(wid, uid)
+                isempty(books.pre) && isempty(books.cancelled) && isdisjoint(books.running, ids)
+            end
+            @test drained == :ok
+        end
+    end
     @testset "per-call" begin
         x = 2
         a = @spawn x + x

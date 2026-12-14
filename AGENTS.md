@@ -1421,3 +1421,24 @@ this section verbatim). Each entry is one bullet starting with `- `.
    test fixture blocks worker 1's first thread with gated tasks, create any
    unpinned task it needs first: the scheduler may queue it behind the gate,
    and the test then hangs in `fetch` with no error.
+128. **A pass that visits one processor at a time cannot see a task in
+   flight between two of them.** `cancel!` searched each processor's queue
+   and registration tables under that processor's lock. A runner takes a task
+   out of a queue (its own, or another processor's when it steals) and
+   registers it later, under its own lock, so a task could move from a queue
+   not yet visited into a runner already visited and be found nowhere: about
+   1 in 10,000 queued tasks escaped a batch cancellation and finished
+   normally. Taking more locks during the pass does not close this; a
+   handshake does. Mark each task not found, *then* look for its registration
+   again, and have the runner check for the mark in the same critical
+   section in which it registers (`admit_dequeued_task!`): either the second
+   look finds the registration or the runner finds the mark. A mark also
+   needs a guaranteed consumer. A worker cannot tell a task that has not
+   arrived yet from one that already finished (both are in no table and not
+   in `TASKS_RUNNING`), so `cancel!` first waits for in-flight fires
+   (`fires_inflight`), and then removes the mark itself for a task found
+   neither registered nor admitted. The old scheduler-side marks had neither
+   property and leaked one entry per running task cancelled. Test the window
+   by holding a task in it (take it out of its queue in the test, cancel,
+   then run the runner's admission step), not by hoping a stress test hits
+   it: a 10,000-task storm reaches the second look only a few times.

@@ -254,18 +254,43 @@ end
 # which is failed directly
 _cancel_unfired(t) = !(@atomic t.finished) && !(@atomic t.running)
 
-# A fired thunk without a pending cancellation result, which needs one posted
-# by the fallback pass
-function _cancel_fallback(t)
+# A fired, unfinished thunk which the processor-level pass is to cancel. One
+# whose cancellation was already posted (`cancel_pending`) is left alone,
+# unless this is a forced cancellation, which may still have to interrupt it.
+function _cancel_fired(t, force::Bool)
     (@atomic t.finished) && return false
     (@atomic t.running) || return false
-    t.cancel_pending && return false
     t.running_on === nothing && return false
+    !force && t.cancel_pending && return false
     # Never the eager scheduler's own root task (`eager_thunk`), as in the
     # processor-level pass: interrupting it stops the scheduler, also when no
     # halt was asked for, and a halt ends it anyway (it only waits for
     # `state.halt`)
     Dagger.value(first(t.inputs)) === Sch.eager_thunk && return false
+    return true
+end
+
+# How long `cancel!` waits for fired tasks to reach their workers' queues
+# before falling back to cancelling them from the scheduler alone
+const CANCEL_ADMIT_TIMEOUT = 30.0
+
+# Waits (with `state.lock` held, so no new task is fired meanwhile) until
+# every task fired so far has reached its processor queue, or for at most
+# `CANCEL_ADMIT_TIMEOUT` seconds. Returns whether they all did.
+#
+# A task in transit to its worker is in no table that worker can search, and,
+# once its fire has completed, it is indistinguishable there from a task that
+# already finished. Waiting removes that state, which is what lets the worker
+# find every fired task it was asked about (see `_cancel_on_worker`).
+function _wait_fires_admitted(state)
+    inflight = state.fires_inflight
+    inflight[] == 0 && return true
+    deadline = time() + CANCEL_ADMIT_TIMEOUT
+    while inflight[] > 0
+        time() > deadline && return false
+        # N.B. `sleep`, not `yield`: see AGENTS.md lesson 12
+        sleep(0.001)
+    end
     return true
 end
 
@@ -315,25 +340,38 @@ function _cancel!(state, targets::Union{Nothing,Tuple{Int},AbstractVector{Int}},
         Sch.set_failed!(state, task; ex)
     end
 
-    # Cancel running tasks at the processor level, on every worker which may
-    # hold one of the targeted tasks
-    wids = Int[]
+    # Cancel fired tasks at the processor level, on the worker each was fired
+    # to. First let every fired task reach its worker (see
+    # `_wait_fires_admitted`), so that the worker can account for each one.
+    admitted = _wait_fires_admitted(state)
+    by_worker = Dict{Int,Vector{Int}}()
     lock(state.thunk_dict) do d
         scan_all = targets === nothing
-        if !scan_all
+        if scan_all
+            @opcounter :cancel_visits length(d)
+            for (_, wt) in d
+                t = Dagger.unwrap_weak(wt)
+                t === nothing && continue
+                ron = t.running_on
+                ron === nothing && continue
+                # Every worker running some task is contacted, also for none of
+                # its tasks to cancel (it may hold a gracefully cancelled task)
+                ids = get!(Vector{Int}, by_worker, Dagger.root_worker_id(ron))
+                _cancel_fired(t, force) && push!(ids, t.id)
+            end
+        else
             @opcounter :cancel_visits length(targets)
+            elsewhere = Int[]
             for tid in targets
                 t = _cancel_lookup(d, tid)
                 if t === nothing
                     # Unknown to the scheduler: look wherever a task runs
-                    scan_all = true
-                    break
-                end
-                ron = t.running_on
-                if ron !== nothing
+                    push!(elsewhere, tid)
+                elseif _cancel_fired(t, force)
                     # A fired task is only ever on the worker it was fired to
                     # (processors steal only from their own worker's queues)
-                    push!(wids, Dagger.root_worker_id(ron))
+                    ron = t.running_on::Processor
+                    push!(get!(Vector{Int}, by_worker, Dagger.root_worker_id(ron)), tid)
                 elseif (@atomic t.finished) && t.cancel_pending
                     # Finished by an earlier cancellation, while its Julia
                     # task may still be registered with its processor; and
@@ -341,74 +379,74 @@ function _cancel!(state, targets::Union{Nothing,Tuple{Int},AbstractVector{Int}},
                     # on. A task that finished on its own has already left its
                     # processor (`DoTaskSpec` unregisters it before posting its
                     # result), and one never fired was never on one.
-                    scan_all = true
-                    break
+                    push!(elsewhere, tid)
+                end
+            end
+            if !isempty(elsewhere)
+                # Every worker running some task
+                @opcounter :cancel_visits length(d)
+                for (_, wt) in d
+                    t = Dagger.unwrap_weak(wt)
+                    t === nothing && continue
+                    ron = t.running_on
+                    ron === nothing && continue
+                    ids = get!(Vector{Int}, by_worker, Dagger.root_worker_id(ron))
+                    for tid in elsewhere
+                        tid in ids || push!(ids, tid)
+                    end
                 end
             end
         end
-        if scan_all
-            # Every worker running some task
-            @opcounter :cancel_visits length(d)
-            for (_, wt) in d
-                t = Dagger.unwrap_weak(wt)
-                t === nothing && continue
-                ron = t.running_on
-                ron === nothing && continue
-                push!(wids, Dagger.root_worker_id(ron))
-            end
-        end
     end
-    unique!(wids)
-    for wid in wids
-        wid_cancelled = remotecall_fetch(_cancel_on_worker, wid, targets, sch_uid, force, graceful)
-        cancelled |= wid_cancelled::Bool
+    handled = Int[]
+    unaccounted = Pair{Int,Int}[]
+    for wid in sort!(collect(keys(by_worker)))
+        result = remotecall_fetch(_cancel_on_worker, wid, by_worker[wid], targets === nothing,
+                                  sch_uid, force, graceful, admitted)
+        wid_cancelled, wid_handled, wid_unaccounted = result::Tuple{Bool,Vector{Int},Vector{Int}}
+        cancelled |= wid_cancelled
+        append!(handled, wid_handled)
+        for tid in wid_unaccounted
+            push!(unaccounted, tid => wid)
+        end
     end
 
-    # Fallback: tasks are fired immediately via schedule_one!, so a task
-    # may have thunk.running=true but not yet be registered in the proc's
-    # cancel_tokens (tiny window between @reusable_tasks dispatch and do_tasks
-    # registration). If the proc-level cancel above didn't reach the task, post
-    # a cancel result directly to state.chan. The single-finisher CAS in
-    # store_result! discards any duplicate result (proc-level or this one).
-    fallback_cancelled = Thunk[]
-    lock(state.thunk_dict) do d
-        if targets === nothing
-            @opcounter :cancel_visits length(d)
-            for (_, wt) in d
-                t = Dagger.unwrap_weak(wt)
-                t === nothing && continue
-                _cancel_fallback(t) && push!(fallback_cancelled, t)
-            end
-        else
-            @opcounter :cancel_visits length(targets)
-            for tid in targets
-                t = _cancel_lookup(d, tid)
-                t === nothing && continue
-                _cancel_fallback(t) && push!(fallback_cancelled, t)
-            end
+    fell_back = lock(state.thunk_dict) do d
+        # A cancellation result is now posted for (or, for a task in flight in
+        # a processor runner, about to be posted by its runner for) each
+        # handled task. The scheduler cannot consume it until it takes
+        # `state.lock`; until then, another cancellation must not post or
+        # count it again.
+        @opcounter :cancel_visits length(handled)
+        for tid in handled
+            t = _cancel_lookup(d, tid)
+            t === nothing && continue
+            t.cancel_pending = true
         end
-    end
-    for task in fallback_cancelled
-        ron = task.running_on
-        ron === nothing && continue
-        @dagdebug task.id :cancel "Fallback: posting cancel result for in-flight task"
-        # Mark as pre-cancelled in the ProcessorStateDict so that if FireTaskSpec
-        # hasn't run yet, do_tasks and the proc runner will skip the task without
-        # incrementing proc_occupancy (which would block subsequent tasks).
-        wid = Dagger.root_worker_id(ron)
-        if wid == myid()
-            states = Sch.proc_states(sch_uid)
-            lock(states.pre_cancelled_lock) do
-                push!(states.pre_cancelled, task.id)
-            end
+
+        # Fallback, only when fired tasks were still in transit after
+        # `CANCEL_ADMIT_TIMEOUT`: a worker cannot tell such a task from one
+        # that already finished, so it reports every task it did not find, and
+        # a cancellation result is posted for it from here. If the task does
+        # arrive and run, the single-finisher CAS in `store_result!` discards
+        # its own result. (A task that finished before it was cancelled is
+        # then reported as cancelled too.)
+        @opcounter :cancel_visits length(unaccounted)
+        posted = false
+        for (tid, wid) in unaccounted
+            t = _cancel_lookup(d, tid)
+            t === nothing && continue
+            _cancel_fired(t, false) || continue
+            ron = t.running_on::Processor
+            @dagdebug tid :cancel "Fallback: posting cancel result for task in transit"
+            _put_sched_signal!(state.chan, Sch.TaskResult(
+                wid, ron, tid, InterruptException(), nothing))
+            t.cancel_pending = true
+            posted = true
         end
-        _put_sched_signal!(state.chan, Sch.TaskResult(
-            wid, ron, task.id, InterruptException(), nothing))
-        # The scheduler cannot consume this result until it takes state.lock.
-        # Until then, another cancellation must not post or count it again.
-        task.cancel_pending = true
-        cancelled = true
+        return posted
     end
+    cancelled |= fell_back::Bool
 
     # The scheduler may already be exiting (and have closed its channel) by the
     # time we get here, so tolerate a closed channel when signaling it.
@@ -478,133 +516,199 @@ function _cancel!(state, targets::Union{Nothing,Tuple{Int},AbstractVector{Int}},
     return cancelled
 end
 
-# The processor-level cancellation of `targets` (see `_cancel!`) on this
-# worker, for the scheduler `sch_uid`. Returns whether a task was cancelled on
-# any processor of this worker. Unlike each processor's `any_cancelled`, it is
-# not set for a task whose cancellation was already posted by an earlier
-# `cancel!`.
-function _cancel_on_worker(targets, sch_uid::UInt64, force::Bool, graceful::Bool)
+# The processor-level cancellation on this worker, for the scheduler `sch_uid`,
+# of `ids`: tasks the scheduler fired to this worker (and, when it does not know
+# where a task is, ids it asks every worker about). With `scan_all`, every other
+# task on this worker's processors is cancelled too (`cancel!()`).
+#
+# Returns whether a task was cancelled on any processor of this worker, the ids
+# of the tasks whose cancellation result was posted (or is about to be, by the
+# runner holding it), and, unless `admitted`, the ids it did not find.
+#
+# Each task asked about is, on this worker, in one of these states:
+#
+# 1. queued on some processor: removed from the queue
+# 2. dequeued by a processor runner, not yet registered: in flight
+# 3. registered in `cancel_tokens` (and, once launched, in `tasks`): cancelled
+#    through its token
+# 4. finished: its own result stands
+#
+# (`admitted` means the scheduler made sure no task is still in transit to this
+# worker; see `_wait_fires_admitted`.) A first pass over the processors finds
+# tasks in states 1 and 3. That pass takes one processor's lock at a time, so a
+# task can move past it, from a queue not yet visited into a runner already
+# visited, typically by being stolen. Such a task is in state 2 or later. So
+# every task not found is marked in `pre_cancelled`, and only then is its
+# registration looked for again: the runner checks for the mark in the same
+# critical section in which it registers a task, so either that second look
+# finds the registration, or the runner finds the mark (and then skips the task
+# and reports its cancellation). A task registered by neither look, and no
+# longer in `TASKS_RUNNING`, has finished, and its mark is removed here.
+function _cancel_on_worker(ids::Vector{Int}, scan_all::Bool, sch_uid::UInt64,
+                           force::Bool, graceful::Bool, admitted::Bool)
     states = Sch.proc_states(sch_uid)
+    handled = Int[]
+    found = Set{Int}()
+    acted = _cancel_on_processors!(states, ids, scan_all, found, handled, force, graceful)
+    remaining = Int[tid for tid in ids if !(tid in found)]
+    isempty(remaining) && return (acted, handled, Int[])
+    admitted || return (acted, handled, remaining)
+
+    lock(states.pre_cancelled_lock) do
+        union!(states.pre_cancelled, remaining)
+        states.pre_cancelled_count[] = length(states.pre_cancelled)
+    end
+    empty!(found)
+    acted |= _cancel_on_processors!(states, remaining, false, found, handled, force, graceful)
+    lock(states.pre_cancelled_lock) do
+        for tid in remaining
+            if tid in found
+                # Registered after all, and cancelled through its token
+                @opcounter :cancel_in_flight
+                delete!(states.pre_cancelled, tid)
+            elseif !(tid in states.pre_cancelled)
+                # Its runner found the mark, and reported the cancellation
+                @opcounter :cancel_in_flight
+                push!(handled, tid)
+                acted = true
+            elseif lock(()->tid in Sch.TASKS_RUNNING, Sch.TASK_SYNC)
+                # Still in flight in a runner, which will find the mark
+                @opcounter :cancel_in_flight
+                push!(handled, tid)
+                acted = true
+            else
+                # Finished before this cancellation reached it
+                delete!(states.pre_cancelled, tid)
+            end
+        end
+        states.pre_cancelled_count[] = length(states.pre_cancelled)
+    end
+    return (acted, handled, Int[])
+end
+
+# One pass of `_cancel_on_worker` over this worker's processors. Adds every task
+# it sees (queued, or registered with a processor) to `found`, and every task
+# whose cancellation it posts to `handled`. Returns whether it cancelled any.
+function _cancel_on_processors!(states, ids::Vector{Int}, scan_all::Bool,
+                                found::Set{Int}, handled::Vector{Int},
+                                force::Bool, graceful::Bool)
     # Asks a processor queue about one thunk by id (see `isequal(::TaskSpec, ::TaskSpec)`)
-    probe = targets === nothing ? nothing : Sch.TaskSpec()
+    probe = Sch.TaskSpec()
     return MemPool.lock_read(states.lock) do
         acted = false
         for (proc, state) in states.dict
             istate = state.state
             any_cancelled = false
             @lock istate.queue begin
-                if targets === nothing
+                raw_queue = Dagger.payload(istate.queue)
+                if scan_all
                     @opcounter :cancel_visits length(istate.tasks)
                     for (tid, task) in istate.tasks
-                        matched, did = _cancel_running!(istate, tid, task, force, graceful)
-                        any_cancelled |= matched
-                        acted |= did
+                        push!(found, tid)
+                        any_cancelled |= _cancel_running!(istate, tid, task, force, graceful, handled)
                     end
-                else
-                    @opcounter :cancel_visits length(targets)
-                    for tid in targets
-                        task = get(istate.tasks, tid, nothing)
-                        task === nothing && continue
-                        matched, did = _cancel_running!(istate, tid, task, force, graceful)
-                        any_cancelled |= matched
-                        acted |= did
+                    # Tasks dequeued but not yet recorded in istate.tasks (race
+                    # window between token assignment and task registration)
+                    @opcounter :cancel_visits length(istate.cancel_tokens)
+                    for (tid, token) in istate.cancel_tokens
+                        haskey(istate.tasks, tid) && continue
+                        push!(found, tid)
+                        any_cancelled |= _cancel_token!(istate, tid, token, graceful, handled)
                     end
-                end
-                # Also cancel tokens for tasks that have been dequeued but not yet
-                # recorded in istate.tasks (race window between token assignment and
-                # task registration). Post a pre-emptive result so the scheduler
-                # sees the cancellation immediately (critical when halt_sch=true,
-                # otherwise the scheduler may exit before DoTaskSpec posts its result).
-                if !force
-                    if targets === nothing
-                        @opcounter :cancel_visits length(istate.cancel_tokens)
-                        for (tid, token) in istate.cancel_tokens
-                            if _cancel_token!(istate, tid, token, graceful)
-                                any_cancelled = true
-                                acted = true
-                            end
-                        end
-                    else
-                        @opcounter :cancel_visits length(targets)
-                        for tid in targets
-                            token = get(istate.cancel_tokens, tid, nothing)
-                            token === nothing && continue
-                            if _cancel_token!(istate, tid, token, graceful)
-                                any_cancelled = true
-                                acted = true
-                            end
-                        end
-                    end
-                end
-
-                # Cancel tasks that are still in the processor queue (not yet dequeued
-                # by the proc runner). These tasks have thunk.running=true (set by
-                # fire_tasks!) but haven't incremented proc_occupancy yet. We remove
-                # them from the queue so the proc runner never starts them, and post
-                # a cancel result so the scheduler can decrement running_count.
-                raw_queue = Dagger.payload(istate.queue)
-                if targets === nothing
                     @opcounter :cancel_visits length(raw_queue)
                     queued_to_cancel = Sch.TaskSpec[]
                     for (task_spec, _) in raw_queue
                         push!(queued_to_cancel, task_spec)
                     end
                     for task_spec in queued_to_cancel
-                        _cancel_queued!(istate, raw_queue, task_spec, task_spec.thunk_id)
+                        tid = task_spec.thunk_id
+                        push!(found, tid)
+                        _cancel_queued!(istate, raw_queue, task_spec, tid)
+                        push!(handled, tid)
                         any_cancelled = true
-                        acted = true
                     end
-                elseif !isempty(raw_queue)
-                    @opcounter :cancel_visits length(targets)
-                    for tid in targets
-                        probe.thunk_id = tid
-                        haskey(raw_queue, probe) || continue
-                        _cancel_queued!(istate, raw_queue, probe, tid)
-                        any_cancelled = true
-                        acted = true
+                else
+                    @opcounter :cancel_visits length(ids)
+                    for tid in ids
+                        any_cancelled |= _cancel_one!(istate, raw_queue, probe, tid, found, handled, force, graceful)
                     end
                 end
             end
             if any_cancelled
                 notify(istate.reschedule)
+                acted = true
             end
         end
         return acted
     end
 end
 
-# Cancels the running task `tid` (`task`) of processor state `istate`. Returns
-# whether the task is one to cancel, and whether this call cancelled it (as
-# opposed to an earlier graceful cancellation).
-function _cancel_running!(istate, tid::Int, task::Task, force::Bool, graceful::Bool)
+# Cancels task `tid` wherever it is on the processor of `istate`. See
+# `_cancel_on_processors!`.
+function _cancel_one!(istate, raw_queue, probe, tid::Int, found::Set{Int},
+                      handled::Vector{Int}, force::Bool, graceful::Bool)
+    task = get(istate.tasks, tid, nothing)
+    if task !== nothing
+        push!(found, tid)
+        return _cancel_running!(istate, tid, task, force, graceful, handled)
+    end
+    token = get(istate.cancel_tokens, tid, nothing)
+    if token !== nothing
+        push!(found, tid)
+        return _cancel_token!(istate, tid, token, graceful, handled)
+    end
+    if !isempty(raw_queue)
+        # Not yet dequeued by the processor runner. Its thunk is `running`
+        # (set by `fire_tasks!`), but it holds no occupancy yet: remove it
+        # from the queue so the runner never starts it.
+        probe.thunk_id = tid
+        if haskey(raw_queue, probe)
+            push!(found, tid)
+            _cancel_queued!(istate, raw_queue, probe, tid)
+            push!(handled, tid)
+            return true
+        end
+    end
+    return false
+end
+
+# Cancels the running task `tid` (`task`) of processor state `istate`, adding
+# `tid` to `handled` if this posts its cancellation. Returns whether this call
+# did anything (posted it, or interrupted the task).
+function _cancel_running!(istate, tid::Int, task::Task, force::Bool, graceful::Bool,
+                          handled::Vector{Int})
     task_spec = istate.task_specs[tid]
     Tf = task_spec.Tf
-    Tf === typeof(Sch.eager_thunk) && return (false, false)
-    istaskdone(task) && return (false, false)
+    Tf === typeof(Sch.eager_thunk) && return false
+    istaskdone(task) && return false
+    did = false
+    # Skip if already cancelled to avoid duplicate results in the scheduler queue
+    if !(tid in istate.cancelled)
+        @dagdebug tid :cancel "Cancelling running task ($Tf)"
+        # Tell the processor to just drop this task
+        istate.proc_occupancy[] -= task_spec.est_occupancy
+        istate.time_pressure[] -= task_spec.est_time_util
+        push!(istate.cancelled, tid)
+        put!(istate.return_queue, Sch.TaskResult(myid(), istate.proc, tid, InterruptException(), nothing))
+        cancel!(istate.cancel_tokens[tid]; graceful)
+        push!(handled, tid)
+        did = true
+    end
     if force
         @dagdebug tid :cancel "Interrupting running task ($Tf)"
         # Guard against the task finishing before the deferred throwto runs:
         # throwing into an exited task is a fatal "attempt to switch to exited
         # task" error.
         Threads.@spawn istaskdone(task) || Base.throwto(task, InterruptException())
-        return (true, true)
+        did = true
     end
-    # Skip if already cancelled to avoid duplicate results in the scheduler queue
-    tid in istate.cancelled && return (true, false)
-    @dagdebug tid :cancel "Cancelling running task ($Tf)"
-    # Tell the processor to just drop this task
-    istate.proc_occupancy[] -= task_spec.est_occupancy
-    istate.time_pressure[] -= task_spec.est_time_util
-    push!(istate.cancelled, tid)
-    put!(istate.return_queue, Sch.TaskResult(myid(), istate.proc, tid, InterruptException(), nothing))
-    cancel!(istate.cancel_tokens[tid]; graceful)
-    return (true, true)
+    return did
 end
 
 # Cancels task `tid`, dequeued by the processor runner of `istate` but not yet
 # recorded in `istate.tasks`, through its cancel `token`. Returns whether it did.
-function _cancel_token!(istate, tid::Int, token::CancelToken, graceful::Bool)
-    haskey(istate.tasks, tid) && return false  # already handled above
+function _cancel_token!(istate, tid::Int, token::CancelToken, graceful::Bool,
+                        handled::Vector{Int})
     tid in istate.cancelled && return false
     @dagdebug tid :cancel "Cancelling pre-running task token"
     # task_specs is now populated in the same lock as cancel_tokens and
@@ -618,6 +722,7 @@ function _cancel_token!(istate, tid::Int, token::CancelToken, graceful::Bool)
     push!(istate.cancelled, tid)
     put!(istate.return_queue, Sch.TaskResult(myid(), istate.proc, tid, InterruptException(), nothing))
     cancel!(token; graceful)
+    push!(handled, tid)
     return true
 end
 
