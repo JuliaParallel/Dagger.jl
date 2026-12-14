@@ -30,6 +30,38 @@ function Dagger._gather_sparse(::Type{T}, tiles, row_offsets, col_offsets, m, n)
     return SparseArrays.sparse(Is, Js, Vs, m, n)
 end
 
+# Re-tiling copy between CSC tiles (`repartition`, and every `mul!` whose
+# operands are tiled differently). The generic `_sparse_copyto_view!` is
+# `copyto!(view(::SparseMatrixCSC), view(::DSparseArray))`, which visits every
+# *element* of the region, zero or not: a scalar `getindex` (through the
+# wrapper's untyped `mat`, so also a dynamic dispatch) and a scalar `setindex!`
+# that shifts the CSC storage on each insert. For a 10⁴×625 tile with ~6000
+# nonzeros that is 6.25M lookups. Slicing and block-assigning CSC cost O(nnz).
+function Dagger._sparse_copyto_view!(mat::SparseMatrixCSC, Brange::CartesianIndices{2},
+                                     src::SubArray{<:Any,2,<:DSparseMatrix})
+    # Function barrier: `parent(src).mat` is untyped.
+    return _csc_copyto_view!(mat, Brange.indices, parent(src).mat, parentindices(src), src)
+end
+function _csc_copyto_view!(mat::SparseMatrixCSC{Tv,Ti},
+                           (I, J)::Tuple{AbstractUnitRange,AbstractUnitRange},
+                           A::SparseMatrixCSC,
+                           (AI, AJ)::Tuple{AbstractUnitRange,AbstractUnitRange},
+                           _) where {Tv,Ti}
+    slice = A[AI, AJ]
+    if I == axes(mat, 1) && J == axes(mat, 2)
+        # The whole destination tile: replace its storage outright (the caller
+        # stores our return value into the `DSparseArray`).
+        return convert(SparseMatrixCSC{Tv,Ti}, slice)
+    end
+    mat[I, J] = slice
+    return mat
+end
+# Any other source storage or index shape keeps the generic element-wise copy.
+function _csc_copyto_view!(mat, Bidx, _, _, src)
+    copyto!(view(mat, Bidx...), src)
+    return mat
+end
+
 # Dense → sparse for Stage-4c Schur complements (fill-in is expected).
 Dagger._sparse_copy_of(S::AbstractMatrix) = SparseArrays.sparse(S)
 Dagger._sparse_copy_of(S::SparseMatrixCSC) = S

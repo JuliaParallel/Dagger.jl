@@ -137,3 +137,53 @@ end
     # The `pointer` trap fires if a sparse container is treated as raw memory.
     @test_throws ArgumentError pointer(M)
 end
+
+# Re-tiling a sparse operator (`repartition`, or any `mul!` whose operands are
+# tiled differently) copies sub-ranges between sparse tiles. That copy must stay
+# O(nnz): an element-wise copy visits every entry of the region, zero or not,
+# through scalar `getindex`/`setindex!` -- it made a 10^4 SpMV take seconds.
+@testset "Sparse re-tiling copy" begin
+    Random.seed!(1234)
+    src = Dagger.DSparseMatrix{Float64}(sprand(Float64, 40, 30, 0.2))
+
+    # Partial destination region: entries outside it are kept, entries inside
+    # it (including existing nonzeros where the source is zero) are replaced.
+    orig = sprand(Float64, 20, 25, 0.5)
+    dst = Dagger.DSparseMatrix{Float64}(copy(orig))
+    Dagger.copyto_view!(dst, CartesianIndices((3:12, 5:20)), src, CartesianIndices((11:20, 1:16)))
+    expected = Matrix(orig)
+    expected[3:12, 5:20] = Matrix(src.mat)[11:20, 1:16]
+    @test dst.mat isa SparseMatrixCSC{Float64,Int}
+    @test Matrix(dst.mat) == expected
+
+    # Whole destination tile, with a different element type.
+    dst = Dagger.DSparseMatrix{ComplexF64}(sprand(ComplexF64, 20, 16, 0.5))
+    Dagger.copyto_view!(dst, CartesianIndices((1:20, 1:16)), src, CartesianIndices((11:30, 1:16)))
+    @test dst.mat isa SparseMatrixCSC{ComplexF64,Int}
+    @test dst.mat == src.mat[11:30, 1:16]
+
+    # The element-wise path boxes one value per entry of the region (the
+    # wrapper's `mat` is untyped), so a 2000x500 region would allocate ~10^6
+    # times; the CSC slice allocates a handful of vectors.
+    big = Dagger.DSparseMatrix{Float64}(sprand(Float64, 2000, 1000, 1e-3))
+    function retile_allocs(big)
+        part = Dagger.DSparseMatrix{Float64}(SparseArrays.spzeros(Float64, 2000, 500))
+        whole = CartesianIndices((1:2000, 1:500))
+        Dagger.copyto_view!(part, whole, big, CartesianIndices((1:2000, 501:1000)))
+        half = Dagger.DSparseMatrix{Float64}(SparseArrays.spzeros(Float64, 2000, 1000))
+        return @allocations(Dagger.copyto_view!(part, whole, big, CartesianIndices((1:2000, 501:1000)))),
+               @allocations(Dagger.copyto_view!(half, CartesianIndices((1:2000, 1:500)), big, whole))
+    end
+    retile_allocs(big)
+    whole_allocs, partial_allocs = retile_allocs(big)
+    @test whole_allocs < 100
+    @test partial_allocs < 100
+    @test collect(Dagger.repartition(distribute(big.mat, Blocks(2000, 500)), Blocks(500, 1000))) == big.mat
+
+    # End to end: the study's SpMV layout re-tiles only the output vector.
+    S = sprand(Float64, 2000, 2000, 1e-3) + LinearAlgebra.I
+    x = rand(2000)
+    DS = distribute(S, Blocks(2000, 500))
+    Dx = distribute(x, Blocks(500))
+    @test collect(DS * Dx) ≈ S * x
+end
