@@ -19,5 +19,5 @@ isempty(GPU_SCOPES) && @warn "No GPU backend enabled; skipping GPU autodiff test
 include("enzyme_gpu_defs.jl")
 
 @testset "$backend" for (backend, scope) in GPU_SCOPES
-    run_gpu_ad_cases(scope)
+    run_gpu_ad_cases(scope, backend)
 end

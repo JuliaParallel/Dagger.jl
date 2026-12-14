@@ -64,9 +64,21 @@ const GPU_AD_CASES = [
     "Stencil" => (identity, () -> (gpu_stencil, stencil_ref)),
 ]
 
-# Run every case under `scope`; the caller wraps this in a testset.
-function run_gpu_ad_cases(scope)
+# Cases whose *forward* pass a backend can't run yet, so there is nothing to
+# differentiate. Metal: MetalExt doesn't route BLAS/LAPACK (`trsm!`, `potrf!`)
+# to Metal's libraries yet (see the FIXME in ext/MetalExt.jl), so tiled LU,
+# Cholesky and solves fail on Metal tiles with or without AD, and test/gpu.jl's
+# Metal factorization tests are disabled for the same reason.
+const GPU_AD_UNSUPPORTED = Dict(:Metal => ("LU", "Cholesky", "Solve"))
+
+# Run every case under `scope` (on `backend`); the caller wraps this in a testset.
+function run_gpu_ad_cases(scope, backend=nothing)
+    skip = get(GPU_AD_UNSUPPORTED, backend, ())
     @testset "$name" for (name, (prep, mk)) in GPU_AD_CASES
+        if name in skip
+            @test_skip name
+            continue
+        end
         Dagger.with_options(; scope) do
             A = T_GPU.(prep(rand(8, 8)))
             fdag, fref = mk()

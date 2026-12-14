@@ -109,7 +109,9 @@ device-host round trip per reverse task. The operations above except unpivoted
 LU (whose forward pass doesn't yet run on GPUs) are tested on CUDA, ROCm and
 oneAPI (`test/enzyme_gpu.jl`), and under MPI with CUDA and ROCm
 (`test/mpi/enzyme_gpu.jl`, 2 ranks sharing one GPU). Under MPI, the reverse
-pass runs on each rank's CPU threads. Metal is untested.
+pass runs on each rank's CPU threads. On Metal (single process), reductions,
+`map`, broadcasts, matrix products and stencils are tested; LU, Cholesky and
+solves are not, because Dagger can't yet run those on Metal tiles at all.
 
 ### Limitations
 
