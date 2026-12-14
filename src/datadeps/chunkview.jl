@@ -85,10 +85,21 @@ isremotehandle(x::ChunkView) = true
 # can never pass through as its own slot (`slot_rewrap_is_identity`).
 isremotehandle_type(::Type{<:ChunkView}) = true
 
-# Under uniform (SPMD) execution, a ChunkView is replicated metadata on every
-# rank (inner chunk record + slices); wrapping it in a rank-0-owned Chunk
-# would strand the other ranks' inner chunk records, so keep it raw
-datadeps_arg_wrap(arg::ChunkView) = uniform_execution() ? arg : tochunk(arg)
+# A ChunkView is already a remote handle (inner chunk record + slices), so
+# Datadeps tracks it raw rather than wrapping it in a Chunk. Wrapping it
+# misplaces it on any acceleration:
+# - Under uniform (SPMD) execution it is replicated metadata on every rank;
+#   wrapping it in a rank-0-owned Chunk would strand the other ranks' inner
+#   chunk records.
+# - Under Distributed, `tochunk` labels the wrapper with the *wrapping*
+#   process's space, not the space of the chunk it views. Datadeps takes an
+#   argument's origin space from that label, so a view of a chunk owned by
+#   another worker was planned as if its data lived on the spawning process:
+#   slot generation unwrapped the inner chunk there (an ownership assertion),
+#   and even with that routed correctly, the write-back landed in a copy on
+#   the spawning process instead of the original chunk.
+# Raw, `memory_space(::ChunkView)` names the inner chunk's own space.
+datadeps_arg_wrap(arg::ChunkView) = arg
 
 # ChunkView is a remote handle: its move_rewrap accesses the underlying chunk
 # remotely itself, so dispatch directly from the caller
