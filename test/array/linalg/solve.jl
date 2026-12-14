@@ -176,3 +176,34 @@ end
         end
     end
 end
+
+# A plain `Array` right-hand side takes another path through the same
+# methods: it is wrapped in a `view` with a DArray layout, re-blocked when
+# that layout differs from the square tiles the solve uses, and copied back.
+# `ldiv!` must still return the caller's `Array`, holding the solution.
+# The 4 x 2 tiles force the matrix right-hand side to be re-blocked to 2 x 2
+# (the vector one is laid out by `AutoBlocks`, so whether it is re-blocked
+# depends on the processor count).
+@testset "ldiv! returns a plain Array right-hand side" begin
+    n = 12
+    A = rand(n, n) + n * I
+    B = rand(n, 3)
+    b = rand(n)
+    for partA in (Blocks(4, 4), Blocks(2, 2), Blocks(4, 2))
+        DA = distribute(A, partA)
+        for W in (UpperTriangular, LowerTriangular,
+                  UnitUpperTriangular, UnitLowerTriangular)
+            for X in (B, b)
+                Y = copy(X)
+                @test LinearAlgebra.ldiv!(W(DA), Y) === Y
+                @test Y ≈ W(A) \ X
+            end
+        end
+        F = lu(DA)
+        for X in (B, b)
+            Y = copy(X)
+            @test LinearAlgebra.ldiv!(F, Y) === Y
+            @test Y ≈ A \ X
+        end
+    end
+end
