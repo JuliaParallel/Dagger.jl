@@ -50,16 +50,15 @@ autotune_abort(::Acceleration) = nothing
 # A benchmark that fetches a Dagger task receives that task's `AutotuneFailure`
 # wrapped in `DTaskFailedException` (whose `ex` may be a captured/remote
 # exception), and Julia tasks and `@sync` add `TaskFailedException` and
-# `CompositeException` around that. Look through all of them. A composite
-# rejects only when every member does: an ordinary error must still propagate.
-_autotune_is_failure(::AutotuneFailure) = true
-_autotune_is_failure(err::DTaskFailedException) = _autotune_is_failure(err.ex)
-_autotune_is_failure(err::CapturedException) = _autotune_is_failure(err.ex)
-_autotune_is_failure(err::Sch.RemoteException) = _autotune_is_failure(err.captured)
-_autotune_is_failure(err::TaskFailedException) = _autotune_is_failure(err.task.exception)
-_autotune_is_failure(err::CompositeException) =
+# `CompositeException` around that. Look through all of them:
+# `Sch.unwrap_nested_exception` removes the single-exception wrappers, and a
+# composite rejects only when every member does, since an ordinary error must
+# still propagate.
+_autotune_is_failure(err) = _autotune_is_unwrapped_failure(Sch.unwrap_nested_exception(err))
+_autotune_is_unwrapped_failure(::AutotuneFailure) = true
+_autotune_is_unwrapped_failure(err::CompositeException) =
     !isempty(err.exceptions) && all(_autotune_is_failure, err.exceptions)
-_autotune_is_failure(err) = false
+_autotune_is_unwrapped_failure(err) = false
 
 # Replay asks for the block-size candidates on every `AutoBlocks` allocation.
 # They depend only on the configuration, the dimensions and the processor
