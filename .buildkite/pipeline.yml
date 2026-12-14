@@ -46,6 +46,9 @@ steps:
   - label: Julia 1.11 (oneAPI)
     key: test-oneapi
     <<: *gputest
+    # Shares the oneAPI machine with "oneAPI, Enzyme"; see the note there.
+    concurrency: 1
+    concurrency_group: "dagger-gpu-tests-oneapi"
     plugins:
       - JuliaCI/julia#v1:
           version: "1.11"
@@ -98,6 +101,14 @@ steps:
   - label: Julia 1.11 (oneAPI, Enzyme)
     key: test-oneapi-enzyme
     <<: *gputest
+    # Never run alongside "oneAPI": with both on the oneAPI machine at once,
+    # the plain job's reductions and accumulates returned wrong values (whole
+    # tiles of zeros) in 2 of 2 builds, with identical packages and tests, while
+    # it passed in all 7 recent master/PR builds without this job.
+    # That points at a host read racing a kernel (AGENTS.md lesson 70) that the
+    # extra load exposes; this serializes the jobs, it does not fix the race.
+    concurrency: 1
+    concurrency_group: "dagger-gpu-tests-oneapi"
     timeout_in_minutes: 90
     plugins:
       - JuliaCI/julia#v1:
