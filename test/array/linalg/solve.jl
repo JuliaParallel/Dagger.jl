@@ -124,3 +124,55 @@ end
         @test collect(inv(DM)) ≈ inv(M)
     end
 end
+
+# `ldiv!` returns its solved argument, and `\` on a triangular wrapper is
+# `ldiv!` on a copy, so a solve that wrote the right values but returned the
+# wrong thing (`nothing`) made `UpperTriangular(DA) \ DB` return `nothing`.
+# The 4 x 4 block layout of `DA` against the 3 x 3 layout of `DB` exercises
+# the re-blocking path, and the matching layouts exercise the direct path.
+@testset "ldiv! returns its solved argument" begin
+    n = 12
+    A = rand(n, n) + n * I
+    B = rand(n, 3)
+    b = rand(n)
+    for (partA, partB, partb) in ((Blocks(4, 4), Blocks(4, 4), Blocks(4)),
+                                  (Blocks(4, 4), Blocks(3, 3), Blocks(3)))
+        DA = distribute(A, partA)
+        for W in (UpperTriangular, LowerTriangular,
+                  UnitUpperTriangular, UnitLowerTriangular)
+            for (X, part) in ((B, partB), (b, partb))
+                ref = W(A) \ X
+                DX = distribute(X, part)
+                x = W(DA) \ DX
+                @test x isa Dagger.DArray
+                @test collect(x) ≈ ref
+                @test collect(DX) == X
+
+                DY = distribute(X, part)
+                @test LinearAlgebra.ldiv!(W(DA), DY) === DY
+                @test collect(DY) ≈ ref
+
+                C = distribute(zero(X), part)
+                @test LinearAlgebra.ldiv!(C, W(DA), DX) === C
+                @test collect(C) ≈ ref
+            end
+        end
+
+        # Factorization and plain-matrix forms.
+        for (X, part) in ((B, partB), (b, partb))
+            ref = A \ X
+            for F in (lu(DA), qr(DA), cholesky(distribute(A'A, partA)))
+                ref_F = F isa Cholesky ? (A'A) \ X : ref
+                DY = distribute(X, part)
+                @test LinearAlgebra.ldiv!(F, DY) === DY
+                @test collect(DY) ≈ ref_F
+            end
+            DY = distribute(X, part)
+            @test LinearAlgebra.ldiv!(DA, DY) === DY
+            @test collect(DY) ≈ ref
+            C = distribute(zero(X), part)
+            @test LinearAlgebra.ldiv!(C, DA, distribute(X, part)) === C
+            @test collect(C) ≈ ref
+        end
+    end
+end
