@@ -11,6 +11,7 @@ Pages = ["functions.md"]
 ```@docs
 @spawn
 spawn
+cancel!
 ```
 
 ## Task Options Functions/Macros
