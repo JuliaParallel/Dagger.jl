@@ -96,6 +96,30 @@ end
     @testset "maximum" test_mapreduce_type((X; dims)->maximum(x->x>0.95, X; dims), A; cmp=Base.:(==))
 end
 
+# Reducing the whole array must not scalar-index it
+@testset "any/all without scalar indexing" begin
+    A = reshape(1.0:63.0, 9, 7)
+    X = distribute(A, Blocks(4, 4))
+    B = distribute(A .> 30, Blocks(4, 4))
+    Dagger.allowscalar(false) do
+        @testset "$f" for f in (any, all)
+            @test f(x->x>30, X) == f(x->x>30, A)
+            @test f(x->x>0, X) == f(x->x>0, A)
+            @test f(B) == f(A .> 30)
+        end
+        @testset "missing" for v in ([false, missing, false, false],
+                                     [true, missing, false, false],
+                                     [true, true, missing, true])
+            V = distribute(v, Blocks(2))
+            @test isequal(any(V), any(v))
+            @test isequal(all(V), all(v))
+        end
+        E = distribute(Float64[], Blocks(4))
+        @test any(x->x>0, E) === false
+        @test all(x->x>0, E) === true
+    end
+end
+
 @testset "accumulate" begin
     @testset "$(size(A)) in $bs" for (A, bs) in ((rand(1:9, 10), (3,)),
                                                  (rand(1:9, 10, 9), (3, 4)),
