@@ -1421,3 +1421,19 @@ this section verbatim). Each entry is one bullet starting with `- `.
    test fixture blocks worker 1's first thread with gated tasks, create any
    unpinned task it needs first: the scheduler may queue it behind the gate,
    and the test then hangs in `fetch` with no error.
+128. **A sparse tile is an `AbstractMatrix`, so a missing method is a scalar
+   loop, not an error.** `DSparseArray` forwards `getindex`, so any generic
+   `AbstractArray` path accepts it and runs element by element: a
+   `copyto!` between views visits every entry of the region, zero or not,
+   and `LinearAlgebra.generic_matmatmul!` is a dense triple loop (SparseArrays
+   does not specialize it, even for a bare `SparseMatrixCSC`). Each lookup is
+   also a dynamic dispatch and a boxed result through the untyped `mat`.
+   Results stay correct, so tests at test sizes pass; at 10⁴ a SpMV took
+   seconds, all of it in re-tiling copies. Profile before reading code: a
+   flat profile names the fallback (`copyto_unaliased!`, `getindex(::DSparseArray,
+   ::Int, ::Int)`) directly. When adding a sparse operation, give the tile
+   kernel and the re-tiling copy CSC-aware methods, and bound their
+   allocations in tests: the scalar path allocates once per entry. Also note
+   that `copy_buffered` used to buffer *every* argument once any needed
+   re-tiling, so an already-matching sparse operator paid two full copies;
+   an O(n) vector re-tile must not drag the O(nnz) matrix along.
