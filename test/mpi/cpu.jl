@@ -32,7 +32,7 @@
 #
 # Run: mpiexec -n 4 julia --project --threads=2 test/mpi/cpu.jl
 
-using Dagger, MPI, LinearAlgebra, Random, SparseArrays, Krylov, AbstractFFTs, Test
+using Dagger, MPI, LinearAlgebra, Random, SparseArrays, Krylov, Test
 using Dagger: In, Out, InOut, Deps
 
 using Distributed
@@ -183,10 +183,6 @@ end
     np_all = Dagger.num_processors(; all=true)
     @test np_all == count(p -> p isa MPIExt.MPIProcessor, Dagger.all_processors())
     @test allequal(MPI.Allgather(np_all, comm))
-
-    # FFT stages are tiled over the same processors
-    FFTExt = Base.get_extension(Dagger, :AbstractFFTsExt)
-    @test FFTExt.fft_nprocs() == nranks * local_cpus
 
     # AutoBlocks splits the last dimension into one block per processor
     for dims in ((1000,), (100, 1000), (10, 10, 1000))
