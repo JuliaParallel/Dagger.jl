@@ -4,6 +4,9 @@ import Dagger: Chunk
 @everywhere begin
     checkwid() = myid()==1
 
+    # Blocks until something is put into `gate` (a `RemoteChannel`)
+    wait_remote_gate(gate) = (wait(gate); 1)
+
     function dynamic_fib(n)
         n <= 1 && return n
         t = Dagger.@spawn dynamic_fib(n-1)
@@ -182,6 +185,186 @@ end
         @test_throws Exception fetch(t)
         Dagger.Sch.EAGER_CONTEXT[] = nothing
         @test fetch(Dagger.@spawn 1+1) == 2
+    end
+    # Tasks pinned to worker 1's first thread, each blocked until `gate` is
+    # notified: the first occupies the thread, the rest wait in its queue
+    wait_gate(gate) = (wait(gate); 1)
+    spawn_gated(gate, n) =
+        [Dagger.@spawn scope=Dagger.scope(worker=1, thread=1) wait_gate(gate) for _ in 1:n]
+    function cancel_thunk(t::Dagger.DTask)
+        state = Dagger.Sch.EAGER_STATE[]
+        return lock(state.thunk_dict) do d
+            Dagger._cancel_lookup(d, Int(t.uid))
+        end
+    end
+    function is_fired(t::Dagger.DTask)
+        thunk = cancel_thunk(t)
+        return thunk !== nothing && (@atomic thunk.running)
+    end
+    cancel_visits() = Dagger.OPCOUNTER_cancel_visits.value[]
+    is_interrupted(t) =
+        try fetch(t); false catch err
+            Dagger.Sch.unwrap_nested_exception(err) isa InterruptException
+        end
+    @testset "cancelling one task does not visit unrelated tasks" begin
+        # `cancel!(task)` used to scan the whole thunk table three times, and
+        # (in priority order, copying it) every processor queue, so cancelling
+        # a job task by task was quadratic in its size. The entries examined
+        # must now depend only on the tasks cancelled.
+        gate = Base.Event()
+        others = spawn_gated(gate, 2000)
+        targets = spawn_gated(gate, 5)
+        @test timedwait(() -> all(is_fired, targets), 60) == :ok
+        push!(Dagger.OPCOUNTER_CATEGORIES, :cancel_visits)
+        try
+            Dagger.OPCOUNTER_cancel_visits.value[] = 0
+            for t in targets
+                Dagger.cancel!(t; warn=false)
+            end
+            visits = cancel_visits()
+            # A few lookups per task in the thunk table, plus one per task in
+            # each structure of each of worker 1's processors
+            nprocs1 = length(Dagger.Sch.proc_states(Dagger.Sch.EAGER_STATE[].uid).dict)
+            @test 0 < visits <= length(targets) * (4 + 4nprocs1)
+        finally
+            filter!(!=(:cancel_visits), Dagger.OPCOUNTER_CATEGORIES)
+            notify(gate)
+        end
+        @test all(is_interrupted, targets)
+        @test all(t -> fetch(t) == 1, others)
+    end
+    @testset "a forced cancellation reaches a gracefully cancelled task" begin
+        # A graceful cancellation finishes the task in the scheduler but
+        # leaves its Julia task running; a forced one must still find it,
+        # although its thunk no longer says where it runs. It is found by
+        # contacting every worker that runs some task, which always includes
+        # worker 1 (it runs the scheduler's root task), so this test pins the
+        # task there. On another worker whose only occupant is this Julia
+        # task, the escalation is neither delivered nor reported, as before
+        # targeted cancellation. And even when it is found, whether the
+        # deferred `throwto` lands in the sleeping task is up to the runtime.
+        started = Base.Event()
+        t = Dagger.spawn(Dagger.Options(; scope=Dagger.scope(worker=1))) do
+            notify(started)
+            try
+                sleep(5)
+            catch err
+                err isa InterruptException || rethrow()
+            end
+        end
+        wait(started)
+        @test_logs (:warn, Regex("^Cancelled Dagger task $(Int(t.uid)) \\(`cancel!`\\)\$")) Dagger.cancel!(t)
+        @test is_interrupted(t)
+        @test_logs (:warn, Regex("^Cancelled Dagger task $(Int(t.uid)) \\(`cancel!`\\)\$")) Dagger.cancel!(t; force=true)
+    end
+    @testset "cancelling a batch of tasks" begin
+        # (Finished before the gated tasks start: the scheduler may queue an
+        # unpinned task behind them)
+        finished = Dagger.@spawn 1+1
+        @test fetch(finished) == 2
+        failed = Dagger.@spawn error("boom")
+        @test_throws Exception fetch(failed)
+        gate = Base.Event()
+        # The first occupies worker 1's first thread, the rest are queued
+        blocked = spawn_gated(gate, 4)
+        # Not fired: waiting on a queued task
+        waiting = Dagger.@spawn scope=Dagger.scope(worker=1, thread=1) identity(blocked[end])
+        @test timedwait(() -> all(is_fired, blocked), 60) == :ok
+        bystander = spawn_gated(gate, 1)[1]
+        # Every kind of task, in any order, with duplicates
+        batch = [finished, blocked[2], waiting, blocked..., failed, finished, blocked[2]]
+        try
+            @test_logs (:warn, r"^Cancelled one or more of 7 Dagger tasks \(`cancel!`\)$") Dagger.cancel!(batch)
+            @test all(is_interrupted, blocked)
+            @test is_interrupted(waiting)
+            # Finished tasks keep their results
+            @test fetch(finished) == 2
+            err = try fetch(failed); nothing catch e; e end
+            @test Dagger.Sch.unwrap_nested_exception(err) isa ErrorException
+            # Cancelling them again does nothing, and says nothing
+            @test_logs Dagger.cancel!(batch)
+        finally
+            notify(gate)
+        end
+        # A task left out of the batch is left alone
+        @test fetch(bystander) == 1
+    end
+    @testset "cancelling an empty batch cancels nothing" begin
+        gate = Base.Event()
+        t = only(spawn_gated(gate, 1))
+        @test timedwait(() -> is_fired(t), 60) == :ok
+        # Unlike `cancel!()`, which cancels every task
+        @test_logs Dagger.cancel!(Dagger.DTask[])
+        notify(gate)
+        @test fetch(t) == 1
+        # A batch of one is reported as that task
+        t = Dagger.@spawn sleep(10)
+        @test timedwait(() -> is_fired(t), 60) == :ok
+        @test_logs (:warn, Regex("^Cancelled Dagger task $(Int(t.uid)) \\(`cancel!`\\)\$")) Dagger.cancel!([t])
+        @test is_interrupted(t)
+    end
+    @testset "cancelling a batch can halt the scheduler" begin
+        t = Dagger.@spawn sleep(10)
+        @test timedwait(() -> is_fired(t), 60) == :ok
+        @test_logs (:warn, r"^Cancelled Dagger task \d+ and halted Dagger's eager scheduler") Dagger.cancel!([t]; halt_sch=true)
+        @test is_interrupted(t)
+        Dagger.Sch.EAGER_CONTEXT[] = nothing
+        @test fetch(Dagger.@spawn 1+1) == 2
+        # Even an empty batch halts it
+        @test_logs (:warn, r"^Halted Dagger's eager scheduler") Dagger.cancel!(Dagger.DTask[]; halt_sch=true)
+        Dagger.Sch.EAGER_CONTEXT[] = nothing
+        @test fetch(Dagger.@spawn 1+1) == 2
+    end
+    @testset "cancelling a batch visits only its tasks" begin
+        gate = Base.Event()
+        others = spawn_gated(gate, 2000)
+        targets = spawn_gated(gate, 20)
+        @test timedwait(() -> all(is_fired, targets), 60) == :ok
+        push!(Dagger.OPCOUNTER_CATEGORIES, :cancel_visits)
+        try
+            Dagger.OPCOUNTER_cancel_visits.value[] = 0
+            Dagger.cancel!(targets; warn=false)
+            visits = cancel_visits()
+            nprocs1 = length(Dagger.Sch.proc_states(Dagger.Sch.EAGER_STATE[].uid).dict)
+            @test 0 < visits <= length(targets) * (4 + 4nprocs1)
+        finally
+            filter!(!=(:cancel_visits), Dagger.OPCOUNTER_CATEGORIES)
+            notify(gate)
+        end
+        @test all(is_interrupted, targets)
+        @test all(t -> fetch(t) == 1, others)
+    end
+    @testset "cancelling tasks on a remote worker" begin
+        # A targeted cancellation contacts only the worker each task was fired
+        # to. Worker 1 always runs the scheduler's root task, so this needs
+        # tasks on other workers: targets on one, bystanders on another.
+        if length(workers()) >= 2 && !(1 in workers())
+            target_wid, other_wid = workers()[1], workers()[2]
+            gate = RemoteChannel(() -> Channel{Bool}(1))
+            gated(wid, n) = [Dagger.@spawn scope=Dagger.scope(worker=wid, thread=1) wait_remote_gate(gate) for _ in 1:n]
+            bystanders = gated(other_wid, 3)
+            # The first occupies the target worker's first thread, the rest
+            # are queued
+            targets = gated(target_wid, 6)
+            try
+                @test timedwait(() -> all(is_fired, targets) && all(is_fired, bystanders), 120) == :ok
+                @test all(t -> Dagger.root_worker_id(cancel_thunk(t).running_on) == target_wid, targets)
+                # One at a time (the first of these is the running one, unless
+                # the worker started them out of order), then as a batch
+                for t in targets[1:3]
+                    @test_logs (:warn, Regex("^Cancelled Dagger task $(Int(t.uid)) \\(`cancel!`\\)\$")) Dagger.cancel!(t)
+                end
+                @test_logs (:warn, r"^Cancelled one or more of 3 Dagger tasks \(`cancel!`\)$") Dagger.cancel!(targets[4:6])
+                @test all(is_interrupted, targets)
+                # The other worker's tasks are untouched
+                @test !any(istaskdone, bystanders)
+            finally
+                put!(gate, true)
+            end
+            @test all(t -> fetch(t) == 1, bystanders)
+        else
+            @test_skip "needs two workers other than worker 1"
+        end
     end
     @testset "per-call" begin
         x = 2
