@@ -212,14 +212,15 @@ struct Concat{T,N} <: ArrayOp{T,N}
     axis::Int
     inputs::Tuple
 end
+# Concatenating along a dimension past an input's last one (`hcat` of vectors)
+# treats that input as having trailing singleton dimensions, as Base does.
 Concat(axis::Int, inputs::Tuple) =
     Concat{promote_type(map(eltype, inputs)...),
-           ndims(inputs[1])}(axis, inputs)
+           max(axis, maximum(ndims, inputs))}(axis, inputs)
 
-function size(c::Concat)
-    sz = [size(c.inputs[1])...]
-    sz[c.axis] = sum(map(x->size(x, c.axis), c.inputs))
-    (sz...,)
+function size(c::Concat{T,N}) where {T,N}
+    sz = ntuple(i->size(c.inputs[1], i), N)
+    return ntuple(i->i == c.axis ? sum(x->size(x, i), c.inputs) : sz[i], N)
 end
 
 function Base.cat(d::ArrayDomain, ds::ArrayDomain...; dims::Int)
@@ -231,26 +232,61 @@ function Base.cat(d::ArrayDomain, ds::ArrayDomain...; dims::Int)
     ArrayDomain(out_idxs)
 end
 
-function stage(ctx::Context, c::Concat)
-    inp = Any[stage(ctx, x) for x in c.inputs]
+# Whether gluing the inputs' tile grids together already yields uniform `bs`
+# tiles of the result, so that the result can reuse the inputs' chunks. Every
+# input must have exactly that tiling and element type, and every input but the
+# last must end on a tile boundary along `axis`: otherwise the glued grid has a
+# short tile in its interior, and a `Blocks` partitioning cannot describe it.
+function concat_reuses_chunks(inp, axis::Int, bs::Dims{N}, ::Type{T}) where {T,N}
+    for (i, x) in enumerate(inp)
+        ndims(x) == N || return false
+        eltype(x) === T || return false
+        x.partitioning.blocksize == bs || return false
+        i < length(inp) && size(x, axis) % bs[axis] != 0 && return false
+    end
+    return true
+end
 
-    dmns = map(domain, inp)
-    # Zero out the concat axis so only the *other* dimensions are compared: inputs
-    # are compatible iff they agree on every dimension except the one we cat along.
-    # (`enumerate` is required here; iterating `size(d)` directly compares dimension
-    # sizes against the axis number, which spuriously fails for unequal block sizes.)
-    dims = [[i == c.axis ? 0 : s for (i, s) in enumerate(size(d))] for d in dmns]
-    if !all(map(x -> x == dims[1], dims[2:end]))
-        error("Inputs to cat do not have compatible dimensions.")
+function stage(ctx::Context, c::Concat{T,N}) where {T,N}
+    inp = Any[stage(ctx, x) for x in c.inputs]
+    axis = c.axis
+
+    # Inputs are compatible iff they agree on every dimension except `axis`.
+    dims = size(c)
+    for x in inp
+        for i in 1:N
+            i == axis && continue
+            if size(x, i) != dims[i]
+                throw(DimensionMismatch("cat: input of size $(size(x)) does not match size $dims in dimension $i"))
+            end
+        end
     end
 
-    dmn = cat(dmns..., dims = c.axis)
-    dmnchunks = cumulative_domains(cat(map(domainchunks, inp)..., dims = c.axis))
-    thunks = cat(map(chunks, inp)..., dims = c.axis)
-    T = promote_type(map(eltype, inp)...)
-    # TODO: Select partitioning better
-    DArray(T, dmn, dmnchunks, thunks,
-           inp[1].partitioning, inp[1].concat)
+    # The result takes the first input's tiling in every dimension (a
+    # dimension past its last one has tiles of size 1). Labelling glued tiles
+    # with a tiling they do not have made tile lookups (slicing, `copyto!`,
+    # `*`) silently read the wrong tiles.
+    bs1 = inp[1].partitioning.blocksize
+    bs = ntuple(i->i <= length(bs1) ? bs1[i] : 1, N)
+    if concat_reuses_chunks(inp, axis, bs, T)
+        dmn = cat(map(domain, inp)..., dims = axis)
+        dmnchunks = cumulative_domains(cat(map(domainchunks, inp)..., dims = axis))
+        thunks = cat(map(chunks, inp)..., dims = axis)
+        return DArray(T, dmn, dmnchunks, thunks, Blocks(bs), inp[1].concat)
+    end
+
+    # Otherwise copy each input into its slice of a result allocated with that
+    # tiling. `allocate_tiled` keeps the first input's tile backend, so a
+    # sparse first input gives a sparse result.
+    B = allocate_tiled(darray_tiletype(inp[1]), T, Blocks(bs), dims)
+    offset = 0
+    for x in inp
+        len = size(x, axis)
+        Binds = ntuple(i->i == axis ? (offset+1:offset+len) : (1:dims[i]), N)
+        darray_copyto!(B, x, Binds, map(n->1:n, size(x)))
+        offset += len
+    end
+    return B
 end
 
 Base.cat(x::ArrayOp, xs::ArrayOp...; dims::Int) =
