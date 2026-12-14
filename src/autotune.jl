@@ -1155,15 +1155,15 @@ function enqueue!(queue::AutotuneTaskQueue, pairs::Vector{DTaskPair})
         push!(queue.tasks, pair.task)
     end
     enqueue!(queue.upper_queue, pairs)
-    if @atomic queue.expired
-        for pair in pairs
-            _autotune_cancel!(pair.task)
-        end
-    end
+    (@atomic queue.expired) && _autotune_cancel!(DTask[pair.task for pair in pairs])
     return
 end
+# Only a submitted, unfinished task needs cancelling. Filtering the others out
+# first also keeps a batch cancellation targeted: the scheduler scans every
+# task when asked about one it does not know.
+_autotune_cancellable(task::DTask) = istaskstarted(task) && !isready(task)
 function _autotune_cancel!(task::DTask)
-    (istaskstarted(task) && !isready(task)) || return
+    _autotune_cancellable(task) || return
     try
         # Cooperative (graceful) cancellation: the scheduler abandons the
         # task, but a kernel that is already running is not interrupted.
@@ -1173,12 +1173,25 @@ function _autotune_cancel!(task::DTask)
     end
     return
 end
+# Cancel many tasks in one scheduler request, rather than one request each.
+# Each cancelled task fails with its own `InterruptException`, even when it
+# depends on another one in the batch; a cut-off trial is rejected whichever
+# error its benchmark sees.
+function _autotune_cancel!(tasks::Vector{DTask})
+    filter!(_autotune_cancellable, tasks)
+    isempty(tasks) && return
+    try
+        cancel!(tasks; warn=false)
+    catch err
+        @debug "Could not cancel an autotuning trial's tasks" exception=(err, catch_backtrace())
+    end
+    return
+end
 function _autotune_expire!(queue::AutotuneTaskQueue)
     @atomic queue.expired = true
-    tasks = @lock queue.lock copy(queue.tasks)
-    for task in tasks
-        _autotune_cancel!(task)
-    end
+    # A task recorded after this copy is cancelled by its own `enqueue!`, which
+    # checks `expired` after recording and submitting it.
+    _autotune_cancel!(@lock queue.lock copy(queue.tasks))
     return
 end
 # Wait for every recorded task, including tasks enqueued while waiting. Past

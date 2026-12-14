@@ -189,6 +189,10 @@ function autotune_leftover(log)
     Dagger.@spawn scope=Dagger.ExactScope(Dagger.ThreadProc(Dagger.myid(), 1)) autotune_leftover_body(log, x)
     return nothing
 end
+# A trial task that blocks until the test opens `gate`.
+autotune_wait_gate(gate) = (wait(gate); 1)
+autotune_spawn_gated(gate) =
+    Dagger.@spawn scope=Dagger.scope(worker=1, thread=1) autotune_wait_gate(gate)
 # Each choice's first evaluation is slow, as if it were compiling.
 function autotune_compile_like(seen)
     x = Dagger.autotune_decide((:a, :b))
@@ -775,6 +779,51 @@ end
                 strategy=:grid, trials=2, samples=1, warmup=0, confirm_samples=0,
                 deadline_factor=Inf)
             @test all(isfinite, result.costs)
+        end
+
+        @testset "Expiry cancels a trial's tasks in one targeted request" begin
+            # Cancelling a cut-off trial task by task used to scan every task
+            # once per task. Expiry is now one batch, and it leaves out tasks
+            # that are finished or not submitted yet: the scheduler scans
+            # every task when asked about one it does not know.
+            is_interrupted(t) = try fetch(t); false catch err
+                Dagger.Sch.unwrap_nested_exception(err) isa InterruptException
+            end
+            # (Finished before the gated tasks occupy worker 1's first thread)
+            finished = Dagger.@spawn 1+1
+            @test fetch(finished) == 2
+            gate = Base.Event()
+            others = [autotune_spawn_gated(gate) for _ in 1:2000]
+            queue = Dagger.AutotuneTaskQueue(Dagger.DefaultTaskQueue())
+            Dagger.with_options(; task_queue=queue) do
+                for _ in 1:20
+                    autotune_spawn_gated(gate)
+                end
+            end
+            trial = copy(queue.tasks)
+            # Recorded but not submitted yet, as by a concurrent `enqueue!`
+            held = Dagger.LazyTaskQueue()
+            Dagger.with_options(() -> autotune_spawn_gated(gate); task_queue=held)
+            late = only(held.tasks).task
+            @test !istaskstarted(late)
+            push!(queue.tasks, finished, late)
+            push!(Dagger.OPCOUNTER_CATEGORIES, :cancel_visits)
+            try
+                Dagger.OPCOUNTER_cancel_visits.value[] = 0
+                Dagger._autotune_expire!(queue)
+                visits = Dagger.OPCOUNTER_cancel_visits.value[]
+                nprocs1 = length(Dagger.Sch.proc_states(Dagger.Sch.EAGER_STATE[].uid).dict)
+                @test 0 < visits <= length(trial) * (4 + 4nprocs1)
+                @test all(is_interrupted, trial)
+                @test fetch(finished) == 2
+                # Submitting it after the expiry cancels it at once
+                Dagger.enqueue!(queue, held.tasks)
+                @test is_interrupted(late)
+            finally
+                filter!(!=(:cancel_visits), Dagger.OPCOUNTER_CATEGORIES)
+                notify(gate)
+            end
+            @test all(t -> fetch(t) == 1, others)
         end
 
         @testset "Semantic keys" begin
