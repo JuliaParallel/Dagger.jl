@@ -1187,13 +1187,17 @@ concurrently across threads.
     # options. Cancellation can finish and recycle a running thunk under this
     # same lock, so publishing `running` before releasing it is insufficient.
     fire = nothing
+    # Borrow the spec from the processor's pool before taking `state.lock`, and
+    # give back what is left after releasing it: the pool has its own lock.
+    pooled = schedule_one_spec_vector()
+    pool_istate = scheduled ? borrow_specs!(pooled, state, best_loc.gproc, best_loc.proc, 1) : nothing
     lock(state.lock)
     try
         if scheduled
             # The spec is built (and the thunk marked running) here, under the
             # lock; only starting the pooled task that delivers it is done
             # after the unlock, so that the lock is not held for it.
-            fire = fire_tasks!(ctx, best_loc, [best_spec], state, restore_ready, true)
+            fire = fire_tasks!(ctx, best_loc, [best_spec], state, restore_ready, true, pooled)
         else
             ex = SchedulingException("No processors available, try widening scope" * no_proc_diag)
             set_failed!(state, task; ex)
@@ -1207,6 +1211,8 @@ concurrently across threads.
     finally
         unlock(state.lock)
     end
+    return_specs!(pooled, pool_istate)
+    empty!(pooled)
     fire === nothing || launch_fire!(fire::FireTaskSpec)
     schedule_ready!(state, restore_ready, procs)
 end
@@ -1425,7 +1431,7 @@ end
 # the thunk's inputs and options has to be protected from cancellation; the
 # launch is asynchronous either way, so a thunk is marked running but not yet
 # registered at its processor for a while whether or not the lock is held.
-@reuse_scope function fire_tasks!(ctx, task_loc::ScheduleTaskLocation, task_specs::Vector{ScheduleTaskSpec}, state, ready::Vector{Thunk}, defer::Bool=false)
+@reuse_scope function fire_tasks!(ctx, task_loc::ScheduleTaskLocation, task_specs::Vector{ScheduleTaskSpec}, state, ready::Vector{Thunk}, defer::Bool=false, ext_pooled::Union{Nothing,Vector{TaskSpec}}=nothing)
     defer && @assert length(task_specs) == 1
     fire = nothing
     gproc, proc = task_loc.gproc, task_loc.proc
@@ -1436,23 +1442,13 @@ end
     # to keep the local copy alive/untouched for the duration of the send.
     # The pool lives under `istate.queue`'s lock, and the whole batch is
     # borrowed in a single acquisition (rather than one per task).
-    pooled = @reusable_vector :fire_tasks!_spec_pool TaskSpec nothing 32
+    # With `defer`, the caller borrowed (and will return) the specs outside
+    # `state.lock`; see `borrow_specs!`.
+    pooled = ext_pooled === nothing ?
+        (@reusable_vector :fire_tasks!_spec_pool TaskSpec nothing 32) : ext_pooled
     fire_istate = nothing
-    if root_worker_id(gproc) == myid()
-        pstate = maybe_proc_state(state.uid, proc)
-        # N.B. `nothing` when this is the first task fired at `proc` (the
-        # `ProcessorState` is created by `do_tasks`) — just allocate fresh
-        if pstate !== nothing
-            let istate = pstate.state
-                fire_istate = istate
-                lock(istate.queue) do _
-                    pool = istate.spec_pool
-                    for _ in 1:min(length(pool), length(task_specs))
-                        push!(pooled, pop!(pool))
-                    end
-                end
-            end
-        end
+    if ext_pooled === nothing
+        fire_istate = borrow_specs!(pooled, state, gproc, proc, length(task_specs))
     end
 
     for task_spec in task_specs
@@ -1594,20 +1590,46 @@ end
     end
 
     # Return any specs we borrowed but didn't use (e.g. restored thunks)
-    if !isempty(pooled) && fire_istate !== nothing
-        let istate = fire_istate::ProcessorInternalState
-            lock(istate.queue) do _
-                pool = istate.spec_pool
-                for spec in pooled
-                    length(pool) >= TASKSPEC_POOL_MAX && break
-                    push!(pool, spec)
-                end
-            end
-        end
+    if ext_pooled === nothing
+        return_specs!(pooled, fire_istate)
+        empty!(pooled)
     end
-    empty!(pooled)
     empty!(to_send)
     return fire
+end
+
+# Task-local scratch for `schedule_one!` (defined here because `TaskSpec` is not
+# yet defined where `schedule_one!` is).
+schedule_one_spec_vector() = @reusable_vector :schedule_one!_spec_pool TaskSpec nothing 32
+
+# Borrow up to `n` recycled `TaskSpec`s from `proc`'s pool into `pooled`, in one
+# acquisition of the queue lock. Returns the `ProcessorInternalState` they came
+# from (to give the unused ones back), or `nothing` for a remote fire or when
+# `proc` has no state yet.
+function borrow_specs!(pooled::Vector{TaskSpec}, state, gproc, proc, n::Int)
+    root_worker_id(gproc) == myid() || return nothing
+    pstate = maybe_proc_state(state.uid, proc)
+    pstate === nothing && return nothing
+    istate = pstate.state
+    lock(istate.queue) do _
+        pool = istate.spec_pool
+        for _ in 1:min(length(pool), n)
+            push!(pooled, pop!(pool))
+        end
+    end
+    return istate
+end
+function return_specs!(pooled::Vector{TaskSpec}, istate)
+    (isempty(pooled) || istate === nothing) && return nothing
+    istate = istate::ProcessorInternalState
+    lock(istate.queue) do _
+        pool = istate.spec_pool
+        for spec in pooled
+            length(pool) >= TASKSPEC_POOL_MAX && break
+            push!(pool, spec)
+        end
+    end
+    return nothing
 end
 
 struct FireTaskSpec
