@@ -773,11 +773,51 @@ function fill_costs!(cost_vec, procs, wtr, pressures, tx_costs, est_time_util, h
     return all_equal
 end
 
+# How many of the cheapest candidates `order_candidates!` ranks exactly.
+const PLACEMENT_SELECT = 4
+
+# The scheduler tries candidates in order and nearly always takes the first, so a
+# full shuffle plus a full sort (O(np log np) per task, growing with the thread
+# count) is more than it needs. Rotate by a random offset (fair for equal costs)
+# and select only the cheapest few into the front; the tail keeps rotation order.
+# Reservoir sampling gives each tied minimum equal probability even when the
+# minima are separated by different numbers of higher-cost candidates.
+# N.B. A plain function: inside the `@reusable` block `best`/`bc` were captured
+# and reassigned, i.e. boxed, and every comparison became a dynamic dispatch.
+function order_candidates!(P::Vector{Int}, cost_vec::Vector{Float64}, all_equal::Bool)
+    np = length(P)
+    off = rand(1:np)
+    @inbounds for idx in 1:np
+        k = off + idx
+        P[idx] = k > np ? k - np : k
+    end
+    all_equal && return
+    @inbounds for j in 1:min(np - 1, PLACEMENT_SELECT)
+        best = j
+        bc = cost_vec[P[j]]
+        ties = 1
+        for k in (j+1):np
+            ck = cost_vec[P[k]]
+            if ck < bc
+                best = k
+                bc = ck
+                ties = 1
+            elseif ck == bc
+                ties += 1
+                rand(1:ties) == 1 && (best = k)
+            end
+        end
+        P[j], P[best] = P[best], P[j]
+    end
+    return
+end
+
 """
     estimate_task_costs!(sorted_procs, costs, state, procs, task; sig=nothing)
 
-Fill `sorted_procs` with `procs` ordered by estimated cost of running `task` (cheapest
-first; equally costly processors in random order). `costs` is an optional
+Fill `sorted_procs` with `procs`, selecting the cheapest four candidates first.
+The remaining candidates retain a random rotation order, so a fallback beyond
+those four need not choose the next cheapest processor. `costs` is an optional
 `Dict{Processor,Float64}` that receives the estimate of each processor; the scheduler
 passes `nothing`, because a dictionary keyed by an abstractly typed, isbits processor
 allocates a box for every insertion and is looked up again by the sort.
@@ -871,9 +911,13 @@ candidate lookups cost about 130 us for 16 threads and grew with the thread coun
     # but-fair order that sorting would leave us with anyway.
     @reusable :estimate_task_costs_P Vector{Int} 0 4 np P begin
         resize!(P, np)
-        copyto!(P, 1:np)
-        randperm!(P)
-        all_equal || sort!(P, by=i->@inbounds(cost_vec[i]))
+        if costs === nothing
+            order_candidates!(P, cost_vec, all_equal)
+        else
+            copyto!(P, 1:np)
+            randperm!(P)
+            all_equal || sort!(P, by=i->@inbounds(cost_vec[i]))
+        end
         for idx in 1:np
             @inbounds sorted_procs[idx] = procs[P[idx]]
         end

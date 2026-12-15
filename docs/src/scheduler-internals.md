@@ -81,7 +81,7 @@ Once one or more tasks are ready to be scheduled, the scheduler will begin assig
 - Selecting candidate processors based on the task's combined scope
 - Calculating the cost to move needed data to each candidate processor
 - Adding a "wait time" cost proportional to the estimated run time for all the tasks currently executing on each candidate processor
-- Selecting the least costly candidate processor as the executor for this task
+- Trying the four least costly candidates first; further candidates retain a random rotation order and need not be the next cheapest eligible processor
 
 After these operations have been performed for each task, the tasks will be
 fired off to their appropriate worker for handling.
