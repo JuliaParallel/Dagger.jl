@@ -1030,6 +1030,27 @@ include("lu.jl")
     test_stencil(; skip_4d=true)
 end
 
+partial_out_fill!(B, r, v) = (B[r] .= v; nothing)
+@testset "Out writes part of a chunk owned by another rank" begin
+    # Mirrors the Distributed testset in test/datadeps.jl: a write-only
+    # (`Out`) argument is filled with its current contents before its task
+    # runs, so writers of disjoint parts of one chunk, pinned away from the
+    # owner rank (and to it), keep each other's parts and the untouched rest.
+    for hierarchical in (false, true), owner in 0:nranks-1
+        other = mod(owner + 1, nranks)
+        @testset "hierarchical=$hierarchical, owner=$owner, writers=($r1, $r2)" for (r1, r2) in
+                ((other, other), (other, owner), (owner, other))
+            c = Dagger.tochunk(fill(7.0, 12), proc_for_rank(owner), space_for_rank(owner))
+            Dagger.spawn_datadeps(; hierarchical) do
+                Dagger.@spawn scope=rank_scope(r1) partial_out_fill!(Out(c), 1:4, 1.0)
+                Dagger.@spawn scope=rank_scope(r2) partial_out_fill!(Out(c), 5:8, 2.0)
+            end
+            v = fetch(Dagger.@spawn scope=rank_scope(owner) copy(c))
+            @test v == [1, 1, 1, 1, 2, 2, 2, 2, 7, 7, 7, 7]
+        end
+    end
+end
+
 @testset "cat" begin
     # Misaligned inputs are copied into a new array whose tiles are
     # round-robin across ranks, so the copies cross rank boundaries.

@@ -356,6 +356,32 @@ end
     end
 end
 
+@everywhere partial_out_fill!(B, r, v) = (B[r] .= v; nothing)
+@testset "Out writes part of a chunk owned by another worker" begin
+    # A write-only (`Out`) argument is still filled with the argument's current
+    # contents before its task runs, so a task that writes only part of it
+    # keeps the rest. Copies between differently tiled arrays (and `cat` with
+    # misaligned inputs) depend on this: several tasks each write a disjoint
+    # part of one destination tile. The default planner tends to run such
+    # tasks where the tile lives, which hides a missing fill, so both writers
+    # are pinned to workers other than the owner.
+    ws = procs()
+    for hierarchical in (false, true), owner in ws
+        others = filter(!=(owner), ws)
+        isempty(others) && continue
+        w1, w2 = others[1], others[mod1(2, length(others))]
+        @testset "hierarchical=$hierarchical, owner=$owner, writers=($w1, $w2)" begin
+            c = fetch(Dagger.@spawn scope=Dagger.scope(worker=owner) fill(7.0, 12); raw=true)
+            @test c.handle.owner == owner
+            Dagger.spawn_datadeps(; hierarchical) do
+                Dagger.@spawn scope=Dagger.scope(worker=w1) partial_out_fill!(Out(c), 1:4, 1.0)
+                Dagger.@spawn scope=Dagger.scope(worker=w2) partial_out_fill!(Out(c), 5:8, 2.0)
+            end
+            @test fetch(c) == [1, 1, 1, 1, 2, 2, 2, 2, 7, 7, 7, 7]
+        end
+    end
+end
+
 @testset "DArray" begin
     A = rand(Blocks(2), 4)
     @test_throws ConcurrencyViolationError Dagger.spawn_datadeps() do
