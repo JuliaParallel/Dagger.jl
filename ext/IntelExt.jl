@@ -463,6 +463,10 @@ function record_end!(st::DeviceOrder, slot::QueueSlot)
             # the list does not wait for on its own (oneAPI.jl only drains it
             # from the host, at the next Julia-side submission). Signal an
             # event from the queue and make the list wait for it.
+            # N.B. oneAPI.jl 2.9's oneMKL wrappers themselves wait on the host
+            # for their work, so after them the queue is idle here. Work
+            # submitted to the queue directly (`@oneapi queue=...`) is not;
+            # test/gpu.jl runs this branch with such a kernel.
             mkl_ev = new_event!(st)
             cmds = oneL0.ZeCommandList(stream.ctx, stream.dev, queue.ordinal) do list
                 oneL0.zeCommandListAppendSignalEvent(list, mkl_ev.handle)

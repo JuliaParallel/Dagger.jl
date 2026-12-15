@@ -1444,11 +1444,18 @@ this section verbatim). Each entry is one bullet starting with `- `.
    cannot be waited on across contexts (use oneAPI.jl's context); and a
    Level Zero event may be destroyed only after every queue that waits on it
    has passed the wait, so each wait is followed by a signal of the waiter's
-   own event that keeps the waited-on events alive. A oneMKL `A * B` in 2.9
-   already blocks the host and returns with `mkl_dirty` clear, so a GEMM test
-   does not exercise the companion-queue path. oneAPI.jl 2.11 restructures
-   its streams; the slot design is gated on the 2.9 layout and other versions
-   fall back to synchronizing at task end. So does oneAPI.jl's LTS mode
+   own event that keeps the waited-on events alive. oneAPI.jl 2.9's oneMKL
+   C wrappers wait on the host for their own work, so a GEMM leaves
+   `mkl_dirty` set with nothing still running on the companion queue: it runs
+   that branch of `record_end!` without testing it. A kernel submitted with
+   `@oneapi queue=global_queue(...)` is still running when the task ends, which
+   is what the test uses, but check a negative control before trusting it: on
+   an Arc Pro B60 the task queue's end event does not complete until that
+   kernel has finished, so the test also passes with the wait removed. A GPU
+   ordering test can be green because the device serialized the work, not
+   because Dagger ordered it. oneAPI.jl 2.11 restructures its streams; the slot
+   design is gated on the 2.9 layout and other versions fall back to
+   synchronizing at task end. So does oneAPI.jl's LTS mode
    (`ONEAPI_LTS=1`): before every free it drains a registry of queues, which
    drops a queue once the Julia task that created it has ended, and a slot
    outlives the task that created it. LTS mode is a runtime setting, so it is

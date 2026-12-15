@@ -805,6 +805,30 @@ end
     end
 end
 
+if Dagger.gpu_can_compute(:oneAPI)
+    # `@eval` defers expanding `@oneapi` until oneAPI.jl is known to be loaded
+    @eval begin
+        function onemkl_slow_add_kernel!(C, v, spin)
+            i = oneAPI.get_global_id()
+            acc = 0f0
+            for k in 1:spin
+                acc += sin(Float32(k) * 1f-3)
+            end
+            if i <= length(C)
+                @inbounds C[i] += v + (acc > 1f30 ? 1f0 : 0f0)
+            end
+            return
+        end
+        # Ends with work still running on the task queue's oneMKL companion
+        # queue, and oneAPI.jl's `mkl_dirty` flag set
+        function onemkl_then_pending(A, B, v)
+            C = A * B  # oneMKL GEMM: sets `mkl_dirty`
+            q = oneAPI.global_queue(oneAPI.context(), oneAPI.device())
+            @oneapi items=256 groups=cld(length(C), 256) queue=q onemkl_slow_add_kernel!(C, v, 20_000)
+            return C
+        end
+    end
+end
 @testset "oneAPI" begin
     if !Dagger.gpu_can_compute(:oneAPI)
         @warn "No oneAPI devices available, skipping tests"
@@ -985,6 +1009,43 @@ end
             test_sparse_darray(; scope, check_tile)
             test_sparse_solvers(; scope, check_tile)
             test_sparse_bare_args(; scope, T=Float32)
+        end
+
+        @testset "oneMKL work pending when a task ends (GPU $gpu)" for gpu in single_gpu_configs
+            # oneMKL runs on a companion command queue of the task's queue,
+            # which the task's queue does not wait for, so a task's end must
+            # also cover work still running there (`record_end!`). No oneMKL
+            # call leaves such work in oneAPI.jl 2.9: its oneMKL wrappers wait
+            # on the host for their own work. A slow kernel submitted to that
+            # queue after a GEMM stands in for it: it is still running when
+            # the task returns, with `mkl_dirty` set.
+            # N.B. On an Arc Pro B60 these reads also pass without
+            # `record_end!`'s wait: that device does not complete the task
+            # queue's end event until the companion queue's kernel has
+            # finished. Only a device that runs the two concurrently can
+            # catch a missing wait here.
+            scope = Dagger.scope(worker=1, intel_gpu=gpu)
+            proc = only(Dagger.compatible_processors(scope))
+            Ah = rand(Float32, 256, 256)
+            Bh = rand(Float32, 256, 256)
+            A = Dagger.move(Dagger.ThreadProc(1, 1), proc, Ah)
+            B = Dagger.move(Dagger.ThreadProc(1, 1), proc, Bh)
+            for v in 1f0:3f0
+                ref = Ah * Bh .+ v
+                # oneAPI.jl does not keep the command list `@oneapi queue=...`
+                # submits alive until it has run
+                GC.enable(false)
+                try
+                    # `fetch` moves the result to the host
+                    @test isapprox(fetch(Dagger.@spawn scope=scope onemkl_then_pending(A, B, v)), ref; rtol=1e-4)
+
+                    # A task reading another task's result
+                    t = Dagger.@spawn scope=scope onemkl_then_pending(A, B, v)
+                    @test isapprox(fetch(Dagger.@spawn scope=scope sum(t)), sum(ref); rtol=1e-3)
+                finally
+                    GC.enable(true)
+                end
+            end
         end
     end
 end
