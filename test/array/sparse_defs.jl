@@ -73,14 +73,16 @@ function test_sparse_darray(; scope=nothing, check_tile=nothing, T=Float32)
 
         # Sparse x dense in both orders, into dense outputs: these reach the
         # backend's mixed tile kernel (see `Dagger.has_dense_tile_kernels`).
-        # Dense x sparse goes through `mul!`, since `*` would allocate a
-        # sparse-tiled output from its second operand.
         DD = distribute(D, Blocks(4, 4))
         @test collect(DSA * DD) ≈ SA * D
         @test collect(DSA' * DD) ≈ SA' * D
         DC = zeros(Blocks(4, 4), T, 8, 8)
         mul!(DC, DD, DSA)
         @test collect(DC) ≈ D * SA
+        # `*` allocates its output from the second operand, so dense x sparse
+        # has a sparse-tiled output, formed out of place per tile.
+        @test collect(DD * DSA) ≈ D * SA
+        @test collect(DD' * DSA) ≈ D' * SA
         DC = zeros(Blocks(4, 4), T, 8, 8)
         mul!(DC, DSA, DD, T(2), T(0))
         @test collect(DC) ≈ 2 * SA * D
