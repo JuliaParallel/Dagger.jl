@@ -255,6 +255,30 @@ function Dagger.matvecmul!(C::AbstractVector, transA::Char, A::SparseMatrixCSC, 
     return C
 end
 
+# DeviceSparseMatrixCSC x dense (OpenCL / Metal / oneAPI): host fallback, as
+# for SpMV below. These backends have no vendor sparse library, and left
+# wrapped, the generic tile path indexes the device storage element by element
+# (scalar device indexing, which their arrays refuse). Gathers the tile pair to
+# the host, multiplies there, and copies the dense result back into `C`. The
+# dense operands are `DenseMatrix` (host `Matrix` or any GPU array); a sparse
+# `C` keeps the generic path, which updates it by reassigning its storage.
+Dagger.has_dense_tile_kernels(::Dagger.DeviceSparseMatrixCSC) = true
+function _device_sparse_matmatmul!(C, transA, transB, A, B, alpha, beta)
+    Ch = Array(C)
+    LinearAlgebra.mul!(Ch, _apply_trans(_host_tile(A), transA),
+                       _apply_trans(_host_tile(B), transB), alpha, beta)
+    copyto!(C, Ch)
+    return C
+end
+_host_tile(X::Dagger.DeviceSparseMatrixCSC) = SparseMatrixCSC(X)
+_host_tile(X) = Array(X)
+Dagger.matmatmul!(C::DenseMatrix, transA::Char, transB::Char,
+                  A::Dagger.DeviceSparseMatrixCSC, B::DenseMatrix, alpha, beta) =
+    _device_sparse_matmatmul!(C, transA, transB, A, B, alpha, beta)
+Dagger.matmatmul!(C::DenseMatrix, transA::Char, transB::Char,
+                  A::DenseMatrix, B::Dagger.DeviceSparseMatrixCSC, alpha, beta) =
+    _device_sparse_matmatmul!(C, transA, transB, A, B, alpha, beta)
+
 # DeviceSparseMatrixCSC SpMV: host fallback (works for any dense vector type
 # that supports Array(::)/copyto!).
 function Dagger.matvecmul!(C::AbstractVector, transA::Char, A::Dagger.DeviceSparseMatrixCSC, B::AbstractVector, alpha, beta)
