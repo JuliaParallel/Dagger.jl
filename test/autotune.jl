@@ -707,6 +707,7 @@ end
         end
 
         include("autotune_strategies.jl")
+        include("autotune_layouts.jl")
 
         @testset "Block candidate bounds" begin
             config = Dagger._autotune_config(Dagger.AUTOTUNE_CONFIG[])
@@ -1091,6 +1092,17 @@ end
                     x === :good || throw(Dagger.AutotuneFailure())
                     return x
                 end
+                # A user placement: it records that it placed an allocation.
+                struct ScriptPlacement <: Dagger.AutotunePlacement end
+                const PLACED = Ref(0)
+                Dagger.autotune_place(::ScriptPlacement, dims, bs, procs) = (PLACED[] += 1; nothing)
+                Dagger.autotune_placement_name(::ScriptPlacement) = "AutotuneScript.ScriptPlacement"
+                function placed()
+                    before = PLACED[]
+                    wait(ones(Blocks(4, 4), 8, 8))
+                    PLACED[] > before || throw(Dagger.AutotuneFailure())
+                    return true
+                end
                 if mode in ("train", "train-exit")
                     Dagger.autotune(application; strategy=:grid, trials=2, samples=1, warmup=0)
                     # "train-exit" relies on the exit hook to save.
@@ -1108,6 +1120,30 @@ end
                     # Saved at exit, with restore off ("fallback" checks that
                     # restore off does not apply saved choices).
                     Dagger.autotune(other; strategy=:grid, trials=2, samples=1, warmup=0)
+                elseif mode == "train-placement"
+                    # Registered (as a package's `__init__` would) before use.
+                    Dagger.autotune_register_placement!(ScriptPlacement())
+                    result = Dagger.autotune(placed; strategy=:grid, trials=2, samples=1,
+                        warmup=0, assignments=[:arbitrary], placements=[ScriptPlacement()])
+                    @assert result.adopted
+                    Dagger.autotune_save!()
+                elseif mode == "replay-placement"
+                    Dagger.autotune_register_placement!(ScriptPlacement())
+                    Dagger.autotune!(true)
+                    @assert placed()
+                elseif mode == "unregistered-placement"
+                    # Restoring warns once, and the site replays its default.
+                    io = IOBuffer()
+                    logger = Base.CoreLogging.SimpleLogger(io, Base.CoreLogging.Warn)
+                    Base.CoreLogging.with_logger(() -> Dagger.autotune!(true), logger)
+                    text = String(take!(io))
+                    @assert count("Warning:", text) == 1 && occursin("not registered", text) text
+                    try
+                        placed()
+                        error("the unregistered placement was used")
+                    catch err
+                        @assert err isa Dagger.AutotuneFailure
+                    end
                 elseif mode == "replay"
                     Dagger.autotune!(true)
                     @assert application() === :good
@@ -1215,6 +1251,16 @@ end
                     "strategy" => "grid", "trials" => 0,
                     "assignments" => ["arbitrary", "cyclicrow"]); force=true)
                 @test run_mode("config")
+            end
+            # A registered user placement is saved by name and restored in a
+            # fresh process that registers it again; without the
+            # registration, its choice is ignored with one warning.
+            application_env() do run_mode, target, file
+                @test run_mode("train-placement")
+                @test any(e -> get(e, "assignment", "") == "AutotuneScript.ScriptPlacement",
+                    values(saved_data(target)["entries"]))
+                @test run_mode("replay-placement")
+                @test run_mode("unregistered-placement")
             end
             # A downstream package whose precompile workload trains must not
             # write preferences: precompilation runs exit hooks too, and an

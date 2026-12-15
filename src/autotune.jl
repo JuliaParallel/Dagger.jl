@@ -81,6 +81,8 @@ Supertype of `Dagger.autotune` search strategies: see `Dagger.RandomSearch`,
 """
 abstract type AutotuneStrategy end
 
+include("autotune/layouts.jl")
+
 struct AutotuneConfig
     # Read only while training, so an abstract field costs nothing in replay.
     strategy::AutotuneStrategy
@@ -101,19 +103,29 @@ struct AutotuneConfig
     min_tile_elements::Int
     deadline_factor::Float64
     compile_allowance::Float64
+    # Layouts (see autotune/layouts.jl): an upper bound on automatic block
+    # sizes (0: none), a block-size candidate generator replacing
+    # `block_sizes`/`block_scales` (`nothing`: built from them), and user
+    # placements tuned alongside `assignments`, with the combined list the
+    # `:assignment` decision chooses from when there are any.
+    max_tile_elements::Int
+    block_candidates::Union{Nothing,AutotuneBlockCandidates}
+    placements::Vector{AutotunePlacement}
+    assignment_choices::Vector{Union{Symbol,AutotunePlacement}}
     block_cache::AutotuneBlockCache
 end
 include("autotune/strategies.jl")
 const AUTOTUNE_CONFIG = Ref(AutotuneConfig(RandomSearch(), 32, 3, 1, Inf,
     Vector{Int}[], [0.5, 1.0, 2.0],
     [:arbitrary, :cyclicrow, :cycliccol, :blockrow, :blockcol], 0.05, 5, 30, 0.95, 64, 16384,
-    10.0, 10.0, AutotuneBlockCache()))
+    10.0, 10.0, 0, nothing, AutotunePlacement[], Union{Symbol,AutotunePlacement}[],
+    AutotuneBlockCache()))
 const AUTOTUNE_ENABLED = Threads.Atomic{Bool}(false)
 const AUTOTUNE_SESSIONS = Threads.Atomic{Int}(0)
 const AUTOTUNE_LOCK = ReentrantLock()
 
 # A built-in decision's value, recorded with its choice: replayed by value.
-const AutotuneValue = Union{Nothing,Symbol,Tuple{Vararg{Int}}}
+const AutotuneValue = Union{Nothing,Symbol,Tuple{Vararg{Int}},AutotunePlacement}
 struct AutotuneChoice
     index::Int
     value::AutotuneValue
@@ -339,14 +351,21 @@ function _autotune_config(base::AutotuneConfig; strategy=base.strategy,
         margin=base.margin, confirm_samples=base.confirm_samples,
         confirm_max_samples=base.confirm_max_samples, confirm_confidence=base.confirm_confidence,
         max_tiles_per_proc=base.max_tiles_per_proc, min_tile_elements=base.min_tile_elements,
-        deadline_factor=base.deadline_factor, compile_allowance=base.compile_allowance)
+        deadline_factor=base.deadline_factor, compile_allowance=base.compile_allowance,
+        max_tile_elements=base.max_tile_elements, block_candidates=base.block_candidates,
+        placements=base.placements)
     sizes = Vector{Int}[collect(Int, s) for s in block_sizes]
     scales = Float64[block_scales...]
     assigns = Symbol[assignments...]
+    block_candidates === nothing || block_candidates isa AutotuneBlockCandidates ||
+        throw(ArgumentError("block_candidates must be a Dagger.AutotuneBlockCandidates or nothing"))
+    all(p -> p isa AutotunePlacement, placements) ||
+        throw(ArgumentError("placements must be Dagger.AutotunePlacement objects"))
     return _autotune_make_config(_autotune_strategy(strategy), trials, samples, warmup,
         seconds, sizes, scales, assigns, margin, confirm_samples, confirm_max_samples,
         confirm_confidence, max_tiles_per_proc, min_tile_elements, deadline_factor,
-        compile_allowance)
+        compile_allowance, max_tile_elements, block_candidates,
+        AutotunePlacement[placements...])
 end
 # Validate and build a configuration. Positional, and not specialized on the
 # strategy's type: the `autotune_config` preference is applied in `__init__`
@@ -357,7 +376,11 @@ function _autotune_make_config(@nospecialize(strategy::AutotuneStrategy), trials
         warmup, seconds, sizes::Vector{Vector{Int}}, scales::Vector{Float64},
         assigns::Vector{Symbol}, margin, confirm_samples, confirm_max_samples,
         confirm_confidence, max_tiles_per_proc, min_tile_elements, deadline_factor,
-        compile_allowance)
+        compile_allowance, max_tile_elements,
+        # Declared, not `Any`: an untyped argument would make the constructor
+        # call below dispatch dynamically and compile per strategy type.
+        @nospecialize(block_candidates::Union{Nothing,AutotuneBlockCandidates}),
+        placements::Vector{AutotunePlacement})
     trials > 0 || throw(ArgumentError("trials must be positive"))
     samples > 0 || throw(ArgumentError("samples must be positive"))
     warmup >= 0 || throw(ArgumentError("warmup must be nonnegative"))
@@ -376,19 +399,30 @@ function _autotune_make_config(@nospecialize(strategy::AutotuneStrategy), trials
     end
     max_tiles_per_proc > 0 || throw(ArgumentError("max_tiles_per_proc must be positive"))
     min_tile_elements >= 0 || throw(ArgumentError("min_tile_elements must be nonnegative"))
+    max_tile_elements == 0 || max_tile_elements >= max(1, min_tile_elements) ||
+        throw(ArgumentError("max_tile_elements must be 0 (no bound) or at least min_tile_elements"))
     deadline_factor > 0 || throw(ArgumentError("deadline_factor must be positive (Inf disables it)"))
     compile_allowance >= 0 || throw(ArgumentError("compile_allowance must be nonnegative"))
     all(s -> all(>(0), s), sizes) || throw(ArgumentError("block sizes must be positive"))
     all(s -> isfinite(s) && s > 0, scales) || throw(ArgumentError("block scales must be finite and positive"))
     !isempty(assigns) && first(assigns) == :arbitrary ||
         throw(ArgumentError("assignments must start with :arbitrary (the fallback)"))
-    all(a -> a in (:arbitrary, :cyclicrow, :cycliccol, :blockrow, :blockcol), assigns) ||
+    all(a -> a in AUTOTUNE_BUILTIN_PLACEMENTS, assigns) ||
         throw(ArgumentError("unsupported assignment"))
+    assigns = unique(assigns)
+    # User placements are saved by name, so names must identify them.
+    names = String[autotune_placement_name(p)::String for p in placements]
+    allunique(names) || throw(ArgumentError("placements must have distinct names"))
+    any(n -> Symbol(n) in AUTOTUNE_BUILTIN_PLACEMENTS, names) &&
+        throw(ArgumentError("a placement may not be named like a built-in assignment"))
+    choices = isempty(placements) ? Union{Symbol,AutotunePlacement}[] :
+        Union{Symbol,AutotunePlacement}[assigns; placements]
     return AutotuneConfig(strategy, trials, samples, warmup, Float64(seconds),
-        unique(sizes), unique(scales), unique(assigns), Float64(margin),
+        unique(sizes), unique(scales), assigns, Float64(margin),
         Int(confirm_samples), Int(confirm_max_samples), Float64(confirm_confidence),
         Int(max_tiles_per_proc), Int(min_tile_elements),
-        Float64(deadline_factor), Float64(compile_allowance), AutotuneBlockCache())
+        Float64(deadline_factor), Float64(compile_allowance), Int(max_tile_elements),
+        block_candidates, placements, choices, AutotuneBlockCache())
 end
 
 """
@@ -398,7 +432,8 @@ Set process-wide defaults for later `Dagger.autotune` sessions and for replay. A
 the configuration keywords of `Dagger.autotune` (`strategy`, `trials`, `samples`,
 `warmup`, `seconds`, `block_sizes`, `block_scales`, `assignments`, `margin`,
 `confirm_samples`, `confirm_max_samples`, `confirm_confidence`,
-`max_tiles_per_proc`, `min_tile_elements`,
+`max_tiles_per_proc`, `min_tile_elements`, `max_tile_elements`,
+`block_candidates`, `placements`,
 `deadline_factor`, `compile_allowance`), but not the per-session `rng`, `setup`
 or `teardown`.
 Unspecified keywords keep their current values.
@@ -920,43 +955,27 @@ function _autotune_block_choices(dims::Dims{N}, config::AutotuneConfig, np::Int)
         unlock(cache.lock)
     end
 end
+# Built on a cache miss only: the generator may be any user type.
 function _autotune_build_block_choices(dims::Dims{N}, config::AutotuneConfig, np::Int) where N
+    generator = _autotune_block_generator(config)
+    list = autotune_block_candidates(generator, dims, np, _autotune_tile_bounds(config))
     baseline = _default_blocksize(dims, np)
-    choices = NTuple{N,Int}[baseline]
-    if !isempty(config.block_sizes)
-        for bs in config.block_sizes
-            length(bs) == N || continue
-            push!(choices, ntuple(i -> max(1, min(dims[i], bs[i])), N))
-        end
-    else
-        for scale in config.block_scales
-            _autotune_push_bounded!(choices, ntuple(i -> max(1, min(dims[i], round(Int, baseline[i] * scale))), N),
-                dims, config, np)
-        end
-        # Square/cubic tiles and stripes along other axes complement the
-        # existing last-axis-only heuristic. Bound the automatic candidate set.
-        for edge in (64, 128, 256, 512, 1024)
-            _autotune_push_bounded!(choices, ntuple(i -> max(1, min(dims[i], edge)), N),
-                dims, config, np)
-        end
-        for axis in 1:N
-            _autotune_push_bounded!(choices,
-                ntuple(i -> max(1, i == axis ? cld(dims[i], max(1, np)) : dims[i]), N),
-                dims, config, np)
-        end
+    if !(list isa Vector{NTuple{N,Int}} && !isempty(list) && first(list) == baseline)
+        throw(ArgumentError("autotune_block_candidates($(repr(generator)), $dims, $np, ...) must return a Vector{NTuple{$N,Int}} whose first element is the default block size $baseline"))
     end
-    return unique!(choices)
+    all(bs -> all(>(0), bs), list) ||
+        throw(ArgumentError("autotune_block_candidates($(repr(generator)), $dims, $np, ...) returned a nonpositive block size"))
+    return generator isa Union{DefaultBlockCandidates,ExplicitBlockCandidates} ? list : unique(list)
 end
-# A trial with millions of tiles can take far longer than the whole training
-# budget, and tiles below a task's overhead cannot win. Bound automatic
-# candidates by size and count; the default heuristic (always first) and
-# explicitly requested `block_sizes` are exempt.
-function _autotune_push_bounded!(choices, bs::NTuple{N,Int}, dims::NTuple{N,Int}, config, np) where N
-    prod(bs) >= config.min_tile_elements || return
-    ntiles = prod(ntuple(i -> cld(dims[i], bs[i]), N))
-    cld(ntiles, max(1, np)) <= config.max_tiles_per_proc || return
-    push!(choices, bs)
-    return
+_autotune_tile_bounds(config::AutotuneConfig) =
+    AutotuneTileBounds(config.max_tiles_per_proc, config.min_tile_elements, config.max_tile_elements)
+# The generator of a configuration: `block_candidates`, or the one that
+# `block_sizes` (explicit sizes) or `block_scales` (automatic candidates)
+# describe.
+function _autotune_block_generator(config::AutotuneConfig)
+    config.block_candidates === nothing || return config.block_candidates
+    isempty(config.block_sizes) || return ExplicitBlockCandidates(config.block_sizes)
+    return DefaultBlockCandidates(config.block_scales)
 end
 function autotune_blocks(dims::Dims{N}) where N
     # See `_autotune_on_main_task`: no candidate list or tracing off it.
@@ -990,7 +1009,13 @@ function autotune_procgrid(dims::Dims{N}, bs::Dims{N}, accel) where N
         return _build_procgrid(:arbitrary, dims, bs, accel)
     end
     config = session === nothing ? AUTOTUNE_CONFIG[] : session.config
-    assignment = _autotune_decide(config.assignments, :assignment, dims)::Symbol
+    # The built-in list unless there are user placements. Either way the
+    # choice can be a user placement: replay returns learned values.
+    choice = isempty(config.placements) ?
+        _autotune_decide(config.assignments, :assignment, dims) :
+        _autotune_decide(config.assignment_choices, :assignment, dims)
+    choice isa AutotunePlacement && return _autotune_place_tiles(choice, dims, bs, accel)
+    assignment = choice::Symbol
     assignment === :arbitrary && return _build_procgrid(:arbitrary, dims, bs, accel)
     ps = _autotune_layout_processors(accel)
     isempty(ps) && return _build_procgrid(:arbitrary, dims, bs, accel)
@@ -1003,6 +1028,41 @@ function autotune_procgrid(dims::Dims{N}, bs::Dims{N}, accel) where N
     shape = ntuple(i -> i == axis ? cld(dims[i], bs[i]) : 1, N)
     count, extra = divrem(shape[axis], np)
     return BlockedProcGrid(ps, [count + (i <= extra) for i in 1:np], shape, axis)
+end
+
+# A user placement's processor grid. One dynamic call per allocation.
+#
+# Deviation from the design (which has `autotune_place` return any
+# `AbstractProcGrid{N}`): the grid is returned as a `CyclicProcGrid` (or a
+# `BlockedProcGrid` a placement built itself). `build_procgrid`'s inferred
+# return type is then still `Union{Nothing,BlockedProcGrid{N},
+# CyclicProcGrid{N}}` for every allocation; an abstract grid type here would
+# make every allocation's procgrid dynamically typed, tuning or not.
+@noinline function _autotune_place_tiles(p::AutotunePlacement, dims::Dims{N}, bs::Dims{N},
+        accel) where N
+    ps = _autotune_layout_processors(accel)
+    grid = isempty(ps) ? nothing : autotune_place(p, dims, bs, ps)
+    grid === nothing && return _build_procgrid(:arbitrary, dims, bs, accel)
+    name = autotune_placement_name(p)
+    used = if grid isa Union{CyclicProcGrid{N},BlockedProcGrid{N}}
+        grid.procs
+    elseif grid isa DenseProcGrid{N}
+        grid.grid
+    elseif grid isa AbstractArray{<:Processor,N}
+        grid
+    else
+        throw(ArgumentError("autotune_place for placement \"$name\" must return nothing, an AbstractArray{<:Processor,$N} or a built-in processor grid, not $(typeof(grid))"))
+    end
+    isempty(used) && throw(ArgumentError("autotune_place for placement \"$name\" returned no processors"))
+    for proc in used
+        proc in ps || throw(ArgumentError("autotune_place for placement \"$name\" chose $proc, which is not one of the processors it was given"))
+    end
+    grid isa Union{CyclicProcGrid{N},BlockedProcGrid{N}} && return grid
+    # A cyclic grid of the array's own shape over its processors (column
+    # major) assigns tile `I` to `array[mod1.(I, size(array))]`: the same
+    # tiles as a dense grid of that array.
+    array = grid isa DenseProcGrid{N} ? grid.grid : grid
+    return CyclicProcGrid(collect(Processor, vec(array)), size(array))
 end
 
 """
@@ -1883,7 +1943,8 @@ function _autotune_start_uniform!(session, f, args)
         config.margin, config.confirm_samples, config.confirm_max_samples,
         config.confirm_confidence, config.max_tiles_per_proc,
         config.min_tile_elements, config.deadline_factor, config.compile_allowance,
-        session.abort))
+        config.max_tile_elements, config.block_candidates,
+        [autotune_placement_name(p) for p in config.placements], session.abort))
     AUTOTUNE_SPMD_RANK[] = autotune_rank(accel)
     seq = _autotune_next_seq!(session)
     gathered = autotune_gather(accel, (seq, root_id, config_id, seed, _autotune_local_facts()))
@@ -1935,9 +1996,13 @@ Keywords:
 - `block_sizes=[]`: explicit block-size tuples. When nonempty, they *replace*
   the automatic candidates; the default heuristic's block size is always kept.
 - `assignments=[:arbitrary,:cyclicrow,:cycliccol,:blockrow,:blockcol]`.
-- `max_tiles_per_proc=64`, `min_tile_elements=16384`: bounds on automatic
-  block-size candidates. The default heuristic and explicit `block_sizes` are
-  exempt.
+- `max_tiles_per_proc=64`, `min_tile_elements=16384`, `max_tile_elements=0`
+  (no bound): bounds on automatic block-size candidates. The default heuristic
+  and explicit `block_sizes` are exempt.
+- `block_candidates=nothing`: a `Dagger.AutotuneBlockCandidates` generator,
+  replacing the candidates `block_sizes` and `block_scales` describe.
+- `placements=[]`: user placements (`Dagger.AutotunePlacement`), tuned
+  alongside `assignments`.
 - `margin=0.05`, `confirm_samples=5`, `confirm_max_samples=30`,
   `confirm_confidence=0.95`: the adoption rule, below.
 - `deadline_factor=10`, `compile_allowance=10.0`: the per-evaluation deadline,
@@ -2127,6 +2192,11 @@ function _autotune_saved_data()
         # Source-less definitions (e.g. the REPL) can be learned in memory,
         # but cannot be safely validated in a subsequent Julia session.
         (isempty(choice.files) || haskey(choice.files, "__source_unavailable__")) && continue
+        # Likewise placements that a later session could not look up by name.
+        value = choice.value
+        if value isa AutotunePlacement
+            isequal(_autotune_registered_placement(autotune_placement_name(value)), value) || continue
+        end
         entry = Dict{String,Any}("index" => choice.index, "cost" => choice.cost, "files" => choice.files)
         # Where each file was found when saving: a hint for validation if the
         # portable name cannot be resolved otherwise (never part of a key).
@@ -2138,6 +2208,8 @@ function _autotune_saved_data()
         isempty(paths) || (entry["paths"] = paths)
         if choice.value isa Symbol
             entry["assignment"] = String(choice.value)
+        elseif choice.value isa AutotunePlacement
+            entry["assignment"] = autotune_placement_name(choice.value)
         elseif choice.value isa Tuple
             entry["blocks"] = collect(choice.value)
         end
@@ -2288,9 +2360,17 @@ function _autotune_parse_data(data, skip=nothing)
             count += 1
         end
     end
-    invalid === nothing ||
-        _autotune_warn_invalid(count, invalid, "the source files they were trained against changed or are missing")
+    invalid === nothing || _autotune_warn_invalid(count, invalid, _autotune_invalid_reason(invalid))
     return parsed
+end
+const AUTOTUNE_UNREGISTERED = "not registered"
+function _autotune_invalid_reason(invalid::Dict{String,String})
+    reasons = String[]
+    any(!=(AUTOTUNE_UNREGISTERED), values(invalid)) &&
+        push!(reasons, "the source files they were trained against changed or are missing")
+    any(==(AUTOTUNE_UNREGISTERED), values(invalid)) &&
+        push!(reasons, "they use placements that are not registered in this process (see `Dagger.autotune_register_placement!`)")
+    return join(reasons, "; or ")
 end
 # An entry's choice, `(file, "changed" | "missing")` for the first of its files
 # that no longer validates, or `nothing` if it is malformed.
@@ -2308,9 +2388,17 @@ function _autotune_parse_entry(site, entry)
         index, cost = Int(entry["index"]), Float64(entry["cost"])
         index > 0 && isfinite(cost) || return nothing
         value = if haskey(entry, "assignment")
-            a = Symbol(entry["assignment"])
-            a in (:arbitrary, :cyclicrow, :cycliccol, :blockrow, :blockcol) || return nothing
-            a
+            name = String(entry["assignment"])
+            a = Symbol(name)
+            if a in AUTOTUNE_BUILTIN_PLACEMENTS
+                a
+            else
+                # Never evaluated from preferences: only a placement this
+                # process registered under that name.
+                p = _autotune_registered_placement(name)
+                p === nothing && return ("placement \"$name\"", AUTOTUNE_UNREGISTERED)
+                p
+            end
         elseif haskey(entry, "blocks")
             bs = Tuple(Int.(entry["blocks"]))
             all(>(0), bs) || return nothing
@@ -2399,7 +2487,8 @@ end
 const AUTOTUNE_CONFIG_KEYS = ("strategy", "trials", "samples", "warmup", "seconds",
     "block_sizes", "block_scales", "assignments", "margin", "confirm_samples",
     "confirm_max_samples", "confirm_confidence",
-    "max_tiles_per_proc", "min_tile_elements", "deadline_factor", "compile_allowance")
+    "max_tiles_per_proc", "min_tile_elements", "deadline_factor", "compile_allowance",
+    "max_tile_elements")
 function _autotune_config_from(base::AutotuneConfig, prefs::AbstractDict)
     for k in keys(prefs)
         String(k) in AUTOTUNE_CONFIG_KEYS || throw(ArgumentError("unknown autotune_config key \"$k\""))
@@ -2424,7 +2513,9 @@ function _autotune_config_from(base::AutotuneConfig, prefs::AbstractDict)
         get_int("max_tiles_per_proc", base.max_tiles_per_proc),
         get_int("min_tile_elements", base.min_tile_elements),
         get_float("deadline_factor", base.deadline_factor),
-        get_float("compile_allowance", base.compile_allowance))
+        get_float("compile_allowance", base.compile_allowance),
+        get_int("max_tile_elements", base.max_tile_elements), base.block_candidates,
+        base.placements)
 end
 function _autotune_load_config!(@nospecialize(prefs))
     if !(prefs isa AbstractDict)

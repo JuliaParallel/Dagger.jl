@@ -90,7 +90,8 @@ exploration is then narrowed to those tuples plus the default heuristic.
 Automatic candidates are bounded so that no trial is pathological: a
 candidate is dropped if its tiles have fewer than `min_tile_elements` elements
 (default 16384, e.g. 128×128, below which per-task overhead dominates a
-tile's work) or if it needs more than `max_tiles_per_proc` tiles per processor
+tile's work), more than `max_tile_elements` elements (default `0`, no upper
+bound), or if it needs more than `max_tiles_per_proc` tiles per processor
 (default 64). For example, a 100000×100000 array on four processors no longer
 tries 64×64 tiles (2.4 million tiles); its candidates are the default
 heuristic, its scaled versions and a stripe along the first axis. The default
@@ -98,7 +99,9 @@ heuristic is always kept, and explicit `block_sizes` are not filtered.
 
 Placement choices default to `:arbitrary`, `:cyclicrow`, `:cycliccol`,
 `:blockrow`, and `:blockcol`; `assignments` can restrict this list and must
-begin with `:arbitrary`. Learned block sizes and placements replay without
+begin with `:arbitrary`. See [Layouts](@ref autotune-layouts) for how these
+tuned layouts differ from the same names passed as `assignment`, and for
+adding block-size generators and placements of your own. Learned block sizes and placements replay without
 repeating these session keywords. Explicit `Blocks(...)` and named
 assignments such as `assignment=:cyclicrow` remain fixed. `:arbitrary` means
 "no preference", so it is tuned whether it is passed explicitly or used as the
@@ -249,6 +252,67 @@ library code that may round differently on different machines) declares
 only: rank 0 sends each proposal, and the finalist, to the other ranks (one
 message per trial, outside the timer), and sites that a proposal leaves open
 take their default candidate rather than calling `autotune_new_site`.
+
+## [Layouts](@id autotune-layouts)
+
+### Block sizes
+
+`AutoBlocks` block-size candidates come from a *generator*: by default
+`Dagger.DefaultBlockCandidates(block_scales)` (the default heuristic, its
+scaled versions, square or cubic tiles of 64 to 1024 elements per side, and a
+stripe along each axis), or `Dagger.ExplicitBlockCandidates(block_sizes)` when
+`block_sizes` is given. Pass your own as `block_candidates`; it replaces the
+candidates that `block_sizes` and `block_scales` describe. A generator is a
+subtype of `Dagger.AutotuneBlockCandidates` with a method
+
+```julia
+Dagger.autotune_block_candidates(g::MyCandidates, dims::Dims{N}, np::Int,
+                                 bounds::Dagger.AutotuneTileBounds) -> Vector{NTuple{N,Int}}
+```
+
+whose first element is the default heuristic's block size for `np`
+processors (`Dagger.default_auto_blocks(dims).blocksize` when `np` is the
+processor count). `bounds` holds the session's `max_tiles_per_proc`,
+`min_tile_elements` and `max_tile_elements` (`0`: no upper bound); applying
+them is up to the generator. The generator must be a pure function of its
+arguments: it is called once per configuration, dimensions and processor
+count, and the list is cached; under MPI every rank builds its own list;
+and learned block sizes are saved and replayed by value, not by position in
+the list.
+
+### Placements
+
+The tuned placements (`assignments`) are Dagger's built-in one-axis layouts,
+but they are not quite the layouts of the same names passed as `assignment`:
+a tuned `:cyclicrow` distributes tiles over every processor in the current
+scope, GPUs included, in the acceleration's canonical order (grouped by
+worker or rank), while `assignment=:cyclicrow` uses only the CPU threads,
+ordered by worker and thread. They agree for CPU-only Distributed runs, and
+can differ with devices in the scope or under MPI.
+
+Placements of your own are tuned alongside the built-in ones by passing
+them as `placements`. A placement is a subtype of `Dagger.AutotunePlacement`
+with two methods:
+
+- `Dagger.autotune_place(p, dims, blocksize, procs)` returns where the tiles of
+  an array of size `dims`, cut into `blocksize` tiles, are allocated: `nothing`
+  for no preference (like `:arbitrary`), or an `AbstractArray{<:Processor,N}`
+  with a processor per tile, repeated cyclically when smaller than the tile
+  grid (a built-in `Dagger.CyclicProcGrid` or `Dagger.BlockedProcGrid` is
+  accepted too). `procs` are the processors of the current scope, in the
+  canonical order, and only they may be used. Like a generator, it must be a
+  pure function of its arguments.
+- `Dagger.autotune_placement_name(p)` returns a name that identifies the
+  placement in every process, such as `"MyPackage.Grid2D"`.
+
+Learned placements are saved by name. To restore them in a later process,
+register the placement with `Dagger.autotune_register_placement!(p)` in the
+`__init__` of the package that defines it, before replay is enabled. A saved
+choice naming a placement that is not registered when choices are restored is
+ignored with a warning, and its allocation uses the default. A placement that
+was never registered is learned and replayed in memory, but not saved.
+Nothing is ever evaluated from the preferences file. Replay calls
+`autotune_place` once per allocation that uses the placement.
 
 ## Adopting a result
 
@@ -489,4 +553,18 @@ Dagger.autotune_observe!
 Dagger.autotune_finalist
 Dagger.autotune_replicable
 Dagger.autotune_strategy_id
+```
+
+### Layouts
+
+```@docs
+Dagger.AutotuneTileBounds
+Dagger.AutotuneBlockCandidates
+Dagger.autotune_block_candidates
+Dagger.DefaultBlockCandidates
+Dagger.ExplicitBlockCandidates
+Dagger.AutotunePlacement
+Dagger.autotune_place
+Dagger.autotune_placement_name
+Dagger.autotune_register_placement!
 ```
