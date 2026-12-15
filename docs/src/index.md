@@ -696,3 +696,38 @@ Dagger.with_options(;scope=distributed_gpu_scope) do
     result = fetch(Dagger.@spawn sum(DA))
 end
 ```
+
+
+## File rules
+
+`Dagger.Rule` wraps a file-producing action with a timestamp check. Wire task
+dependencies explicitly; matching filenames do not create dependency edges.
+Each action receives the declared input and output path vectors. On multiple
+workers, arrange for these paths to be accessible on whichever worker executes
+the task, for example through a shared filesystem.
+
+```julia
+mktempdir() do dir
+    input, intermediate, output = joinpath.(dir, ("input", "intermediate", "output"))
+    write(input, "data")
+    copy_rule(source, destination) = Dagger.Rule(source => destination) do inputs, outputs
+        cp(only(inputs), only(outputs); force=true)
+    end
+    first_rule = copy_rule(input, intermediate)
+    second_rule = copy_rule(intermediate, output)
+    first_task = Dagger.@spawn first_rule()
+    second_task = Dagger.@spawn second_rule(first_task)
+    @assert read(only(fetch(second_task)), String) == "data"
+end
+```
+
+A rule runs when an output is missing, an input is newer than an output, or
+`forcerun=true`. Missing inputs throw even for a forced rule. Calling a rule
+returns its declared output paths whether it ran or skipped its action. With
+`String[]` inputs, existing output files are up to date; missing outputs or
+`forcerun=true` still request execution.
+
+```@docs
+Dagger.Rule
+Dagger.needs_update
+```
