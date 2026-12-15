@@ -1,11 +1,17 @@
 function LinearAlgebra.norm2(A::DArray{T,N}) where {T,N}
+    RT = real(T)
     Ac = A.chunks
-    norms = [Dagger.@spawn mapreduce(LinearAlgebra.norm_sqr, +, chunk) for chunk in Ac]::Array{DTask,N}
-    # Combine in a task rather than on the host, so the whole norm is part of
-    # the task graph (autodiff can only differentiate what runs in tasks).
-    return fetch(Dagger.@spawn _sqrt_sum(real(T), norms...))::real(T)
+    isempty(Ac) && return zero(RT)
+    # The last tile's task also adds up the other tiles' sums and takes the
+    # square root, so the whole norm runs in tasks (autodiff only sees work
+    # done in tasks) without an extra combining task.
+    partials = DTask[Dagger.@spawn _norm_sqr(RT, Ac[i]) for i in 1:length(Ac)-1]
+    return fetch(Dagger.@spawn _norm_finish(RT, Ac[end], partials...))::RT
 end
-_sqrt_sum(::Type{RT}, xs...) where RT = sqrt(sum(xs; init=zero(RT)))
+# (No `init`: with one, `mapreduce` folds sequentially instead of pairwise.)
+_norm_sqr(::Type{RT}, x) where RT = RT(mapreduce(LinearAlgebra.norm_sqr, +, x))
+_norm_finish(::Type{RT}, x, partials...) where RT =
+    sqrt(_norm_sqr(RT, x) + sum(partials; init=zero(RT)))
 
 function _diag_chunk!(Bpart, Brange, Apart, row, col)
     Ainds = range(LinearIndices(Apart)[row, col]; step=size(Apart, 1)+1, length=length(Brange))
