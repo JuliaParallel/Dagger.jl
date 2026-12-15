@@ -27,6 +27,17 @@ Built-in rendering support exists for:
 - `render_logs(logs, :graphviz)` to generate a graph diagram of executed tasks and their dependencies (requires `GraphViz.jl` to be loaded)
 - `render_logs(logs, :plots_gantt)` to generate a Gantt chart of task execution across all processors (requires `Plots.jl` and `DataFrames.jl` to be loaded)
 
+Gantt execution charts label each task bar with its task ID by default. Set
+`show_task_ids=false` to hide these labels, for example on a crowded chart:
+
+```julia
+using Plots, DataFrames
+Dagger.render_logs(logs, :plots_gantt; show_task_ids=false)
+```
+
+The option applies to the execution chart; processor and scheduler charts do
+not display task IDs.
+
 ### Text summaries with show_logs(..., :summary)
 
 The `:summary` mode prints, for every event category (`:compute`, `:move`,

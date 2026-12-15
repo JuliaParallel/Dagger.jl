@@ -83,7 +83,7 @@ function stage(ctx::Context, r::MapReduce{T,N}) where {T,N}
     kwargs = _reduce_kwargs(dims, r.init)
     reduced_parts = map(chunks(inp)) do part
         if r.op_inner !== nothing
-            Dagger.@spawn r.op_inner(r.f, part; kwargs...)
+            Dagger.@spawn name="mapreduce inner" r.op_inner(r.f, part; kwargs...)
         else
             Dagger.@spawn mapreduce(r.f, r.op_outer, part; kwargs...)
         end
