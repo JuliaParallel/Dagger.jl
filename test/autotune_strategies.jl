@@ -164,6 +164,70 @@ end
             strategy=ScriptedStrategy([[1]]; finalist=5), trials=3, samples=1, warmup=0)
     end
 
+    @testset "Sampling without replacement" begin
+        grid6 = choose -> (choose("a", 2); choose("b", 3); 1.0)
+        distinct(session) = unique([t.observed for t in session.history])
+        for strategy in (Dagger.RandomSearch(), Dagger.GridSearch())
+            # 6 configurations in 6 trials: each exactly once, then stop.
+            result, session = Dagger._autotune_simulate(grid6; strategy, trials=6,
+                samples=1, warmup=0, confirm_samples=0)
+            @test length(session.history) == 6
+            @test length(distinct(session)) == 6
+            result, session = Dagger._autotune_simulate(grid6; strategy, trials=20,
+                samples=1, warmup=0, confirm_samples=0)
+            @test length(session.history) == 6
+            # A conditional site: (1, ·) is one configuration, not three.
+            cond = choose -> (choose("a", 2) == 2 && choose("b", 3); 1.0)
+            result, session = Dagger._autotune_simulate(cond; strategy, trials=20,
+                samples=1, warmup=0, confirm_samples=0)
+            @test length(session.history) == 4
+            @test length(distinct(session)) == 4
+            # No decisions: nothing to explore beyond the default.
+            result, session = Dagger._autotune_simulate(choose -> 1.0; strategy, trials=20,
+                samples=1, warmup=0, confirm_samples=0)
+            @test length(session.history) == 1
+            # Seed-deterministic.
+            plans(seed) = [t.plan for t in last(Dagger._autotune_simulate(grid6; strategy,
+                trials=6, samples=1, warmup=0, confirm_samples=0, rng=Xoshiro(seed))).history]
+            @test plans(3) == plans(3)
+            @test plans(3) != plans(4)
+        end
+        # A large space is sampled with rejection: still no repeats.
+        big = choose -> (for s in 1:5; choose("s$s", 10); end; 1.0)
+        result, session = Dagger._autotune_simulate(big; trials=40, samples=1, warmup=0,
+            confirm_samples=0)
+        @test length(distinct(session)) == 40
+        @test !session.strategy_state.enumerated
+        # The shuffled grid varies every site under a trial limit (with the
+        # lexicographic order, only the first site moves at first).
+        many = choose -> (for s in 1:3; choose("s$s", 4); end; 1.0)
+        _, session = Dagger._autotune_simulate(many; strategy=Dagger.GridSearch(),
+            trials=6, samples=1, warmup=0, confirm_samples=0)
+        @test all(s -> length(unique(t.observed[s] for t in session.history[2:end])) > 1, 1:3)
+        _, session = Dagger._autotune_simulate(many;
+            strategy=Dagger.GridSearch(order=:lexicographic), trials=4, samples=1, warmup=0,
+            confirm_samples=0)
+        @test all(t -> t.observed[2:3] == [1, 1], session.history)
+        # The defaults.
+        @test Dagger.RandomSearch() == Dagger.RandomSearch(replace=false)
+        @test Dagger.GridSearch() == Dagger.GridSearch(order=:shuffled)
+        @test Dagger.AUTOTUNE_CONFIG[].strategy isa Dagger.RandomSearch
+    end
+
+    @testset "Adoption by the default search" begin
+        # The synthetic scenarios: four choices, 8 trials, 3% noise per
+        # evaluation. Equal costs are not adopted; a real 30% win at choice 3
+        # always is (sampling with replacement missed it in 12% of sessions,
+        # when no trial drew it), and a 10% win nearly always.
+        scenario(gain, seed) = first(Dagger._autotune_simulate(
+            autotune_separable([4]; best=[3], gain, noise=0.03, rng=Xoshiro(seed));
+            trials=8, rng=Xoshiro(10^6 + seed)))
+        adopted3(r) = r.adopted && r.best_choices["s1"] == 3
+        @test count(seed -> scenario(0.0, seed).adopted, 1:40) == 0
+        @test count(seed -> adopted3(scenario(0.3, seed)), 1:20) == 20
+        @test count(seed -> adopted3(scenario(0.1, seed)), 1:20) >= 17
+    end
+
     @testset "Deadlines and budgets apply to every proposal" begin
         # The simulated clock advances by each evaluation's cost: proposals
         # past the deadline are rejected, and the budget ends exploration with

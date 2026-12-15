@@ -178,49 +178,149 @@ end
 _autotune_plan_evaluated(plan::Vector{Int}, history::Vector{AutotuneTrial}) =
     any(trial -> _autotune_plan_matches(plan, trial), history)
 
+# --- Sampling without replacement. -------------------------------------------
+
+# The configurations not measured yet, in random order. Shared by
+# `RandomSearch(replace=false)` and `GridSearch(order=:shuffled)`.
+#
+# A plan duplicates a trial if it names the trial's candidate at every site the
+# trial reached (`_autotune_plan_matches`): it then takes the same branches and
+# reaches the same configuration, even where it differs on sites that trial
+# never reached. Small spaces are enumerated (a shuffled list of mixed-radix
+# indices, filtered against the trials so far, and rebuilt whenever a trial
+# discovers a site); large ones are sampled with rejection, where collisions
+# are rare. Every step uses only `rng` and the context, so it is the same on
+# every MPI rank.
+mutable struct AutotuneUnvisited
+    built::Bool
+    counts::Vector{Int}
+    enumerated::Bool
+    pending::Vector{Int}
+end
+AutotuneUnvisited() = AutotuneUnvisited(false, Int[], false, Int[])
+
+# Spaces up to this size (or four times the remaining trials) are enumerated.
+const AUTOTUNE_ENUMERATE_MAX = 2^16
+# Large spaces: draws per proposal before a duplicate is accepted.
+const AUTOTUNE_REJECTION_DRAWS = 64
+
+# The number of configurations of a space, saturating at `typemax(Int)`.
+function _autotune_space_size(counts::Vector{Int})
+    n = 1
+    for c in counts
+        n = n > typemax(Int) ÷ c ? typemax(Int) : n * c
+    end
+    return n
+end
+
+# The plan with mixed-radix index `index` (1-based; the first site varies fastest).
+function _autotune_decode!(plan::Vector{Int}, counts::Vector{Int}, index::Int)
+    i = index - 1
+    for s in eachindex(counts)
+        plan[s] = i % counts[s] + 1
+        i ÷= counts[s]
+    end
+    return plan
+end
+
+# The next unmeasured plan, or `nothing` once every configuration of the known
+# sites has been measured.
+function _autotune_unvisited!(u::AutotuneUnvisited, ctx::AutotuneSearchContext, rng)
+    counts = ctx.space.counts
+    history = ctx.history
+    plan = zeros(Int, length(counts))
+    if !u.built || counts != u.counts
+        u.built = true
+        u.counts = copy(counts)
+        n = _autotune_space_size(counts)
+        u.enumerated = n <= max(4 * ctx.trials_left, AUTOTUNE_ENUMERATE_MAX)
+        empty!(u.pending)
+        if u.enumerated
+            for i in 1:n
+                _autotune_plan_evaluated(_autotune_decode!(plan, counts, i), history) ||
+                    push!(u.pending, i)
+            end
+            Random.shuffle!(rng, u.pending)
+        end
+    end
+    if u.enumerated
+        # A trial since the last proposal may have reached a pending plan's
+        # configuration through another plan.
+        while !isempty(u.pending)
+            _autotune_decode!(plan, counts, pop!(u.pending))
+            _autotune_plan_evaluated(plan, history) || return plan
+        end
+        return nothing
+    end
+    for _ in 1:AUTOTUNE_REJECTION_DRAWS
+        for s in eachindex(counts)
+            plan[s] = rand(rng, 1:counts[s])
+        end
+        _autotune_plan_evaluated(plan, history) || return plan
+    end
+    return plan
+end
+
 # --- Built-in strategies. -----------------------------------------------------
 
 """
-    Dagger.RandomSearch(; replace=true)
+    Dagger.RandomSearch(; replace=false)
 
-Each trial draws every decision uniformly at random from the session's `rng`,
-as the benchmark reaches it (`strategy=:random`). With `replace=true`, a
-configuration may be drawn more than once.
+Random combinations of the decisions' candidates, drawn from the session's
+`rng` (`strategy=:random`, the default). Without replacement, each trial
+measures a configuration no earlier trial reached (a decision the benchmark
+discovers during a trial is drawn at random as it is reached), and the search
+stops once every configuration of the known decisions has been measured. With
+`replace=true`, each trial instead draws every decision independently, as the
+benchmark reaches it, so a configuration may be measured more than once.
 """
 struct RandomSearch <: AutotuneStrategy
     replace::Bool
 end
-RandomSearch(; replace::Bool=true) = RandomSearch(replace)
+RandomSearch(; replace::Bool=false) = RandomSearch(replace)
 
+autotune_strategy_state(s::RandomSearch, config) = s.replace ? nothing : AutotuneUnvisited()
 function autotune_propose(s::RandomSearch, state, ctx::AutotuneSearchContext, rng)
-    # Every site is drawn as the benchmark reaches it.
-    return AutotuneProposal(Int[])
+    # With replacement, every site is drawn as the benchmark reaches it.
+    s.replace && return AutotuneProposal(Int[])
+    plan = _autotune_unvisited!(state::AutotuneUnvisited, ctx, rng)
+    return plan === nothing ? nothing : AutotuneProposal(plan)
 end
 autotune_new_site(::RandomSearch, state, ordinal::Int, n::Int, rng) = rand(rng, 1:n)
 
 """
-    Dagger.GridSearch(; order=:lexicographic)
+    Dagger.GridSearch(; order=:shuffled)
 
-Every combination of the known sites' candidates, once each (`strategy=:grid`).
-`order=:lexicographic` varies the first site fastest. Sites discovered during a
-trial take their default candidate until the grid covers them.
+Every combination of the known decisions' candidates, once each
+(`strategy=:grid`). Decisions discovered during a trial take their default
+candidate until the grid covers them. `order=:shuffled` measures the
+combinations in a random order (from the session's `rng`), so that under a
+`trials` limit every decision varies; spaces too large to enumerate are
+sampled at random without repeats instead. `order=:lexicographic` varies the
+first discovered decision fastest, so that later ones keep their defaults
+until the earlier ones are exhausted.
 """
 struct GridSearch <: AutotuneStrategy
     order::Symbol
     function GridSearch(order::Symbol)
-        order in (:lexicographic,) ||
-            throw(ArgumentError("GridSearch order must be :lexicographic"))
+        order in (:shuffled, :lexicographic) ||
+            throw(ArgumentError("GridSearch order must be :shuffled or :lexicographic"))
         return new(order)
     end
 end
-GridSearch(; order::Symbol=:lexicographic) = GridSearch(order)
+GridSearch(; order::Symbol=:shuffled) = GridSearch(order)
 
 mutable struct GridSearchState
     # The plans already tried (whether or not each site was reached).
     visited::Set{Vector{Int}}
 end
-autotune_strategy_state(::GridSearch, config) = GridSearchState(Set{Vector{Int}}())
+autotune_strategy_state(s::GridSearch, config) =
+    s.order === :shuffled ? AutotuneUnvisited() : GridSearchState(Set{Vector{Int}}())
 
+function autotune_propose(s::GridSearch, state::AutotuneUnvisited, ctx::AutotuneSearchContext, rng)
+    plan = _autotune_unvisited!(state, ctx, rng)
+    return plan === nothing ? nothing : AutotuneProposal(plan)
+end
 function autotune_propose(s::GridSearch, state::GridSearchState, ctx::AutotuneSearchContext, rng)
     counts = ctx.space.counts
     plan = ones(Int, length(counts))

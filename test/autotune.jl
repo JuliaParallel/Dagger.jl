@@ -749,7 +749,8 @@ end
             # The slow choice's last evaluation is the one cut off: a warmed
             # one is held to 10x the default's ~0.02 s.
             log = Tuple{Symbol,Float64}[]
-            result = Dagger.autotune(autotune_leftover, log; strategy=:grid,
+            result = Dagger.autotune(autotune_leftover, log;
+                strategy=Dagger.GridSearch(order=:lexicographic),
                 trials=3, samples=1, warmup=1, confirm_samples=0, compile_allowance=0,
                 teardown=l -> push!(l, (:teardown, NaN)))
             @test isinf(result.costs[2]) && isfinite(result.costs[3])

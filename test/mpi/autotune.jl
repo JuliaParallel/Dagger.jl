@@ -164,7 +164,9 @@ function app(seen)
     return x
 end
 
-quick(; kwargs...) = (; strategy=:grid, samples=1, warmup=0, kwargs...)
+# Trial 2 measures the second candidate of the first site: several tests
+# rely on that order.
+quick(; kwargs...) = (; strategy=Dagger.GridSearch(order=:lexicographic), samples=1, warmup=0, kwargs...)
 
 if MODE == "main"
 @testset "MPI autotuning ($nranks ranks)" begin

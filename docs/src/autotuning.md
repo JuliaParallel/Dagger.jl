@@ -66,8 +66,9 @@ but training does not advance the application's own random stream.
 Both have a `trials` limit, a `seconds` budget checked between trials,
 `samples` timed invocations per trial, and `warmup` untimed invocations per
 configuration. Compilation warmups matter when comparing different layouts.
-Grid search stops when the known grid is exhausted; its size grows quickly
-with the number of allocations. Random search is the default. See
+Both stop when every combination of the known choices has been measured;
+the number of combinations grows quickly with the number of allocations.
+Random search is the default. See
 [Search strategies](@ref autotune-search-strategies) for the strategies and
 how to write one.
 
@@ -137,12 +138,28 @@ weaken the adoption rule.
 
 `strategy` accepts a name or a strategy object:
 
-- `:random`, `Dagger.RandomSearch(; replace=true)`: each trial draws every
-  decision uniformly from `rng`, as the benchmark reaches it.
-- `:grid`, `Dagger.GridSearch(; order=:lexicographic)`: every combination of
-  the decisions discovered so far, once each, varying the first discovered
-  decision fastest. Decisions discovered during a trial take their default
-  until the grid covers them.
+- `:random`, `Dagger.RandomSearch(; replace=false)` (the default): random
+  combinations, drawn from `rng` without replacement. Each trial measures a
+  configuration that no earlier trial reached, and the search stops once
+  every configuration of the decisions discovered so far has been measured.
+  A decision first reached during a trial is drawn at random. With
+  `replace=true`, every decision is drawn independently in each trial, so a
+  configuration can be measured repeatedly (the behaviour before this option
+  existed).
+- `:grid`, `Dagger.GridSearch(; order=:shuffled)`: every combination of the
+  decisions discovered so far, once each. Decisions discovered during a trial
+  take their default until the grid covers them. `order=:shuffled` measures
+  the combinations in a random order from `rng`, so that every decision
+  varies even when `trials` stops the grid early; `order=:lexicographic`
+  varies the first discovered decision fastest, so later decisions keep their
+  defaults until the earlier ones have been exhausted.
+
+Both recognize configurations reached through different plans: when a
+decision is conditional on another (a branch that only one candidate takes),
+plans that differ only at decisions the benchmark did not reach are one
+configuration, and it is measured once. Spaces of more than 65536
+configurations (or four times the remaining trials) are sampled at random,
+with rejection of configurations already measured, instead of enumerated.
 
 Strategy objects can be passed to `Dagger.autotune` and
 `Dagger.autotune_configure!`; the `autotune_config` preference accepts the
