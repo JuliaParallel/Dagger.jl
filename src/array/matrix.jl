@@ -284,15 +284,20 @@ function stage(ctx::Context, c::Concat{T,N}) where {T,N}
     end
 
     # Otherwise copy each input into its slice of a result allocated with that
-    # tiling. `allocate_tiled` keeps the first input's tile backend, so a
-    # sparse first input gives a sparse result.
+    # tiling, waiting for the copies (unlike the reuse path, this blocks).
+    # `allocate_tiled` keeps a sparse first input sparse; other tiles are
+    # allocated for the current scope, so outside a GPU scope a misaligned
+    # `cat` of device inputs returns host tiles. One Datadeps region holds
+    # every input's copies, so copies from different inputs can overlap.
     B = allocate_tiled(darray_tiletype(inp[1]), T, Blocks(bs), dims)
-    offset = 0
-    for x in inp
-        len = size(x, axis)
-        Binds = ntuple(i->i == axis ? (offset+1:offset+len) : (1:dims[i]), N)
-        darray_copyto!(B, x, Binds, map(n->1:n, size(x)))
-        offset += len
+    spawn_datadeps() do
+        offset = 0
+        for x in inp
+            len = size(x, axis)
+            Binds = ntuple(i->i == axis ? (offset+1:offset+len) : (1:dims[i]), N)
+            darray_copyto!(B, x, Binds, map(n->1:n, size(x)); region=false)
+            offset += len
+        end
     end
     return B
 end
