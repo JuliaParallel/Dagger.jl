@@ -1005,6 +1005,26 @@ function supports_inplace_mpi(value)
         return false
     end
 end
+# The same question for a value of type `T` (e.g. a chunk's type).
+_inplace_mpi_type(::Type{T}) where {T} = T <: DenseArray && isbitstype(eltype(T))
+
+# A full (`identity`) copy between ranks sends raw bytes exactly when the
+# destination chunk's *declared* type is a dense isbits array. Both ranks know
+# that type, so both ends choose the same protocol; the sender's value and the
+# receiver's buffer are rank-local and can disagree (a host view sent into a
+# dense device tile). A declared type that is not dense (it can be a loose
+# inferred `Union` even when the buffer allocated for it is dense) uses the
+# self-describing serialized protocol (`send_yield`/`recv_yield`), which
+# carries dense arrays as an `InplaceInfo` header plus raw parts.
+function _mpi_densify(x::AbstractArray)
+    dense = similar(x, eltype(x), size(x))
+    dense .= x
+    supports_inplace_mpi(dense) ||
+        throw(ArgumentError("cannot send a $(typeof(x)) as raw bytes: `similar` gave a non-dense $(typeof(dense))"))
+    return dense
+end
+_mpi_densify(x) =
+    throw(ArgumentError("cannot send a $(typeof(x)) as raw bytes into a dense destination"))
 
 # Whether the loaded MPI library is known to support device buffers of `kind`
 # (GPU extensions cannot depend on MPI, so they query through this).
@@ -1725,10 +1745,28 @@ function move!(dep_mod, to_space::MPIMemorySpace, from_space::MPIMemorySpace, to
             # Full copy: receive directly into the destination buffer when possible
             elseif local_rank == from_space.rank
                 from_val = dep_mod(poolget(from.handle; uniform=false))
-                send_yield!(from_val, to_space.comm, to_space.rank, tag)
+                # Both ends choose the protocol from the destination's
+                # declared type (see `_mpi_densify`)
+                if dep_mod === identity
+                    if _inplace_mpi_type(chunktype(to))
+                        # Raw bytes: the source must be dense too. A view
+                        # (e.g. a tile of the host source of `copyto!(D, x)`)
+                        # is not, so copy it into a dense array first.
+                        supports_inplace_mpi(from_val) || (from_val = _mpi_densify(from_val))
+                        send_yield!(from_val, to_space.comm, to_space.rank, tag)
+                    else
+                        send_yield(from_val, to_space.comm, to_space.rank, tag)
+                    end
+                else
+                    send_yield!(from_val, to_space.comm, to_space.rank, tag)
+                end
             elseif local_rank == to_space.rank
                 to_val = dep_mod(poolget(to.handle; uniform=false))
-                val, inplace = recv_yield!(to_val, from_space.comm, from_space.rank, tag)
+                val, inplace = if dep_mod === identity && !_inplace_mpi_type(chunktype(to))
+                    recv_yield(from_space.comm, from_space.rank, tag), false
+                else
+                    recv_yield!(to_val, from_space.comm, from_space.rank, tag)
+                end
                 if !inplace
                     # Dense payloads may arrive host-staged; materialize in
                     # dest storage so inner move! sees matching spaces
@@ -2286,8 +2324,8 @@ function move_rewrap(accel::MPIAcceleration, cache::AliasedObjectCache, from_pro
 end
 
 # A Chunk-wrapped ChunkView cannot cross ranks: the inner chunk record is only
-# resolvable on the wrapping rank. `datadeps_arg_wrap` keeps ChunkViews raw
-# under MPI, so reaching this indicates a manual `tochunk(::ChunkView)`.
+# resolvable on the wrapping rank. `datadeps_arg_wrap` keeps ChunkViews raw,
+# so reaching this indicates a manual `tochunk(::ChunkView)`.
 function move_rewrap(accel::MPIAcceleration, cache::AliasedObjectCache, from_proc::Processor, to_proc::Processor, from_space::MemorySpace, to_space::MemorySpace, w::MPIWireValue{T}) where {T<:ChunkView}
     throw(ArgumentError("ChunkView must not be wrapped in a Chunk under MPI; pass the ChunkView directly"))
 end

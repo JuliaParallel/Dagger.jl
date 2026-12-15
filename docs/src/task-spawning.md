@@ -171,6 +171,23 @@ other `DTask`s that are queued to run. It is possible to force-cancel a task by
 doing `Dagger.cancel!(t; force=true)`, but this is generally discouraged, as it
 can cause memory leaks, hangs, and segfaults.
 
+To cancel many tasks, such as every task of a large job, pass them all to
+`Dagger.cancel!` at once, as a vector. This takes the same keyword arguments,
+and cancels them all in one request to the scheduler, rather than one request
+per task.
+
+```julia
+ts = [Dagger.@spawn sleep(1000) for _ in 1:100]
+Dagger.cancel!(ts)
+```
+
+Tasks in the vector that have already finished are left alone, so a job's
+tasks can be cancelled without first checking which of them are still running.
+This behaves like `Dagger.cancel!()` restricted to the given tasks: each task
+that has not started yet is failed with its own `InterruptException`, even if it
+depends on another task in the vector. (Cancelling the tasks one at a time,
+upstream first, would instead make such a dependent fail through its upstream.)
+
 If it's desired to cancel all tasks that are scheduled or running, one can call
 `Dagger.cancel!()`, and all tasks will be abandoned (or force-cancelled, if
 specified). Additionally, if Dagger's scheduler needs to be restarted for any

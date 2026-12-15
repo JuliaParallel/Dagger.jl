@@ -303,6 +303,59 @@ end
     end
 end
 
+@everywhere chunkview_inc!(x) = (x .+= 1; nothing)
+@everywhere chunkview_snapshot(x) = collect(x)
+
+@testset "ChunkView of a chunk owned by each worker" begin
+    # Datadeps used to wrap a `ChunkView` in a Chunk on the spawning process,
+    # which labeled it with the spawner's memory space rather than the viewed
+    # chunk's. A view of a chunk owned by any other worker then failed slot
+    # generation (an ownership assertion while unwrapping the inner chunk on
+    # the spawner), and routing that unwrap correctly alone still left the
+    # write-back in a copy on the spawner, so the original was never updated.
+    # Each case views a chunk owned by `owner`, writes and reads overlapping
+    # views from tasks on several workers (`nothing` leaves placement to the
+    # planner), and compares every read and the original chunk against the
+    # same sequence run serially.
+    ws = procs()
+    for hierarchical in (false, true), owner in ws
+        @testset "hierarchical=$hierarchical, owner=$owner, worker=$w" for (i, w) in enumerate(ws)
+            other = ws[mod1(i + 1, length(ws))]
+            c = fetch(Dagger.@spawn scope=Dagger.scope(worker=owner) zeros(4, 4); raw=true)
+            @test c.handle.owner == owner
+            ops = [
+                (:W, (1:2, :), w),
+                (:R, (2:3, :), other),
+                (:W, (2:3, 2:3), nothing),
+                (:R, (:, :), w),
+            ]
+            B = zeros(4, 4)
+            expected = Matrix{Float64}[]
+            for (mode, inds, _) in ops
+                mode == :W ? chunkview_inc!(view(B, inds...)) :
+                             push!(expected, chunkview_snapshot(view(B, inds...)))
+            end
+            reads = DTask[]
+            Dagger.spawn_datadeps(; hierarchical) do
+                for (mode, inds, wid) in ops
+                    v = view(c, inds...)
+                    if mode == :W
+                        if wid === nothing
+                            Dagger.@spawn chunkview_inc!(InOut(v))
+                        else
+                            Dagger.@spawn scope=Dagger.scope(worker=wid) chunkview_inc!(InOut(v))
+                        end
+                    else
+                        push!(reads, Dagger.@spawn scope=Dagger.scope(worker=wid) chunkview_snapshot(In(v)))
+                    end
+                end
+            end
+            @test map(fetch, reads) == expected
+            @test fetch(c) == B
+        end
+    end
+end
+
 @testset "DArray" begin
     A = rand(Blocks(2), 4)
     @test_throws ConcurrencyViolationError Dagger.spawn_datadeps() do
