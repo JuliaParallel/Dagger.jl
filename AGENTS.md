@@ -1436,9 +1436,13 @@ this section verbatim). Each entry is one bullet starting with `- `.
    look finds the registration or the runner finds the mark. A mark also
    needs a guaranteed consumer. A worker cannot tell a task that has not
    arrived yet from one that already finished (both are in no table and not
-   in `TASKS_RUNNING`), so `cancel!` first waits for in-flight fires
-   (`fires_inflight`), and then removes the mark itself for a task found
-   neither registered nor admitted. The old scheduler-side marks had neither
+   in `TASKS_RUNNING`), so `cancel!` first waits for in-flight fires, and
+   then removes the mark itself for a task found neither registered nor
+   admitted. Scope that wait to the workers holding a target, take it per
+   worker and per epoch (`FireEpoch`), and release `state.lock` while
+   waiting: one worker busy in a loop that never yields cannot take its
+   fires, and a global wait under the lock made every `cancel!` and all
+   scheduling wait the full timeout. The old scheduler-side marks had neither
    property and leaked one entry per running task cancelled. Test the window
    by holding a task in it (take it out of its queue in the test, cancel,
    then run the runner's admission step), not by hoping a stress test hits
