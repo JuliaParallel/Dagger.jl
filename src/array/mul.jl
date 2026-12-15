@@ -31,6 +31,13 @@ end
 matmatmul!(C, transA::Char, transB::Char, A, B, alpha, beta) =
     generic_tile_matmatmul!(C, transA, transB, A, B, alpha, beta)
 
+# N.B. Qualified: Dagger has its own `transpose` (for `DomainBlocks`).
+_tile_op(X, t::Char) =
+    t == 'N' ? X :
+    t == 'T' ? LinearAlgebra.transpose(X) :
+    t == 'C' ? LinearAlgebra.adjoint(X) :
+    throw(ArgumentError("Invalid trans char: $t"))
+
 # The generic tile product behind `matmatmul!`. A separate name so that methods
 # which decline to specialize (e.g. a sparse operand whose backend has no mixed
 # kernel; see `has_dense_tile_kernels`) can reach it without re-dispatching
@@ -55,9 +62,12 @@ function generic_tile_matmatmul!(
     mam = LinearAlgebra.MulAddMul(alpha, beta)
 
     # Check if C doesn't support in-place operations (e.g. DSparseMatrix)
-    # We'll get here if A and B don't have equivalent types
+    # We'll get here if A and B don't have equivalent types. The product is
+    # formed out of place, so the transposes must be applied here: `transA` and
+    # `transB` describe the operands, which are passed untransposed.
     if isa(C, DSparseMatrix)
-        C.mat = alpha * A * B + beta * C.mat
+        AB = alpha * (_tile_op(A, transA) * _tile_op(B, transB))
+        C.mat = iszero(beta) ? AB : AB + beta * C.mat
         return C
     end
 

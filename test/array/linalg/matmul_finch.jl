@@ -90,6 +90,10 @@ else
         DC = distribute(zeros(T, n, n), part)
         mul!(DC, DD, DSA)
         @test collect(DC) ≈ D * A
+        # Sparse-tiled outputs (`*` allocates from the second operand), which
+        # must apply the transposes on the generic tile path.
+        @test collect(DD' * DSA) ≈ D' * A
+        @test collect(DD * DSA') ≈ D * A'
     end
 
     @testset "Finch x dense (quick)" begin

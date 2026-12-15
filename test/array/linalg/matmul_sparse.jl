@@ -226,3 +226,32 @@ end
     @test collect(DS * DD) ≈ S * D
     @test collect(distribute(Matrix(D'), Blocks(64, 64)) * DS) ≈ D' * S
 end
+
+# A product whose output is sparse-tiled is formed out of place on the generic
+# tile path, which must apply the operands' transposes itself. `*` takes its
+# output from `similar` of the *second* operand, so `D' * S` and `D * S'` are
+# sparse-tiled; they (and `mul!` into a sparse `C`) used to silently ignore the
+# transpose and return `D * S`-shaped garbage of the right size.
+@testset "Transposed products into a sparse output" begin
+    Random.seed!(1234)
+    @testset "T=$T" for T in (Float64, ComplexF64)
+        S = sprand(T, 16, 16, 0.3)
+        D = rand(T, 16, 16)
+        DS = distribute(S, Blocks(8, 8))
+        DD = distribute(D, Blocks(8, 8))
+        @test collect(DD' * DS) ≈ D' * S
+        @test collect(transpose(DD) * DS) ≈ transpose(D) * S
+        @test collect(DD * DS') ≈ D * S'
+        @test collect(DD * transpose(DS)) ≈ D * transpose(S)
+        for (opS, ref) in ((DS', S' * D), (transpose(DS), transpose(S) * D))
+            DSC = distribute(spzeros(T, 16, 16), Blocks(8, 8))
+            mul!(DSC, opS, DD)
+            @test collect(DSC) ≈ ref
+        end
+        # Accumulation (beta != 0) into existing sparse values.
+        C0 = sprand(T, 16, 16, 0.3)
+        DSC = distribute(C0, Blocks(8, 8))
+        mul!(DSC, DS', DD, T(2), T(3))
+        @test collect(DSC) ≈ 2 * (S' * D) + 3 * C0
+    end
+end
