@@ -696,3 +696,44 @@ Dagger.with_options(;scope=distributed_gpu_scope) do
     result = fetch(Dagger.@spawn sum(DA))
 end
 ```
+
+
+## Experimental SPMD tasks
+
+`spmd(f,nranks,data...)` launches one task per one-based rank and returns their
+`DTask`s. Fetch each task to await completion. Each data argument supplies one
+entry per rank; use `Ref(value)` to broadcast read-only data. `scope` restricts
+the eligible processors; `parallelize=:workers` uses the first CPU thread per
+worker and `:threads` uses worker 1's CPU threads. The default can select any
+compatible processor in scope.
+
+```julia
+inputs = [fill(1.0,4), fill(2.0,4)]
+# Requires two eligible CPU threads.
+tasks = spmd(2,inputs;parallelize=:threads) do local_array
+    spmd_reduce(+,local_array)
+end
+@assert all(fetch(task) == fill(3.0,4) for task in tasks)
+```
+
+`spmd_exchange` returns chunk references in rank order; fetch them to read the
+values. `spmd_reduce` copies its input, while `spmd_reduce!` overwrites each
+rank's local input and returns `nothing`. Reduction arrays must have matching
+sizes/types and the operator must be associative and commutative. CPU vectors
+and matrices are tested; GPU execution remains unverified.
+
+All ranks must enter the same collectives in the same order, with matching
+split options, and finish communication before returning. The current channels
+have no tags, so overlapping collectives or independent point-to-point protocols
+on them are unsupported. Outgoing channels close on rank exit, including on
+failure, and rank-local context is restored.
+
+```@docs
+spmd
+spmd_rank
+spmd_size
+spmd_exchange
+spmd_exchange!
+spmd_reduce
+spmd_reduce!
+```

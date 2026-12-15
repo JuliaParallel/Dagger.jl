@@ -19,6 +19,7 @@ tests = [
     # bounds are calibrated against a fresh process.
     ("Allocations", "allocations.jl"),
     ("Thunk", "thunk.jl"),
+    ("SPMD", "spmd.jl"),
     ("Scheduler", "scheduler.jl"),
     ("Processors", "processors.jl"),
     ("Uniform Placement", "uniform-placement.jl"),
