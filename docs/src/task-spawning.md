@@ -32,6 +32,17 @@ it'll be passed as-is to the function `f` (with some exceptions).
     This default can be controlled by specifying [`Options`](@ref Dagger.Options) (more details can be found under [Task and Scheduler options](@ref)).
     The section [Changing the thread occupancy](@ref) shows a runnable example of how to achieve this.
 
+## Calls with many arguments
+
+`Dagger.@spawn` uses typed submission for calls with up to eight positional
+arguments. Wider calls use untyped submission to reduce compilation when a
+variable-length splat introduces new argument counts. Both paths preserve task
+options and dependency handling.
+
+For a wide call that benefits from typed submission after warmup, call
+`Dagger.typed_spawn(f, args...; kwargs...)` directly. To choose untyped submission
+explicitly at any argument count, call `Dagger.spawn(f, args...; kwargs...)`.
+
 ## Options
 
 The [`Options`](@ref Dagger.Options) struct in the second argument position is
