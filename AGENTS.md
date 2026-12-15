@@ -1436,4 +1436,11 @@ this section verbatim). Each entry is one bullet starting with `- `.
    allocations in tests: the scalar path allocates once per entry. Also note
    that `copy_buffered` used to buffer *every* argument once any needed
    re-tiling, so an already-matching sparse operator paid two full copies;
-   an O(n) vector re-tile must not drag the O(nnz) matrix along.
+   an O(n) vector re-tile must not drag the O(nnz) matrix along. The cure
+   has its own trap: unwrapping a `DSparseArray` to reach a backend kernel
+   assumes the backend *has* one. A Finch tensor is not an `AbstractArray`,
+   so unwrapped it cannot take the generic path at all (`collect` throws),
+   where wrapped it was merely slow. Backends opt in per storage type
+   (`has_dense_tile_kernels`), and the shared `test/array/sparse_defs.jl`
+   bodies plus `matmul_finch.jl` are where a new mixed path must be tested:
+   CPU SparseArrays tests alone cannot see any of the other storages.
