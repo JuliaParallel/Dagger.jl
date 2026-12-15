@@ -628,6 +628,98 @@ end
         @test !(tid in books.cancelled)
         end
     end
+    @testset "cancel! waits for fires in transit to its targets' workers only" begin
+        # Before asking a worker, `cancel!` waits for the tasks fired to it to
+        # arrive (see `_wait_fires_admitted!`). A fire that never arrives (its
+        # worker is busy in a loop that never yields) used to hold up every
+        # `cancel!` by up to 30 s, with the scheduler's lock held, so that no
+        # task could be scheduled meanwhile. This makes such a fire to `wid`
+        # by hand.
+        wid = 1 in workers() ? 0 : first(workers())
+        if wid == 0
+            @test_skip "needs a worker other than worker 1"
+        else
+        @test fetch(Dagger.@spawn 1+1) == 2
+        state = Dagger.Sch.EAGER_STATE[]
+        uid = state.uid
+        stuck_fire() = (epoch = @lock state.lock Dagger.Sch.current_fire_epoch!(state, wid);
+                        Threads.atomic_add!(epoch.count, 1);
+                        epoch)
+        old_timeout = Dagger.CANCEL_ADMIT_TIMEOUT[]
+        Dagger.CANCEL_ADMIT_TIMEOUT[] = 20.0
+        epoch = stuck_fire()
+        released = false
+        gate = RemoteChannel(() -> Channel{Bool}(1))
+        try
+            # A task on another worker is cancelled at once
+            t = Dagger.@spawn scope=Dagger.scope(worker=1, thread=1) sleep(30)
+            @test timedwait(() -> is_fired(t), 60) == :ok
+            @test (@elapsed Dagger.cancel!(t; warn=false)) < 10
+            @test is_interrupted(t)
+
+            # A task on `wid` waits for that fire, while tasks are scheduled
+            t = Dagger.@spawn scope=Dagger.scope(worker=wid, thread=1) sleep(30)
+            @test timedwait(() -> is_fired(t), 60) == :ok
+            canceller = Threads.@spawn Dagger.cancel!(t; warn=false)
+            sleep(1)
+            @test (@elapsed fetch(Dagger.@spawn scope=Dagger.scope(worker=1) 1+1)) < 10
+            @test !istaskdone(canceller)
+            Threads.atomic_sub!(epoch.count, 1)
+            released = true
+            @test timedwait(() -> istaskdone(canceller), 10) == :ok
+            @test is_interrupted(t)
+
+            # If the fire still has not arrived after `CANCEL_ADMIT_TIMEOUT[]`,
+            # a task the worker cannot find (here, taken out of its queue) is
+            # cancelled from the scheduler alone; should it then run, its own
+            # result is discarded
+            ran = RemoteChannel(() -> Channel{Int}(10))
+            blocker = Dagger.@spawn scope=Dagger.scope(worker=wid, thread=1) wait_remote_gate(gate)
+            target = Dagger.@spawn scope=Dagger.scope(worker=wid, thread=1) put!(ran, 1)
+            tid = Int(target.uid)
+            @test timedwait(() -> is_fired(blocker) && is_fired(target), 60) == :ok
+            taken = remotecall_fetch(wid, uid, tid) do uid, tid
+                proc = Dagger.ThreadProc(myid(), 1)
+                probe = Dagger.Sch.TaskSpec()
+                probe.thunk_id = tid
+                queued() = (ps = Dagger.Sch.maybe_proc_state(uid, proc)) !== nothing &&
+                           lock(q -> haskey(q, probe), ps.state.queue)
+                timedwait(queued, 60) == :ok || return nothing
+                istate = Dagger.Sch.proc_state(uid, proc).state
+                return lock(istate.queue) do q
+                    idx = findfirst(kv -> kv.first.thunk_id == tid, q.xs)
+                    spec, occupancy = q.xs[idx]
+                    delete!(q, probe)
+                    return (spec, occupancy)
+                end
+            end
+            @test taken !== nothing
+            epoch = stuck_fire()
+            released = false
+            Dagger.CANCEL_ADMIT_TIMEOUT[] = 2.0
+            elapsed = @elapsed Dagger.cancel!(target; warn=false)
+            @test 2.0 <= elapsed < 15
+            Threads.atomic_sub!(epoch.count, 1)
+            released = true
+            @test is_interrupted(target)
+            @test !(tid in cancel_bookkeeping(wid, uid).pre)
+            # Hand it back to its queue: it runs, and its result is discarded
+            remotecall_fetch(wid, uid, taken) do uid, (spec, occupancy)
+                istate = Dagger.Sch.proc_state(uid, Dagger.ThreadProc(myid(), 1)).state
+                lock(q -> push!(q, spec => occupancy), istate.queue)
+                notify(istate.reschedule)
+            end
+            put!(gate, true)
+            @test fetch(blocker) == 1
+            @test timedwait(() -> isready(ran), 30) == :ok
+            @test is_interrupted(target)
+        finally
+            released || Threads.atomic_sub!(epoch.count, 1)
+            Dagger.CANCEL_ADMIT_TIMEOUT[] = old_timeout
+            isready(gate) || put!(gate, true)
+        end
+        end
+    end
     @testset "cancelling a finished task leaves no mark" begin
         # A task asked about that is found nowhere, and is no longer admitted,
         # has finished: its mark is removed again at once

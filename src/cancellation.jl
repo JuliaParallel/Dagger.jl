@@ -429,27 +429,42 @@ function _cancel_fired(t, force::Bool)
 end
 
 # How long `cancel!` waits for fired tasks to reach their workers' queues
-# before falling back to cancelling them from the scheduler alone
-const CANCEL_ADMIT_TIMEOUT = 30.0
+# before falling back to cancelling them from the scheduler alone (a `Ref` so
+# that tests can shorten it)
+const CANCEL_ADMIT_TIMEOUT = Ref(30.0)
 
-# Waits (with `state.lock` held, so no new task is fired meanwhile) until
-# every task fired so far has reached its processor queue, or for at most
-# `CANCEL_ADMIT_TIMEOUT` seconds. Returns whether they all did.
+# Waits, without `state.lock`, until the fires in `epochs` (taken with
+# `Sch.take_fire_epochs!`) have reached their workers' processor queues, or for
+# at most `CANCEL_ADMIT_TIMEOUT[]` seconds. `ranges` gives each worker's epochs;
+# the workers whose fires did not all arrive are pushed to `not_admitted`.
 #
 # A task in transit to its worker is in no table that worker can search, and,
 # once its fire has completed, it is indistinguishable there from a task that
 # already finished. Waiting removes that state, which is what lets the worker
-# find every fired task it was asked about (see `_cancel_on_worker`).
-function _wait_fires_admitted(state)
-    inflight = state.fires_inflight
-    inflight[] == 0 && return true
-    deadline = time() + CANCEL_ADMIT_TIMEOUT
-    while inflight[] > 0
-        time() > deadline && return false
-        # N.B. `sleep`, not `yield`: see AGENTS.md lesson 12
-        sleep(0.001)
+# find every fired task it was asked about (see `_cancel_on_worker`). Only the
+# fires to workers holding a task to cancel are waited for, and only those
+# issued before the wait: a worker that does not take its fires (one busy in a
+# loop that never yields) delays only the cancellation of its own tasks.
+#
+# (`epochs` is a `Vector{Sch.FireEpoch}`; `Sch` is defined after this file.)
+function _wait_fires_admitted!(not_admitted::Vector{Int}, epochs::Vector,
+                               ranges::Vector{Tuple{Int,UnitRange{Int}}})
+    deadline = time() + CANCEL_ADMIT_TIMEOUT[]
+    for (wid, range) in ranges
+        for i in range
+            epoch = epochs[i]
+            while epoch.count[] > 0
+                if time() > deadline
+                    push!(not_admitted, wid)
+                    break
+                end
+                # N.B. `sleep`, not `yield`: see AGENTS.md lesson 12
+                sleep(0.001)
+            end
+            epoch.count[] > 0 && break
+        end
     end
-    return true
+    return
 end
 
 # Returns whether any task was cancelled (by any of the passes below), so that
@@ -499,10 +514,10 @@ function _cancel!(state, targets::Union{Nothing,Tuple{Int},AbstractVector{Int}},
     end
 
     # Cancel fired tasks at the processor level, on the worker each was fired
-    # to. First let every fired task reach its worker (see
-    # `_wait_fires_admitted`), so that the worker can account for each one.
-    admitted = _wait_fires_admitted(state)
+    # to
     by_worker = Dict{Int,Vector{Int}}()
+    # The workers a task to cancel was fired to
+    fired_wids = Int[]
     lock(state.thunk_dict) do d
         scan_all = targets === nothing
         if scan_all
@@ -521,8 +536,12 @@ function _cancel!(state, targets::Union{Nothing,Tuple{Int},AbstractVector{Int}},
                 end
                 # Every worker running some task is contacted, also for none of
                 # its tasks to cancel (it may hold a gracefully cancelled task)
-                ids = get!(Vector{Int}, by_worker, Dagger.root_worker_id(ron))
-                _cancel_fired(t, force) && push!(ids, t.id)
+                wid = Dagger.root_worker_id(ron)
+                ids = get!(Vector{Int}, by_worker, wid)
+                if _cancel_fired(t, force)
+                    push!(ids, t.id)
+                    wid in fired_wids || push!(fired_wids, wid)
+                end
             end
         else
             @opcounter :cancel_visits length(targets)
@@ -535,8 +554,9 @@ function _cancel!(state, targets::Union{Nothing,Tuple{Int},AbstractVector{Int}},
                 elseif _cancel_fired(t, force)
                     # A fired task is only ever on the worker it was fired to
                     # (processors steal only from their own worker's queues)
-                    ron = t.running_on::Processor
-                    push!(get!(Vector{Int}, by_worker, Dagger.root_worker_id(ron)), tid)
+                    wid = Dagger.root_worker_id(t.running_on::Processor)
+                    push!(get!(Vector{Int}, by_worker, wid), tid)
+                    wid in fired_wids || push!(fired_wids, wid)
                 elseif force && (@atomic t.finished) && t.cancel_pending
                     # Finished by an earlier cancellation, while its Julia
                     # task may still be registered with its processor, for a
@@ -564,18 +584,44 @@ function _cancel!(state, targets::Union{Nothing,Tuple{Int},AbstractVector{Int}},
                     ron === nothing && continue
                     push!(wids, Dagger.root_worker_id(ron))
                 end
+                # (No id in `elsewhere` is in any worker's list yet, and
+                # `targets` has no duplicates)
                 for wid in wids
-                    ids = get!(Vector{Int}, by_worker, wid)
-                    for tid in elsewhere
-                        tid in ids || push!(ids, tid)
-                    end
+                    append!(get!(Vector{Int}, by_worker, wid), elsewhere)
                 end
+            end
+        end
+    end
+
+    # Let the tasks fired to `fired_wids` reach their workers, so that each
+    # worker can account for every one (see `_wait_fires_admitted!`). Not
+    # under `state.lock`: the wait can take as long as a worker takes to run
+    # its fires, and the scheduler must keep going meanwhile. (A task this
+    # cancellation must cancel is not fired meanwhile: if it was not fired
+    # yet, it has been failed above.)
+    not_admitted = Int[]
+    if !isempty(fired_wids)
+        epochs = Sch.FireEpoch[]
+        ranges = Tuple{Int,UnitRange{Int}}[]
+        for wid in fired_wids
+            first = length(epochs) + 1
+            Sch.take_fire_epochs!(epochs, state, wid)
+            length(epochs) >= first && push!(ranges, (wid, first:length(epochs)))
+        end
+        if !isempty(epochs)
+            @opcounter :cancel_admit_waits
+            unlock(state.lock)
+            try
+                _wait_fires_admitted!(not_admitted, epochs, ranges)
+            finally
+                lock(state.lock)
             end
         end
     end
     handled = Pair{Int,Int}[]
     unaccounted = Pair{Int,Int}[]
     for wid in sort!(collect(keys(by_worker)))
+        admitted = !(wid in not_admitted)
         result = remotecall_fetch(_cancel_on_worker, wid, by_worker[wid], targets === nothing,
                                   sch_uid, force, graceful, admitted)
         wid_cancelled, wid_handled, wid_unaccounted = result::Tuple{Bool,Vector{Int},Vector{Int}}
@@ -605,7 +651,7 @@ function _cancel!(state, targets::Union{Nothing,Tuple{Int},AbstractVector{Int}},
         end
 
         # Fallback, only when fired tasks were still in transit after
-        # `CANCEL_ADMIT_TIMEOUT`: a worker cannot tell such a task from one
+        # `CANCEL_ADMIT_TIMEOUT[]`: a worker cannot tell such a task from one
         # that already finished, so it reports every task it did not find, and
         # a cancellation result is posted for it from here. If the task does
         # arrive and run, the single-finisher CAS in `store_result!` discards
@@ -715,7 +761,7 @@ end
 # 4. finished: its own result stands
 #
 # (`admitted` means the scheduler made sure no task is still in transit to this
-# worker; see `_wait_fires_admitted`.) A first pass over the processors finds
+# worker; see `_wait_fires_admitted!`.) A first pass over the processors finds
 # tasks in states 1 and 3. That pass takes one processor's lock at a time, so a
 # task can move past it, from a queue not yet visited into a runner already
 # visited, typically by being stolen. Such a task is in state 2 or later. So

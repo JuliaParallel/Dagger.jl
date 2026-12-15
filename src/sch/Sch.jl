@@ -177,6 +177,27 @@ function compatible_processors_ordered(accel, scope, procs::Vector{<:Processor})
     return ordered
 end
 
+"""
+    FireEpoch
+
+Counts the fires (`FireTaskSpec`s) to one worker whose `do_tasks` has not
+returned yet: tasks that may still be in transit to that worker's processor
+queues, where no table on the worker can find them. `cancel!` waits for them to
+arrive (see `Dagger._cancel!`).
+
+New fires are counted in the worker's current epoch. To wait for the fires
+issued so far without also waiting for those issued meanwhile, `cancel!`
+replaces the current epoch (`take_fire_epochs!`) and waits for the old one,
+which no fire is ever added to again, to drain. `prev` links an epoch to
+older ones still in flight, so that a later `cancel!` waits for those too.
+"""
+mutable struct FireEpoch
+    const count::Threads.Atomic{Int}
+    # Accessed under `ComputeState.lock`
+    prev::Union{FireEpoch,Nothing}
+end
+FireEpoch(prev::Union{FireEpoch,Nothing}=nothing) = FireEpoch(Threads.Atomic{Int}(0), prev)
+
 # N.B. `mutable` (with no field ever assigned) so the 23-field struct has a
 # stable heap identity and is passed by pointer; as an immutable struct it was
 # stored inline in closures and re-boxed (~200B) on every dynamic call.
@@ -204,12 +225,10 @@ mutable struct ComputeState
     # futures with an `InterruptException` (reflecting the cancellation) rather
     # than the generic `SchedulingException` used for other scheduler exits.
     halt_cancelled::Threads.Atomic{Bool}
-    # Number of `FireTaskSpec`s issued by `fire_tasks!` whose `do_tasks` has not
-    # yet returned, i.e. fired tasks that may not have reached their processor
-    # queue yet. Incremented under `lock`, so while `lock` is held it can only
-    # fall. `cancel!` waits for it to reach zero, so that every fired task is
-    # somewhere a worker can find it.
-    fires_inflight::Threads.Atomic{Int}
+    # Per worker, the `FireTaskSpec`s issued by `fire_tasks!` whose `do_tasks`
+    # has not yet returned, i.e. fired tasks that may not have reached their
+    # processor queue yet (see `FireEpoch`). Accessed under `lock`.
+    fires_inflight::Dict{Int,FireEpoch}
     lock::ReentrantLock
     thunks_to_delete::Set{Thunk}
     chan::RemoteChannel{Channel{AnyTaskResult}}
@@ -275,7 +294,7 @@ function start_state(deps::Dict, node_order, chan, ctx::Context, sch_options::Sc
                          LockedObject(Dict{Int,Tuple{Threads.Atomic{UInt64},UInt64}}()),
                          Base.Event(),
                          Threads.Atomic{Bool}(false),
-                         Threads.Atomic{Int}(0),
+                         Dict{Int,FireEpoch}(),
                          ReentrantLock(),
                          Set{Thunk}(),
                          chan,
@@ -1549,17 +1568,18 @@ end
     # until planning finishes. Letting them migrate is what allows execution to
     # overlap submission.
     if !isempty(to_send)
-        inflight = state.fires_inflight
-        if root_worker_id(gproc) == myid()
-            Threads.atomic_add!(inflight, 1)
-            @reusable_tasks :fire_tasks!_task_cache 32 Dagger.set_task_migratable! "fire_tasks!" FireTaskSpec(proc, state.chan, to_send, inflight)
+        wid = root_worker_id(gproc)
+        epoch = current_fire_epoch!(state, wid)
+        if wid == myid()
+            Threads.atomic_add!(epoch.count, 1)
+            @reusable_tasks :fire_tasks!_task_cache 32 Dagger.set_task_migratable! "fire_tasks!" FireTaskSpec(proc, state.chan, to_send, epoch)
         else
             # N.B. We don't batch these because we might get a deserialization
             # error due to something not being defined on the worker, and then we don't
             # know which task failed.
             for task_spec in to_send
-                Threads.atomic_add!(inflight, 1)
-                @reusable_tasks :fire_tasks!_task_cache 32 Dagger.set_task_migratable! "fire_tasks!" FireTaskSpec(proc, state.chan, task_spec, inflight)
+                Threads.atomic_add!(epoch.count, 1)
+                @reusable_tasks :fire_tasks!_task_cache 32 Dagger.set_task_migratable! "fire_tasks!" FireTaskSpec(proc, state.chan, task_spec, epoch)
             end
         end
     end
@@ -1580,15 +1600,53 @@ end
     empty!(to_send)
 end
 
+# Of the destination worker's fires, the epoch this one was counted in; released
+# once `do_tasks` has returned
 struct FireTaskSpec
     init_proc::Processor
     return_chan::RemoteChannel
     tasks::Vector{TaskSpec}
-    # `ComputeState.fires_inflight`, released once `do_tasks` has returned
-    inflight::Threads.Atomic{Int}
+    epoch::FireEpoch
 end
-FireTaskSpec(init_proc::Processor, return_chan::RemoteChannel, task::TaskSpec, inflight::Threads.Atomic{Int}) =
-    FireTaskSpec(init_proc, return_chan, [task], inflight)
+FireTaskSpec(init_proc::Processor, return_chan::RemoteChannel, task::TaskSpec, epoch::FireEpoch) =
+    FireTaskSpec(init_proc, return_chan, [task], epoch)
+# The epoch new fires to worker `wid` are counted in. Called under `state.lock`.
+function current_fire_epoch!(state, wid::Int)
+    epoch = get(state.fires_inflight, wid, nothing)
+    if epoch === nothing
+        epoch = FireEpoch()
+        state.fires_inflight[wid] = epoch
+    end
+    return epoch
+end
+
+# Pushes to `out` every epoch of fires to worker `wid` still in flight, and
+# counts fires issued from now on in a new epoch, so that waiting for `out` to
+# drain waits only for the fires issued so far. Called under `state.lock`.
+function take_fire_epochs!(out::Vector{FireEpoch}, state, wid::Int)
+    epoch = get(state.fires_inflight, wid, nothing)
+    epoch === nothing && return out
+    # Forget drained epochs: no fire is added to an epoch once it was replaced
+    node = epoch
+    while true
+        prev = node.prev
+        while prev !== nothing && prev.count[] == 0
+            prev = prev.prev
+        end
+        node.prev = prev
+        prev === nothing && break
+        node = prev
+    end
+    epoch.count[] == 0 && epoch.prev === nothing && return out
+    state.fires_inflight[wid] = FireEpoch(epoch)
+    node = epoch
+    while node !== nothing
+        push!(out, node)
+        node = node.prev
+    end
+    return out
+end
+
 function (ets::FireTaskSpec)()
     tasks = ets.tasks
     first_task = first(tasks)
@@ -1616,7 +1674,7 @@ function (ets::FireTaskSpec)()
         end
     finally
         # `do_tasks` has queued (or rejected) every task of this batch
-        Threads.atomic_sub!(ets.inflight, 1)
+        Threads.atomic_sub!(ets.epoch.count, 1)
         @logfinish ctx LogFire LogFireId(uid, pid) nothing
     end
     return
