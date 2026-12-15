@@ -13,7 +13,9 @@
 #   DeviceProc        :: Type     the backend's device Processor type
 #   elt               :: Type     element type for host arrays (Float32/Float64)
 #   subarray_depmod   :: Bool     run SubArray + dep_mod / dep-mod coverage
-#   matmul            :: Bool     run the DArray matmul smoke
+#   matmul            :: Bool     run the DArray matmul smoke, and the cat
+#                                  smokes (shared via test/array/cat_defs.jl),
+#                                  which multiply their results
 #   cholesky          :: Bool     run the DArray cholesky smoke
 #   stencil           :: Bool     run the @stencil DArray smoke (shared with
 #                                  test/array/stencil.jl via
@@ -38,6 +40,7 @@ const MPIExt = Base.get_extension(Dagger, :MPIExt)
 
 include(joinpath(@__DIR__, "..", "util.jl"))
 include(joinpath(@__DIR__, "..", "array", "stencil_defs.jl"))
+include(joinpath(@__DIR__, "..", "array", "cat_defs.jl"))
 include(joinpath(@__DIR__, "..", "array", "sparse_defs.jl"))
 include(joinpath(@__DIR__, "..", "array", "linalg", "matvec_defs.jl"))
 
@@ -297,6 +300,11 @@ if get(cfg, :matmul, false)
         C = collect(DC)
         @test C ≈ A * B
         @test Dagger.check_uniform(hash(C))
+    end
+    @testset "GPU cat (DArray)" begin
+        # Allocation happens inside the GPU scope, so inputs and copied
+        # results are device tiles spread across every rank.
+        test_cat(; scope=all_gpu_scope(), T=elt, sparse=false)
     end
 end
 

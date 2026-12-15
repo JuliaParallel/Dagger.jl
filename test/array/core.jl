@@ -76,67 +76,10 @@ end
     @test vcat(m,m) == collect(vcat(x,y))
 end
 
-# The result of `cat` is tiled like its first input in every dimension. Gluing
-# the inputs' tile grids together instead left short tiles in the interior,
-# under a `Blocks` label that lookups trust, so slicing, `copyto!` and `*`
-# silently read the wrong tiles. `check_cat` exercises each of those.
-function check_cat(f, args...)
-    R = f(map(collect, args)...)
-    DR = f(args...)
-    @test collect(DR) == R
-    @test eltype(DR) == eltype(R)
-    bs1 = args[1].partitioning.blocksize
-    @test DR.partitioning == Blocks(ntuple(i->i <= length(bs1) ? bs1[i] : 1, ndims(R)))
-    @test collect(DR[2:end-1, 2:end]) == R[2:end-1, 2:end]
-    D2 = zeros(Blocks(map(n->cld(n, 3), size(R))...), eltype(R), size(R)...)
-    copyto!(D2, DR)
-    @test collect(D2) == R
-    v = rand(size(R, 2), 3)
-    @test collect(DR * distribute(v, Blocks(7, 3))) ≈ R * v
-    return DR
-end
+include(joinpath(@__DIR__, "cat_defs.jl"))
 
 @testset "concat with mixed partitionings" begin
-    A, B, C = rand(100, 50), rand(100, 30), rand(100, 7)
-
-    # Tiles that line up are reused without a copy.
-    DA, DB = distribute(A, Blocks(25, 25)), distribute(B, Blocks(25, 25))
-    DR = check_cat(hcat, DA, DB)
-    @test DR.chunks[1] === DA.chunks[1]
-    @test DR.chunks[1, end] === DB.chunks[1, end]
-
-    # A short interior tile along the joined dimension (50 is not a multiple of 20).
-    check_cat(hcat, distribute(A, Blocks(25, 20)), distribute(B, Blocks(25, 20)))
-    # Tilings that differ along the joined dimension, the other one, or both.
-    check_cat(hcat, distribute(A, Blocks(25, 25)), distribute(B, Blocks(25, 10)))
-    check_cat(hcat, distribute(A, Blocks(25, 25)), distribute(B, Blocks(50, 10)))
-    check_cat(vcat, distribute(rand(60, 40), Blocks(20, 15)), distribute(rand(30, 40), Blocks(10, 20)))
-    # Default partitionings of differently shaped arrays.
-    check_cat(hcat, distribute(A), distribute(B))
-    check_cat(vcat, distribute(rand(60, 40)), distribute(rand(30, 40)))
-    # More than two arguments, and mixed element types.
-    check_cat(hcat, distribute(A, Blocks(25, 25)), distribute(B, Blocks(50, 10)), distribute(C, Blocks(33, 3)))
-    check_cat(hcat, distribute(rand(1:9, 100, 50), Blocks(25, 25)), distribute(B, Blocks(25, 25)))
-    # A sparse first input gives sparse tiles.
-    DS = check_cat(hcat, distribute(sprand(100, 50, 0.1), Blocks(25, 25)), distribute(sprand(100, 30, 0.1), Blocks(50, 10)))
-    @test Dagger.darray_tiletype(DS) <: Dagger.DSparseArray
-
-    # Vectors concatenate as one-column matrices.
-    u, w = rand(60), rand(60)
-    check_cat(hcat, distribute(u, Blocks(20)), distribute(w, Blocks(7)))
-    check_cat(hcat, distribute(u, Blocks(20)), distribute(rand(60, 3), Blocks(7, 2)), distribute(w, Blocks(9)))
-    u2 = rand(33)
-    DV = vcat(distribute(u, Blocks(20)), distribute(u2, Blocks(10)))
-    @test collect(DV) == vcat(u, u2)
-    @test DV.partitioning == Blocks(20)
-    @test collect(DV[15:70]) == vcat(u, u2)[15:70]
-
-    # A new trailing dimension.
-    D3 = cat(distribute(A, Blocks(25, 25)), distribute(A, Blocks(50, 10)); dims=3)
-    @test collect(D3) == cat(A, A; dims=3)
-    @test D3.partitioning == Blocks(25, 25, 1)
-
-    @test_throws DimensionMismatch hcat(distribute(A), distribute(rand(99, 3)))
+    test_cat()
 end
 
 @testset "scale" begin

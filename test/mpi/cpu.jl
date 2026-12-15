@@ -20,6 +20,8 @@
 #   - sparse DArray smokes (SpGEMM/SpMV, Krylov solvers, bare sparse Datadeps
 #     arguments), which travel as whole objects over the MPISparseExt
 #     raw-bytes transport rather than as memory spans
+#   - cat/hcat/vcat DArray smokes (shared with test/array/core.jl via
+#     test/array/cat_defs.jl)
 #   - @stencil DArray smoke (full boundary-condition suite, shared with
 #     test/array/stencil.jl via test/array/stencil_defs.jl), exercising
 #     halo exchange (including the stencil_source_chunks pre-sweep snapshot
@@ -44,6 +46,7 @@ const MPIExt = Base.get_extension(Dagger, :MPIExt)
 include(joinpath(@__DIR__, "..", "util.jl"))
 include(joinpath(@__DIR__, "..", "array", "stencil_defs.jl"))
 include(joinpath(@__DIR__, "..", "array", "sparse_defs.jl"))
+include(joinpath(@__DIR__, "..", "array", "cat_defs.jl"))
 
 Dagger.accelerate!(:mpi)
 Dagger.check_uniformity!(true)
@@ -1025,6 +1028,12 @@ include("lu.jl")
     # f(@neighbors(A[idx]))).
     # The 4D case triggers pathological cold compilation on MPI ranks.
     test_stencil(; skip_4d=true)
+end
+
+@testset "cat" begin
+    # Misaligned inputs are copied into a new array whose tiles are
+    # round-robin across ranks, so the copies cross rank boundaries.
+    test_cat()
 end
 
 @testset "Sparse" begin
