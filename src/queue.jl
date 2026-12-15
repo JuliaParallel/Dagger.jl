@@ -164,11 +164,15 @@ function wait_all(f; check_errors::Bool=false)
     result = with_options(f; task_queue=queue)
     for task in queue.tasks
         if check_errors
-            fetch(task; move_value=false, unwrap=false)
+            fetch_unordered(task; move_value=false, unwrap=false)
         else
-            wait(task)
+            wait_unordered(task)
         end
     end
+    # Once for all of the tasks, rather than once per task as `wait`/`fetch`
+    # would: their GPU work may still be queued where the caller's own queues
+    # do not see it
+    gpu_order_caller()
     cleanup_tasks_accel!(current_acceleration(), queue.tasks)
     return result
 end

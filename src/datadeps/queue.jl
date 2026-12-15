@@ -76,9 +76,8 @@ function spawn_datadeps(f::Base.Callable; static::Bool=true,
     if !aliasing
         throw(ArgumentError("Aliasing analysis is no longer optional"))
     end
-    # N.B. Not `result`, which the closure below assigns: sharing the name
-    # would box it
-    region_result = wait_all(; check_errors=true) do
+    # N.B. `wait_all` orders the caller's GPU queues after the region's work
+    wait_all(; check_errors=true) do
         scheduler = something(scheduler, DATADEPS_SCHEDULER[], RoundRobinScheduler())
         launch_wait = something(launch_wait, DATADEPS_LAUNCH_WAIT[], false)::Bool
         hierarchical = something(hierarchical, DATADEPS_HIERARCHICAL[], true)::Bool
@@ -110,10 +109,6 @@ function spawn_datadeps(f::Base.Callable; static::Bool=true,
         end
         return result
     end
-    # The region's tasks have finished, but their GPU work may still be queued
-    # where the caller's own queues do not see it
-    gpu_order_caller()
-    return region_result
 end
 const DATADEPS_SCHEDULER = ScopedValue{Union{DataDepsScheduler,Nothing}}(nothing)
 const DATADEPS_LAUNCH_WAIT = ScopedValue{Union{Bool,Nothing}}(nothing)
