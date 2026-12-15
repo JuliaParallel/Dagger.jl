@@ -1421,3 +1421,57 @@ this section verbatim). Each entry is one bullet starting with `- `.
    test fixture blocks worker 1's first thread with gated tasks, create any
    unpinned task it needs first: the scheduler may queue it behind the gate,
    and the test then hangs in `fetch` with no error.
+
+128. Reactant `fn_kwargs` are compile-time constants. Array-valued task keywords
+    must be packed into ordinary runtime inputs before compiling a reusable
+    executable, or cache hits retain the first array's contents and cannot
+    safely write later keyword buffers.
+
+129. Reactant executable reuse depends on the input identity pattern as well as
+    shape and type. A program compiled with one array supplied twice can dedupe
+    or donate it differently from two distinct arrays. Label identities by
+    first occurrence across all positional and keyword inputs, including nested
+    containers, so fresh buffers with the same pattern still reuse the program.
+
+130. A full-region program cannot independently convert distinct overlapping
+    inputs and preserve their shared writes. Detect aliases in original source
+    storage before conversion, including Chunk owners: separately pulled remote
+    values can already be disjoint copies. Use Datadeps' alias precision so
+    disjoint strided views remain compilable, and let unsupported regions fall
+    back (or fail before mutation when must_opt is required).
+
+131. Capturing task arguments does not capture synchronization-only dependencies.
+    Full-region tracing follows submission order but does not wait for external
+    syncdeps or inherit their failures. Reject nonempty explicit syncdeps before
+    tracing and use ordinary Datadeps fallback; an empty set is still eligible.
+    Regression controls need fresh sets because ordinary submission normalizes
+    a syncdeps set in place.
+
+132. **A new task option needs its signature-default slot too.** Adding a
+    field to `Options` does not automatically connect `@option` defaults to
+    actual task submission. Add its `maybe_default!` entry and grow
+    `SignatureDefaultMemo.vals` together. Otherwise direct `default_option`
+    calls succeed while the task silently receives `nothing`, including a
+    lost requirement such as Reactant's `must_load`. Check actual spawned
+    tasks, keyword signatures, memo reuse and explicit-option precedence;
+    constructor or direct-default tests alone miss the integration gap.
+
+133. **Under Reactant, an unconverted array is compiled into the program.**
+    Reactant bakes any plain `Array` it is not handed as a buffer into the MLIR
+    module as a constant, contents and all. Compile time then grows faster than
+    the array (CPU, Reactant 0.2.314: a captured 2048x2048 `Float64` took
+    22-30 s, against 0.1 s as a buffer), and the program is uncacheable
+    because its key contains a mutable `Array`, so that cost is paid on every
+    task of every call. `DA .+ B` with a plain 1024x1024 `B` took 305 s per
+    call at 64 tiles, because every tile's task baked all of `B`. Arrays reach
+    Reactant unconverted through wrappers outside `StridedArray`
+    (`transpose`, triangular, `Symmetric`), through closure captures, and
+    through stage closures that capture more than they use: the DArray
+    broadcast captured the whole `Broadcasted`, and `MapReduce`'s local
+    two-method `to_array` was captured in a `Core.Box`. Separately, numbers
+    are compile-time constants keyed by value, so a whole-array reduction that
+    passes bare scalar partials into its tree compiles once per distinct value.
+    To diagnose, count compilations per call and print the cache keys of the
+    uncached ones; look for `Uncacheable`, `Core.Box` fields, or float values
+    in the key. A test that a program is cached *and* correct when reused with
+    fresh data proves that the data was not baked in.

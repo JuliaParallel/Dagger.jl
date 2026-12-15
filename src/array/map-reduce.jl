@@ -75,34 +75,49 @@ _mapped_type(f, op_inner, ::Type{T}) where T = Base._return_type(f, Tuple{T})
 # arrays take it for the initial value, so leave `init` out instead.
 _reduce_kwargs(dims, init) = init isa Base._InitialValue ? (; dims) : (; dims, init)
 
+# The tree-reduction step of `MapReduce`. These are top-level functions, rather
+# than closures within `stage`, so that the task function captures nothing: the
+# local two-method `to_array` was captured in a `Core.Box`, which made every
+# combining task look different to anything keyed on its function (Reactant's
+# program cache compiled each one afresh, on every call).
+function _treered_to_array(x, N)
+    A = Array{typeof(x),N}(undef, ntuple(i->1, N))
+    A[1] = x
+    return A
+end
+# Any array is already the array that this needs to produce, whether or not it
+# is a `Base.Array`: a partial reduction computed by Reactant, for instance,
+# comes back as one of its own array types
+_treered_to_array(x::AbstractArray, N) = x
+_treered_f(op, x, y, N) = _treered_to_array(op.(x, y), N)
+# A partition's reduction is wrapped the same way, so that every step of the
+# tree combines arrays: a whole-array reduction would otherwise hand the first
+# step bare scalars, which anything keyed on argument values (such as Reactant,
+# which compiles a scalar into its program as a constant) sees as all different
+_reduce_part(op_inner, f, part, N; kwargs...) =
+    _treered_to_array(op_inner(f, part; kwargs...), N)
+_mapreduce_part(f, op, part, N; kwargs...) =
+    _treered_to_array(mapreduce(f, op, part; kwargs...), N)
+
 function stage(ctx::Context, r::MapReduce{T,N}) where {T,N}
     inp = stage(ctx, r.input)
 
     # Reduce partitions individually
     dims = r.dims === nothing ? Colon() : r.dims
     kwargs = _reduce_kwargs(dims, r.init)
+    dims_materialized = dims === Colon() ? ntuple(identity, ndims(inp)) : dims
+    nreduced = length(dims_materialized)
     reduced_parts = map(chunks(inp)) do part
         if r.op_inner !== nothing
-            Dagger.@spawn r.op_inner(r.f, part; kwargs...)
+            Dagger.@spawn _reduce_part(r.op_inner, r.f, part, nreduced; kwargs...)
         else
-            Dagger.@spawn mapreduce(r.f, r.op_outer, part; kwargs...)
+            Dagger.@spawn _mapreduce_part(r.f, r.op_outer, part, nreduced; kwargs...)
         end
     end
 
     # Tree-reduce intermediate reductions
-    dims_materialized = dims === Colon() ? ntuple(identity, ndims(inp)) : dims
-    function to_array(x, N)
-        A = Array{typeof(x),N}(undef, ntuple(i->1, N))
-        A[1] = x
-        return A
-    end
-    to_array(x::AbstractArray, N) = x
-    function treered_f(op, x, y, N)
-        value = op.(x, y)
-        return to_array(value, N)
-    end
     thunks = treereducedim(reduced_parts, dims_materialized) do x, y
-        Dagger.@spawn treered_f(r.op_outer, x, y, length(dims_materialized))
+        Dagger.@spawn _treered_f(r.op_outer, x, y, nreduced)
     end
 
     c = domainchunks(inp)
