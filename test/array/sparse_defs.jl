@@ -43,6 +43,7 @@ function test_sparse_darray(; scope=nothing, check_tile=nothing, T=Float32)
     SA = sprand(T, 8, 8, 0.35)
     SB = sprand(T, 8, 8, 0.35)
     x = rand(T, 8)
+    D = rand(T, 8, 8)
 
     _sparse_defs_with_scope(scope) do
         DSA = distribute(SA, Blocks(4, 4))
@@ -63,6 +64,26 @@ function test_sparse_darray(; scope=nothing, check_tile=nothing, T=Float32)
 
         Dx = distribute(x, Blocks(4))
         @test collect(DSA * Dx) ≈ SA * x
+
+        # SpMV whose *output* must be re-tiled: the output vector takes the
+        # input vector's blocking (4), the product the operator's row
+        # blocking (8). Only the output may be buffered, not the operator.
+        DSA_wide = distribute(SA, Blocks(8, 4))
+        @test collect(DSA_wide * Dx) ≈ SA * x
+
+        # Sparse x dense in both orders, into dense outputs: these reach the
+        # backend's mixed tile kernel (see `Dagger.has_dense_tile_kernels`).
+        # Dense x sparse goes through `mul!`, since `*` would allocate a
+        # sparse-tiled output from its second operand.
+        DD = distribute(D, Blocks(4, 4))
+        @test collect(DSA * DD) ≈ SA * D
+        @test collect(DSA' * DD) ≈ SA' * D
+        DC = zeros(Blocks(4, 4), T, 8, 8)
+        mul!(DC, DD, DSA)
+        @test collect(DC) ≈ D * SA
+        DC = zeros(Blocks(4, 4), T, 8, 8)
+        mul!(DC, DSA, DD, T(2), T(0))
+        @test collect(DC) ≈ 2 * SA * D
 
         Z = SparseArrays.spzeros(Blocks(4, 4), T, 8, 8)
         # `collect` densifies; check emptiness on device tiles / dense gather.
