@@ -83,6 +83,14 @@ enqueue!(::DefaultTaskQueue, pair::DTaskPair) =
 enqueue!(::DefaultTaskQueue, pairs::Vector{DTaskPair}) =
     eager_launch!(pairs)
 
+# Whether a queue other than the default one is collecting the tasks spawned
+# here (autodiff's, a Datadeps region, ...). Operations that would otherwise
+# finish on the host after fetching a result (`norm`, `mean`, ...) then finish
+# in a task instead, so the collecting queue sees the whole computation:
+# autodiff, for one, can only differentiate work done inside tasks. Under the
+# default queue they keep the cheaper host finish.
+tasks_collected() = !(get_options(:task_queue, DefaultTaskQueue()) isa DefaultTaskQueue)
+
 enqueue!(pair::DTaskPair) =
     enqueue!(get_options(:task_queue, DefaultTaskQueue()), pair)
 enqueue!(pairs::Vector{DTaskPair}) =

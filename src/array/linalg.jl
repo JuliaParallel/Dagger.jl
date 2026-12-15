@@ -1,10 +1,14 @@
 function LinearAlgebra.norm2(A::DArray{T,N}) where {T,N}
-    RT = real(T)
     Ac = A.chunks
+    tasks_collected() && return _norm2_in_tasks(real(T), Ac)
+    norms = [Dagger.@spawn mapreduce(LinearAlgebra.norm_sqr, +, chunk) for chunk in Ac]::Array{DTask,N}
+    zeroRT = zero(real(T))
+    return sqrt(sum(map(norm->fetch(norm)::real(T), norms); init=zeroRT))
+end
+# The last tile's task also adds up the other tiles' sums and takes the square
+# root, so the whole norm runs in tasks without an extra combining task.
+function _norm2_in_tasks(::Type{RT}, Ac) where RT
     isempty(Ac) && return zero(RT)
-    # The last tile's task also adds up the other tiles' sums and takes the
-    # square root, so the whole norm runs in tasks (autodiff only sees work
-    # done in tasks) without an extra combining task.
     partials = DTask[Dagger.@spawn _norm_sqr(RT, Ac[i]) for i in 1:length(Ac)-1]
     return fetch(Dagger.@spawn _norm_finish(RT, Ac[end], partials...))::RT
 end
