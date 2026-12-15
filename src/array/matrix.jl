@@ -234,9 +234,11 @@ end
 
 # Whether gluing the inputs' tile grids together already yields uniform `bs`
 # tiles of the result, so that the result can reuse the inputs' chunks. Every
-# input must have exactly that tiling and element type, and every input but the
-# last must end on a tile boundary along `axis`: otherwise the glued grid has a
-# short tile in its interior, and a `Blocks` partitioning cannot describe it.
+# input must have the result's dimensionality and exactly that tiling and
+# element type (a tile of another element type would sit in the result
+# unconverted), and every input but the last must end on a tile boundary
+# along `axis`: otherwise the glued grid has a short tile in its interior, and
+# a `Blocks` partitioning cannot describe it.
 function concat_reuses_chunks(inp, axis::Int, bs::Dims{N}, ::Type{T}) where {T,N}
     for (i, x) in enumerate(inp)
         ndims(x) == N || return false
@@ -262,12 +264,18 @@ function stage(ctx::Context, c::Concat{T,N}) where {T,N}
         end
     end
 
-    # The result takes the first input's tiling in every dimension (a
-    # dimension past its last one has tiles of size 1). Labelling glued tiles
-    # with a tiling they do not have made tile lookups (slicing, `copyto!`,
-    # `*`) silently read the wrong tiles.
-    bs1 = inp[1].partitioning.blocksize
-    bs = ntuple(i->i <= length(bs1) ? bs1[i] : 1, N)
+    # The result takes the first input's tiling. Labelling glued tiles with a
+    # tiling they do not have made tile lookups (slicing, `copyto!`, `*`)
+    # silently read the wrong tiles. A dimension the first input lacks
+    # (`hcat(vector, matrix)`) takes its tile size from the first input that
+    # has it; size 1 there would make one tile per column. Only a dimension no
+    # input has (`cat(matrices...; dims=3)`) gets tiles of size 1.
+    bs = ntuple(N) do i
+        for x in inp
+            ndims(x) >= i && return x.partitioning.blocksize[i]
+        end
+        return 1
+    end
     if concat_reuses_chunks(inp, axis, bs, T)
         dmn = cat(map(domain, inp)..., dims = axis)
         dmnchunks = cumulative_domains(cat(map(domainchunks, inp)..., dims = axis))
