@@ -668,6 +668,22 @@ A variety of other operations exist on the `DArray`, and it should generally
 behave otherwise similar to any other `AbstractArray` type. If you find that
 it's missing an operation that you need, please file an issue!
 
+### [Concatenation](@id darray-concatenation)
+
+`cat`, `hcat` and `vcat` of `DArray`s return a `DArray` tiled like the first
+input: in each dimension, the tile size comes from the first input that has
+that dimension (so `hcat(v, M)` of a `DVector` and a `DMatrix` takes `v`'s row
+tiles and `M`'s column tiles). Only a dimension that no input has, such as
+`cat(A, B; dims=3)` of matrices, gets tiles of size 1. As in Base, a vector is
+concatenated as a one-column matrix.
+
+When every input already has that tiling and element type, and every input but
+the last ends on a tile boundary along the joined dimension, the result reuses
+the inputs' tiles without copying. Otherwise the inputs are copied into a newly
+allocated `DArray`, and the call waits for those copies before returning. The
+new tiles are allocated for the current scope: a sparse first input gives sparse
+tiles, but outside a GPU scope a copied result of GPU inputs has host tiles.
+
 ### Known Supported Operations
 
 This list is not exhaustive, but documents operations which are known to work well with the `DArray`:
@@ -687,6 +703,7 @@ From `Base`:
 - `minimum`/`maximum`/`extrema`
 - `accumulate`/`cumsum`/`cumprod`
 - `map!`
+- `cat`/`hcat`/`vcat` (see [Concatenation](@ref darray-concatenation))
 
 From `Random`:
 - `rand!`/`randn!`
