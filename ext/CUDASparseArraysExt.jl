@@ -30,6 +30,10 @@ function Dagger.aliasing(x::Union{CuSparseMatrixCSC,CuSparseMatrixCSR,CuSparseVe
 end
 Dagger.aliases_as_whole(::Union{CuSparseMatrixCSC,CuSparseMatrixCSR,CuSparseVector}) = true
 Dagger.wraps_as_sparse_tile(::Union{CuSparseMatrixCSC,CuSparseMatrixCSR,CuSparseVector}) = true
+# CUDA.CUSPARSE defines `LinearAlgebra.generic_matmatmul!` for these matrices times a
+# dense device matrix, so mixed sparse/dense tile products can use the storage
+# directly (see `Dagger.has_dense_tile_kernels`).
+Dagger.has_dense_tile_kernels(::Union{CuSparseMatrixCSC,CuSparseMatrixCSR}) = true
 
 #----- Allocation --------------------------------------------------------------
 

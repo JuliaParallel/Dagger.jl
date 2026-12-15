@@ -235,16 +235,11 @@ _sparse_host_side(A) = _sparse_off_host(A) ? Adapt.adapt(Array, A) : A
 LinearAlgebra.norm2(M::DSparseArray) = LinearAlgebra.norm2(M.mat)
 
 # Matrix-specific operations dispatch on the 2-D alias `DSparseMatrix`.
-#
-# Unwrap sparse operands to their inner storage so each backend can provide an
-# efficient tile kernel (SpGEMM, or sparse x dense into a dense `C`). Left
-# wrapped, a mixed sparse/dense tile product reaches the generic
-# `matmatmul!`, whose `LinearAlgebra.generic_matmatmul!` is a dense triple
-# loop of scalar `getindex` calls on the sparse tile -- each one a dynamic
-# dispatch through the untyped `mat` and a binary search. A `DSparseMatrix` `C`
-# is passed through as-is, since sparse output is updated by reassigning `mat`.
+
+# Sparse x sparse into a sparse `C`: forward to the storage's SpGEMM, but allow
+# in-place update of C.
 function matmatmul!(
-    C,
+    C::DSparseMatrix,
     transA::Char,
     transB::Char,
     A::DSparseMatrix,
@@ -254,10 +249,43 @@ function matmatmul!(
 )
     return matmatmul!(C, transA, transB, A.mat, B.mat, alpha, beta)
 end
+
+"""
+    has_dense_tile_kernels(storage) -> Bool
+
+Whether the sparse backend that owns `storage` (the `mat` of a
+[`DSparseArray`](@ref)) can multiply it by a dense tile, in either order, into a
+dense `C` -- through its own [`matmatmul!`](@ref) methods or a
+`LinearAlgebra.generic_matmatmul!` method of the storage's array package.
+
+A backend opts in per storage type. Then a mixed sparse/dense tile product
+passes the raw storage to `matmatmul!`, so that kernel is used. Otherwise (the
+default) the operand stays wrapped and the product takes the generic tile path:
+an element-by-element loop, slow but correct for any storage with scalar
+indexing. Never opt in a storage that is not an `AbstractArray` (e.g. a Finch
+tensor) without also providing both kernels: unwrapped, the generic path cannot
+handle it at all.
+"""
+has_dense_tile_kernels(@nospecialize storage) = false
+
+# Mixed sparse/dense products. Left wrapped, they run the generic
+# `LinearAlgebra.generic_matmatmul!`, a dense triple loop of scalar `getindex`
+# calls on the sparse tile (each one a dynamic dispatch through the untyped
+# `mat`), so unwrap whenever the backend has a kernel for its storage. A
+# `DSparseMatrix` `C` is passed through as-is, since sparse output is updated by
+# reassigning `mat`.
 matmatmul!(C, transA::Char, transB::Char, A::DSparseMatrix, B, alpha, beta) =
-    matmatmul!(C, transA, transB, A.mat, B, alpha, beta)
+    has_dense_tile_kernels(A.mat) ?
+        matmatmul!(C, transA, transB, A.mat, B, alpha, beta) :
+        generic_tile_matmatmul!(C, transA, transB, A, B, alpha, beta)
 matmatmul!(C, transA::Char, transB::Char, A, B::DSparseMatrix, alpha, beta) =
-    matmatmul!(C, transA, transB, A, B.mat, alpha, beta)
+    has_dense_tile_kernels(B.mat) ?
+        matmatmul!(C, transA, transB, A, B.mat, alpha, beta) :
+        generic_tile_matmatmul!(C, transA, transB, A, B, alpha, beta)
+# Sparse x sparse into a non-sparse `C` has no backend kernel; it stays on the
+# generic path (and resolves the ambiguity between the two methods above).
+matmatmul!(C, transA::Char, transB::Char, A::DSparseMatrix, B::DSparseMatrix, alpha, beta) =
+    generic_tile_matmatmul!(C, transA, transB, A, B, alpha, beta)
 
 # Sparse matrix-vector multiply: `C = alpha*op(A)*B + beta*C` with a sparse
 # matrix tile `A` and dense vectors `B`/`C`. Unwrap to the inner storage so each

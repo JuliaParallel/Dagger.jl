@@ -231,7 +231,10 @@ end
 # `getindex` calls on the CSC tile (0.43 s vs 0.3 ms for a 4096x256 tile at
 # 0.1% density times 256x64). `mul!` dispatches to SparseArrays' CSC kernels,
 # including for transposed and adjoint operands. Restricted to CPU `Matrix`
-# tiles, as the dense BLAS method in `array/mul.jl` is.
+# tiles, as the dense BLAS method in `array/mul.jl` is. A CSC tile met by any
+# other dense tile type gets the generic path with the bare CSC, which is no
+# worse than through the wrapper (`SparseMatrixCSC` is an `AbstractMatrix`).
+Dagger.has_dense_tile_kernels(::SparseMatrixCSC) = true
 function Dagger.matmatmul!(C::Matrix, transA::Char, transB::Char,
                            A::SparseMatrixCSC, B::Matrix, alpha, beta)
     LinearAlgebra.mul!(C, _apply_trans(A, transA), _apply_trans(B, transB), alpha, beta)

@@ -28,7 +28,14 @@ function matmatmul!(
     return C
 end
 
-function matmatmul!(
+matmatmul!(C, transA::Char, transB::Char, A, B, alpha, beta) =
+    generic_tile_matmatmul!(C, transA, transB, A, B, alpha, beta)
+
+# The generic tile product behind `matmatmul!`. A separate name so that methods
+# which decline to specialize (e.g. a sparse operand whose backend has no mixed
+# kernel; see `has_dense_tile_kernels`) can reach it without re-dispatching
+# onto themselves.
+function generic_tile_matmatmul!(
     C,
     transA::Char,
     transB::Char,

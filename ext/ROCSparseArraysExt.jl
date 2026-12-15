@@ -31,6 +31,10 @@ function Dagger.aliasing(x::Union{ROCSparseMatrixCSC,ROCSparseMatrixCSR,ROCSpars
 end
 Dagger.aliases_as_whole(::Union{ROCSparseMatrixCSC,ROCSparseMatrixCSR,ROCSparseVector}) = true
 Dagger.wraps_as_sparse_tile(::Union{ROCSparseMatrixCSC,ROCSparseMatrixCSR,ROCSparseVector}) = true
+# AMDGPU.rocSPARSE defines `LinearAlgebra.generic_matmatmul!` for these matrices times a
+# dense device matrix, so mixed sparse/dense tile products can use the storage
+# directly (see `Dagger.has_dense_tile_kernels`).
+Dagger.has_dense_tile_kernels(::Union{ROCSparseMatrixCSC,ROCSparseMatrixCSR}) = true
 
 #----- Allocation --------------------------------------------------------------
 
