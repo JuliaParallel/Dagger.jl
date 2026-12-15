@@ -38,6 +38,14 @@ _tile_op(X, t::Char) =
     t == 'C' ? LinearAlgebra.adjoint(X) :
     throw(ArgumentError("Invalid trans char: $t"))
 
+# Destination for a mixed sparse/dense tile product whose output tile is
+# sparse: a dense array like the dense operand, or `nothing` if neither is one.
+function _mixed_product_dest(C, A, B)
+    A isa DenseMatrix && return similar(A, eltype(C), size(C))
+    B isa DenseMatrix && return similar(B, eltype(C), size(C))
+    return nothing
+end
+
 # The generic tile product behind `matmatmul!`. A separate name so that methods
 # which decline to specialize (e.g. a sparse operand whose backend has no mixed
 # kernel; see `has_dense_tile_kernels`) can reach it without re-dispatching
@@ -63,10 +71,21 @@ function generic_tile_matmatmul!(
 
     # Check if C doesn't support in-place operations (e.g. DSparseMatrix)
     # We'll get here if A and B don't have equivalent types. The product is
-    # formed out of place, so the transposes must be applied here: `transA` and
-    # `transB` describe the operands, which are passed untransposed.
+    # formed out of place and stored as `C`'s new storage.
     if isa(C, DSparseMatrix)
-        AB = alpha * (_tile_op(A, transA) * _tile_op(B, transB))
+        dest = _mixed_product_dest(C, A, B)
+        AB = if dest === nothing
+            # Both operands sparse: `*` picks the result type. `transA` and
+            # `transB` describe the operands, which are passed untransposed.
+            alpha * _tile_op(A, transA) * _tile_op(B, transB)
+        else
+            # One operand dense: form the (dense) product in an array like it,
+            # through the tile kernels. Letting `*` allocate instead would
+            # take `similar` of a sparse second operand, which can be storage
+            # that refuses element-wise writes (a Finch tensor) or, for a
+            # device sparse matrix, a host array.
+            matmatmul!(dest, transA, transB, A, B, alpha, false)
+        end
         C.mat = iszero(beta) ? AB : AB + beta * C.mat
         return C
     end
