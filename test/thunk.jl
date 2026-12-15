@@ -310,6 +310,15 @@ end
             yield()
             return t
         end
+        # `fetch(t)` if `t` finishes within `secs`; otherwise `:timed_out`,
+        # after `wake()` (which must make `t` finish), so that a failed
+        # delivery fails its test instead of hanging the suite
+        function fetch_within(t, secs, wake)
+            timedwait(() -> istaskdone(t), secs; pollint=0.001) == :ok && return fetch(t)
+            wake()
+            timedwait(() -> istaskdone(t), 10)
+            return :timed_out
+        end
         for sticky in (true, false)
             # While its function runs, a blocked task is interrupted
             ev = Base.Event()
@@ -317,8 +326,7 @@ end
             token = Dagger.CancelToken()
             Dagger.enter_interruptible!(token)
             Dagger.interrupt_task!(t, token)
-            @test timedwait(() -> istaskdone(t), 10) == :ok
-            @test fetch(t) === :interrupted
+            @test fetch_within(t, 10, () -> notify(ev)) === :interrupted
 
             # Once its function has returned, the Julia task (a pooled one runs
             # other Dagger tasks next) is left alone
@@ -330,7 +338,7 @@ end
             Dagger.interrupt_task!(t, token)
             @test timedwait(() -> istaskdone(t), 1) == :timed_out
             notify(ev)
-            @test fetch(t) === :woken
+            @test fetch_within(t, 10, () -> nothing) === :woken
         end
         # Before its function starts, the function never starts
         ev = Base.Event()
@@ -340,7 +348,44 @@ end
         @test timedwait(() -> (@atomic token.phase) == Dagger.PHASE_INTERRUPTED, 10) == :ok
         @test_throws InterruptException Dagger.enter_interruptible!(token)
         notify(ev)
-        @test fetch(t) === :woken
+        @test fetch_within(t, 10, () -> nothing) === :woken
+
+        # An interrupt racing a `notify` of the same wait resumes the task
+        # once: either the interrupt or the `notify` wins the first wait, and
+        # the interrupt then arrives at the next one. (Only with the wake-claim
+        # protocol: before it, Base itself unlinks an interrupted waiter
+        # without the wait queue's lock.)
+        if Dagger.HAS_WAKE_CLAIM && Threads.nthreads() > 1
+            outcomes = Symbol[]
+            for _ in 1:200
+                ev1, ev2 = Base.Event(), Base.Event()
+                t = Task() do
+                    try
+                        wait(ev1)
+                    catch err
+                        err isa InterruptException || rethrow()
+                        return :first
+                    end
+                    try
+                        wait(ev2)
+                        return :neither
+                    catch err
+                        err isa InterruptException || rethrow()
+                        return :second
+                    end
+                end
+                Dagger.set_task_migratable!(t)
+                schedule(t)
+                timedwait(() -> (@atomic t.waiting_on) !== nothing, 10; pollint=0.001)
+                token = Dagger.CancelToken()
+                Dagger.enter_interruptible!(token)
+                notifier = Threads.@spawn notify(ev1)
+                Dagger.interrupt_task!(t, token)
+                wait(notifier)
+                push!(outcomes, fetch_within(t, 10, () -> notify(ev2)))
+            end
+            @test all(in((:first, :second)), outcomes)
+        end
     end
     @testset "cancelling a batch of tasks" begin
         # (Finished before the gated tasks start: the scheduler may queue an

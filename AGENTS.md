@@ -1455,10 +1455,11 @@ this section verbatim). Each entry is one bullet starting with `- `.
    rescheduled, and for an unpinned target the switch can run it while it is
    also queued elsewhere. Deliver from the target's own thread instead: a
    task pinned there runs only while the target is off the CPU, so it can
-   take the target out of whichever queue it waits in
-   (`Base.list_deletefirst!` on its run queue, or `schedule(t, ex;
-   error=true)`, which removes it from a wait queue) and reschedule it with
-   the exception. Two more traps: a pooled Julia task runs one Dagger task
+   take the target out of the wait queue it is parked in (`schedule(t, ex;
+   error=true)`) and reschedule it with the exception. Take it out of its
+   run queue only if its wake carries no value (`t.result === nothing`): an
+   unbuffered `Channel` hands its value over in the wake, and replacing that
+   wake loses the value. Two more traps: a pooled Julia task runs one Dagger task
    after another, so an interrupt meant for one function must be fenced to
    that function (`CancelToken.phase`, set around `execute!`), or it lands
    in cleanup or in the next task; and an interrupt that arrives before the
@@ -1467,3 +1468,20 @@ this section verbatim). Each entry is one bullet starting with `- `.
    thread with nothing saying so; it is interrupted only once it is seen in
    a wait queue, so delivery there is best-effort, and the documentation of
    `force` says so.
+
+130. **Julia 1.15 parks waiters as wait entries, not as tasks in a queue.**
+   Forced delivery recognized a waiting task by `task.queue isa
+   IntrusiveLinkedList{Task}`. On Julia master (1.15.0-DEV), `wait` registers
+   a `WaitEntry` in the condition and points the task's atomic
+   `Task.waiting_on` field at it, so `task.queue` stays `nothing` and the
+   interrupter polled forever. The nightly CI jobs then hung for 2-3 hours,
+   because the test fetched the never-interrupted task without a timeout. On
+   1.15, claim the wake as `notify` does, with a compare-and-swap of
+   `waiting_on` from the entry to `nothing`, then resume through
+   `Base.deliver_claimed_wake!`. Exactly one of the two claims wins, so an
+   interrupt can no longer race a concurrent `notify` (before 1.15 it can,
+   and Base's own interrupts race the same way). Detect the protocol by
+   feature (`hasfield(Task, :waiting_on)`), not by version number, and give
+   every test that waits for a delivery a timeout and a way to wake the
+   target when the timeout expires. A standalone copy of the old code still
+   delivered on 1.14-DEV, so only a real nightly run shows this.

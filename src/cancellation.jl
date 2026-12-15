@@ -60,23 +60,34 @@ Throws an `InterruptException` into the function of the Dagger task owning
 Returns at once; the interrupt is delivered asynchronously:
 
 - before the function starts: it never starts (`enter_interruptible!` throws)
-- while the function runs: at its next yield point (`sleep`, `wait`, `fetch`,
-  `take!`, I/O, a contended lock). Julia tasks are not preemptive, so a
+- while the function runs: once it waits (`sleep`, `wait`, `fetch`, `take!`,
+  I/O, a contended lock) or yields. Julia tasks are not preemptive, so a
   function that computes without yielding is interrupted only when it next
-  yields, if it ever does.
+  waits, if it ever does.
 - after the function returned or threw: never
 
-The interrupt is delivered by a Julia task running on `task`'s own thread when
-`task` is sticky (all tasks on a `ThreadProc` are): there, `task` is
-necessarily not running, so it can be removed from whichever queue it waits in
-and rescheduled with the exception. A task on another thread cannot be resumed
-from here at all: `Base.throwto` across threads fails ("cannot switch to task
-running on another thread"), and when the target is not bound to a thread, it
-runs the target on the caller's thread while it may also be queued elsewhere.
+A task can only be resumed with an exception while it is not running, so the
+interrupt is delivered only to a task seen waiting, and in a way that cannot
+race whoever else may wake it at that moment:
 
-A task that is not sticky (on processors other than `ThreadProc`) may be
-running on any thread, and nothing tells whether it is; it is interrupted only
-once it is seen waiting in a wait queue, so delivery is best-effort there.
+- On Julia versions with the wake-claim protocol (`Task.waiting_on`, Julia
+  1.15), a waiting task is claimed with the same compare-and-swap that
+  `notify` uses, so exactly one of the two resumes it. This works from any
+  thread.
+- On earlier versions, the waiting task is taken out of its wait queue without
+  that queue's lock (which cannot be found from the task), as Base's own
+  interrupts (`schedule(t, ex; error=true)`, `Base.throwto`) do. The delivery
+  runs on the task's own thread when the task is sticky (all tasks on a
+  `ThreadProc` are), so the task has certainly stopped running; a concurrent
+  `notify` of the same wait can still race it, as with Base's own interrupts.
+
+A sticky task woken without a value (by `yield`, or a `notify` with no value)
+and not yet resumed is interrupted too, from its own thread. One woken with a
+value is left to receive it, and is interrupted when it next waits.
+
+`Base.throwto` is not used: across threads it fails ("cannot switch to task
+running on another thread"), and when the target is not bound to a thread it
+runs the target on the caller's thread while it may also be queued elsewhere.
 """
 function interrupt_task!(task::Task, token::CancelToken)
     istaskdone(task) && return
@@ -105,22 +116,11 @@ function _deliver_interrupt!(task::Task, token::CancelToken)
             end
             # Its function returned, or will not start
             phase == PHASE_RUNNING || return
-            q = task.queue
-            if task.sticky
-                # This runs on `task`'s own thread, so `task` is not running:
-                # it is blocked, or queued to run on this thread. Only this
-                # thread takes tasks out of its own run queue.
-                if q isa Base.IntrusiveLinkedListSynchronized{Task}
-                    Base.list_deletefirst!(q, task)
-                end
-                schedule(task, InterruptException(); error=true)
-                return
-            elseif q isa Base.IntrusiveLinkedList{Task}
-                # Blocked in a wait queue, so not running
-                schedule(task, InterruptException(); error=true)
-                return
-            end
-            # Running, or runnable: look again later
+            _interrupt_waiting!(task) && return
+            # This runs on a sticky `task`'s own thread, where `task` is not
+            # running
+            task.sticky && _interrupt_runnable!(task) && return
+            # Running, or woken with a value: look again later
             sleep(delay)
             delay = min(2delay, 0.1)
         end
@@ -129,6 +129,49 @@ function _deliver_interrupt!(task::Task, token::CancelToken)
         @error "Failed to interrupt a cancelled Dagger task" exception=(err, catch_backtrace())
     end
     return
+end
+
+# Whether `Task` has the wake-claim protocol (Julia 1.15): a waiting task
+# points to its wait registration through the atomic field `waiting_on`, and
+# whoever wakes it first claims the wake by swapping that field to `nothing`
+const HAS_WAKE_CLAIM = hasfield(Task, :waiting_on) && isdefined(Base, :deliver_claimed_wake!)
+
+# Resumes `task` with an `InterruptException` if it is waiting. Returns whether
+# it did.
+@static if HAS_WAKE_CLAIM
+function _interrupt_waiting!(task::Task)
+    w = @atomic :acquire task.waiting_on
+    w === nothing && return false
+    # The same claim as `notify`'s: if `notify` claimed it first, `task` is
+    # resumed by `notify`, and is interrupted when it next waits
+    _, ok = @atomicreplace task.waiting_on w => nothing
+    ok || return false
+    Base.deliver_claimed_wake!(task, w, InterruptException())
+    return true
+end
+else
+function _interrupt_waiting!(task::Task)
+    # In a wait queue (a run queue is an `IntrusiveLinkedListSynchronized`)
+    task.queue isa Base.IntrusiveLinkedList{Task} || return false
+    schedule(task, InterruptException(); error=true)
+    return true
+end
+end
+
+# Resumes `task`, which is sticky to this thread and so not running, with an
+# `InterruptException` instead of the wake it is queued with, if that wake
+# carries no value (that of `yield`, or of a `notify` without a value, which is
+# no different from an interrupt arriving just after it). Returns whether it
+# did.
+function _interrupt_runnable!(task::Task)
+    q = task.queue
+    # Only this thread takes `task` off its run queue, and nobody else puts a
+    # task that is already queued on one
+    q isa Base.IntrusiveLinkedListSynchronized{Task} || return false
+    task.result === nothing || return false
+    Base.list_deletefirst!(q, task)
+    schedule(task, InterruptException(); error=true)
+    return true
 end
 function cancel!(token::CancelToken; graceful::Bool=true)
     if !graceful
@@ -193,7 +236,7 @@ Cancels `task` at any point in its lifecycle, causing the scheduler to abandon
 it.
 
 # Keyword arguments
-- `force`: If `true`, the task is also interrupted: an `InterruptException` is thrown inside its running function (not recommended, this is unsafe). Julia tasks are not preemptive, so the exception arrives only where the function yields to Julia's scheduler (`sleep`, `wait`, `fetch`, `take!`, I/O, a contended lock); a function that computes without yielding is interrupted only when it next yields, if it ever does. A task whose function has not started yet never starts it, and one whose function has already returned is left alone. For a task on a CPU thread (`Dagger.ThreadProc`, the default) the interrupt is always delivered at the next yield; on other processors (such as GPUs) delivery is best-effort. Either way, the task is cancelled as without `force`.
+- `force`: If `true`, the task is also interrupted: an `InterruptException` is thrown inside its running function (not recommended, this is unsafe). Julia tasks are not preemptive, so the exception arrives only where the function waits or yields (`sleep`, `wait`, `fetch`, `take!`, I/O, a contended lock); a function that computes without yielding is interrupted only when it next waits, if it ever does. A task whose function has not started yet never starts it, and one whose function has already returned is left alone. Delivery is reliable for a task on a CPU thread (`Dagger.ThreadProc`, the default) in a single process or with Distributed workers. Elsewhere it is best-effort: under MPI, the interrupt reaches the function through an extra Julia task; on a GPU, it stops the Julia task waiting for the device, while work already submitted to the device runs to completion; and a function waiting where Julia records no wait (a raw `wait()` resumed by hand) is interrupted only once it waits elsewhere. Either way, the task is cancelled as without `force`.
 - `graceful`: If `true`, the task will be allowed to finish its current execution before being cancelled; otherwise, it will be cancelled as soon as possible.
 - `halt_sch`: If `true`, the scheduler will be halted after the task is cancelled (it will restart automatically upon the next `@spawn`/`spawn` call).
 - `warn`: If `true` (the default), log a warning saying what was cancelled, and that the scheduler was halted (with `halt_sch`, which halts it even when there was nothing to cancel). Nothing is logged when there was nothing to cancel and the scheduler was not halted.
