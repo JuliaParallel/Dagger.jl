@@ -930,8 +930,13 @@ function schedule_one_guarded!(state, task::Thunk, procs)
             else
                 # `CapturedException` keeps the backtrace attached, so the
                 # `DTaskFailedException` a `fetch`er sees shows where the
-                # scheduling actually broke.
-                set_failed!(state, task; ex=CapturedException(err, bt))
+                # scheduling actually broke. A task submitted while
+                # `cancel!(; halt_sch=true)` halts the scheduler is not broken
+                # but cancelled, as is every task still pending at that halt
+                # (see `scheduler_exit`).
+                ex = err isa SchedulerHaltedException && state.halt_cancelled[] ?
+                     InterruptException() : CapturedException(err, bt)
+                set_failed!(state, task; ex)
                 # Release the `running_count` credit `task` received when it
                 # entered `ready_out` (see the `set_failed!` call sites in
                 # `schedule_one!` for why this is necessary).
