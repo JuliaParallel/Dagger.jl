@@ -287,8 +287,10 @@ So a task in `tasks` that depends on another task in `tasks` records its own
 `InterruptException`, whereas calling `cancel!(task)` on the upstream task
 first would make the dependent fail through its upstream instead.
 
-Tasks that have already finished (successfully or not) are left alone, and a
-task listed more than once is cancelled once. With `halt_sch=true` the
+Tasks that have already finished (successfully or not) are left alone, except
+that `force=true` still interrupts the function of a task finished by an
+earlier graceful cancellation, as `cancel!(task; force=true)` does. A task
+listed more than once is cancelled once. With `halt_sch=true` the
 scheduler is halted once, after the tasks are cancelled, even if `tasks` is
 empty. With `warn=true` one warning covers the whole batch.
 
@@ -787,7 +789,10 @@ function _cancel_on_worker(ids::Vector{Int}, scan_all::Bool, sch_uid::UInt64,
     end
     empty!(found)
     acted |= _cancel_on_processors!(states, remaining, false, found, handled, force, graceful)
-    lock(states.pre_cancelled_lock) do
+    # N.B. Not a `do` block: the closure would capture `acted`, which is
+    # reassigned, and box it
+    lock(states.pre_cancelled_lock)
+    try
         for tid in remaining
             if tid in found
                 # Registered after all, and cancelled through its token
@@ -809,6 +814,8 @@ function _cancel_on_worker(ids::Vector{Int}, scan_all::Bool, sch_uid::UInt64,
             end
         end
         states.pre_cancelled_count[] = length(states.pre_cancelled)
+    finally
+        unlock(states.pre_cancelled_lock)
     end
     return (acted, handled, Int[])
 end

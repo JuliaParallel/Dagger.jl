@@ -2316,7 +2316,6 @@ function do_tasks(to_proc, return_queue, tasks)
     if istate.ctx !== ctx
         istate.ctx = ctx
     end
-    states = proc_states(uid)
     lock(istate.queue) do queue
         for task in tasks
             thunk_id = task.thunk_id
@@ -2342,7 +2341,7 @@ function do_tasks(to_proc, return_queue, tasks)
 
     # Kick other processors to make them steal
     # TODO: Alternatively, automatically balance work instead of blindly enqueueing
-    for other_state in states_snapshot!(STATES_CACHE_TLV[], states)
+    for other_state in states_snapshot!(STATES_CACHE_TLV[], proc_states(uid))
         other_istate = other_state.state
         if other_istate.proc === to_proc
             continue
