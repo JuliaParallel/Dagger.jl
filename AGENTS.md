@@ -1594,3 +1594,19 @@ this section verbatim). Each entry is one bullet starting with `- `.
     time a cancellation, separate its first use: compiling the batch path
     took ~1 s, against ~30 ms to cancel 4000 queued tasks once compiled, so
     a single cold cut-off reads as "cancellation is still slow".
+
+142. **A user extension point on the allocation path must return a concrete
+    type to Dagger.** `build_procgrid` infers as
+    `Union{Nothing,BlockedProcGrid{N},CyclicProcGrid{N}}`, and every
+    `DArray` allocation, tuned or not, specializes on that small union.
+    Letting a user placement (`autotune_place`) hand back an arbitrary
+    `AbstractProcGrid{N}` would widen it to an abstract type and turn every
+    allocation's grid handling into dynamic dispatch, a cost paid by code
+    that never uses the extension. Call the user hook behind an `@noinline`
+    barrier and convert its result there (a processor array becomes
+    `CyclicProcGrid(vec(procs), size(procs))`, which assigns the same tiles
+    a dense grid of that array would). Pin the inferred return type in a
+    test (`Base.return_types(Dagger.build_procgrid, ...)`), since a widened
+    union passes every functional test. The same holds for any hook reached
+    from replay: the generator behind `autotune_block_candidates` runs only
+    on a cache miss, so its dynamic call never reaches a cache hit.
