@@ -654,13 +654,14 @@ end
             # A task on another worker is cancelled at once
             t = Dagger.@spawn scope=Dagger.scope(worker=1, thread=1) sleep(30)
             @test timedwait(() -> is_fired(t), 60) == :ok
-            @test (@elapsed Dagger.cancel!(t; warn=false)) < 10
+            # (Forced, so that no Julia task sleeps on after the suite)
+            @test (@elapsed Dagger.cancel!(t; force=true, warn=false)) < 10
             @test is_interrupted(t)
 
             # A task on `wid` waits for that fire, while tasks are scheduled
             t = Dagger.@spawn scope=Dagger.scope(worker=wid, thread=1) sleep(30)
             @test timedwait(() -> is_fired(t), 60) == :ok
-            canceller = Threads.@spawn Dagger.cancel!(t; warn=false)
+            canceller = Threads.@spawn Dagger.cancel!(t; force=true, warn=false)
             sleep(1)
             @test (@elapsed fetch(Dagger.@spawn scope=Dagger.scope(worker=1) 1+1)) < 10
             @test !istaskdone(canceller)
