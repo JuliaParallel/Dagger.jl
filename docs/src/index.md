@@ -696,3 +696,34 @@ Dagger.with_options(;scope=distributed_gpu_scope) do
     result = fetch(Dagger.@spawn sum(DA))
 end
 ```
+
+
+## Experimental mixed-precision Cholesky
+
+`Dagger.MixedPrecisionChol!` factors one triangle of a square tiled matrix in
+place. Supply one arithmetic precision type per tile. Tile storage keeps the
+original element type; this is separate from the unfinished mixed-storage
+conversion prototype. Use matching square row/column tile boundaries and dense
+CPU tiles. The mixed kernels use host matrix workspaces; device-native mixed
+execution is not implemented and device behavior has not been verified.
+
+```julia
+using Dagger, LinearAlgebra
+A = [4.0 1.0; 1.0 3.0]
+DA = Dagger.distribute(A, Blocks(1,1))
+precisions = fill(Float32, size(DA.chunks))
+L, info = Dagger.MixedPrecisionChol!(DA, LowerTriangular, precisions)
+@assert info == 0
+@assert collect(L) * collect(L)' ≈ A rtol=1e-5
+```
+
+`MP[i,j]` chooses the update arithmetic for tile `(i,j)`; complex data requires
+complex precision types. Diagonal factorizations keep the original precision,
+and half-precision BLAS updates use Float32/ComplexF32 workspaces. A positive
+`info` identifies a failed pivot within a diagonal tile, and the input may then
+be partly overwritten. `adapt_precision(A, tolerance)` supplies a local norm
+heuristic with a real tolerance, not a bound on the final factorization error.
+
+```@docs
+Dagger.MixedPrecisionChol!
+```

@@ -63,3 +63,81 @@
         end
     end
 end
+
+@testset "Mixed precision Cholesky updates" begin
+    for T in (Float32, Float64), Uplo in (LowerTriangular, UpperTriangular), n in (4, 5)
+        G = reshape(T.(1:n^2), n, n) ./ T(n^2)
+        A = G * G' + T(n) * I
+        DA = distribute(A, Blocks(2, 2))
+        precisions = fill(T, size(DA.chunks))
+        factor, info = Dagger.MixedPrecisionChol!(DA, Uplo, precisions)
+        @test info == 0
+        F = Uplo(collect(parent(factor)))
+        @test Uplo === LowerTriangular ? F * F' ≈ A : F' * F ≈ A
+    end
+end
+
+@testset "Mixed Cholesky preserves factorization failure status" begin
+    for Uplo in (LowerTriangular, UpperTriangular)
+        DA = Dagger.distribute(-Matrix{Float64}(I,4,4), Dagger.Blocks(2,2))
+        factor, info = Dagger.MixedPrecisionChol!(DA,Uplo,fill(Float64,size(DA.chunks)))
+        @test info == 1
+        @test factor isa Uplo
+    end
+end
+
+@testset "Selected real and complex Cholesky precisions" begin
+    for T in (Float32,Float64,ComplexF32,ComplexF64), Uplo in (LowerTriangular,UpperTriangular), n in (4,5)
+        R = real(T)
+        G = reshape(T.(1:n^2),n,n) ./ R(n^2)
+        T <: Complex && (G .+= im .* reverse(G;dims=1))
+        A = G*G' + R(n)*I
+        low = T <: Complex ? (R === Float32 ? Complex{Float16} : ComplexF32) : (T === Float32 ? Float16 : Float32)
+        for P in (T,low)
+            DA = Dagger.distribute(A,Dagger.Blocks(2,2))
+            factor,info=Dagger.MixedPrecisionChol!(DA,Uplo,fill(P,size(DA.chunks)))
+            @test info == 0
+            F=Uplo(collect(parent(factor)))
+            reconstructed=Uplo === LowerTriangular ? F*F' : F'*F
+            @test isapprox(reconstructed,A;rtol=max(sqrt(eps(real(T))), 5eps(real(P))))
+        end
+    end
+end
+
+@testset "Adaptive precision matrix construction" begin
+    for T in (Float32,Float64), wrap in (identity,LowerTriangular,UpperTriangular)
+        A = Matrix{T}(I,4,4) .+ T(0.01)
+        DA = Dagger.distribute(A,Dagger.Blocks(2,2))
+        tol = wrap === UpperTriangular ? 0.01 : T(0.01)
+        MP = Dagger.adapt_precision(wrap(DA),tol)
+        @test size(MP) == size(DA.chunks)
+        @test all(MP[i,j] === (wrap === identity && i == j ? T : Float16)
+                  for i in 1:2, j in 1:2
+                  if wrap === identity || (wrap === LowerTriangular ? i>=j : i<=j))
+        if wrap !== identity
+            factor,info = Dagger.MixedPrecisionChol!(DA,wrap,MP)
+            @test info == 0
+            F = wrap(collect(factor))
+            @test (wrap === LowerTriangular ? F*F' : F'*F) ≈ A rtol=0.01
+        end
+    end
+end
+
+@testset "Complex adaptive precision preserves component types" begin
+    for T in (ComplexF32,ComplexF64), wrap in (identity,LowerTriangular,UpperTriangular), tol in (0.01f0,0.01)
+        G = Matrix{T}(I,4,4) .+ reshape(T.(1:16),4,4).*T(0.001+0.002im)
+        A = G*G'
+        DA = Dagger.distribute(A,Dagger.Blocks(2,2))
+        MP = Dagger.adapt_precision(wrap(DA),tol)
+        @test size(MP) == size(DA.chunks)
+        @test all(MP[i,j] === (wrap === identity && i == j ? T : Complex{Float16})
+                  for i in 1:2, j in 1:2
+                  if wrap === identity || (wrap === LowerTriangular ? i>=j : i<=j))
+        if wrap !== identity
+            factor,info = Dagger.MixedPrecisionChol!(DA,wrap,MP)
+            @test info == 0
+            F = wrap(collect(factor))
+            @test (wrap === LowerTriangular ? F*F' : F'*F) ≈ A rtol=0.01
+        end
+    end
+end
