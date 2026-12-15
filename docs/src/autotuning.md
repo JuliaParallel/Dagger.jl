@@ -210,6 +210,8 @@ ask/tell protocol. None of these names are exported; qualify them with
 - `autotune_finalist(s, state, ctx)`: the trial (an index into `ctx.history`)
   to consider for adoption, or `0` for none (default: the first trial with
   the least cost).
+- `autotune_replicable(s)`: whether the strategy can run on every MPI rank
+  (default `true`; see below).
 - `autotune_strategy_id(s)`: a description of the strategy and its
   parameters (default `repr(s)`), reported as `result.strategy`.
 
@@ -237,6 +239,16 @@ rank 0's. A strategy stays in step if it reads nothing else:
   the vectors in `ctx`);
 - decisions from integer arithmetic and exact comparisons of the costs given
   (a statistic computed the same way from the same costs is fine).
+
+Each evaluation begins by checking that every rank is about to measure the
+same configuration, so a strategy that breaks these rules fails with
+`Dagger.AutotuneRankError` before its first diverging measurement. A strategy
+that cannot follow them (for example, one whose model uses floating-point
+library code that may round differently on different machines) declares
+`Dagger.autotune_replicable(s) = false`. Under MPI it then runs on rank 0
+only: rank 0 sends each proposal, and the finalist, to the other ranks (one
+message per trial, outside the timer), and sites that a proposal leaves open
+take their default candidate rather than calling `autotune_new_site`.
 
 ## Adopting a result
 
@@ -475,5 +487,6 @@ Dagger.autotune_propose
 Dagger.autotune_new_site
 Dagger.autotune_observe!
 Dagger.autotune_finalist
+Dagger.autotune_replicable
 Dagger.autotune_strategy_id
 ```

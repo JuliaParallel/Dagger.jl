@@ -146,6 +146,19 @@ least finite cost. Adoption still requires the margin and confirmation round.
 autotune_finalist(::AutotuneStrategy, state, ctx) = _autotune_least_cost(ctx.history)
 
 """
+    Dagger.autotune_replicable(strategy) -> Bool
+
+Whether every MPI rank, running the strategy on its own, makes the same
+proposals (default `true`): see "Search strategies" in the manual for the
+rules such a strategy follows. A strategy that cannot follow them (one that
+uses floating-point library code whose last bits may differ between machines,
+for example) returns `false`: under MPI it then runs on rank 0 only, which
+sends each proposal and the finalist to the other ranks, and decisions it
+leaves open take their default candidate.
+"""
+autotune_replicable(::AutotuneStrategy) = true
+
+"""
     Dagger.autotune_strategy_id(strategy) -> String
 
 A description of the strategy and its parameters, recorded in results and

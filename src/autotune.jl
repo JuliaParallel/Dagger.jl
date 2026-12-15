@@ -209,6 +209,9 @@ mutable struct AutotuneSession
     # A simulated session (`_autotune_simulate`): its evaluations advance
     # `clock` instead of taking real time.
     virtual::Bool
+    # Under SPMD, a failure of a strategy that runs on rank 0 only, reported
+    # to every rank at the next strategy call (see `_autotune_strategy_call`).
+    strategy_error::Any
 end
 AutotuneSession(root, rootfile, config, rng, explore, sites, counts, plan, observed, values, files, lock) =
     AutotuneSession(root, rootfile, config, rng, explore, sites, counts, plan, observed, values,
@@ -220,7 +223,7 @@ AutotuneSession(root, rootfile, config, rng, explore, sites, counts, plan, obser
     AutotuneSession(root, rootfile, config, rng, explore, sites, counts, plan, observed, values,
         files, lock, uniform, accel, abort, started, seq, clock, total, decisions, digest,
         divergence, wait_factor, default_total, nothing, Dict{String,Int}(), Symbol[], Dims[],
-        AutotuneTrial[], 0, false)
+        AutotuneTrial[], 0, false, nothing)
 # The default `mpi_wait_factor`: twice the default `deadline_factor`. Under MPI
 # a configuration past its deadline still runs to completion (there is no
 # cancellation), and its peers wait for it in the outcome collective; this
@@ -1485,10 +1488,19 @@ end
 # The next collective's number. Every payload carries it, and rank 0 checks it.
 _autotune_next_seq!(session) = (session.seq += 1)
 
+# A digest of the configuration about to be measured, in discovery order.
+function _autotune_plan_hash(session)
+    h = UInt64(0)
+    for site in session.sites
+        h = hash(get(session.plan, site, 0), h)
+    end
+    return h
+end
+
 function _autotune_start_barrier!(session, ok::Bool, wait::Float64)
     accel = session.accel
     seq = _autotune_next_seq!(session)
-    gathered = autotune_gather(accel, (seq, ok, ID_COUNTER[]), wait)
+    gathered = autotune_gather(accel, (seq, ok, ID_COUNTER[], _autotune_plan_hash(session)), wait)
     verdict = nothing
     if autotune_rank(accel) == 0
         problems = String[]
@@ -1496,6 +1508,15 @@ function _autotune_start_barrier!(session, ok::Bool, wait::Float64)
         ids = [g[3] for g in gathered]
         all(==(ids[1]), ids) ||
             push!(problems, "the ranks have issued different numbers of Dagger tasks ($(join(ids, ", ")))")
+        # A replicated strategy that is not rank-uniform proposes different
+        # configurations: report it before measuring, not only through the
+        # decisions at the outcome.
+        plans = [g[4] for g in gathered]
+        all(==(plans[1]), plans) ||
+            push!(problems, "the ranks are about to measure different configurations: " *
+                "the search strategy ($(autotune_strategy_id(session.config.strategy))) is not " *
+                "rank-uniform; a strategy that cannot be must declare " *
+                "`Dagger.autotune_replicable(strategy) = false`")
         verdict = (all(g -> g[2], gathered) && isempty(problems), join(problems, "; "))
     end
     proceed, divergence = autotune_bcast(accel, verdict, wait)::Tuple{Bool,String}
@@ -1638,8 +1659,54 @@ function _autotune_search_context(session, trials_left::Int, reserve::Float64)
         default_cost, _autotune_deadline(config, default_cost), config)
 end
 
+# Under SPMD, a strategy that is not replicable runs on rank 0 only, and the
+# other ranks receive its proposals and finalist by broadcast, at sequential
+# points outside the timer (one message per trial).
+_autotune_rank0_strategy(session) =
+    session.uniform && !autotune_replicable(session.config.strategy)
+
+# Call the strategy (`f()`): on every rank for a replicated strategy, on rank 0
+# only for a rank-0 strategy, whose result (or failure) every rank receives.
+# A failure on rank 0 must reach the others, or they would wait at the next
+# collective until it is reported as a hang.
+function _autotune_strategy_call(f, session)
+    _autotune_rank0_strategy(session) || return f()
+    accel = session.accel
+    payload = nothing
+    if autotune_rank(accel) == 0
+        payload = try
+            err = session.strategy_error
+            err === nothing || throw(err)
+            (true, f())
+        catch err
+            @error "The autotuning search strategy failed on rank 0" exception=(err, catch_backtrace())
+            (false, _autotune_error_summary(err))
+        end
+    end
+    ok, value = autotune_bcast(accel, payload, _autotune_collective_wait(session, time_ns()))
+    ok || throw(AutotuneRankError("the autotuning search strategy failed on rank 0: $value"))
+    return value
+end
+
+# Tell the strategy about a finished trial. A rank-0 strategy's failure here
+# is reported at its next call, which every rank makes.
+function _autotune_observe!(session, ctx, record)
+    strategy, state = session.config.strategy, session.strategy_state
+    _autotune_rank0_strategy(session) || return autotune_observe!(strategy, state, ctx, record)
+    autotune_rank(session.accel) == 0 || return
+    try
+        session.strategy_error === nothing && autotune_observe!(strategy, state, ctx, record)
+    catch err
+        session.strategy_error = CapturedException(err, catch_backtrace())
+    end
+    return
+end
+
 # The site's candidate when the proposal left it open.
 function _autotune_new_site(session, ordinal::Int, n::Int)
+    # A rank-0 strategy cannot pick here, inside the timed evaluation, without
+    # a message per decision: its next proposal can include the site.
+    _autotune_rank0_strategy(session) && return 1
     i = autotune_new_site(session.config.strategy, session.strategy_state, ordinal, n,
         session.rng)::Int
     1 <= i <= n || throw(ArgumentError("autotune_new_site returned $i for a site with $n candidates"))
@@ -1647,7 +1714,9 @@ function _autotune_new_site(session, ordinal::Int, n::Int)
 end
 
 function _autotune_next_proposal(session, ctx::AutotuneSearchContext)
-    prop = autotune_propose(session.config.strategy, session.strategy_state, ctx, session.rng)
+    prop = _autotune_strategy_call(session) do
+        autotune_propose(session.config.strategy, session.strategy_state, ctx, session.rng)
+    end
     prop === nothing && return nothing
     prop isa AutotuneProposal ||
         throw(ArgumentError("autotune_propose must return an AutotuneProposal or nothing, got $(typeof(prop))"))
@@ -1696,7 +1765,9 @@ end
 function _autotune_explore(session, evaluate)
     config = session.config
     strategy = config.strategy
-    session.strategy_state = autotune_strategy_state(strategy, config)
+    if !_autotune_rank0_strategy(session) || autotune_rank(session.accel) == 0
+        session.strategy_state = autotune_strategy_state(strategy, config)
+    end
     history = session.history
     # The values each trial chose at the sites it reached, for the finalist.
     trial_values = Dict{String,AutotuneValue}[]
@@ -1775,11 +1846,16 @@ function _autotune_explore(session, evaluate)
         push!(trial_values, Dict{String,AutotuneValue}(site => session.values[site]
             for site in keys(session.observed)))
         ctx = _autotune_search_context(session, config.trials - trial, 0.0)
-        autotune_observe!(strategy, session.strategy_state, ctx, record)
+        _autotune_observe!(session, ctx, record)
     end
     costs = Float64[t.cost for t in history]
-    ctx = _autotune_search_context(session, 0, 0.0)
-    finalist = autotune_finalist(strategy, session.strategy_state, ctx)::Int
+    # A name of its own: the closure must not capture the reassigned `ctx`
+    # (`Core.Box`).
+    final_ctx = _autotune_search_context(session, 0, 0.0)
+    finalist = _autotune_strategy_call(session) do
+        autotune_finalist(strategy, session.strategy_state, final_ctx)
+    end
+    finalist isa Int || throw(ArgumentError("autotune_finalist must return an Int, got $(typeof(finalist))"))
     0 <= finalist <= length(history) ||
         throw(ArgumentError("autotune_finalist returned $finalist for $(length(history)) trials"))
     finalist == 0 && return costs, Dict{String,Int}(), Dict{String,AutotuneValue}(), Inf

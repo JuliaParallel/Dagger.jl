@@ -15,7 +15,9 @@
 #   error         an ordinary error on one rank after the benchmark's Dagger work
 #   error-early   an ordinary error on one rank while its peers still need it
 #   diverge       rank-local divergence: debug check, outcome check, replay
-#   strategies    every built-in strategy, replicated, with rank-dependent noise
+#   strategies    every built-in strategy, replicated, with rank-dependent noise;
+#                 a non-replicable strategy, run on rank 0
+#   replicable-diverge   a rank-dependent strategy wrongly declared replicable
 #   persist-train / persist-replay   MPMD, per-rank project and script paths
 
 using Dagger, MPI, Test, Random, LinearAlgebra
@@ -174,6 +176,21 @@ function search_space(seen)
     c = Dagger.autotune_decide((0.03, 0.01, 0.02); key=:c)
     push!(seen, (a, b, c))
     sleep(c * (a === :a3 ? 0.5 : 1.0) * (1 + 0.2 * rand()))
+    return nothing
+end
+
+# A strategy that draws from the process's own generator: its proposals
+# differ between ranks unless only rank 0 makes them.
+struct LocalRandom <: Dagger.AutotuneStrategy
+    replicable::Bool
+end
+Dagger.autotune_replicable(s::LocalRandom) = s.replicable
+function Dagger.autotune_propose(::LocalRandom, state, ctx, rng)
+    return Dagger.AutotuneProposal([rand(Random.default_rng(), 1:n) for n in ctx.space.counts])
+end
+function knobs(seen)
+    push!(seen, ntuple(i -> Dagger.autotune_decide(Tuple(1:16); key=i), 4))
+    sleep(0.005)
     return nothing
 end
 
@@ -465,6 +482,36 @@ elseif MODE == "strategies"
                        result.strategy, result.evaluations))
         @test uniform(choices_table())
     end
+    @testset "A strategy that is not replicable runs on rank 0" begin
+        Random.seed!(5000 + rank)
+        seen = Any[]
+        result = Dagger.autotune(knobs, seen; strategy=LocalRandom(false), trials=6,
+            samples=1, warmup=0, confirm_samples=0)
+        @test length(result.costs) == 6
+        @test length(unique(seen)) > 1
+        @test uniform(seen)
+        @test uniform((result.costs, sort!(collect(result.best_choices))))
+    end
+end
+
+elseif MODE == "replicable-diverge"
+@testset "A diverging replicated strategy ($nranks ranks)" begin
+    Random.seed!(5000 + rank)
+    seen = Any[]
+    err = try
+        Dagger.autotune(knobs, seen; strategy=LocalRandom(true), trials=6,
+            samples=1, warmup=0, confirm_samples=0)
+        nothing
+    catch err
+        err
+    end
+    @test err isa Dagger.AutotuneRankError
+    msg = sprint(showerror, err)
+    @test occursin("different configurations", msg) && occursin("autotune_replicable", msg)
+    @test uniform(msg)
+    # Reported at the start barrier: the diverging configuration never ran.
+    @test length(seen) == 1
+    @test isempty(Dagger.AUTOTUNE_CHOICES)
 end
 
 elseif MODE == "persist-train"

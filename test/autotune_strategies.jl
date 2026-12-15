@@ -117,6 +117,7 @@ end
         @test_throws ArgumentError Dagger._autotune_config(config; strategy="grid")
         @test_throws ArgumentError Dagger.GridSearch(order=:other)
         @test Dagger.autotune_strategy_id(s) == repr(s)
+        @test Dagger.autotune_replicable(s) && Dagger.autotune_replicable(Dagger.CoordinateDescent())
     end
 
     @testset "Protocol" begin
