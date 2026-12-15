@@ -1269,6 +1269,9 @@ end
                 config = Dagger.AUTOTUNE_CONFIG[]
                 @test config.strategy isa Dagger.GridSearch
                 @test config.assignments == [:arbitrary, :blockrow]
+                Dagger._autotune_load_config!(Dict("strategy" => "coordinate"))
+                @test Dagger.AUTOTUNE_CONFIG[].strategy == Dagger.CoordinateDescent()
+                Dagger._autotune_load_config!(Dict("strategy" => "grid"))
                 @test config.trials == 7
                 # Invalid entries are skipped with a warning; valid ones apply.
                 Dagger.AUTOTUNE_CONFIG[] = old

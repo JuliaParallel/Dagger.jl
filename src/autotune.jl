@@ -1843,7 +1843,8 @@ Submitted Dagger tasks are awaited before timing ends. Other asynchronous work
 must be synchronized by `f`.
 
 Keywords:
-- `strategy=:random`: how to explore. `:random` or `:grid`, or a strategy
+- `strategy=:random`: how to explore. `:random`, `:grid`, `:halving`
+  (successive halving) or `:coordinate` (coordinate descent), or a strategy
   object such as `Dagger.GridSearch(order=:lexicographic)` (see "Search
   strategies" in the manual).
 - `trials=32`, `samples=3`, and `warmup=1` untimed evaluations per

@@ -80,6 +80,14 @@ function autotune_separable(counts; best, gain=0.3, noise=0.0, rng=Xoshiro(1))
     end
 end
 
+# Clearly fastest at its last candidate, for real sessions of each strategy.
+function autotune_three(seen)
+    x = Dagger.autotune_decide((:slow, :medium, :fast))
+    push!(seen, x)
+    sleep(x === :slow ? 0.03 : x === :medium ? 0.02 : 0.005)
+    return x
+end
+
 @testset "Search strategies" begin
     @testset "Bit-compatible with the search before the protocol" begin
         for ((kind, seed), golden) in AUTOTUNE_GOLDEN
@@ -101,6 +109,8 @@ end
         config = Dagger._autotune_config(Dagger.AUTOTUNE_CONFIG[]; strategy=:grid)
         @test config.strategy isa Dagger.GridSearch
         @test Dagger._autotune_config(config; strategy=:random).strategy isa Dagger.RandomSearch
+        @test Dagger._autotune_config(config; strategy=:halving).strategy == Dagger.SuccessiveHalving()
+        @test Dagger._autotune_config(config; strategy=:coordinate).strategy == Dagger.CoordinateDescent()
         s = Dagger.RandomSearch(replace=true)
         @test Dagger._autotune_config(config; strategy=s).strategy === s
         @test_throws ArgumentError Dagger._autotune_config(config; strategy=:other)
@@ -226,6 +236,122 @@ end
         @test count(seed -> scenario(0.0, seed).adopted, 1:40) == 0
         @test count(seed -> adopted3(scenario(0.3, seed)), 1:20) == 20
         @test count(seed -> adopted3(scenario(0.1, seed)), 1:20) >= 17
+    end
+
+    @testset "SuccessiveHalving" begin
+        @test_throws ArgumentError Dagger.SuccessiveHalving(eta=1)
+        @test_throws ArgumentError Dagger.SuccessiveHalving(min_samples=0)
+        # Nine candidates whose cost grows with the distance from 5.
+        costs = [1.0 + 0.1 * abs(k - 5) + 0.001k for k in 1:9]
+        model = choose -> costs[choose("x", 9)]
+        result, session = Dagger._autotune_simulate(model; strategy=:halving, trials=10,
+            samples=3, warmup=1, confirm_samples=0)
+        h = session.history
+        # Rung 0: floor(10 * 2/3) = 6 distinct configurations, 1 sample each;
+        # rung 1: the best ceil(6/3) = 2, measured to 3 samples each (2 more,
+        # without warmups); then one is left.
+        @test length(h) == 1 + 6 + 2
+        @test [length(t.samples) for t in h] == [3; fill(1, 6); 2; 2]
+        @test [t.first_evaluation for t in h] == [fill(true, 7); false; false]
+        rung0 = [only(t.observed) for t in h[2:7]]
+        @test allunique(rung0) && !(1 in rung0)
+        promoted = sort(rung0; by=k -> costs[k])[1:2]
+        @test [only(t.observed) for t in h[8:9]] == promoted
+        # The finalist is the best of the last rung, by all its samples.
+        @test result.best_choices == Dict("x" => promoted[1])
+        @test result.best_cost == costs[promoted[1]]
+        @test result.strategy == repr(Dagger.SuccessiveHalving())
+        # Rejected configurations are never promoted.
+        rejecting = choose -> (k = choose("x", 9); k == 5 ? Inf : costs[k])
+        _, session = Dagger._autotune_simulate(rejecting; strategy=Dagger.SuccessiveHalving(),
+            trials=30, samples=1, warmup=0, confirm_samples=0)
+        @test count(t -> t.observed == [5], session.history) <= 1
+        # A space smaller than rung 0 ends rung 0 early.
+        small = choose -> costs[choose("x", 3)]
+        result, session = Dagger._autotune_simulate(small; strategy=:halving, trials=30,
+            samples=1, warmup=0, confirm_samples=0)
+        @test length(session.history) == 1 + 2
+        @test result.best_choices == Dict("x" => 3)
+        # The budget applies: exploration stops with room for confirmation.
+        result, session = Dagger._autotune_simulate(model; strategy=:halving, trials=100,
+            samples=1, warmup=0, seconds=12.0, confirm_samples=2)
+        @test length(session.history) < 10
+    end
+
+    @testset "CoordinateDescent" begin
+        @test_throws ArgumentError Dagger.CoordinateDescent(sweeps=0)
+        # Site 1's second candidate is 30% faster; site 2's third is only 3%
+        # faster, below the margin.
+        model = choose -> begin
+            a, b = choose("a", 3), choose("b", 3)
+            (a == 2 ? 0.7 : 1.0) * (b == 3 ? 0.97 : 1.0)
+        end
+        result, session = Dagger._autotune_simulate(model; strategy=:coordinate, trials=50,
+            samples=1, warmup=0)
+        h = session.history
+        # Sweep 1 tries a = 2, 3 (moving to a = 2) then b = 2, 3 (no move);
+        # sweep 2 has nothing new to measure and makes no move.
+        @test [t.observed for t in h] == [[1, 1], [2, 1], [3, 1], [2, 2], [2, 3]]
+        @test result.best_choices == Dict("a" => 2, "b" => 1)
+        @test result.adopted
+        # A conditional site joins the sweep once the incumbent reaches it.
+        cond = choose -> begin
+            a = choose("a", 2)
+            b = a == 2 ? choose("b", 2) : 1
+            (a == 2 ? 0.7 : 1.0) * (b == 2 ? 0.7 : 1.0)
+        end
+        result, session = Dagger._autotune_simulate(cond; strategy=:coordinate, trials=50,
+            samples=1, warmup=0, confirm_samples=0)
+        @test [t.observed for t in session.history] == [[1], [2, 1], [2, 2]]
+        @test result.best_choices == Dict("a" => 2, "b" => 2)
+        # Each axis of a multi-knob site is a coordinate.
+        knobs = choose -> begin
+            i, j = Tuple(CartesianIndices((3, 3))[choose("k", (3, 3))])
+            (i == 3 ? 0.7 : 1.0) * (j == 2 ? 0.7 : 1.0)
+        end
+        result, session = Dagger._autotune_simulate(knobs; strategy=:coordinate, trials=50,
+            samples=1, warmup=0, confirm_samples=0)
+        @test session.history[1].observed == [1]
+        @test [only(t.observed) for t in session.history[2:end]] ==
+            [LinearIndices((3, 3))[i, j] for (i, j) in ((2, 1), (3, 1), (3, 2), (3, 3), (1, 2), (2, 2))]
+        @test result.best_choices == Dict("k" => LinearIndices((3, 3))[3, 2])
+        # Without a move, the finalist is the default: nothing is adopted.
+        flat = choose -> (choose("a", 3); choose("b", 2); 1.0)
+        result, session = Dagger._autotune_simulate(flat; strategy=:coordinate, trials=50,
+            samples=1, warmup=0)
+        @test length(session.history) == 1 + 2 + 1
+        @test !result.adopted && result.best_choices == Dict("a" => 1, "b" => 1)
+        # A rejected candidate is never moved to; the deadline applies.
+        slow = choose -> (a = choose("a", 3); a == 2 ? 100.0 : a == 3 ? 0.5 : 1.0)
+        result, session = Dagger._autotune_simulate(slow; strategy=:coordinate, trials=50,
+            samples=1, warmup=0, confirm_samples=0, compile_allowance=0)
+        @test result.costs == [1.0, Inf, 0.5]
+        @test result.best_choices == Dict("a" => 3)
+        # `sweeps` bounds the search: a ridge that needs alternating moves.
+        ridge = choose -> begin
+            a, b = choose("a", 4), choose("b", 4)
+            abs(a - b) <= 1 ? 1.0 - 0.1 * (a + b) : 2.0
+        end
+        _, one = Dagger._autotune_simulate(ridge; strategy=Dagger.CoordinateDescent(sweeps=1),
+            trials=100, samples=1, warmup=0, confirm_samples=0)
+        _, three = Dagger._autotune_simulate(ridge; strategy=Dagger.CoordinateDescent(sweeps=3),
+            trials=100, samples=1, warmup=0, confirm_samples=0)
+        @test length(one.history) < length(three.history)
+    end
+
+    @testset "Real sessions" begin
+        for strategy in (:halving, :coordinate)
+            seen = Symbol[]
+            result = Dagger.autotune(autotune_three, seen; strategy, trials=6, samples=2, warmup=1)
+            @test result.adopted
+            @test result.best_choices == Dict(only(keys(result.best_choices)) => 3)
+            Dagger.autotune!(true)
+            try
+                @test autotune_three(Symbol[]) === :fast
+            finally
+                Dagger.autotune!(false)
+            end
+        end
     end
 
     @testset "Deadlines and budgets apply to every proposal" begin

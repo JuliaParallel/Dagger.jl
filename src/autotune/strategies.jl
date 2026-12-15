@@ -345,14 +345,275 @@ end
 autotune_observe!(::GridSearch, state::GridSearchState, ctx, trial) =
     (push!(state.visited, copy(trial.plan)); nothing)
 
+"""
+    Dagger.SuccessiveHalving(; eta=3, min_samples=1)
+
+Spend samples on promising configurations (`strategy=:halving`). Rung 0
+measures `floor(trials * (eta - 1) / eta)` distinct configurations (drawn
+without replacement) with `min_samples` samples each. Each later rung keeps
+the best `ceil(n / eta)` of the previous rung's `n`, ranked by the median of
+all their samples so far, and measures them again until each has `eta` times
+as many samples. The search ends when one configuration is left; its latest
+trial is the finalist, which still needs the margin and confirmation round to
+be adopted. Re-measuring a configuration skips its warmups.
+"""
+struct SuccessiveHalving <: AutotuneStrategy
+    eta::Int
+    min_samples::Int
+    function SuccessiveHalving(eta::Integer, min_samples::Integer)
+        eta >= 2 || throw(ArgumentError("SuccessiveHalving needs eta >= 2"))
+        min_samples >= 1 || throw(ArgumentError("SuccessiveHalving needs min_samples >= 1"))
+        return new(Int(eta), Int(min_samples))
+    end
+end
+SuccessiveHalving(; eta::Integer=3, min_samples::Integer=1) = SuccessiveHalving(eta, min_samples)
+
+mutable struct HalvingState
+    unvisited::AutotuneUnvisited
+    # Rung 0's size (set at the first proposal) and the current rung.
+    n0::Int
+    rung::Int
+    # One entry per measured configuration: its plan, every sample so far,
+    # the highest rung it was measured in, and its latest trial.
+    plans::Vector{Vector{Int}}
+    samples::Vector{Vector{Float64}}
+    level::Vector{Int}
+    latest::Vector{Int}
+    # The current rung's configurations still to measure, and the
+    # configuration (0: a new one) of the proposal awaiting its trial.
+    queue::Vector{Int}
+    members::Vector{Int}
+    pending::Int
+end
+autotune_strategy_state(::SuccessiveHalving, config) = HalvingState(AutotuneUnvisited(), 0, 0,
+    Vector{Int}[], Vector{Float64}[], Int[], Int[], Int[], Int[], -1)
+autotune_new_site(::SuccessiveHalving, state, ordinal::Int, n::Int, rng) = rand(rng, 1:n)
+
+# A configuration's cost so far: the median of all its samples, `Inf` once
+# any was rejected.
+function _autotune_halving_cost(state::HalvingState, c::Int)
+    xs = state.samples[c]
+    (isempty(xs) || any(!isfinite, xs)) && return Inf
+    return Statistics.median(xs)
+end
+
+function autotune_propose(s::SuccessiveHalving, state::HalvingState, ctx::AutotuneSearchContext, rng)
+    if state.n0 == 0
+        state.n0 = max(1, (ctx.config.trials * (s.eta - 1)) ÷ s.eta)
+    end
+    if state.rung == 0 && length(state.members) < state.n0
+        plan = _autotune_unvisited!(state.unvisited, ctx, rng)
+        if plan !== nothing
+            state.pending = 0
+            return AutotuneProposal(plan, s.min_samples)
+        end
+        # Fewer configurations exist than rung 0 has room for.
+    end
+    while isempty(state.queue)
+        _autotune_halving_promote!(s, state) || return nothing
+    end
+    c = popfirst!(state.queue)
+    state.pending = c
+    # Unreached sites (zeros, or sites discovered later) take their default:
+    # the trial reaches the same configuration either way.
+    plan = Int[i == 0 ? 1 : i for i in state.plans[c]]
+    for _ in length(plan)+1:length(ctx.space.counts)
+        push!(plan, 1)
+    end
+    total = s.min_samples * s.eta^state.rung
+    return AutotuneProposal(plan, max(1, total - length(state.samples[c])))
+end
+
+# Promote the best of the current rung to the next; `false` when the search
+# is over (at most one configuration left).
+function _autotune_halving_promote!(s::SuccessiveHalving, state::HalvingState)
+    members = state.members
+    # Stable: ties keep the earlier configuration.
+    ranked = sort(members; by=c -> _autotune_halving_cost(state, c))
+    keep = cld(length(ranked), s.eta)
+    ranked = filter(c -> isfinite(_autotune_halving_cost(state, c)), ranked[1:min(keep, end)])
+    length(ranked) <= 1 && return false
+    state.rung += 1
+    state.members = ranked
+    state.queue = copy(ranked)
+    return true
+end
+
+function autotune_observe!(s::SuccessiveHalving, state::HalvingState, ctx, trial::AutotuneTrial)
+    c = state.pending
+    state.pending = -1
+    c < 0 && return nothing  # the default configuration
+    if c == 0
+        push!(state.plans, copy(trial.plan))
+        push!(state.samples, copy(trial.samples))
+        push!(state.level, 0)
+        push!(state.latest, length(ctx.history))
+        push!(state.members, length(state.plans))
+    else
+        append!(state.samples[c], trial.samples)
+        state.level[c] = state.rung
+        state.latest[c] = length(ctx.history)
+    end
+    return nothing
+end
+
+# The configuration measured in the highest rung with the lowest cost so far.
+function autotune_finalist(s::SuccessiveHalving, state::HalvingState, ctx)
+    best, best_level, best_cost = 0, -1, Inf
+    for c in eachindex(state.plans)
+        cost = _autotune_halving_cost(state, c)
+        isfinite(cost) || continue
+        level = state.level[c]
+        if level > best_level || (level == best_level && cost < best_cost)
+            best, best_level, best_cost = c, level, cost
+        end
+    end
+    return best == 0 ? 0 : state.latest[best]
+end
+
+"""
+    Dagger.CoordinateDescent(; sweeps=2)
+
+Improve one decision at a time (`strategy=:coordinate`). Starting from the
+default configuration, try every other candidate of one coordinate with every
+other decision held at the current configuration, and move to the best of
+them if it beats the current configuration by the session's `margin`. Each
+decision site is a coordinate; so is each axis of a multi-dimensional
+`Dagger.autotune_decide` choice. Coordinates the current configuration does not
+reach are skipped, and sites discovered on the way join the sweep. The search
+ends after `sweeps` sweeps, or after a sweep without a move. The finalist is
+the current configuration, so the search adopts nothing unless a move was
+made. Cost: about the sum of the candidate counts per sweep, against their
+product for a grid.
+"""
+struct CoordinateDescent <: AutotuneStrategy
+    sweeps::Int
+    function CoordinateDescent(sweeps::Integer)
+        sweeps >= 1 || throw(ArgumentError("CoordinateDescent needs sweeps >= 1"))
+        return new(Int(sweeps))
+    end
+end
+CoordinateDescent(; sweeps::Integer=2) = CoordinateDescent(sweeps)
+
+mutable struct CoordinateState
+    # The current configuration: its trial and cost.
+    incumbent::Int
+    cost::Float64
+    sweep::Int
+    moved::Bool
+    # The coordinate being tried (site ordinal and axis; 0 before the first),
+    # its candidates' plans, and the best of them measured so far.
+    site::Int
+    axis::Int
+    queue::Vector{Vector{Int}}
+    best::Int
+    best_cost::Float64
+end
+autotune_strategy_state(::CoordinateDescent, config) =
+    CoordinateState(1, Inf, 1, false, 0, 0, Vector{Int}[], 0, Inf)
+
+# The incumbent's full plan: its trial's realized plan, with defaults for
+# unreached sites and for sites discovered since.
+function _autotune_coordinate_plan(state::CoordinateState, ctx)
+    plan = Int[i == 0 ? 1 : i for i in ctx.history[state.incumbent].plan]
+    for _ in length(plan)+1:length(ctx.space.counts)
+        push!(plan, 1)
+    end
+    return plan
+end
+
+# Settle the coordinate just tried: move if its best candidate beats the
+# incumbent by the margin.
+function _autotune_coordinate_settle!(state::CoordinateState, ctx)
+    if state.best != 0 && _autotune_beats(state.best_cost, state.cost, ctx.config.margin)
+        state.incumbent, state.cost = state.best, state.best_cost
+        state.moved = true
+    end
+    state.best, state.best_cost = 0, Inf
+    return
+end
+
+function autotune_propose(s::CoordinateDescent, state::CoordinateState, ctx::AutotuneSearchContext, rng)
+    if state.site == 0
+        state.cost = ctx.history[1].cost
+    end
+    while true
+        while !isempty(state.queue)
+            plan = popfirst!(state.queue)
+            # A configuration measured before (the incumbent's neighbor
+            # along another coordinate, or an unreached branch) is not
+            # measured again: its trial stands for it.
+            i = findfirst(t -> _autotune_plan_matches(plan, t), ctx.history)
+            if i === nothing
+                return AutotuneProposal(plan)
+            end
+            _autotune_coordinate_candidate!(state, i, ctx.history[i].cost)
+        end
+        state.site == 0 || _autotune_coordinate_settle!(state, ctx)
+        _autotune_coordinate_next!(s, state, ctx) || return nothing
+    end
+end
+
+function _autotune_coordinate_candidate!(state::CoordinateState, trial::Int, cost::Float64)
+    if cost < state.best_cost
+        state.best, state.best_cost = trial, cost
+    end
+    return
+end
+
+# Advance to the next coordinate the incumbent reaches and fill the queue
+# with its candidates; `false` when the search is over.
+function _autotune_coordinate_next!(s::CoordinateDescent, state::CoordinateState, ctx)
+    space = ctx.space
+    observed = ctx.history[state.incumbent].observed
+    while true
+        site, axis = state.site, state.axis + 1
+        if site == 0 || axis > length(space.shapes[site])
+            site, axis = site + 1, 1
+        end
+        if site > length(space.sites)
+            # End of a sweep.
+            (state.moved && state.sweep < s.sweeps) || return false
+            state.sweep += 1
+            state.moved = false
+            site, axis = 1, 1
+        end
+        state.site, state.axis = site, axis
+        # Coordinates the incumbent does not reach cannot change it.
+        (site <= length(observed) && observed[site] != 0) || continue
+        shape = space.shapes[site]
+        shape[axis] > 1 || continue
+        plan = _autotune_coordinate_plan(state, ctx)
+        current = CartesianIndices(shape)[plan[site]]
+        for v in 1:shape[axis]
+            v == current[axis] && continue
+            index = Base.setindex(Tuple(current), v, axis)
+            candidate = copy(plan)
+            candidate[site] = LinearIndices(shape)[index...]
+            push!(state.queue, candidate)
+        end
+        return true
+    end
+end
+
+function autotune_observe!(s::CoordinateDescent, state::CoordinateState, ctx, trial::AutotuneTrial)
+    # Trial 1 is the default (the incumbent); later trials are candidates.
+    length(ctx.history) > 1 && _autotune_coordinate_candidate!(state, length(ctx.history), trial.cost)
+    return nothing
+end
+
+autotune_finalist(::CoordinateDescent, state::CoordinateState, ctx) = state.incumbent
+
 # Strategy names accepted by `strategy=` and the `autotune_config` preference.
 _autotune_strategy(s::AutotuneStrategy) = s
 function _autotune_strategy(s::Symbol)
     s === :random && return RandomSearch()
     s === :grid && return GridSearch()
-    throw(ArgumentError("strategy must be :random, :grid, or a Dagger.AutotuneStrategy"))
+    s === :halving && return SuccessiveHalving()
+    s === :coordinate && return CoordinateDescent()
+    throw(ArgumentError("strategy must be :random, :grid, :halving, :coordinate, or a Dagger.AutotuneStrategy"))
 end
-_autotune_strategy(s) = throw(ArgumentError("strategy must be :random, :grid, or a Dagger.AutotuneStrategy"))
+_autotune_strategy(s) = throw(ArgumentError("strategy must be :random, :grid, :halving, :coordinate, or a Dagger.AutotuneStrategy"))
 
 # --- Simulation. ----------------------------------------------------------------
 

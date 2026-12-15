@@ -15,6 +15,7 @@
 #   error         an ordinary error on one rank after the benchmark's Dagger work
 #   error-early   an ordinary error on one rank while its peers still need it
 #   diverge       rank-local divergence: debug check, outcome check, replay
+#   strategies    every built-in strategy, replicated, with rank-dependent noise
 #   persist-train / persist-replay   MPMD, per-rank project and script paths
 
 using Dagger, MPI, Test, Random, LinearAlgebra
@@ -162,6 +163,18 @@ function app(seen)
     push!(seen, (x, A.partitioning.blocksize))
     x === :slow && sleep(0.1)
     return x
+end
+
+# Several sites, one conditional, and rank-dependent noise: the strategies'
+# proposals depend on costs, which only agree because they are the slowest
+# rank's.
+function search_space(seen)
+    a = Dagger.autotune_decide((:a1, :a2, :a3))
+    b = a === :a2 ? Dagger.autotune_decide((1, 2)) : 0
+    c = Dagger.autotune_decide((0.03, 0.01, 0.02); key=:c)
+    push!(seen, (a, b, c))
+    sleep(c * (a === :a3 ? 0.5 : 1.0) * (1 + 0.2 * rand()))
+    return nothing
 end
 
 # Trial 2 measures the second candidate of the first site: several tests
@@ -435,6 +448,22 @@ elseif MODE == "diverge"
         Dagger.check_uniformity!(false)
         @test err isa Dagger.AutotuneRankError
         @test uniform(sprint(showerror, err))
+    end
+end
+
+elseif MODE == "strategies"
+@testset "Replicated strategies ($nranks ranks)" begin
+    Dagger.check_uniformity!(false)
+    Random.seed!(3000 + rank)   # the noise differs on every rank
+    for strategy in (Dagger.SuccessiveHalving(eta=2), Dagger.CoordinateDescent(),
+                     Dagger.GridSearch(), Dagger.RandomSearch())
+        seen = Any[]
+        result = Dagger.autotune(search_space, seen; strategy, trials=8, samples=2,
+            warmup=0, confirm_samples=2, rng=Random.Xoshiro(4000 + rank))
+        @test uniform(seen)
+        @test uniform((result.costs, result.best_choices |> collect |> sort!, result.adopted,
+                       result.strategy, result.evaluations))
+        @test uniform(choices_table())
     end
 end
 

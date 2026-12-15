@@ -154,7 +154,26 @@ weaken the adoption rule.
   varies the first discovered decision fastest, so later decisions keep their
   defaults until the earlier ones have been exhausted.
 
-Both recognize configurations reached through different plans: when a
+- `:halving`, `Dagger.SuccessiveHalving(; eta=3, min_samples=1)`: spends
+  samples where they matter, for noisy workloads. A first rung measures
+  `floor(trials * (eta - 1) / eta)` random configurations with `min_samples`
+  samples each; each later rung keeps the best third (`1/eta`) of the
+  previous one, by the median of all their samples so far, and measures them
+  again until each has `eta` times as many samples. It ends when one
+  configuration is left. Measuring a configuration again skips its warmups.
+- `:coordinate`, `Dagger.CoordinateDescent(; sweeps=2)`: improves one
+  decision at a time, starting from the defaults: it tries every other
+  candidate of one decision with the others held fixed, and moves to the best
+  of them only if it beats the current configuration by `margin`. Each axis
+  of a multi-dimensional `Dagger.autotune_decide` choice (an `N`-dimensional array
+  of candidates) is a separate coordinate, and decisions that the current
+  configuration does not reach are skipped until it does. It stops after
+  `sweeps` passes over the decisions, or after a pass without a move, and
+  costs about the sum of the decisions' candidate counts per pass, rather than
+  their product. Its result is the configuration it moved to (or the
+  defaults), not the fastest single measurement.
+
+All of them recognize configurations reached through different plans: when a
 decision is conditional on another (a branch that only one candidate takes),
 plans that differ only at decisions the benchmark did not reach are one
 configuration, and it is measured once. Spaces of more than 65536
@@ -163,7 +182,9 @@ with rejection of configurations already measured, instead of enumerated.
 
 Strategy objects can be passed to `Dagger.autotune` and
 `Dagger.autotune_configure!`; the `autotune_config` preference accepts the
-names only.
+names only (`"random"`, `"grid"`, `"halving"`, `"coordinate"`), with default
+parameters. Whatever the strategy, adoption still requires the margin and the
+confirmation round below.
 
 ### Writing a strategy
 
@@ -443,6 +464,8 @@ Dagger.AutotuneResult
 Dagger.AutotuneStrategy
 Dagger.RandomSearch
 Dagger.GridSearch
+Dagger.SuccessiveHalving
+Dagger.CoordinateDescent
 Dagger.AutotuneSpace
 Dagger.AutotuneTrial
 Dagger.AutotuneSearchContext
