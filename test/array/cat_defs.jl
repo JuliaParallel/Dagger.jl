@@ -109,5 +109,11 @@ function test_cat(; scope=nothing, T=Float64, sparse=true)
         @test D3.partitioning == Blocks(25, 25, 1)
 
         @test_throws DimensionMismatch hcat(distribute(A), distribute(B[1:99, :]))
+
+        # The copy path under the flat Datadeps planner too (the default is
+        # hierarchical). Several inputs write parts of each result tile.
+        Dagger.with(Dagger.DATADEPS_HIERARCHICAL => false) do
+            check_cat(hcat, distribute(A, Blocks(25, 20)), distribute(B, Blocks(50, 10)), distribute(C, Blocks(33, 3)))
+        end
     end
 end
