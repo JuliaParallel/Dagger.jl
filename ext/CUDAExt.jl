@@ -765,16 +765,7 @@ function Dagger.execute!(proc::CuArrayDeviceProc, f, args...; kwargs...)
         return result
     end
 
-    try
-        fetch(task)
-    catch err
-        # Interrupted while waiting (a forced cancellation, which does not
-        # reach the device work): the device work is left to finish
-        istaskfailed(task) || rethrow()
-        stk = current_exceptions(task)
-        err, frames = stk[1]
-        rethrow(CapturedException(err, frames))
-    end
+    return Dagger.fetch_inner_task(task)
 end
 
 # Adapt BLAS/LAPACK functions

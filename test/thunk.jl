@@ -429,6 +429,56 @@ end
             notify(ev)
         end
     end
+    @testset "fetch_inner_task forwards an interrupt and waits ($pinned)" for pinned in (false, true)
+        # A processor's `execute!` that runs the function in a Julia task of
+        # its own (GPU processors spawn an unpinned one) waits for it through
+        # `fetch_inner_task`. An interrupt of the waiting task must reach the
+        # function, and the call must not return before the function's task
+        # has finished (else it could go on submitting device work).
+        started = Base.Event()
+        ev = Base.Event()
+        seen = Ref{Any}(nothing)
+        token = Dagger.CancelToken()
+        outer = Task() do
+            body = () -> begin
+                notify(started)
+                try
+                    wait(ev)
+                    return :woken
+                catch err
+                    seen[] = err
+                    rethrow()
+                end
+            end
+            inner = if pinned
+                t = Task(body)
+                Dagger.set_task_tid!(t, Threads.threadid())
+                schedule(t)
+            else
+                Threads.@spawn body()
+            end
+            try
+                Dagger.fetch_inner_task(inner)
+                return (nothing, istaskdone(inner))
+            catch err
+                return (err, istaskdone(inner))
+            end
+        end
+        Dagger.set_task_migratable!(outer)
+        schedule(outer)
+        @test timedwait(() -> started.set, 10) == :ok
+        Dagger.enter_interruptible!(token)
+        Dagger.interrupt_task!(outer, token)
+        if timedwait(() -> istaskdone(outer), 10; pollint=0.01) == :ok
+            err, inner_done = fetch(outer)
+            @test err isa CapturedException && err.ex isa InterruptException
+            @test inner_done
+            @test seen[] isa InterruptException
+        else
+            @test false
+            notify(ev)
+        end
+    end
     @testset "cancelling a batch of tasks" begin
         # (Finished before the gated tasks start: the scheduler may queue an
         # unpinned task behind them)

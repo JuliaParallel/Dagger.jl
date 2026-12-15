@@ -176,9 +176,10 @@ I/O): Julia tasks are not preemptive, so a function that computes without
 yielding is interrupted only when it next waits, if it ever does. For a task
 on a CPU thread, in a single process or with Distributed workers, the
 interrupt is always delivered at that point. Elsewhere delivery is
-best-effort: under MPI the interrupt passes through an extra Julia task, and
-on a GPU it stops the Julia task waiting for the device, while work already
-submitted to the device runs to completion.
+best-effort: under MPI and on GPUs, the function runs in a Julia task of its
+own (on a GPU, the one running its host code), to which the interrupt is
+passed on, and the Dagger task waits for that task to finish. Device work the
+function already submitted runs to completion.
 
 To cancel many tasks, such as every task of a large job, pass them all to
 `Dagger.cancel!` at once, as a vector. This takes the same keyword arguments,
