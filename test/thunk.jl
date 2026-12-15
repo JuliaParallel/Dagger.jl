@@ -387,6 +387,48 @@ end
             @test all(in((:first, :second)), outcomes)
         end
     end
+    @testset "an interrupt of a wrapping execute! reaches the function" begin
+        # A Dagger task not running on its processor's thread (such as one
+        # under MPI) runs its function in a second Julia task; the interrupt,
+        # delivered to the first, must be passed on
+        started = Base.Event()
+        ev = Base.Event()
+        seen = Ref{Any}(nothing)
+        f = () -> begin
+            notify(started)
+            try
+                wait(ev)
+                return :woken
+            catch err
+                seen[] = err
+                rethrow()
+            end
+        end
+        token = Dagger.CancelToken()
+        proc = Dagger.ThreadProc(myid(), 1)
+        outer = Task() do
+            Dagger.set_tls!(proc, UInt(0), nothing, nothing, token, false,
+                            Dagger.current_acceleration())
+            try
+                Dagger.execute!(proc, f)
+            catch err
+                err
+            end
+        end
+        Dagger.set_task_migratable!(outer)
+        schedule(outer)
+        @test timedwait(() -> started.set, 10) == :ok
+        Dagger.enter_interruptible!(token)
+        Dagger.interrupt_task!(outer, token)
+        if timedwait(() -> istaskdone(outer), 10) == :ok
+            err = fetch(outer)
+            @test err isa CapturedException && err.ex isa InterruptException
+            @test seen[] isa InterruptException
+        else
+            @test false
+            notify(ev)
+        end
+    end
     @testset "cancelling a batch of tasks" begin
         # (Finished before the gated tasks start: the scheduler may queue an
         # unpinned task behind them)

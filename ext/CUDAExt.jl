@@ -768,6 +768,9 @@ function Dagger.execute!(proc::CuArrayDeviceProc, f, args...; kwargs...)
     try
         fetch(task)
     catch err
+        # Interrupted while waiting (a forced cancellation, which does not
+        # reach the device work): the device work is left to finish
+        istaskfailed(task) || rethrow()
         stk = current_exceptions(task)
         err, frames = stk[1]
         rethrow(CapturedException(err, frames))
