@@ -130,16 +130,32 @@ end
 # work done outside Dagger tasks, which autodiff cannot see).
 # `cholesky(Hermitian(A, :L))` reaches it through `cholcopy`. Copy one tile per
 # task instead; entries of `B` outside the triangle are left as they were.
-function LinearAlgebra.copytrito!(B::DMatrix, A::DMatrix, uplo::AbstractChar)
-    LinearAlgebra.BLAS.chkuplo(uplo)
-    m, n = size(A)
-    uplo == 'U' ? LinearAlgebra.LAPACK.lacpy_size_check(size(B), (min(m, n), n)) :
-                  LinearAlgebra.LAPACK.lacpy_size_check(size(B), (m, min(m, n)))
-    if size(B) != size(A) || B.partitioning != A.partitioning
+# (`copytrito!` is new in Julia 1.11, so the tiled copy has its own name.)
+@static if isdefined(LinearAlgebra, :copytrito!)
+    function LinearAlgebra.copytrito!(B::DMatrix, A::DMatrix, uplo::AbstractChar)
         # Different shapes (copying into a larger `B`) keep the generic method.
         size(B) == size(A) || return invoke(LinearAlgebra.copytrito!,
                                             Tuple{AbstractMatrix,AbstractMatrix,AbstractChar}, B, A, uplo)
-        # Different blocking: bring `A` to `B`'s, so tiles line up.
+        return _copytrito!(B, A, uplo)
+    end
+end
+# `cholcopy` copies a `Hermitian`/`Symmetric` through `eigencopy_oftype`. Julia
+# 1.12+ copies only the stored triangle there, with `copytrito!` into
+# `similar(parent, S, size)` (which re-blocks a `DArray` to `auto_blocks`);
+# 1.10 and 1.11 copy the whole wrapper element by element. Copy the stored
+# triangle tile by tile on every version, keeping the parent's blocking.
+@static if isdefined(LinearAlgebra, :eigencopy_oftype)
+    for W in (:Hermitian, :Symmetric)
+        @eval LinearAlgebra.eigencopy_oftype(A::LinearAlgebra.$W{<:Any,<:DMatrix}, ::Type{S}) where {S} =
+            LinearAlgebra.$W(_copytrito!(similar(parent(A), S), parent(A), A.uplo), Symbol(A.uplo))
+    end
+end
+function _copytrito!(B::DMatrix, A::DMatrix, uplo::AbstractChar)
+    LinearAlgebra.BLAS.chkuplo(uplo)
+    size(B) == size(A) ||
+        throw(DimensionMismatch("B has size $(size(B)), A has size $(size(A))"))
+    # Different blocking: bring `A` to `B`'s, so tiles line up.
+    if B.partitioning != A.partitioning
         A = repartition(A, B.partitioning)
     end
     Bsd = B.subdomains
