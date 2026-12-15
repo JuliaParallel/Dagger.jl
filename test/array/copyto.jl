@@ -60,3 +60,14 @@ end
         @test collect(A) == reference
     end
 end
+
+@testset "darray_copyto! with region=false needs a Datadeps region" begin
+    # Outside a region nothing would order or await the copy tasks.
+    A = distribute(rand(10, 10), Blocks(5, 5))
+    B = zeros(Blocks(4, 4), 10, 10)
+    @test_throws ArgumentError Dagger.darray_copyto!(B, A; region=false)
+    Dagger.spawn_datadeps() do
+        Dagger.darray_copyto!(B, A; region=false)
+    end
+    @test collect(B) == collect(A)
+end

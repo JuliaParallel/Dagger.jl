@@ -99,8 +99,12 @@ to_range(x) = throw(ArgumentError("Cannot convert $(typeof(x)) to UnitRange"))
 
 # `region=false` spawns the copy tasks into the caller's Datadeps region instead
 # of opening (and waiting for) one of its own, so a caller copying several
-# sources into one destination lets those copies overlap.
+# sources into one destination lets those copies overlap. It is an error
+# outside a region: nothing would order or wait for the copies.
 function darray_copyto!(B::DArray{TB,NB}, A::DArray{TA,NA}, Binds=parentindices(B), Ainds=parentindices(A); region::Bool=true) where {TB,NB,TA,NA}
+    if !region && !(get_options(:task_queue, nothing) isa DataDepsTaskQueue)
+        throw(ArgumentError("darray_copyto!(...; region=false) must be called inside `spawn_datadeps`"))
+    end
     Nmax = max(NA, NB)
 
     pad1(x, i) = length(x) < i ? 1 : x[i]
