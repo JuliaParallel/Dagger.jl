@@ -65,6 +65,10 @@ _to_cu_sparse(x::CuSparseMatrixCSC) = x
 _to_cu_sparse(x::CuSparseMatrixCSR) = CuSparseMatrixCSC(x)
 _to_cu_sparse(x::CuSparseVector) = x
 _to_cu_sparse(x::Dagger.DeviceSparseMatrixCSC) = CuSparseMatrixCSC(SparseMatrixCSC(x))
+# A `DSparseArray`'s storage is not always sparse: a mixed sparse/dense tile
+# product written into a sparse-tiled output stores its dense result (see
+# `generic_tile_matmatmul!`). Such storage moves as a dense array.
+_to_cu_sparse(x::Array) = CuArray(x)
 _to_cu_dsparse(x::Dagger.DSparseArray) = Dagger.DSparseArray(_to_cu_sparse(x.mat))
 
 _to_host_sparse(x::CuSparseMatrixCSC) = SparseMatrixCSC(x)
@@ -72,6 +76,8 @@ _to_host_sparse(x::CuSparseMatrixCSR) = SparseMatrixCSC(CuSparseMatrixCSC(x))
 _to_host_sparse(x::CuSparseVector) = SparseVector(x)
 _to_host_sparse(x::SparseMatrixCSC) = x
 _to_host_sparse(x::SparseVector) = x
+_to_host_sparse(x::CuArray) = Array(x)
+_to_host_sparse(x::Array) = x
 _to_host_dsparse(x::Dagger.DSparseArray) = Dagger.DSparseArray(_to_host_sparse(x.mat))
 
 _to_csc(A::CuSparseMatrixCSC) = A

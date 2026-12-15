@@ -66,6 +66,10 @@ _to_roc_sparse(x::ROCSparseMatrixCSC) = x
 _to_roc_sparse(x::ROCSparseMatrixCSR) = ROCSparseMatrixCSC(x)
 _to_roc_sparse(x::ROCSparseVector) = x
 _to_roc_sparse(x::Dagger.DeviceSparseMatrixCSC) = ROCSparseMatrixCSC(SparseMatrixCSC(x))
+# A `DSparseArray`'s storage is not always sparse: a mixed sparse/dense tile
+# product written into a sparse-tiled output stores its dense result (see
+# `generic_tile_matmatmul!`). Such storage moves as a dense array.
+_to_roc_sparse(x::Array) = ROCArray(x)
 _to_roc_dsparse(x::Dagger.DSparseArray) = Dagger.DSparseArray(_to_roc_sparse(x.mat))
 
 _to_host_sparse(x::ROCSparseMatrixCSC) = SparseMatrixCSC(x)
@@ -73,6 +77,8 @@ _to_host_sparse(x::ROCSparseMatrixCSR) = SparseMatrixCSC(ROCSparseMatrixCSC(x))
 _to_host_sparse(x::ROCSparseVector) = SparseVector(x)
 _to_host_sparse(x::SparseMatrixCSC) = x
 _to_host_sparse(x::SparseVector) = x
+_to_host_sparse(x::ROCArray) = Array(x)
+_to_host_sparse(x::Array) = x
 _to_host_dsparse(x::Dagger.DSparseArray) = Dagger.DSparseArray(_to_host_sparse(x.mat))
 
 _to_csc(A::ROCSparseMatrixCSC) = A
