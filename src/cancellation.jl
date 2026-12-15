@@ -241,6 +241,13 @@ it.
 - `halt_sch`: If `true`, the scheduler will be halted after the task is cancelled (it will restart automatically upon the next `@spawn`/`spawn` call).
 - `warn`: If `true` (the default), log a warning saying what was cancelled, and that the scheduler was halted (with `halt_sch`, which halts it even when there was nothing to cancel). Nothing is logged when there was nothing to cancel and the scheduler was not halted.
 
+`cancel!` returns once the cancellation has been requested, not once the task
+has stopped. Before asking a worker about a task, it waits for the tasks already
+sent to that worker to arrive there: a worker that does not take them (one busy
+in a loop that never yields) delays the call for up to
+`Dagger.CANCEL_ADMIT_TIMEOUT[]` seconds (30 by default), after which the task is
+cancelled from the scheduler alone.
+
 As an example, the following code will cancel task `t` before it finishes
 executing:
 
@@ -469,6 +476,24 @@ function _wait_fires_admitted!(not_admitted::Vector{Int}, epochs::Vector,
     return
 end
 
+# Removes from `by_worker`'s lists the tasks whose cancellation is now pending
+function _drop_cancel_pending!(state, by_worker::Dict{Int,Vector{Int}})
+    lock(state.thunk_dict) do d
+        for ids in values(by_worker)
+            i = 1
+            while i <= length(ids)
+                t = _cancel_lookup(d, ids[i])
+                if t !== nothing && t.cancel_pending
+                    deleteat!(ids, i)
+                else
+                    i += 1
+                end
+            end
+        end
+    end
+    return
+end
+
 # Returns whether any task was cancelled (by any of the passes below), so that
 # `cancel!` reports only what it actually did.
 #
@@ -618,6 +643,10 @@ function _cancel!(state, targets::Union{Nothing,Tuple{Int},AbstractVector{Int}},
             finally
                 lock(state.lock)
             end
+            # Another cancellation may have cancelled some of these tasks
+            # meanwhile; it reported them, so this one must not (a forced one
+            # still goes on, to interrupt them)
+            force || _drop_cancel_pending!(state, by_worker)
         end
     end
     handled = Pair{Int,Int}[]
@@ -733,7 +762,10 @@ function _cancel!(state, targets::Union{Nothing,Tuple{Int},AbstractVector{Int}},
 
             # Wait for the scheduler to halt
             @dagdebug nothing :cancel "Waiting for scheduler to halt"
-            while Sch.EAGER_INIT[]
+            # (Until this scheduler's state is unpublished, which happens as
+            # `EAGER_INIT` is cleared; not until `EAGER_INIT` is clear, which a
+            # scheduler started meanwhile by another `spawn` sets again)
+            while Sch.EAGER_STATE[] === state
                 sleep(0.1)
             end
             @dagdebug nothing :cancel "Scheduler halted"

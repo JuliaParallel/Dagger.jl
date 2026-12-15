@@ -181,6 +181,11 @@ own (on a GPU, the one running its host code), to which the interrupt is
 passed on, and the Dagger task waits for that task to finish. Device work the
 function already submitted runs to completion.
 
+`Dagger.cancel!` returns once the cancellation is requested. It first waits
+for the tasks already sent to the affected workers to arrive there; a worker
+too busy to take them (one in a loop that never yields) can delay the call for
+up to `Dagger.CANCEL_ADMIT_TIMEOUT[]` seconds (30 by default).
+
 To cancel many tasks, such as every task of a large job, pass them all to
 `Dagger.cancel!` at once, as a vector. This takes the same keyword arguments,
 and cancels them all in one request to the scheduler, rather than one request
