@@ -67,7 +67,9 @@ Both have a `trials` limit, a `seconds` budget checked between trials,
 `samples` timed invocations per trial, and `warmup` untimed invocations per
 configuration. Compilation warmups matter when comparing different layouts.
 Grid search stops when the known grid is exhausted; its size grows quickly
-with the number of allocations. Random search is the default.
+with the number of allocations. Random search is the default. See
+[Search strategies](@ref autotune-search-strategies) for the strategies and
+how to write one.
 
 Decisions are traced by sampling the Julia call stack at each allocation or
 `Dagger.autotune_decide` call. Identical paths in loops share a decision. An allocation
@@ -122,6 +124,81 @@ finish. Training waits for such tasks, outside the timer, before it runs
 teardown and the next evaluation, so a cut-off trial's leftover work does not
 compete with later measurements. A task that never finishes therefore stalls
 training (a warning is logged after a minute).
+
+## [Search strategies](@id autotune-search-strategies)
+
+A session's search is split in two. A fixed *driver* runs the trials: trial 1
+always measures the default configuration, and the driver also owns warmups
+and samples, the per-evaluation deadline, the `trials` and `seconds` budgets
+(including the time reserved for confirmation), the adoption rule below, and,
+under MPI, the agreement between ranks. A *strategy* only chooses what to
+measure next. It never decides whether to adopt anything, so no strategy can
+weaken the adoption rule.
+
+`strategy` accepts a name or a strategy object:
+
+- `:random`, `Dagger.RandomSearch(; replace=true)`: each trial draws every
+  decision uniformly from `rng`, as the benchmark reaches it.
+- `:grid`, `Dagger.GridSearch(; order=:lexicographic)`: every combination of
+  the decisions discovered so far, once each, varying the first discovered
+  decision fastest. Decisions discovered during a trial take their default
+  until the grid covers them.
+
+Strategy objects can be passed to `Dagger.autotune` and
+`Dagger.autotune_configure!`; the `autotune_config` preference accepts the
+names only.
+
+### Writing a strategy
+
+A strategy is a subtype of `Dagger.AutotuneStrategy` that implements an
+ask/tell protocol. None of these names are exported; qualify them with
+`Dagger.`:
+
+- `autotune_strategy_state(s, config)`: a new mutable state for one session
+  (default `nothing`), so that the strategy object itself stays immutable.
+- `autotune_propose(s, state, ctx, rng)`: the next configuration to measure,
+  as an `AutotuneProposal(plan, samples=0)`, or `nothing` to stop exploring.
+  `plan` holds one candidate index per decision site, by the site's position
+  in `ctx.space.sites` (sites are numbered in the order the benchmark first
+  reached them); `0`, or a plan shorter than the number of sites, leaves a
+  site to `autotune_new_site`. `samples` overrides the session's number of
+  timed samples (`0` keeps it).
+- `autotune_new_site(s, state, ordinal, n, rng)`: the candidate (in `1:n`) for
+  a site the proposal left open, typically one discovered during the trial
+  (default `1`, the default candidate). It runs inside the timed evaluation,
+  so it must be cheap and must not allocate.
+- `autotune_observe!(s, state, ctx, trial)`: record a finished trial. It is
+  called after every trial, the default configuration's included.
+- `autotune_finalist(s, state, ctx)`: the trial (an index into `ctx.history`)
+  to consider for adoption, or `0` for none (default: the first trial with
+  the least cost).
+- `autotune_strategy_id(s)`: a description of the strategy and its
+  parameters (default `repr(s)`), reported as `result.strategy`.
+
+`ctx` is an `AutotuneSearchContext`: `ctx.space` (the sites, their candidate
+counts, their shapes for multi-dimensional `Dagger.autotune_decide` choices, and
+their kinds), `ctx.history` (an `AutotuneTrial` per trial so far, with its
+`plan`, the `observed` candidate of every site it reached, its `samples` and
+their median `cost`, `Inf` if the configuration was rejected), the trials and
+seconds left, the session clock, and the default configuration's cost.
+`ctx.history` is read-only. A site can be conditional on other choices, so
+the same configuration can be reached by different plans: a plan that names
+the same candidate as an earlier trial at every site that trial reached is
+that trial's configuration. Measuring a configuration again skips its warmups.
+
+Under MPI, every rank runs the strategy itself, and every rank must make the
+same proposals, or the session fails with `Dagger.AutotuneRankError`. The
+inputs are the same on every rank: `rng` is seeded from rank 0, sites are
+discovered in the same order, costs are the slowest rank's, and the clock is
+rank 0's. A strategy stays in step if it reads nothing else:
+
+- no `time_ns()` or other clocks: use `ctx.clock`;
+- no global random number generator: use `rng`;
+- no rank-local facts, files or other I/O;
+- no iteration over a `Dict` or `Set` whose order could differ (iterate over
+  the vectors in `ctx`);
+- decisions from integer arithmetic and exact comparisons of the costs given
+  (a statistic computed the same way from the same costs is fine).
 
 ## Adopting a result
 
@@ -341,4 +418,22 @@ Dagger.autotune_save!
 Dagger.AutotuneFailure
 Dagger.AutotuneRankError
 Dagger.AutotuneResult
+```
+
+### Search strategies
+
+```@docs
+Dagger.AutotuneStrategy
+Dagger.RandomSearch
+Dagger.GridSearch
+Dagger.AutotuneSpace
+Dagger.AutotuneTrial
+Dagger.AutotuneSearchContext
+Dagger.AutotuneProposal
+Dagger.autotune_strategy_state
+Dagger.autotune_propose
+Dagger.autotune_new_site
+Dagger.autotune_observe!
+Dagger.autotune_finalist
+Dagger.autotune_strategy_id
 ```

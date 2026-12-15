@@ -706,6 +706,8 @@ end
             @test Dagger._autotune_config(config; confirm_samples=0, confirm_max_samples=0).confirm_samples == 0
         end
 
+        include("autotune_strategies.jl")
+
         @testset "Block candidate bounds" begin
             config = Dagger._autotune_config(Dagger.AUTOTUNE_CONFIG[])
             @test config.max_tiles_per_proc == 64 && config.min_tile_elements == 16384
@@ -1119,7 +1121,7 @@ end
                 elseif mode == "config"
                     # Valid entries apply despite an invalid one.
                     config = Dagger.AUTOTUNE_CONFIG[]
-                    @assert config.strategy === :grid
+                    @assert config.strategy isa Dagger.GridSearch
                     @assert config.assignments == [:arbitrary, :cyclicrow]
                     @assert config.trials > 0
                 end
@@ -1264,7 +1266,7 @@ end
                 Dagger._autotune_load_config!(Dict("strategy" => "grid", "trials" => 7,
                     "assignments" => ["arbitrary", "blockrow"]))
                 config = Dagger.AUTOTUNE_CONFIG[]
-                @test config.strategy === :grid
+                @test config.strategy isa Dagger.GridSearch
                 @test config.assignments == [:arbitrary, :blockrow]
                 @test config.trials == 7
                 # Invalid entries are skipped with a warning; valid ones apply.
@@ -1282,7 +1284,7 @@ end
             end
         end
         Dagger.autotune_configure!(strategy=:grid, trials=2)
-        @test Dagger.AUTOTUNE_CONFIG[].strategy === :grid
+        @test Dagger.AUTOTUNE_CONFIG[].strategy isa Dagger.GridSearch
         @test Dagger.AUTOTUNE_CONFIG[].trials == 2
     finally
         empty!(Dagger.AUTOTUNE_CHOICES)

@@ -72,8 +72,18 @@ end
 AutotuneBlockCache() = AutotuneBlockCache(ReentrantLock(), Dict{Tuple{Int,Tuple{Vararg{Int}}},Vector}())
 const AUTOTUNE_MAX_BLOCK_LISTS = 256
 
+"""
+    Dagger.AutotuneStrategy
+
+Supertype of `Dagger.autotune` search strategies: see `Dagger.RandomSearch`,
+`Dagger.GridSearch`, and "Search strategies" in the manual for the protocol
+(`Dagger.autotune_propose` and friends, in src/autotune/strategies.jl).
+"""
+abstract type AutotuneStrategy end
+
 struct AutotuneConfig
-    strategy::Symbol
+    # Read only while training, so an abstract field costs nothing in replay.
+    strategy::AutotuneStrategy
     trials::Int
     samples::Int
     warmup::Int
@@ -93,7 +103,8 @@ struct AutotuneConfig
     compile_allowance::Float64
     block_cache::AutotuneBlockCache
 end
-const AUTOTUNE_CONFIG = Ref(AutotuneConfig(:random, 32, 3, 1, Inf,
+include("autotune/strategies.jl")
+const AUTOTUNE_CONFIG = Ref(AutotuneConfig(RandomSearch(), 32, 3, 1, Inf,
     Vector{Int}[], [0.5, 1.0, 2.0],
     [:arbitrary, :cyclicrow, :cycliccol, :blockrow, :blockcol], 0.05, 5, 30, 0.95, 64, 16384,
     10.0, 10.0, AutotuneBlockCache()))
@@ -101,9 +112,11 @@ const AUTOTUNE_ENABLED = Threads.Atomic{Bool}(false)
 const AUTOTUNE_SESSIONS = Threads.Atomic{Int}(0)
 const AUTOTUNE_LOCK = ReentrantLock()
 
+# A built-in decision's value, recorded with its choice: replayed by value.
+const AutotuneValue = Union{Nothing,Symbol,Tuple{Vararg{Int}}}
 struct AutotuneChoice
     index::Int
-    value::Union{Nothing,Symbol,Tuple{Vararg{Int}}}
+    value::AutotuneValue
     cost::Float64
     files::Dict{String,String}
 end
@@ -156,7 +169,7 @@ mutable struct AutotuneSession
     counts::Dict{String,Int}
     plan::Dict{String,Int}
     observed::Dict{String,Int}
-    values::Dict{String,Union{Nothing,Symbol,Tuple{Vararg{Int}}}}
+    values::Dict{String,AutotuneValue}
     files::Dict{String,String}
     lock::ReentrantLock
     # SPMD (uniform) sessions: every rank runs the same search, and each
@@ -184,11 +197,30 @@ mutable struct AutotuneSession
     # until measured). See `_autotune_collective_wait`.
     wait_factor::Float64
     default_total::Float64
+    # The search (see autotune/strategies.jl): the strategy's state, each
+    # site's ordinal (its index in `sites`), kind and shape, every trial so
+    # far, and the number of evaluations run.
+    strategy_state::Any
+    ordinals::Dict{String,Int}
+    kinds::Vector{Symbol}
+    shapes::Vector{Dims}
+    history::Vector{AutotuneTrial}
+    evaluations::Int
+    # A simulated session (`_autotune_simulate`): its evaluations advance
+    # `clock` instead of taking real time.
+    virtual::Bool
 end
 AutotuneSession(root, rootfile, config, rng, explore, sites, counts, plan, observed, values, files, lock) =
     AutotuneSession(root, rootfile, config, rng, explore, sites, counts, plan, observed, values,
         files, lock, false, current_acceleration(), false, time_ns(), 0, 0.0, 0.0, 0, UInt64(0), "",
         AUTOTUNE_MPI_WAIT_FACTOR, NaN)
+AutotuneSession(root, rootfile, config, rng, explore, sites, counts, plan, observed, values,
+        files, lock, uniform, accel, abort, started, seq, clock, total, decisions, digest,
+        divergence, wait_factor, default_total) =
+    AutotuneSession(root, rootfile, config, rng, explore, sites, counts, plan, observed, values,
+        files, lock, uniform, accel, abort, started, seq, clock, total, decisions, digest,
+        divergence, wait_factor, default_total, nothing, Dict{String,Int}(), Symbol[], Dims[],
+        AutotuneTrial[], 0, false)
 # The default `mpi_wait_factor`: twice the default `deadline_factor`. Under MPI
 # a configuration past its deadline still runs to completion (there is no
 # cancellation), and its peers wait for it in the outcome collective; this
@@ -305,7 +337,24 @@ function _autotune_config(base::AutotuneConfig; strategy=base.strategy,
         confirm_max_samples=base.confirm_max_samples, confirm_confidence=base.confirm_confidence,
         max_tiles_per_proc=base.max_tiles_per_proc, min_tile_elements=base.min_tile_elements,
         deadline_factor=base.deadline_factor, compile_allowance=base.compile_allowance)
-    strategy in (:grid, :random) || throw(ArgumentError("strategy must be :grid or :random"))
+    sizes = Vector{Int}[collect(Int, s) for s in block_sizes]
+    scales = Float64[block_scales...]
+    assigns = Symbol[assignments...]
+    return _autotune_make_config(_autotune_strategy(strategy), trials, samples, warmup,
+        seconds, sizes, scales, assigns, margin, confirm_samples, confirm_max_samples,
+        confirm_confidence, max_tiles_per_proc, min_tile_elements, deadline_factor,
+        compile_allowance)
+end
+# Validate and build a configuration. Positional, and not specialized on the
+# strategy's type: the `autotune_config` preference is applied in `__init__`
+# through this one call, which the precompile workload compiles, whatever
+# strategy the preference names (a keyword call would compile again for each
+# strategy type).
+function _autotune_make_config(@nospecialize(strategy::AutotuneStrategy), trials, samples,
+        warmup, seconds, sizes::Vector{Vector{Int}}, scales::Vector{Float64},
+        assigns::Vector{Symbol}, margin, confirm_samples, confirm_max_samples,
+        confirm_confidence, max_tiles_per_proc, min_tile_elements, deadline_factor,
+        compile_allowance)
     trials > 0 || throw(ArgumentError("trials must be positive"))
     samples > 0 || throw(ArgumentError("samples must be positive"))
     warmup >= 0 || throw(ArgumentError("warmup must be nonnegative"))
@@ -326,11 +375,8 @@ function _autotune_config(base::AutotuneConfig; strategy=base.strategy,
     min_tile_elements >= 0 || throw(ArgumentError("min_tile_elements must be nonnegative"))
     deadline_factor > 0 || throw(ArgumentError("deadline_factor must be positive (Inf disables it)"))
     compile_allowance >= 0 || throw(ArgumentError("compile_allowance must be nonnegative"))
-    sizes = Vector{Int}[collect(Int, s) for s in block_sizes]
     all(s -> all(>(0), s), sizes) || throw(ArgumentError("block sizes must be positive"))
-    scales = Float64[block_scales...]
     all(s -> isfinite(s) && s > 0, scales) || throw(ArgumentError("block scales must be finite and positive"))
-    assigns = Symbol[assignments...]
     !isempty(assigns) && first(assigns) == :arbitrary ||
         throw(ArgumentError("assignments must start with :arbitrary (the fallback)"))
     all(a -> a in (:arbitrary, :cyclicrow, :cycliccol, :blockrow, :blockcol), assigns) ||
@@ -797,13 +843,22 @@ end
 
 function _autotune_session_choice!(session, site, files, choices, kind)
     return lock(session.lock) do
-        if !haskey(session.counts, site)
+        ordinal = get(session.ordinals, site, 0)
+        if ordinal == 0
             session.counts[site] = length(choices)
             push!(session.sites, site)
+            push!(session.kinds, kind)
+            push!(session.shapes, choices isa AbstractArray ? size(choices) : (length(choices),))
+            ordinal = length(session.sites)
+            session.ordinals[site] = ordinal
         end
         merge!(session.files, files)
-        i = get!(session.plan, site) do
-            session.config.strategy == :random && session.explore ? rand(session.rng, 1:length(choices)) : 1
+        i = get(session.plan, site, 0)
+        if i == 0
+            # Left open by the proposal (typically a site this trial
+            # discovered): the strategy picks, while exploring.
+            i = session.explore ? _autotune_new_site(session, ordinal, length(choices)) : 1
+            session.plan[site] = i
         end
         session.observed[site] = i
         session.values[site] = kind === :user ? nothing : choices[firstindex(choices) + i - 1]
@@ -961,6 +1016,10 @@ Measurements from `Dagger.autotune`, in seconds:
   for the default and best configurations, or `NaN` when it did not run.
 - `confirm_samples`: the number of default/best pairs the confirmation round
   evaluated (0 when it did not run).
+- `strategy`: the search strategy and its parameters
+  (`Dagger.autotune_strategy_id`).
+- `evaluations`: the number of times the benchmark ran, warmups and the
+  confirmation round included.
 """
 struct AutotuneResult
     costs::Vector{Float64}
@@ -971,6 +1030,8 @@ struct AutotuneResult
     confirm_default_cost::Float64
     confirm_best_cost::Float64
     confirm_samples::Int
+    strategy::String
+    evaluations::Int
 end
 
 # Whether `cost` beats `baseline` by the adoption margin. A rejected baseline
@@ -1117,17 +1178,17 @@ function _autotune_confirm_round(next_pair, clock, config)
 end
 
 # Each plan is forced completely; sites the plan does not name take their
-# default.
-function _autotune_confirm!(session, f, args, setup, teardown, winner, deadline)
+# default. `evaluate(deadline)` runs one evaluation (see `_autotune_train!`).
+function _autotune_confirm!(session, evaluate, winner, deadline)
     session.explore = false
     next_pair = function ()
         empty!(session.plan)
         empty!(session.observed)
-        d = _autotune_evaluate(session, f, args, setup, teardown)
+        d = _autotune_evaluate!(session, evaluate, Inf)
         empty!(session.plan)
         merge!(session.plan, winner)
         empty!(session.observed)
-        w = _autotune_evaluate(session, f, args, setup, teardown, deadline)
+        w = _autotune_evaluate!(session, evaluate, deadline)
         return d, w
     end
     return _autotune_confirm_round(next_pair, () -> _autotune_clock(session), session.config)
@@ -1534,28 +1595,6 @@ function _autotune_verdict(gathered, deadline, clock, divergence)
     return (:ok, cost > deadline ? Inf : cost, total, clock, "")
 end
 
-function _autotune_next_grid!(session, visited)
-    empty!(session.plan)
-    for site in session.sites
-        session.plan[site] = 1
-    end
-    while true
-        signature = Tuple(session.plan[site] for site in session.sites)
-        signature in visited || return true
-        carry = true
-        for site in session.sites
-            i = session.plan[site] + 1
-            if i <= session.counts[site]
-                session.plan[site] = i
-                carry = false
-                break
-            end
-            session.plan[site] = 1
-        end
-        carry && return false
-    end
-end
-
 # The smallest per-evaluation time spent outside the timer so far, from the
 # last evaluation's wall time (`session.total`: under SPMD, the slowest rank's,
 # so that every rank computes the same value). The minimum excludes
@@ -1565,7 +1604,7 @@ _autotune_overhead(overhead, total, measurement) = isfinite(measurement) ?
 
 # Seconds since the session started, as every rank agrees (rank 0's clock at
 # the last outcome) under SPMD; the local clock otherwise.
-_autotune_clock(session) = session.uniform ? session.clock :
+_autotune_clock(session) = session.uniform || session.virtual ? session.clock :
     Float64(time_ns() - session.started) / 1e9
 
 # Exploration time to hold back so that the confirmation round fits in a finite
@@ -1580,36 +1619,114 @@ function _autotune_confirm_reserve(config, default_cost, best_cost, overhead)
     return config.confirm_samples * (default_cost + winner + extra)
 end
 
+# One evaluation of the benchmark, counted.
+_autotune_evaluate!(session, evaluate, deadline::Float64) =
+    (session.evaluations += 1; evaluate(deadline)::Float64)
+
+# What the strategy sees before proposing a trial or after observing one. Every
+# input is rank-uniform under SPMD (discovery order, the agreed clock, costs
+# from the collective outcomes), so replicated strategies stay in step.
+function _autotune_search_context(session, trials_left::Int, reserve::Float64)
+    config = session.config
+    space = AutotuneSpace(copy(session.sites), Int[session.counts[s] for s in session.sites],
+        copy(session.shapes), copy(session.kinds))
+    clock = _autotune_clock(session)
+    seconds_left = isfinite(config.seconds) ? max(0.0, config.seconds - clock - reserve) : Inf
+    history = session.history
+    default_cost = isempty(history) ? Inf : history[1].cost
+    return AutotuneSearchContext(space, history, trials_left, seconds_left, clock,
+        default_cost, _autotune_deadline(config, default_cost), config)
+end
+
+# The site's candidate when the proposal left it open.
+function _autotune_new_site(session, ordinal::Int, n::Int)
+    i = autotune_new_site(session.config.strategy, session.strategy_state, ordinal, n,
+        session.rng)::Int
+    1 <= i <= n || throw(ArgumentError("autotune_new_site returned $i for a site with $n candidates"))
+    return i
+end
+
+function _autotune_next_proposal(session, ctx::AutotuneSearchContext)
+    prop = autotune_propose(session.config.strategy, session.strategy_state, ctx, session.rng)
+    prop === nothing && return nothing
+    prop isa AutotuneProposal ||
+        throw(ArgumentError("autotune_propose must return an AutotuneProposal or nothing, got $(typeof(prop))"))
+    return prop
+end
+
+# Write a proposal into the session's plan, after checking it.
+function _autotune_apply_proposal!(session, prop::AutotuneProposal)
+    plan = prop.plan
+    length(plan) <= length(session.sites) ||
+        throw(ArgumentError("autotune_propose named $(length(plan)) sites, but only $(length(session.sites)) are known"))
+    prop.samples >= 0 || throw(ArgumentError("autotune_propose asked for $(prop.samples) samples"))
+    for (o, i) in enumerate(plan)
+        n = session.counts[session.sites[o]]
+        0 <= i <= n || throw(ArgumentError("autotune_propose chose candidate $i of $n at site $o"))
+    end
+    empty!(session.plan)
+    for (o, i) in enumerate(plan)
+        i == 0 || (session.plan[session.sites[o]] = i)
+    end
+    return
+end
+
+# A session dictionary by ordinal (`0` where absent).
+function _autotune_by_ordinal(session, d::Dict{String,Int})
+    v = zeros(Int, length(session.sites))
+    for (site, i) in d
+        v[session.ordinals[site]] = i
+    end
+    return v
+end
+
 # The exploration trials, in a function of their own rather than in the
-# closure `autotune` passes to `with`: `autotune` also assigns these results,
-# and a closure capturing a reassigned local boxes it (`Core.Box`), making
-# every use of it dynamically typed.
+# closure `_autotune_train!` passes to `with`: `_autotune_train!` also assigns
+# these results, and a closure capturing a reassigned local boxes it
+# (`Core.Box`), making every use of it dynamically typed.
+#
+# `evaluate(deadline)` runs the benchmark once and returns its cost (`Inf`
+# when rejected): `_autotune_evaluate` in `autotune`, a cost model in
+# `_autotune_simulate`. The strategy (`config.strategy`) proposes each trial
+# after the first, which always measures the default configuration.
 #
 # Under SPMD every branch here reads only values all ranks agree on (costs from
 # the collective outcome, `_autotune_clock`, `session.total`), so every rank
 # runs the same trials in the same order.
-function _autotune_explore(session, f, args, setup, teardown)
+function _autotune_explore(session, evaluate)
     config = session.config
-    costs = Float64[]
-    best = Dict{String,Int}()
-    best_values = copy(session.values)
+    strategy = config.strategy
+    session.strategy_state = autotune_strategy_state(strategy, config)
+    history = session.history
+    # The values each trial chose at the sites it reached, for the finalist.
+    trial_values = Dict{String,AutotuneValue}[]
+    # The best cost so far, for the confirmation reserve.
     best_cost = Inf
-    visited = Set{Tuple{Vararg{Int}}}()
     # The default configuration's first evaluation, which compiled it.
     default_first = Inf
     # Time an evaluation spends outside the timer (setup, teardown, waiting).
     overhead = Inf
     for trial in 1:config.trials
+        reserve = 0.0
         if trial > 1 && isfinite(config.seconds)
-            reserve = _autotune_confirm_reserve(config, costs[1], best_cost, overhead)
+            reserve = _autotune_confirm_reserve(config, history[1].cost, best_cost, overhead)
             _autotune_clock(session) + reserve >= config.seconds && break
         end
         empty!(session.observed)
         session.explore = trial > 1
-        if config.strategy == :grid
-            _autotune_next_grid!(session, visited) || break
-        else
+        samples = config.samples
+        # Whether this trial measures a configuration an earlier trial
+        # already evaluated (and compiled): then without warmup.
+        repeat = false
+        if trial == 1
             empty!(session.plan)
+        else
+            ctx = _autotune_search_context(session, config.trials - trial + 1, reserve)
+            prop = _autotune_next_proposal(session, ctx)
+            prop === nothing && break
+            _autotune_apply_proposal!(session, prop)
+            prop.samples > 0 && (samples = prop.samples)
+            repeat = _autotune_plan_evaluated(prop.plan, history)
         end
         # Trial 1 measures the default configuration, without a
         # deadline. Later evaluations are cut off at `deadline_factor`
@@ -1617,15 +1734,15 @@ function _autotune_explore(session, f, args, setup, teardown)
         # compiles it, so it is held to the default's first evaluation
         # (which compiled the default, unless the application had
         # already run) and is always allowed `compile_allowance`.
-        default_cost = trial == 1 ? Inf : costs[1]
+        default_cost = trial == 1 ? Inf : history[1].cost
         deadline = _autotune_deadline(config, default_cost)
-        first_deadline = max(config.compile_allowance,
+        first_deadline = repeat ? deadline : max(config.compile_allowance,
             _autotune_deadline(config, max(default_first, default_cost)))
         evaluations = 0
         # Discover new sites and compile each configuration untimed.
         rejected = false
-        for _ in 1:config.warmup
-            measurement = _autotune_evaluate(session, f, args, setup, teardown,
+        for _ in 1:(repeat ? 0 : config.warmup)
+            measurement = _autotune_evaluate!(session, evaluate,
                 evaluations == 0 ? first_deadline : deadline)
             trial == 1 && (overhead = _autotune_overhead(overhead, session.total, measurement))
             trial == 1 && evaluations == 0 && (default_first = measurement)
@@ -1637,8 +1754,8 @@ function _autotune_explore(session, f, args, setup, teardown)
         end
         measurements = Float64[]
         if !rejected
-            for _ in 1:config.samples
-                measurement = _autotune_evaluate(session, f, args, setup, teardown,
+            for _ in 1:samples
+                measurement = _autotune_evaluate!(session, evaluate,
                     evaluations == 0 ? first_deadline : deadline)
                 trial == 1 && (overhead = _autotune_overhead(overhead, session.total, measurement))
                 trial == 1 && evaluations == 0 && (default_first = measurement)
@@ -1651,20 +1768,24 @@ function _autotune_explore(session, f, args, setup, teardown)
             end
         end
         cost = rejected ? Inf : Statistics.median(measurements)
-        push!(costs, cost)
-        # An inactive branch still consumed this proposed combination.
-        # Recording only observed sites would retry that combination
-        # forever and starve the branch which introduces another axis.
-        if config.strategy == :grid
-            push!(visited, Tuple(session.plan[site] for site in session.sites))
-        end
-        if cost < best_cost
-            best_cost = cost
-            best = copy(session.observed)
-            best_values = copy(session.values)
-        end
+        best_cost = min(best_cost, cost)
+        record = AutotuneTrial(_autotune_by_ordinal(session, session.plan),
+            _autotune_by_ordinal(session, session.observed), measurements, cost, !repeat)
+        push!(history, record)
+        push!(trial_values, Dict{String,AutotuneValue}(site => session.values[site]
+            for site in keys(session.observed)))
+        ctx = _autotune_search_context(session, config.trials - trial, 0.0)
+        autotune_observe!(strategy, session.strategy_state, ctx, record)
     end
-    return costs, best, best_values, best_cost
+    costs = Float64[t.cost for t in history]
+    ctx = _autotune_search_context(session, 0, 0.0)
+    finalist = autotune_finalist(strategy, session.strategy_state, ctx)::Int
+    0 <= finalist <= length(history) ||
+        throw(ArgumentError("autotune_finalist returned $finalist for $(length(history)) trials"))
+    finalist == 0 && return costs, Dict{String,Int}(), Dict{String,AutotuneValue}(), Inf
+    observed = history[finalist].observed
+    best = Dict{String,Int}(session.sites[o] => i for (o, i) in enumerate(observed) if i != 0)
+    return costs, best, trial_values[finalist], history[finalist].cost
 end
 
 # Start an SPMD session (every rank calls `autotune` at the same point). Each
@@ -1681,7 +1802,7 @@ function _autotune_start_uniform!(session, f, args)
     root = session.root
     root_id = string(@lock(AUTOTUNE_LOCK, _autotune_portable_name(session.rootfile)), ':',
         root.name, ':', root.line)
-    config_id = repr((config.strategy, config.trials, config.samples, config.warmup,
+    config_id = repr((autotune_strategy_id(config.strategy), config.trials, config.samples, config.warmup,
         config.seconds, config.block_sizes, config.block_scales, config.assignments,
         config.margin, config.confirm_samples, config.confirm_max_samples,
         config.confirm_confidence, config.max_tiles_per_proc,
@@ -1722,9 +1843,11 @@ Submitted Dagger tasks are awaited before timing ends. Other asynchronous work
 must be synchronized by `f`.
 
 Keywords:
-- `strategy=:random` (`:grid` also supported), `trials=32`, `samples=3`, and
-  `warmup=1` untimed evaluations per configuration. A trial's cost is the median
-  of its samples.
+- `strategy=:random`: how to explore. `:random` or `:grid`, or a strategy
+  object such as `Dagger.GridSearch(order=:lexicographic)` (see "Search
+  strategies" in the manual).
+- `trials=32`, `samples=3`, and `warmup=1` untimed evaluations per
+  configuration. A trial's cost is the median of its samples.
 - `seconds=Inf`: a time budget, checked between trials. It includes the
   confirmation round, below.
 - `rng=copy(Random.default_rng())`: a private copy, so `Random.seed!` makes
@@ -1835,72 +1958,90 @@ function autotune(f, args...; setup=nothing, teardown=nothing,
         isabspath(rootfile) || startswith(rootfile, "./") || (rootfile = "./" * rootfile)
     end
     session = AutotuneSession(root, rootfile, config, rng, false, String[], Dict{String,Int}(),
-        Dict{String,Int}(), Dict{String,Int}(),
-        Dict{String,Union{Nothing,Symbol,Tuple{Vararg{Int}}}}(), files, ReentrantLock(),
-        uniform, accel, mpi_abort, time_ns(), 0, 0.0, 0.0, 0, UInt64(0), "",
+        Dict{String,Int}(), Dict{String,Int}(), Dict{String,AutotuneValue}(), files,
+        ReentrantLock(), uniform, accel, mpi_abort, time_ns(), 0, 0.0, 0.0, 0, UInt64(0), "",
         Float64(mpi_wait_factor), NaN)
     uniform && _autotune_start_uniform!(session, f, args)
-    adopted = false
-    confirm_default = confirm_best = NaN
-    confirm_pairs = 0
+    evaluate = deadline -> _autotune_evaluate(session, f, args, setup, teardown, deadline)
     Threads.atomic_add!(AUTOTUNE_SESSIONS, 1)
     try
-        costs, best, best_values, best_cost = with(AUTOTUNE_SESSION => session) do
-            _autotune_explore(session, f, args, setup, teardown)
-        end
-        # Trial 1 measured the default configuration. A winner replaces it
-        # only if it beats it by `margin` in training and again in an
-        # independent confirmation round (unless the default was rejected).
-        default_cost = isempty(costs) ? Inf : costs[1]
-        is_default = all(==(1), values(best))
-        if isfinite(best_cost) && !is_default &&
-                _autotune_beats(best_cost, default_cost, config.margin)
-            if isfinite(default_cost) && config.confirm_samples > 0
-                adopted, confirm_default, confirm_best, confirm_pairs = with(AUTOTUNE_SESSION => session) do
-                    _autotune_confirm!(session, f, args, setup, teardown, best,
-                        _autotune_deadline(config, default_cost))
-                end
-            else
-                adopted = true
-            end
-        end
-        lock(AUTOTUNE_LOCK)
-        try
-            # Every path this session trained replays what it concluded: the
-            # winner where adopted, the default (index 1) everywhere else. An
-            # explicit default entry, rather than a deletion, is needed twice
-            # over. Replay tries the longest trained prefix first, so without
-            # an entry here a shorter prefix trained on its own (the same leaf
-            # under an inner function) would take over this path. And restore
-            # is lazy and keeps only choices absent from the process, so it
-            # would bring a deleted saved choice back. A session in which every
-            # configuration failed measured nothing, the default included, and
-            # leaves earlier choices alone.
-            if isfinite(default_cost) || isfinite(best_cost)
-                default_files = copy(session.files)
-                # Restore rejects a nonfinite cost, and the default may have failed.
-                marker_cost = isfinite(default_cost) ? default_cost : best_cost
-                for site in session.sites
-                    AUTOTUNE_CHOICES[site] = AutotuneChoice(1, nothing, marker_cost, default_files)
-                end
-                AUTOTUNE_DIRTY[] |= !isempty(session.sites)
-            end
-            if adopted
-                # Replace the complete winner together; independent per-site
-                # minima can produce a configuration that was never measured.
-                for (site, idx) in best
-                    AUTOTUNE_CHOICES[site] = AutotuneChoice(idx, best_values[site], best_cost, copy(session.files))
-                end
-                AUTOTUNE_DIRTY[] |= !isempty(best)
-            end
-        finally
-            unlock(AUTOTUNE_LOCK)
-        end
-        return AutotuneResult(costs, best_cost, best, length(session.sites),
-            adopted, confirm_default, confirm_best, confirm_pairs)
+        result, best_values = _autotune_train!(session, evaluate)
+        _autotune_commit!(session, result, best_values)
+        return result
     finally
         Threads.atomic_sub!(AUTOTUNE_SESSIONS, 1)
     end
+end
+
+# Search, then decide whether to adopt the finalist. `evaluate(deadline)` runs
+# the benchmark once and returns its cost. Returns the result and the
+# finalist's values at its sites.
+function _autotune_train!(session, evaluate)
+    config = session.config
+    adopted = false
+    confirm_default = confirm_best = NaN
+    confirm_pairs = 0
+    costs, best, best_values, best_cost = with(AUTOTUNE_SESSION => session) do
+        _autotune_explore(session, evaluate)
+    end
+    # Trial 1 measured the default configuration. A winner replaces it
+    # only if it beats it by `margin` in training and again in an
+    # independent confirmation round (unless the default was rejected).
+    default_cost = isempty(costs) ? Inf : costs[1]
+    is_default = all(==(1), values(best))
+    if isfinite(best_cost) && !is_default &&
+            _autotune_beats(best_cost, default_cost, config.margin)
+        if isfinite(default_cost) && config.confirm_samples > 0
+            adopted, confirm_default, confirm_best, confirm_pairs = with(AUTOTUNE_SESSION => session) do
+                _autotune_confirm!(session, evaluate, best, _autotune_deadline(config, default_cost))
+            end
+        else
+            adopted = true
+        end
+    end
+    result = AutotuneResult(costs, best_cost, best, length(session.sites), adopted,
+        confirm_default, confirm_best, confirm_pairs,
+        autotune_strategy_id(config.strategy), session.evaluations)
+    return result, best_values
+end
+
+# Record what a session concluded in the process's learned choices.
+function _autotune_commit!(session, result::AutotuneResult, best_values)
+    default_cost = isempty(result.costs) ? Inf : result.costs[1]
+    best_cost = result.best_cost
+    lock(AUTOTUNE_LOCK)
+    try
+        # Every path this session trained replays what it concluded: the
+        # winner where adopted, the default (index 1) everywhere else. An
+        # explicit default entry, rather than a deletion, is needed twice
+        # over. Replay tries the longest trained prefix first, so without
+        # an entry here a shorter prefix trained on its own (the same leaf
+        # under an inner function) would take over this path. And restore
+        # is lazy and keeps only choices absent from the process, so it
+        # would bring a deleted saved choice back. A session in which every
+        # configuration failed measured nothing, the default included, and
+        # leaves earlier choices alone.
+        if isfinite(default_cost) || isfinite(best_cost)
+            default_files = copy(session.files)
+            # Restore rejects a nonfinite cost, and the default may have failed.
+            marker_cost = isfinite(default_cost) ? default_cost : best_cost
+            for site in session.sites
+                AUTOTUNE_CHOICES[site] = AutotuneChoice(1, nothing, marker_cost, default_files)
+            end
+            AUTOTUNE_DIRTY[] |= !isempty(session.sites)
+        end
+        if result.adopted
+            # Replace the complete winner together; independent per-site
+            # minima can produce a configuration that was never measured.
+            for (site, idx) in result.best_choices
+                AUTOTUNE_CHOICES[site] = AutotuneChoice(idx, best_values[site], best_cost, copy(session.files))
+            end
+            AUTOTUNE_DIRTY[] |= !isempty(result.best_choices)
+        end
+    finally
+        unlock(AUTOTUNE_LOCK)
+    end
+    return
 end
 
 function _autotune_saved_data()
@@ -2173,10 +2314,11 @@ end
 # warning about (and skipping) those that do not.
 #
 # This runs in `__init__` whenever the preference is set, so it must not
-# compile anything there: every keyword is passed, converted to its field's
-# type, in one fixed call (a splat of the table's own keys compiled a new
-# keyword call for every combination of keys and value types), and the
-# precompile workload runs it for the table type TOML produces.
+# compile anything there: every setting is passed, converted to its field's
+# type, in one fixed positional call (a splat of the table's own keys compiled
+# a new keyword call for every combination of keys and value types; a keyword
+# call would also compile again for each strategy type), and the precompile
+# workload runs it for the table type TOML produces.
 const AUTOTUNE_CONFIG_KEYS = ("strategy", "trials", "samples", "warmup", "seconds",
     "block_sizes", "block_scales", "assignments", "margin", "confirm_samples",
     "confirm_max_samples", "confirm_confidence",
@@ -2187,24 +2329,25 @@ function _autotune_config_from(base::AutotuneConfig, prefs::AbstractDict)
     end
     get_int(k, default) = haskey(prefs, k) ? Int(prefs[k])::Int : default
     get_float(k, default) = haskey(prefs, k) ? Float64(prefs[k])::Float64 : default
-    strategy = haskey(prefs, "strategy") ? Symbol(prefs["strategy"]::AbstractString) : base.strategy
+    strategy = haskey(prefs, "strategy") ?
+        _autotune_strategy(Symbol(prefs["strategy"]::AbstractString)) : base.strategy
     block_sizes = haskey(prefs, "block_sizes") ?
         Vector{Int}[Int[x for x in bs] for bs in prefs["block_sizes"]] : base.block_sizes
     block_scales = haskey(prefs, "block_scales") ?
         Float64[x for x in prefs["block_scales"]] : base.block_scales
     assignments = haskey(prefs, "assignments") ?
         Symbol[Symbol(a::AbstractString) for a in prefs["assignments"]] : base.assignments
-    return _autotune_config(base; strategy, trials=get_int("trials", base.trials),
-        samples=get_int("samples", base.samples), warmup=get_int("warmup", base.warmup),
-        seconds=get_float("seconds", base.seconds), block_sizes, block_scales, assignments,
-        margin=get_float("margin", base.margin),
-        confirm_samples=get_int("confirm_samples", base.confirm_samples),
-        confirm_max_samples=get_int("confirm_max_samples", base.confirm_max_samples),
-        confirm_confidence=get_float("confirm_confidence", base.confirm_confidence),
-        max_tiles_per_proc=get_int("max_tiles_per_proc", base.max_tiles_per_proc),
-        min_tile_elements=get_int("min_tile_elements", base.min_tile_elements),
-        deadline_factor=get_float("deadline_factor", base.deadline_factor),
-        compile_allowance=get_float("compile_allowance", base.compile_allowance))
+    return _autotune_make_config(strategy, get_int("trials", base.trials),
+        get_int("samples", base.samples), get_int("warmup", base.warmup),
+        get_float("seconds", base.seconds), block_sizes, block_scales, assignments,
+        get_float("margin", base.margin),
+        get_int("confirm_samples", base.confirm_samples),
+        get_int("confirm_max_samples", base.confirm_max_samples),
+        get_float("confirm_confidence", base.confirm_confidence),
+        get_int("max_tiles_per_proc", base.max_tiles_per_proc),
+        get_int("min_tile_elements", base.min_tile_elements),
+        get_float("deadline_factor", base.deadline_factor),
+        get_float("compile_allowance", base.compile_allowance))
 end
 function _autotune_load_config!(@nospecialize(prefs))
     if !(prefs isa AbstractDict)
