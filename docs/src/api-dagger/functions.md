@@ -22,6 +22,12 @@ get_options
 default_option
 ```
 
+## Streaming Functions
+
+```@docs
+throughput_monitor
+```
+
 ## Data Management Functions
 ```@docs
 tochunk

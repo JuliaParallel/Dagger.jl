@@ -92,7 +92,7 @@ vals = Dagger.spawn_streaming() do
         x = rand()
         if x < 0.001
             # That's good enough, let's be done
-            return Dagger.finish_stream("Finished!")
+            return Dagger.finish_stream(; result="Finished!")
         end
         return x
     end
@@ -103,3 +103,28 @@ fetch(vals)
 In this example, the call to `fetch` will hang (while random numbers continue
 to be drawn), until a drawn number is less than 0.001; at that point, `fetch`
 will return with `"Finished!"`, and the task `vals` will have terminated.
+
+
+## Measuring throughput
+
+`Dagger.throughput_monitor(counter, source)` forwards a streaming task's values
+and prints their byte rate at most every 0.1 seconds as values arrive. Use a shared mutable byte counter
+initialized to zero; the forwarding task adds the size of each materialized
+payload, so different payload sizes are counted separately. The counter must
+be accessible to the forwarding task. Use a `Threads.Atomic` counter if it has
+concurrent writers; other counter implementations must have only one writer.
+The rate window starts with the first materialized payload on the forwarding
+worker. For a process-local counter, keep the
+streaming region on that process:
+
+```julia
+counter = Threads.Atomic{Int}(0)
+counted = Dagger.with_options(scope=Dagger.scope(worker=1)) do
+    Dagger.spawn_streaming() do
+        source = Dagger.@spawn rand(UInt8, 1024)
+        Dagger.throughput_monitor(counter, source)
+    end
+end
+# Later, stop the region:
+Dagger.cancel!(counted)
+```
