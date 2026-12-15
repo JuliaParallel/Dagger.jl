@@ -111,7 +111,7 @@ end
 # work. This appends a wait to the queue; it does not block the host.
 function with_context!(device_id::Integer)
     _set_context!(device_id)
-    if ORDERED_QUEUES
+    if ordered_queues()
         st = device_order(device_id)
         order_stream!(st, oneAPI.global_stream(st.ctx, st.dev))
     end
@@ -244,6 +244,24 @@ const ORDERED_QUEUES = isdefined(oneAPI, :global_stream) &&
                        hasfield(oneAPI.oneStream, :mkl_dirty) &&
                        !hasfield(oneAPI.oneStream, :batch)
 const StreamT = ORDERED_QUEUES ? oneAPI.oneStream : Any
+
+# oneAPI.jl's LTS mode (`ONEAPI_LTS=1`, for LTS driver stacks that unmap
+# memory on free even while queued work still uses it) drains every queue in a
+# registry before freeing device memory. A queue is registered under the Julia
+# task that creates it, and dropped from the registry once that task has
+# ended. A slot is created by the first Dagger task that leases it and then
+# outlives that task, so frees would stop waiting for later tasks' kernels.
+# Under LTS mode, therefore, fall back to synchronizing at task end, as for
+# other oneAPI.jl versions: each task then runs on its own queue, registered
+# under its own Julia task, with nothing in flight once it returns.
+#
+# LTS mode is a runtime setting, which oneAPI.jl reads from the environment in
+# its `__init__`; this reads it once, in ours. That is a single load per task
+# on the non-LTS path, which keeps its slots.
+const USE_SLOTS = Ref(false)
+lts_mode() = isdefined(oneL0, :LTS) && oneL0.LTS[]
+# Whether tasks run on ordered slots (see above)
+ordered_queues() = ORDERED_QUEUES && USE_SLOTS[]
 
 const EVENT_POOL_SIZE = 256
 
@@ -466,7 +484,7 @@ end
 
 # Run a Dagger task's function on a leased slot of `proc`'s device
 function run_ordered(proc::oneArrayDeviceProc, @nospecialize(f), @nospecialize(args), @nospecialize(kwargs))
-    if !ORDERED_QUEUES
+    if !ordered_queues()
         with_context!(proc)
         result = Base.@invokelatest f(args...; kwargs...)
         oneAPI.synchronize()
@@ -493,7 +511,7 @@ end
 # (see `Dagger.gpu_order_caller`). Only touches devices with unsignaled work,
 # so a caller that never used a device does not get a queue for it.
 function Dagger.gpu_order_caller(::Val{:oneAPI})
-    ORDERED_QUEUES || return
+    ordered_queues() || return
     @lock DEVICE_ORDERS_LOCK begin
         for st in values(DEVICE_ORDERS)
             has_pending(st) || continue
@@ -871,6 +889,8 @@ function _get_context(driver::ZeDriver)
 end
 
 function __init__()
+    # After oneAPI.jl's own `__init__`, which reads `ONEAPI_LTS`
+    USE_SLOTS[] = ORDERED_QUEUES && !lts_mode()
     if oneAPI.functional()
         for (device_id, dev) in enumerate(oneAPI.devices())
             @debug "Registering Intel GPU processor with Dagger: $dev"

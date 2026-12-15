@@ -1448,4 +1448,9 @@ this section verbatim). Each entry is one bullet starting with `- `.
    already blocks the host and returns with `mkl_dirty` clear, so a GEMM test
    does not exercise the companion-queue path. oneAPI.jl 2.11 restructures
    its streams; the slot design is gated on the 2.9 layout and other versions
-   fall back to synchronizing at task end.
+   fall back to synchronizing at task end. So does oneAPI.jl's LTS mode
+   (`ONEAPI_LTS=1`): before every free it drains a registry of queues, which
+   drops a queue once the Julia task that created it has ended, and a slot
+   outlives the task that created it. LTS mode is a runtime setting, so it is
+   read once in IntelExt's `__init__` (`USE_SLOTS`), not in the
+   precompile-time version gate.
