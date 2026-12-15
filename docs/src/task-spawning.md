@@ -200,6 +200,28 @@ halted the scheduler; a call that did neither (for example, on a task that has
 already finished) logs nothing. Pass `warn=false` to `cancel!` to leave the
 warning out.
 
+## Waiting for the first task to finish
+
+To wait for whichever of several tasks finishes first, use `Dagger.waitfirst`,
+which returns that task, or `Dagger.fetchfirst`, which returns its result.
+With `cancel=true`, the tasks that have not finished yet are cancelled (see
+[Cancellation](@ref)).
+
+```julia
+ts = [Dagger.@spawn sleep(s) for s in (3, 1, 2)]
+t = Dagger.waitfirst(ts)                # a finished task
+x = Dagger.fetchfirst(ts; cancel=true)  # chooses again; cancels the unfinished others
+```
+
+A task that fails counts as finished, so `fetchfirst` rethrows its error, as
+`fetch` would. The tasks are first scanned in order, and the first one seen to
+have finished is returned.
+
+Inside a Dagger task, these give up the task's processor while they wait, and
+take it back before returning, as `fetch` does, so they can wait for another
+task holding that processor. With `cancel=true`, the unfinished tasks are
+cancelled before then.
+
 ## Lazy API
 
 Alongside the modern eager API, Dagger also has a legacy lazy API, accessible

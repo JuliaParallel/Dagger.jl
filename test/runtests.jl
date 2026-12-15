@@ -30,6 +30,7 @@ tests = [
     ("Options", "options.jl"),
     ("Mutation", "mutation.jl"),
     ("Task Queues", "task-queues.jl"),
+    ("Waiting for the First Task", "waitfirst.jl"),
     ("Task Affinity", "task-affinity.jl"),
     ("Thread Pinning", "threadpinning.jl"),
     ("Datadeps", "datadeps.jl"),

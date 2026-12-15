@@ -12,6 +12,8 @@ Pages = ["functions.md"]
 @spawn
 spawn
 cancel!
+waitfirst
+fetchfirst
 ```
 
 ## Task Options Functions/Macros
