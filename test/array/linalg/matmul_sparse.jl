@@ -247,6 +247,22 @@ end
     @test is_sparse_tiled(DS * DS)
     @test is_sparse_tiled(DS' * DS)
     @test collect(DS' * DS) ≈ S' * S
+
+    # `mul!` into a sparse-tiled output keeps the dense product as tile
+    # storage; later products must multiply it as dense, in either position.
+    DSC = similar(DS)
+    mul!(DSC, DD, DS)
+    @test collect(DSC) ≈ D * S
+    @test collect(DSC * DD) ≈ D * S * D
+    @test collect(DD' * DSC) ≈ D' * D * S
+    @test collect(DSC * DSC) ≈ (D * S) * (D * S)
+    tile = fetch(DSC.chunks[1])
+    @test tile.mat isa Matrix
+    tile_allocs(C, A, B) = @allocations Dagger.matmatmul!(C, 'N', 'N', A, B, 1.0, 0.0)
+    C = zeros(8, 8); B = rand(8, 8)
+    tile_allocs(C, tile, B)
+    @test tile_allocs(C, tile, B) < 10
+    @test C ≈ tile.mat * B
 end
 
 # A product whose output is sparse-tiled is formed out of place on the generic

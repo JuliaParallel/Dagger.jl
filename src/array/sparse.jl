@@ -274,18 +274,28 @@ has_dense_tile_kernels(@nospecialize storage) = false
 # `mat`), so unwrap whenever the backend has a kernel for its storage. A
 # `DSparseMatrix` `C` is passed through as-is, since sparse output is updated by
 # reassigning `mat`.
+#
+# Storage that is a dense array is unwrapped too, and multiplied as the dense
+# array it is: a mixed product written into a sparse-tiled `C` keeps its dense
+# result there (see `generic_tile_matmatmul!`). Left wrapped, a later product
+# of that tile runs the scalar loop (a scalar-indexing error on a GPU).
+_unwrap_for_product(mat) = mat isa DenseArray || has_dense_tile_kernels(mat)
 matmatmul!(C, transA::Char, transB::Char, A::DSparseMatrix, B, alpha, beta) =
-    has_dense_tile_kernels(A.mat) ?
+    _unwrap_for_product(A.mat) ?
         matmatmul!(C, transA, transB, A.mat, B, alpha, beta) :
         generic_tile_matmatmul!(C, transA, transB, A, B, alpha, beta)
 matmatmul!(C, transA::Char, transB::Char, A, B::DSparseMatrix, alpha, beta) =
-    has_dense_tile_kernels(B.mat) ?
+    _unwrap_for_product(B.mat) ?
         matmatmul!(C, transA, transB, A, B.mat, alpha, beta) :
         generic_tile_matmatmul!(C, transA, transB, A, B, alpha, beta)
 # Sparse x sparse into a non-sparse `C` has no backend kernel; it stays on the
-# generic path (and resolves the ambiguity between the two methods above).
-matmatmul!(C, transA::Char, transB::Char, A::DSparseMatrix, B::DSparseMatrix, alpha, beta) =
-    generic_tile_matmatmul!(C, transA, transB, A, B, alpha, beta)
+# generic path (and resolves the ambiguity between the two methods above),
+# unless one of them actually holds dense storage.
+function matmatmul!(C, transA::Char, transB::Char, A::DSparseMatrix, B::DSparseMatrix, alpha, beta)
+    A.mat isa DenseArray && return matmatmul!(C, transA, transB, A.mat, B, alpha, beta)
+    B.mat isa DenseArray && return matmatmul!(C, transA, transB, A, B.mat, alpha, beta)
+    return generic_tile_matmatmul!(C, transA, transB, A, B, alpha, beta)
+end
 
 # Sparse matrix-vector multiply: `C = alpha*op(A)*B + beta*C` with a sparse
 # matrix tile `A` and dense vectors `B`/`C`. Unwrap to the inner storage so each

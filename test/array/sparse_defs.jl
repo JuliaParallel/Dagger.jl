@@ -89,6 +89,16 @@ function test_sparse_darray(; scope=nothing, check_tile=nothing, T=Float32)
         @test collect(DD' * DSA) ≈ D' * SA
         @test collect(DDS * DD) ≈ D * SA * D
         @test Dagger.darray_tiletype(DSA * DSB) <: Dagger.DSparseArray
+        # `mul!` into a sparse-tiled output still stores a mixed product's
+        # dense result in its tiles. Further products must multiply that
+        # storage as dense, in either operand position (and, under MPI, move
+        # it between ranks as dense).
+        DSC = similar(DSA)
+        mul!(DSC, DD, DSA)
+        @test collect(DSC) ≈ D * SA
+        @test collect(DSC * DD) ≈ D * SA * D
+        @test collect(DD * DSC) ≈ D * D * SA
+        @test collect(DSC * DSC) ≈ (D * SA) * (D * SA)
         DC = zeros(Blocks(4, 4), T, 8, 8)
         mul!(DC, DSA, DD, T(2), T(0))
         @test collect(DC) ≈ 2 * SA * D
