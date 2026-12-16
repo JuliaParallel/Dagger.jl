@@ -108,13 +108,18 @@ function LinearAlgebra.generic_matmatmul!(
     partC, partA, partB = _repartition_matmatmul(C, A, B, transA, transB)
 
     if all(in(('N', 'T', 'C')), (transA, transB))
-        if (transA == 'T' || transA == 'C') && transB == 'N' && A === B
-            return maybe_copy_buffered(C=>partC, A=>partA) do C, A
-                return syrk_dagger!(C, transA, A, alpha, beta)
-            end
-        elseif transA == 'N' && (transB == 'T' || transB == 'C') && A === B
-            return maybe_copy_buffered(C=>partC, A=>partA) do C, A
-                return syrk_dagger!(C, transA, A, alpha, beta)
+        if A === B && (transA == 'N') != (transB == 'N')
+            # A times its own (conjugate) transpose. `_repartition_matmatmul`
+            # gave A square tiles for this case and B is the same array, so
+            # only A is buffered, whichever kernel computes the product.
+            if _syrk_applies(T, transA, transB, alpha, beta)
+                return maybe_copy_buffered(C=>partC, A=>partA) do C, A
+                    return syrk_dagger!(C, transA, A, alpha, beta)
+                end
+            else
+                return maybe_copy_buffered(C=>partC, A=>partA) do C, A
+                    return gemm_dagger!(C, transA, transB, A, A, alpha, beta)
+                end
             end
         else
             return maybe_copy_buffered(C=>partC, A=>partA, B=>partB) do C, A, B
@@ -293,6 +298,26 @@ function gemm_dagger!(
     return C
 end
 
+# Whether `syrk_dagger!` computes exactly the product `generic_matmatmul!` was
+# asked for, `alpha * op(A) * op(A)' + beta * C` with `A === B`. It computes
+# C's upper triangle and mirrors it into the lower one, conjugating it for
+# complex `T`, so the result must be symmetric (Hermitian for complex `T`):
+# - For complex `T` the product must conjugate (`A * A'`, `A' * A`): the
+#   non-conjugating `A * transpose(A)` is symmetric, not Hermitian. `alpha`
+#   must also be real (the diagonal tiles use `real(alpha)`), since
+#   `alpha * A * A'` is not Hermitian otherwise.
+# - `beta` must be zero: the input C's lower triangle is overwritten, so
+#   `beta * C` survives only if C was already symmetric/Hermitian.
+#   LinearAlgebra checks that with `issymmetric(C)`; for a DArray that is a
+#   full elementwise pass, so we do not try.
+# Anything else goes to `gemm_dagger!`, which needs no symmetry.
+function _syrk_applies(::Type{T}, transA::Char, transB::Char, alpha, beta) where {T}
+    iszero(beta) || return false
+    T <: Complex || return true
+    trans = transA == 'N' ? transB : transA
+    return trans == 'C' && isreal(alpha)
+end
+
 """
 Performs one of the symmetric/hermitian rank k operations
 
@@ -323,7 +348,10 @@ function syrk_dagger!(
     beta = T(_beta)
 
     uplo = 'U'
-    if Ant != Cmt
+    # C is op(A) * op(A)': A's row blocks for 'N' (A * A'), its column blocks
+    # for 'T'/'C' (A' * A).
+    A_outer = trans == 'N' ? Amt : Ant
+    if A_outer != Cmt || Cmt != Cnt
         throw(DimensionMismatch(lazy"A has number of blocks ($Amt,$Ant) but C has number of blocks ($Cmt,$Cnt)"))
     end
 
