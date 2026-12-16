@@ -73,7 +73,91 @@ end
     @test Dagger.LA_RETILE_OVERRIDE[] === nothing
 end
 
+# The partitions every product site re-tiles to, as master computes them. The
+# hook is asked only when one of them differs from the operand's own, and when
+# it answers `legacy` (as by default) the partitions are kept as they are, even
+# where they are not square.
+@testset "Matmul partitions (golden)" begin
+    golden = [
+        # (transA, transB, A===B, size(A), part(A), size(B), part(B), part(C)) =>
+        #     (asked?, partC, partA, partB)
+        ('N', 'N', false, (64, 48), (16, 8), (48, 32), (8, 16), (16, 16)) =>
+            (false, (16, 16), (16, 8), (8, 16)),
+        ('N', 'N', false, (64, 48), (16, 8), (48, 32), (8, 16), (8, 8)) =>
+            (true, (16, 16), (16, 8), (8, 16)),
+        ('N', 'N', false, (64, 48), (16, 16), (48, 32), (8, 16), (16, 16)) =>
+            (true, (16, 16), (16, 8), (8, 16)),
+        ('N', 'N', false, (64, 48), (16, 8), (48, 32), (8, 32), (8, 8)) =>
+            (true, (8, 8), (8, 8), (8, 8)),
+        ('T', 'N', false, (48, 64), (8, 16), (48, 32), (8, 16), (16, 16)) =>
+            (false, (16, 16), (8, 16), (8, 16)),
+        ('N', 'T', false, (64, 48), (32, 16), (32, 48), (32, 16), (32, 32)) =>
+            (false, (32, 32), (32, 16), (32, 16)),
+        ('N', 'C', true, (64, 48), (32, 16), (64, 48), (32, 16), (16, 16)) =>
+            (true, (16, 16), (16, 16), (32, 16)),
+        ('C', 'N', true, (48, 64), (16, 16), (48, 64), (16, 16), (16, 16)) =>
+            (false, (16, 16), (16, 16), (16, 16)),
+    ]
+    for ((tA, tB, same, szA, pA, szB, pB, pC), (asked, gC, gA, gB)) in golden
+        A = DArray{Float64}(undef, Blocks(pA...), szA)
+        B = same ? A : DArray{Float64}(undef, Blocks(pB...), szB)
+        m = tA == 'N' ? szA[1] : szA[2]
+        n = tB == 'N' ? szB[2] : szB[1]
+        C = DArray{Float64}(undef, Blocks(pC...), (m, n))
+        expected = (Blocks(gC...), Blocks(gA...), Blocks(gB...))
+        @test Dagger._repartition_matmatmul(C, A, B, tA, tB) == expected
+        parts, asks, _ = with_retile_record(retile_test_legacy) do
+            Dagger._repartition_matmatmul(C, A, B, tA, tB)
+        end
+        @test parts == expected
+        @test !isempty(asks) == asked
+        if asked
+            k = tA == 'N' ? szA[2] : szA[1]
+            op = same && tA != tB ? :syrk : :gemm
+            @test asks == [(op, (m, n, k), minimum((pA..., pB...)))]
+        end
+        # Any other answer re-tiles every operand to that square edge.
+        if asked
+            parts, _, _ = with_retile_record(retile_test_force(4)) do
+                Dagger._repartition_matmatmul(C, A, B, tA, tB)
+            end
+            @test parts == (Blocks(4, 4), Blocks(4, 4), Blocks(4, 4))
+        end
+    end
+end
+
 @testset "Routing: $T" for T in (Float64, ComplexF64)
+    @testset "gemm" begin
+        for (m, k, n, pA, pB, pC, legacy, edge) in [
+                (256, 192, 128, (64, 32), (32, 64), (32, 32), 32, 16),
+                (1009, 1013, 1011, (253, 128), (128, 128), (253, 253), 128, 101),
+            ]
+            A, B = rand(T, m, k), rand(T, k, n)
+            DA = retile_test_distribute(A, Blocks(pA...))
+            DB = retile_test_distribute(B, Blocks(pB...))
+            DC = retile_test_distribute(zeros(T, m, n), Blocks(pC...))
+            _, asks, bufs = with_retile_record(retile_test_force(edge)) do
+                mul!(DC, DA, DB)
+            end
+            @test asks == [(:gemm, (m, n, k), legacy)]
+            @test count(==(Blocks(edge, edge)), bufs) == 3
+            @test DC.partitioning == Blocks(pC...)
+            @test collect(DC) ≈ A * B
+        end
+    end
+    @testset "syrk" begin
+        # N.B. `A' * A`: Dagger's syrk rejects `A * A'` for a non-square `A`
+        # with or without re-tiling (its block-count check assumes `A' * A`).
+        A = rand(T, 192, 128)
+        DA = retile_test_distribute(A, Blocks(64, 32))
+        DC = retile_test_distribute(zeros(T, 128, 128), Blocks(64, 64))
+        _, asks, bufs = with_retile_record(retile_test_force(16)) do
+            mul!(DC, DA', DA)
+        end
+        @test asks == [(:syrk, (128, 128, 192), 32)]
+        @test count(==(Blocks(16, 16)), bufs) == 2
+        @test collect(DC) ≈ A' * A
+    end
     @testset "cholesky $uplo, $n, $part" for uplo in (:U, :L),
             (n, part, legacy, edge) in [(256, (64, 32), 32, 16), (1009, (253, 128), 128, 101)]
         M = retile_test_spd(T, n)
@@ -166,7 +250,11 @@ end
     M = retile_test_spd(T, n)
     never(op, dims, legacy) = error("la_retile_edge asked for :$op")
     DA = retile_test_distribute(M, Blocks(32, 32))
+    DB = retile_test_distribute(rand(T, n, n), Blocks(32, 32))
+    DC = retile_test_distribute(zeros(T, n, n), Blocks(32, 32))
     _, asks, bufs = with_retile_record(never) do
+        mul!(DC, DA, DB)
+        mul!(DC, DA, DA')
         F = retile_test_square_chol(M)
         ldiv!(F, distribute(rand(T, n), Blocks(32)))
         lu!(retile_test_distribute(copy(M), Blocks(32, 32)), RowMaximum())

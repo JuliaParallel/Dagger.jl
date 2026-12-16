@@ -179,7 +179,24 @@ function _repartition_matmatmul(C, A, B, transA::Char, transB::Char)
     # Ensure C partitioning matches A * B
     partC = (dimA, dimB)
 
-    return Blocks(partC...), Blocks(partA...), Blocks(partB...)
+    legacyC, legacyA, legacyB = Blocks(partC...), Blocks(partA...), Blocks(partB...)
+
+    # Where this re-tiles some operand anyway, `la_retile_edge` may choose
+    # square tiles of another edge for all of them; by default (it returns
+    # `sz`) the partitions above are kept as they are. The syrk path (see
+    # `generic_matmatmul!`) never copies `B`, so `B` does not count there.
+    syrk = A === B && istransA != istransB && all(in(('N', 'T', 'C')), (transA, transB))
+    if C.partitioning != legacyC || A.partitioning != legacyA ||
+       (!syrk && B.partitioning != legacyB)
+        k = istransA ? size(A, 1) : size(A, 2)
+        edge = la_retile_edge(syrk ? :syrk : :gemm, A, (size(C, 1), size(C, 2), k), sz)
+        if edge != sz
+            part = Blocks(edge, edge)
+            return part, part, part
+        end
+    end
+
+    return legacyC, legacyA, legacyB
 end
 
 """
