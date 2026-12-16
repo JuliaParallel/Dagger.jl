@@ -112,7 +112,7 @@ function LinearAlgebra.generic_matmatmul!(
             # A times its own (conjugate) transpose. `_repartition_matmatmul`
             # gave A square tiles for this case and B is the same array, so
             # only A is buffered, whichever kernel computes the product.
-            if _syrk_applies(T, transA, transB)
+            if _syrk_applies(T, transA, transB, alpha, beta)
                 return maybe_copy_buffered(C=>partC, A=>partA) do C, A
                     return syrk_dagger!(C, transA, A, alpha, beta)
                 end
@@ -299,13 +299,23 @@ function gemm_dagger!(
 end
 
 # Whether `syrk_dagger!` computes exactly the product `generic_matmatmul!` was
-# asked for, `op(A) * op(A)'` with `A === B`. It mirrors C's upper triangle
-# into the lower one, conjugating it for complex `T`, so it can only compute a
-# Hermitian product there (`A * A'`, `A' * A`): the non-conjugating
-# `A * transpose(A)` of a complex `A` is symmetric, not Hermitian.
-function _syrk_applies(::Type{T}, transA::Char, transB::Char) where {T}
+# asked for, `alpha * op(A) * op(A)' + beta * C` with `A === B`. It computes
+# C's upper triangle and mirrors it into the lower one, conjugating it for
+# complex `T`, so the result must be symmetric (Hermitian for complex `T`):
+# - For complex `T` the product must conjugate (`A * A'`, `A' * A`): the
+#   non-conjugating `A * transpose(A)` is symmetric, not Hermitian. `alpha`
+#   must also be real (the diagonal tiles use `real(alpha)`), since
+#   `alpha * A * A'` is not Hermitian otherwise.
+# - `beta` must be zero: the input C's lower triangle is overwritten, so
+#   `beta * C` survives only if C was already symmetric/Hermitian.
+#   LinearAlgebra checks that with `issymmetric(C)`; for a DArray that is a
+#   full elementwise pass, so we do not try.
+# Anything else goes to `gemm_dagger!`, which needs no symmetry.
+function _syrk_applies(::Type{T}, transA::Char, transB::Char, alpha, beta) where {T}
+    iszero(beta) || return false
+    T <: Complex || return true
     trans = transA == 'N' ? transB : transA
-    return !(T <: Complex) || trans == 'C'
+    return trans == 'C' && isreal(alpha)
 end
 
 """
