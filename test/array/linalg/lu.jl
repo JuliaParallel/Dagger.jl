@@ -73,6 +73,35 @@ end
     end
 end
 
+@testset "Rectangular matrices with non-square tiles" begin
+    # Square-tile buffering leaves the last diagonal tile non-square whenever
+    # the final row or column block is short, and its triangular solves must
+    # then use only that tile's leading square. (39, 41) with (10, 11) tiles
+    # mirrors the 1009x1013 matrix with (253, 254) tiles that first exposed it.
+    shapes = ((39, 41, Blocks(10, 11)), (41, 39, Blocks(11, 10)),
+              (30, 45, Blocks(8, 8)), (45, 30, Blocks(8, 8)),
+              (20, 50, Blocks(7, 13)), (50, 20, Blocks(13, 7)),
+              (24, 36, Blocks(6, 6)), (36, 24, Blocks(6, 9)))
+    @testset "$T $pivot $m×$n $(part.blocksize)" for T in (Float64, ComplexF64),
+                                                    pivot in (NoPivot(), RowMaximum()),
+                                                    (m, n, part) in shapes
+        A = rand(T, m, n)
+        # Keep NoPivot's leading minors well conditioned.
+        for i in 1:min(m, n)
+            A[i, i] += max(m, n)
+        end
+        F = lu(distribute(A, part), pivot)
+        Fr = lu(A, pivot)
+        @test size(F.factors) == size(A)
+        @test F.ipiv.partitioning == Blocks(part.blocksize[1])
+        @test collect(F.ipiv) == Fr.ipiv
+        @test collect(F.L) ≈ Fr.L
+        @test collect(F.U) ≈ Fr.U
+        @test F.p == Fr.p
+        @test F.info == Fr.info
+    end
+end
+
 @testset "$T with $pivot" for T in (Float64, ComplexF64), pivot in (NoPivot(), RowMaximum())
     A = rand(T, 128, 128)
     B = copy(A)

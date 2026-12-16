@@ -206,14 +206,28 @@ Base.copyto!(B::DArray{T,N}, A::DArray{T,N}) where {T,N} =
     darray_copyto!(B, A)
 Base.copyto!(B::DArray{T,N}, A::Array{T,N}) where {T,N} =
     darray_copyto!(B, view(A, B.partitioning))
-Base.copyto!(B::Array{T,N}, A::DArray{T,N}) where {T,N} =
+function Base.copyto!(B::Array{T,N}, A::DArray{T,N}) where {T,N}
+    same_shape(B, A) || return copyto_linear!(B, A)
     darray_copyto!(view(B, A.partitioning), A)
+    return B
+end
+
+# Trailing dimensions of length 1 don't count, as in `darray_copyto!`
+same_shape(B, A) = all(i->size(B, i) == size(A, i), 1:max(ndims(B), ndims(A)))
+
+# Like Base, copy linearly into the start of `B` when the shapes differ
+function copyto_linear!(B::Array, A)
+    length(B) >= length(A) || throw(BoundsError(B, length(A)))
+    copyto!(B, copyto!(similar(B, size(A)), A))
+    return B
+end
 
 StridedDArray{T,N} = Union{<:DArray{T,N}, SubArray{T,N,<:DArray{T,NP}} where NP}
 
 Base.copyto!(B::StridedDArray, A::StridedDArray) =
     darray_copyto!(parent(B), parent(A), parentindices(B), parentindices(A))
 function Base.copyto!(B::Array, A::StridedDArray)
+    same_shape(B, A) || return copyto_linear!(B, A)
     DB = view(B, AutoBlocks())
     darray_copyto!(DB, parent(A), parentindices(DB), parentindices(A))
     return B

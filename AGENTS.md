@@ -1422,7 +1422,49 @@ this section verbatim). Each entry is one bullet starting with `- `.
    unpinned task it needs first: the scheduler may queue it behind the gate,
    and the test then hangs in `fetch` with no error.
 
-128. **oneAPI.jl's queue belongs to a Julia task, so a fresh task per Dagger
+128. **A `DArray`'s chunks are not always tasks.** They can be `DTask`s, but
+   `fetch(::DArray)` replaces each task with its `Chunk`, and `sort` builds
+   its result from plain computed arrays. `wait(::DArray)` called `wait` on
+   every chunk, so both `wait(sort(x))` and `wait(fetch(A))` threw a
+   `MethodError`. `collect` and `fetch` already accept all three kinds, which
+   is why nothing else failed. Code that walks `A.chunks` must handle a task,
+   a `Chunk`, and a plain value; test it on a fetched `DArray` as well as a
+   freshly computed one.
+
+129. **A processor query without the acceleration counts MPI processors
+   twice.** Under MPI the scheduler context holds this rank's `OSProc` next to
+   one `MPIOSProc` per rank, so `compatible_processors(scope)` returns the
+   rank's own `ThreadProc`s *and* the `MPIProcessor`s wrapping every rank's
+   copies of them; only the latter can be scheduled. `num_processors` used
+   that form and reported 6 processors for 2 ranks x 2 threads (10 for 4 x 2),
+   so `auto_blocks` gave every default-tiled MPI array more tiles than
+   processors. `A * B` re-tiles column strips to square tiles of the strip
+   width, so it ran 6^3 = 216 tile products instead of 4^3 = 64 and was 2-3x
+   slower at 2 ranks. Count or iterate schedulable processors through
+   `compatible_processors(accel, scope)` (or filter with `accel_matches_proc`).
+   The count is rank-uniform only because every rank builds every rank's
+   `MPIProcessor`s from its *own* children list, i.e. it assumes homogeneous
+   ranks; do not add a collective to check it there, since `num_processors`
+   may be called from rank-dependent code.
+
+130. **One passing rectangular factorization shape says little about the
+    next.** LU re-tiles non-square tiles into square ones, but a non-square
+    *matrix* still ends in a non-square diagonal tile whenever its final row
+    or column block is short. Its triangular solves threw `matrix is not
+    square` only when that tile also had a neighbor to solve against, i.e.
+    when the tile grid had more blocks along the longer dimension: 1009×1013
+    with 253-row tiles failed, while 250-row tiles passed. Square-matrix tests
+    cannot reach that tile at all. Compare against `lu(collect(A))` over tall,
+    wide, and short-final-block layouts, for both pivoting modes. Fix such a
+    tile by changing the *argument* (a view chosen while planning), never by
+    wrapping the BLAS call in a helper task function: GPU extensions get
+    device BLAS by translating the task function itself in `move`
+    (`BLAS.trsm!` becomes rocBLAS `trsm!`), so a wrapper sends device arrays
+    to host OpenBLAS, which segfaults on every tile, square ones included.
+    CPU tests cannot see this; run the GPU LU tests.
+
+
+131. **oneAPI.jl's queue belongs to a Julia task, so a fresh task per Dagger
    task means a throwaway queue nothing waits on.** In oneAPI.jl 2.9 each task
    gets its own in-order immediate command list (task-local key
    `(:oneStream, ctx, dev)`), and nothing orders one task's copy after another

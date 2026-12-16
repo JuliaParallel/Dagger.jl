@@ -337,7 +337,15 @@ _collect_host_tile_value(x) =
 
 Array{T,N}(A::DArray{S,N}) where {T,N,S} = convert(Array{T,N}, collect(A))
 
-Base.wait(A::DArray) = foreach(wait, A.chunks)
+# Only a task chunk can still be pending. `fetch(::DArray)` replaces tasks
+# with their `Chunk`s, and `sort` builds its result from computed values;
+# both are already complete, and neither has a `wait` method.
+function Base.wait(A::DArray)
+    for c in A.chunks
+        istask(c) && wait(c)
+    end
+    return
+end
 
 ### show
 
@@ -623,7 +631,9 @@ function stage(ctx::Context, d::Distribute)
                 end
                 dimcatfuncs = [(x...) -> concat(x..., dims=i) for i in 1:length(shape)]
                 ps = reshape(Any[parts...], shape)
-                collect(treereduce_nd(dimcatfuncs, ps))
+                # `copy`, not `collect`: `collect` of a device array returns a
+                # host `Array`, which would move a re-cut GPU tile to the host.
+                copy(treereduce_nd(dimcatfuncs, ps))
             end
         end
         cs = post_stage_array_chunks!(current_acceleration(), cs, T, Nd)
@@ -652,6 +662,12 @@ struct AutoBlocks end
 function auto_blocks(dims::Dims{N}) where N
     # TODO: Allow other partitioning schemes
     np = num_processors()
+    if N > 0 && np == 0
+        # The compute scope admits no processor that the current acceleration
+        # can schedule onto (e.g. a Distributed-style `scope(worker=1)` under
+        # MPI); say so rather than dividing by zero
+        throw(Sch.SchedulingException("No processors available, try widening scope"))
+    end
     p = N > 0 ? cld(dims[end], np) : 1
     return Blocks(ntuple(i->i == N ? p : dims[i], N))
 end
