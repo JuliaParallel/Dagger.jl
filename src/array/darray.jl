@@ -337,7 +337,15 @@ _collect_host_tile_value(x) =
 
 Array{T,N}(A::DArray{S,N}) where {T,N,S} = convert(Array{T,N}, collect(A))
 
-Base.wait(A::DArray) = foreach(wait, A.chunks)
+# Only a task chunk can still be pending. `fetch(::DArray)` replaces tasks
+# with their `Chunk`s, and `sort` builds its result from computed values;
+# both are already complete, and neither has a `wait` method.
+function Base.wait(A::DArray)
+    for c in A.chunks
+        istask(c) && wait(c)
+    end
+    return
+end
 
 ### show
 
@@ -623,7 +631,9 @@ function stage(ctx::Context, d::Distribute)
                 end
                 dimcatfuncs = [(x...) -> concat(x..., dims=i) for i in 1:length(shape)]
                 ps = reshape(Any[parts...], shape)
-                collect(treereduce_nd(dimcatfuncs, ps))
+                # `copy`, not `collect`: `collect` of a device array returns a
+                # host `Array`, which would move a re-cut GPU tile to the host.
+                copy(treereduce_nd(dimcatfuncs, ps))
             end
         end
         cs = post_stage_array_chunks!(current_acceleration(), cs, T, Nd)
