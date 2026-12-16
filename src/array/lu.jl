@@ -32,8 +32,9 @@ function LinearAlgebra.lu!(A::DMatrix{T}, ::LinearAlgebra.NoPivot; check::Bool =
 
     mb, nb = A.partitioning.blocksize
 
-    min_mb_nb = min(mb, nb)
-    maybe_copy_buffered(A => Blocks(min_mb_nb, min_mb_nb)) do A
+    # Non-square tiles are re-tiled to square ones (by default `min(mb, nb)`).
+    edge = mb == nb ? mb : la_retile_edge(:lu, A, (size(A, 1), size(A, 2), 0), min(mb, nb))
+    maybe_copy_buffered(A => Blocks(edge, edge)) do A
         Ac = A.chunks
         mt, nt = size(Ac)
 
@@ -297,9 +298,10 @@ function LinearAlgebra.lu!(A::DMatrix{T}, ::LinearAlgebra.RowMaximum; check::Boo
     info = Ref(0)
 
     mb, nb = A.partitioning.blocksize
-    min_mb_nb = min(mb, nb)
+    # Non-square tiles are re-tiled to square ones (by default `min(mb, nb)`).
+    edge = mb == nb ? mb : la_retile_edge(:lu, A, (size(A, 1), size(A, 2), 0), min(mb, nb))
     local ipiv
-    info_value = maybe_copy_buffered(A => Blocks(min_mb_nb, min_mb_nb)) do A
+    info_value = maybe_copy_buffered(A => Blocks(edge, edge)) do A
         Ac = A.chunks
         mb, nb = A.partitioning.blocksize
         mt, nt = size(Ac)

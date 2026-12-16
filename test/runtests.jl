@@ -50,6 +50,7 @@ tests = [
     ("Array - LinearAlgebra - LU", "array/linalg/lu.jl"),
     ("Array - LinearAlgebra - Solve", "array/linalg/solve.jl"),
     ("Array - LinearAlgebra - QR", "array/linalg/qr.jl"),
+    ("Array - LinearAlgebra - Re-tiling", "array/linalg/retile.jl"),
     ("Array - LinearAlgebra - SVD", "array/linalg/svd.jl"),
     ("Array - LinearAlgebra - Iterative Solvers", "array/linalg/iterativesolvers.jl"),
     ("Array - LinearAlgebra - Sparse Direct", "array/linalg/sparsedirect.jl"),

@@ -27,11 +27,13 @@ function LinearAlgebra._chol!(A::DArray{T,2}, ::Type{UpperTriangular}) where T
     iscomplex = T <: Complex
     trans = iscomplex ? 'C' : 'T'
 
+    # Square tiles are factored in place; anything else is re-tiled to square
+    # tiles of an edge chosen by `la_retile_edge` (by default, `min(mb, nb)`).
     mb, nb = A.partitioning.blocksize
-    min_bs = min(mb, nb)
+    edge = mb == nb ? mb : la_retile_edge(:cholesky, A, (size(A, 1), size(A, 2), 0), min(mb, nb))
     info = [convert(LinearAlgebra.BlasInt, 0)]
     try
-        maybe_copy_buffered(A => Blocks(min_bs, min_bs)) do A
+        maybe_copy_buffered(A => Blocks(edge, edge)) do A
             Ac = A.chunks
             mt, nt = size(Ac)
             Dagger.spawn_datadeps() do
@@ -75,11 +77,13 @@ function LinearAlgebra._chol!(A::DArray{T,2}, ::Type{LowerTriangular}) where T
     iscomplex = T <: Complex
     trans = iscomplex ? 'C' : 'T'
 
+    # Square tiles are factored in place; anything else is re-tiled to square
+    # tiles of an edge chosen by `la_retile_edge` (by default, `min(mb, nb)`).
     mb, nb = A.partitioning.blocksize
-    min_bs = min(mb, nb)
+    edge = mb == nb ? mb : la_retile_edge(:cholesky, A, (size(A, 1), size(A, 2), 0), min(mb, nb))
     info = [convert(LinearAlgebra.BlasInt, 0)]
     try
-        maybe_copy_buffered(A => Blocks(min_bs, min_bs)) do A
+        maybe_copy_buffered(A => Blocks(edge, edge)) do A
             Ac = A.chunks
             mt, nt = size(Ac)
             Dagger.spawn_datadeps() do
