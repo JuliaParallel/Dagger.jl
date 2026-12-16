@@ -227,6 +227,58 @@ end
     @test Dagger.with_context(()->Array(X), proc) == fill(2f0, 4, 4)
 end
 
+@everywhere begin
+    # A kernel that runs for a while (milliseconds on a GPU), so that a read
+    # that does not wait for it sees the zeros it started from
+    @kernel function slow_fill_kernel!(A, v, spin)
+        i = @index(Global, Linear)
+        acc = 0f0
+        for k in 1:spin
+            acc += sin(Float32(k) * 1f-3)
+        end
+        @inbounds A[i] = v + (acc > 1f30 ? 1f0 : 0f0)
+    end
+    slow_fill_spin() = $USE_OPENCL ? 200 : 20_000  # PoCL runs on the CPU
+    function slow_fill!(A, v)
+        slow_fill_kernel!(get_backend(A), 256)(A, v, slow_fill_spin(); ndrange=length(A))
+        return A
+    end
+    slow_filled(n, v) =
+        slow_fill!(KernelAbstractions.zeros(Dagger.gpu_kernel_backend(), Float32, n), v)
+end
+@testset "Reads wait for a GPU task's kernels ($name)" for (name, scope) in GPU_SCOPES
+    # GPU tasks return without waiting for their kernels. Every way of reading
+    # a task's output must wait for them: oneAPI.jl's copies wait only for the
+    # calling task's own queue, so all four of these read zeros on oneAPI
+    # until Dagger ordered its queues.
+    proc = only(Dagger.compatible_processors(scope))
+    n = 1 << 16
+    for v in 1f0:3f0
+        # `fetch` moves the result to the host
+        @test all(==(v), fetch(Dagger.@spawn scope=scope slow_filled(n, v)))
+
+        # A task reading another task's result
+        t = Dagger.@spawn scope=scope slow_filled(n, v)
+        @test fetch(Dagger.@spawn scope=scope sum(t)) == v * n
+
+        # The caller reading an argument a region wrote, on its own queue
+        A = Dagger.move(Dagger.ThreadProc(1, 1), proc, zeros(Float32, n))
+        Dagger.with_options(; scope) do
+            Dagger.spawn_datadeps() do
+                Dagger.@spawn slow_fill!(InOut(A), v)
+            end
+        end
+        @test all(==(v), Array(A))
+
+        # The documented pattern for a device value: synchronize the
+        # processor, then copy in its context
+        t = Dagger.@spawn scope=scope slow_filled(n, v)
+        c = fetch(t; raw=true)
+        Dagger.gpu_synchronize(proc)
+        @test all(==(v), Dagger.with_context(()->Array(fetch(c)), proc))
+    end
+end
+
 @testset "copyto! from a host array into device tiles ($name)" for (name, scope) in GPU_SCOPES
     # Each source tile is a view of the host array, and a GPU backend's
     # host-to-device `move!` must upload it in bulk rather than element by
@@ -815,6 +867,30 @@ end
     end
 end
 
+if Dagger.gpu_can_compute(:oneAPI)
+    # `@eval` defers expanding `@oneapi` until oneAPI.jl is known to be loaded
+    @eval begin
+        function onemkl_slow_add_kernel!(C, v, spin)
+            i = oneAPI.get_global_id()
+            acc = 0f0
+            for k in 1:spin
+                acc += sin(Float32(k) * 1f-3)
+            end
+            if i <= length(C)
+                @inbounds C[i] += v + (acc > 1f30 ? 1f0 : 0f0)
+            end
+            return
+        end
+        # Ends with work still running on the task queue's oneMKL companion
+        # queue, and oneAPI.jl's `mkl_dirty` flag set
+        function onemkl_then_pending(A, B, v)
+            C = A * B  # oneMKL GEMM: sets `mkl_dirty`
+            q = oneAPI.global_queue(oneAPI.context(), oneAPI.device())
+            @oneapi items=256 groups=cld(length(C), 256) queue=q onemkl_slow_add_kernel!(C, v, 20_000)
+            return C
+        end
+    end
+end
 @testset "oneAPI" begin
     if !Dagger.gpu_can_compute(:oneAPI)
         @warn "No oneAPI devices available, skipping tests"
@@ -995,6 +1071,43 @@ end
             test_sparse_darray(; scope, check_tile)
             test_sparse_solvers(; scope, check_tile)
             test_sparse_bare_args(; scope, T=Float32)
+        end
+
+        @testset "oneMKL work pending when a task ends (GPU $gpu)" for gpu in single_gpu_configs
+            # oneMKL runs on a companion command queue of the task's queue,
+            # which the task's queue does not wait for, so a task's end must
+            # also cover work still running there (`record_end!`). No oneMKL
+            # call leaves such work in oneAPI.jl 2.9: its oneMKL wrappers wait
+            # on the host for their own work. A slow kernel submitted to that
+            # queue after a GEMM stands in for it: it is still running when
+            # the task returns, with `mkl_dirty` set.
+            # N.B. On an Arc Pro B60 these reads also pass without
+            # `record_end!`'s wait: that device does not complete the task
+            # queue's end event until the companion queue's kernel has
+            # finished. Only a device that runs the two concurrently can
+            # catch a missing wait here.
+            scope = Dagger.scope(worker=1, intel_gpu=gpu)
+            proc = only(Dagger.compatible_processors(scope))
+            Ah = rand(Float32, 256, 256)
+            Bh = rand(Float32, 256, 256)
+            A = Dagger.move(Dagger.ThreadProc(1, 1), proc, Ah)
+            B = Dagger.move(Dagger.ThreadProc(1, 1), proc, Bh)
+            for v in 1f0:3f0
+                ref = Ah * Bh .+ v
+                # oneAPI.jl does not keep the command list `@oneapi queue=...`
+                # submits alive until it has run
+                GC.enable(false)
+                try
+                    # `fetch` moves the result to the host
+                    @test isapprox(fetch(Dagger.@spawn scope=scope onemkl_then_pending(A, B, v)), ref; rtol=1e-4)
+
+                    # A task reading another task's result
+                    t = Dagger.@spawn scope=scope onemkl_then_pending(A, B, v)
+                    @test isapprox(fetch(Dagger.@spawn scope=scope sum(t)), sum(ref); rtol=1e-3)
+                finally
+                    GC.enable(true)
+                end
+            end
         end
     end
 end

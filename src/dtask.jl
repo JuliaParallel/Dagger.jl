@@ -85,13 +85,26 @@ Base.isready(t::DTask) = isready(t.future)
 Base.istaskdone(t::DTask) = isready(t.future)
 Base.istaskstarted(t::DTask) = isdefined(t, :thunk_ref)
 function Base.wait(t::DTask)
+    wait_unordered(t)
+    # The task may have written device memory the caller can reach
+    gpu_order_caller()
+    return
+end
+function Base.fetch(t::DTask; raw=false, move_value=!raw, unwrap=!raw, uniform=false)
+    value = fetch_unordered(t; move_value, unwrap, uniform)
+    gpu_order_caller()
+    return value
+end
+# `wait`/`fetch` without `gpu_order_caller`, for a caller that waits on many
+# tasks and orders its GPU queues once afterwards (`wait_all`)
+function wait_unordered(t::DTask)
     if !istaskstarted(t)
         throw(ConcurrencyViolationError("Cannot `wait` on an unlaunched `DTask`"))
     end
     wait(t.future)
     return
 end
-function Base.fetch(t::DTask; raw=false, move_value=!raw, unwrap=!raw, uniform=false)
+function fetch_unordered(t::DTask; move_value, unwrap, uniform=false)
     if !istaskstarted(t)
         throw(ConcurrencyViolationError("Cannot `fetch` an unlaunched `DTask`"))
     end

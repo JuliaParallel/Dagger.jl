@@ -760,9 +760,9 @@ this section verbatim). Each entry is one bullet starting with `- `.
    copies on the *calling task's* device. A green CUDA run therefore does not
    prove the wait exists. Before reading a tile on the host, call
    `gpu_synchronize(chunk.processor)` and copy under `with_context`, on the
-   chunk's owner (as `collect` does via `_collect_host_tile`). Note that
-   IntelExt's hooks sync only the calling task's stream, and each oneAPI
-   `execute!` runs on a fresh task, so oneAPI's own hook is not sufficient yet.
+   chunk's owner (as `collect` does via `_collect_host_tile`). IntelExt used
+   to sync only the calling task's stream, which made this pattern fail on
+   oneAPI too; see lesson 128 for how its queues are ordered now.
 
 71. **Never unregister host memory from a finalizer that can block.**
    `CUDA.pin` unregisters in a GC finalizer that takes a `ReentrantLock`
@@ -1462,3 +1462,44 @@ this section verbatim). Each entry is one bullet starting with `- `.
     (`BLAS.trsm!` becomes rocBLAS `trsm!`), so a wrapper sends device arrays
     to host OpenBLAS, which segfaults on every tile, square ones included.
     CPU tests cannot see this; run the GPU LU tests.
+
+
+131. **oneAPI.jl's queue belongs to a Julia task, so a fresh task per Dagger
+   task means a throwaway queue nothing waits on.** In oneAPI.jl 2.9 each task
+   gets its own in-order immediate command list (task-local key
+   `(:oneStream, ctx, dev)`), and nothing orders one task's copy after another
+   task's kernel: `copyto!` to the host synchronizes only the calling task's
+   list. `execute!` runs every task on a `Threads.@spawn`, so on master every
+   host read path, including `gpu_synchronize(proc)` + `with_context(Array)`,
+   could read a tile before its kernel finished. It was invisible in CI until
+   load changed the timing (two oneAPI jobs on one machine); a kernel that
+   spins for a few milliseconds before writing makes it fail 19-20 of 20
+   times, and `gpu_synchronize` returning in 0.3 ms after a 200 ms kernel is
+   the tell. Do not fix it by synchronizing before each task returns, which
+   stops the host from enqueueing ahead of the GPU. IntelExt now leases
+   Dagger-owned queues per device (exclusively: Level Zero command lists are
+   not thread-safe), appends an event signal when a task ends, and makes any
+   other queue append a wait on those events: at task start, in every
+   `with_context!`, and in `gpu_order_caller` (region exit, `wait`/`fetch`).
+   Two traps: Dagger used a private `ZeContext`, so the caller's queue for a
+   Dagger-allocated array was not its queue for its own arrays, and events
+   cannot be waited on across contexts (use oneAPI.jl's context); and a
+   Level Zero event may be destroyed only after every queue that waits on it
+   has passed the wait, so each wait is followed by a signal of the waiter's
+   own event that keeps the waited-on events alive. oneAPI.jl 2.9's oneMKL
+   C wrappers wait on the host for their own work, so a GEMM leaves
+   `mkl_dirty` set with nothing still running on the companion queue: it runs
+   that branch of `record_end!` without testing it. A kernel submitted with
+   `@oneapi queue=global_queue(...)` is still running when the task ends, which
+   is what the test uses, but check a negative control before trusting it: on
+   an Arc Pro B60 the task queue's end event does not complete until that
+   kernel has finished, so the test also passes with the wait removed. A GPU
+   ordering test can be green because the device serialized the work, not
+   because Dagger ordered it. oneAPI.jl 2.11 restructures its streams; the slot
+   design is gated on the 2.9 layout and other versions fall back to
+   synchronizing at task end. So does oneAPI.jl's LTS mode
+   (`ONEAPI_LTS=1`): before every free it drains a registry of queues, which
+   drops a queue once the Julia task that created it has ended, and a slot
+   outlives the task that created it. LTS mode is a runtime setting, so it is
+   read once in IntelExt's `__init__` (`USE_SLOTS`), not in the
+   precompile-time version gate.
