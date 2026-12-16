@@ -164,6 +164,33 @@ Base.prod(x::DArray; dims=nothing, init=Base._InitialValue()) =
 Base.prod(f::Function, x::DArray; dims=nothing, init=Base._InitialValue()) =
     _mapreduce_maybesync(f, prod, Base.mul_prod, x, dims, init)
 
+# `Base` finds the extremum of a whole array with an elementwise loop, which
+# scalar-indexes a `DArray`. Find each partition's extremum locally, then choose
+# among those in element order with `Base`'s own `findmax`/`findmin`, so that
+# ties resolve to the first index and `NaN` is handled as in `Base`.
+function _findextremum(find, f, A::DArray)
+    # An empty array has no partitions; let `Base` throw its usual error
+    isempty(A) && return find(f, Array{eltype(A)}(undef, size(A)))
+    parts = [Dagger.@spawn find(f, c) for c in A.chunks]
+    candidates = map(eachindex(parts)) do i
+        value, local_idx = fetch(parts[i])
+        offset = first.(indexes(A.subdomains[i])) .- 1
+        value, CartesianIndex(offset .+ Tuple(local_idx))
+    end
+    sort!(candidates; by=c->LinearIndices(A)[c[2]])
+    _, k = find(first.(candidates))
+    value, idx = candidates[k]
+    return value, ndims(A) == 1 ? only(Tuple(idx)) : idx
+end
+for find in (:findmax, :findmin)
+    @eval begin
+        Base.$find(A::DArray; dims=:) = $find(identity, A; dims)
+        Base.$find(f::Function, A::DArray; dims=:) =
+            dims isa Colon ? _findextremum($find, f, A) :
+            invoke($find, Tuple{Any,AbstractArray}, f, A; dims)
+    end
+end
+
 Base.extrema(x::DArray; dims=nothing, init=Base._InitialValue()) =
     extrema(identity, x; dims, init)
 function Base.extrema(f::Function, x::DArray; dims=nothing, init=Base._InitialValue())
