@@ -762,7 +762,7 @@ this section verbatim). Each entry is one bullet starting with `- `.
    `gpu_synchronize(chunk.processor)` and copy under `with_context`, on the
    chunk's owner (as `collect` does via `_collect_host_tile`). IntelExt used
    to sync only the calling task's stream, which made this pattern fail on
-   oneAPI too; see lesson 128 for how its queues are ordered now.
+   oneAPI too; see lesson 131 for how its queues are ordered now.
 
 71. **Never unregister host memory from a finalizer that can block.**
    `CUDA.pin` unregisters in a GC finalizer that takes a `ReentrantLock`
