@@ -73,7 +73,13 @@ end
     y = distribute(m, Blocks(10,10))
     @test hcat(m,m) == collect(hcat(x,x)) == collect(hcat(x,y))
     @test vcat(m,m) == collect(vcat(x,x))
-    @test_throws DimensionMismatch vcat(x,y)
+    @test vcat(m,m) == collect(vcat(x,y))
+end
+
+include(joinpath(@__DIR__, "cat_defs.jl"))
+
+@testset "concat with mixed partitionings" begin
+    test_cat()
 end
 
 @testset "scale" begin

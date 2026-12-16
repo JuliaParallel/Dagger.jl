@@ -12,6 +12,7 @@ end
 # Sparse test bodies are shared with the CPU and MPI suites; see the file
 # header for the acceleration/backend matrix they cover.
 include(joinpath(@__DIR__, "array", "sparse_defs.jl"))
+include(joinpath(@__DIR__, "array", "cat_defs.jl"))
 include(joinpath(@__DIR__, "array", "linalg", "matvec_defs.jl"))
 include(joinpath(@__DIR__, "gpu_distributed.jl"))
 
@@ -31,6 +32,12 @@ end
     wrapper_gpu_add!(x) = (x .+= 1f0; nothing)
     wrapper_gpu_copy!(dst, src) = (dst .= src; nothing)
 end
+# Inputs are distributed inside the GPU scope, so both the reuse path and the
+# copy path (`allocate_tiled` + `copyto!` between device tiles) stay on device.
+@testset "cat ($name)" for (name, scope) in GPU_SCOPES
+    test_cat(; scope, T=Float32, sparse=false)
+end
+
 @testset "Datadeps wrapper and parent with a GPU task ($name)" for (name, scope) in GPU_SCOPES
     # `transpose(A)` shares `A`'s aliasing. Each argument must still get a
     # slot of its own type, around one shared copy of `A`'s memory per space.

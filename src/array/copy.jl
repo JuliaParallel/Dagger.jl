@@ -97,7 +97,14 @@ to_range(x::Base.Slice{Base.OneTo{Int}}) = UnitRange(x)
 to_range(::StepRange) = throw(ArgumentError("Cannot convert StepRange to UnitRange"))
 to_range(x) = throw(ArgumentError("Cannot convert $(typeof(x)) to UnitRange"))
 
-function darray_copyto!(B::DArray{TB,NB}, A::DArray{TA,NA}, Binds=parentindices(B), Ainds=parentindices(A)) where {TB,NB,TA,NA}
+# `region=false` spawns the copy tasks into the caller's Datadeps region instead
+# of opening (and waiting for) one of its own, so a caller copying several
+# sources into one destination lets those copies overlap. It is an error
+# outside a region: nothing would order or wait for the copies.
+function darray_copyto!(B::DArray{TB,NB}, A::DArray{TA,NA}, Binds=parentindices(B), Ainds=parentindices(A); region::Bool=true) where {TB,NB,TA,NA}
+    if !region && !(get_options(:task_queue, nothing) isa DataDepsTaskQueue)
+        throw(ArgumentError("darray_copyto!(...; region=false) must be called inside `spawn_datadeps`"))
+    end
     Nmax = max(NA, NB)
 
     pad1(x, i) = length(x) < i ? 1 : x[i]
@@ -112,7 +119,7 @@ function darray_copyto!(B::DArray{TB,NB}, A::DArray{TA,NA}, Binds=parentindices(
         Binds_set = Iterators.product(ntuple(i->i in dims_with_vector ? pad1range(Binds, i) : Ref(pad1range(Binds, i)), Nmax)...)
         Ainds_set = Iterators.product(ntuple(i->i in dims_with_vector ? pad1range(Ainds, i) : Ref(pad1range(Ainds, i)), Nmax)...)
         for (Binds_inner, Ainds_inner) in zip(Binds_set, Ainds_set)
-            darray_copyto!(B, A, Binds_inner, Ainds_inner)
+            darray_copyto!(B, A, Binds_inner, Ainds_inner; region)
         end
         return
     end
@@ -153,7 +160,7 @@ function darray_copyto!(B::DArray{TB,NB}, A::DArray{TA,NA}, Binds=parentindices(
     shift_ranges(x::NTuple{N1,UnitRange}, offset::NTuple{N2,Int}) where {N1,N2} =
         ntuple(i->UnitRange(x[i].start-offset[i], x[i].stop-offset[i]), Nmax)
 
-    Dagger.spawn_datadeps() do
+    spawn_copies = () -> begin
         for Bidx in Bci
             Bpart = B.chunks[Bidx]
             Bsd_global_raw = padNmax(Bsd_all[Bidx])
@@ -193,6 +200,11 @@ function darray_copyto!(B::DArray{TB,NB}, A::DArray{TA,NA}, Binds=parentindices(
                 Dagger.@spawn copyto_view!(Out(Bpart), Brange_local, In(Apart), Arange_local)
             end
         end
+    end
+    if region
+        Dagger.spawn_datadeps(spawn_copies)
+    else
+        spawn_copies()
     end
 
     return B

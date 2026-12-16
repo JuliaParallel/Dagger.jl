@@ -20,6 +20,8 @@
 #   - sparse DArray smokes (SpGEMM/SpMV, Krylov solvers, bare sparse Datadeps
 #     arguments), which travel as whole objects over the MPISparseExt
 #     raw-bytes transport rather than as memory spans
+#   - cat/hcat/vcat DArray smokes (shared with test/array/core.jl via
+#     test/array/cat_defs.jl)
 #   - @stencil DArray smoke (full boundary-condition suite, shared with
 #     test/array/stencil.jl via test/array/stencil_defs.jl), exercising
 #     halo exchange (including the stencil_source_chunks pre-sweep snapshot
@@ -44,6 +46,7 @@ const MPIExt = Base.get_extension(Dagger, :MPIExt)
 include(joinpath(@__DIR__, "..", "util.jl"))
 include(joinpath(@__DIR__, "..", "array", "stencil_defs.jl"))
 include(joinpath(@__DIR__, "..", "array", "sparse_defs.jl"))
+include(joinpath(@__DIR__, "..", "array", "cat_defs.jl"))
 
 Dagger.accelerate!(:mpi)
 Dagger.check_uniformity!(true)
@@ -1056,6 +1059,33 @@ include("lu.jl")
     # f(@neighbors(A[idx]))).
     # The 4D case triggers pathological cold compilation on MPI ranks.
     test_stencil(; skip_4d=true)
+end
+
+partial_out_fill!(B, r, v) = (B[r] .= v; nothing)
+@testset "Out writes part of a chunk owned by another rank" begin
+    # Mirrors the Distributed testset in test/datadeps.jl: a write-only
+    # (`Out`) argument is filled with its current contents before its task
+    # runs, so writers of disjoint parts of one chunk, pinned away from the
+    # owner rank (and to it), keep each other's parts and the untouched rest.
+    for hierarchical in (false, true), owner in 0:nranks-1
+        other = mod(owner + 1, nranks)
+        @testset "hierarchical=$hierarchical, owner=$owner, writers=($r1, $r2)" for (r1, r2) in
+                ((other, other), (other, owner), (owner, other))
+            c = Dagger.tochunk(fill(7.0, 12), proc_for_rank(owner), space_for_rank(owner))
+            Dagger.spawn_datadeps(; hierarchical) do
+                Dagger.@spawn scope=rank_scope(r1) partial_out_fill!(Out(c), 1:4, 1.0)
+                Dagger.@spawn scope=rank_scope(r2) partial_out_fill!(Out(c), 5:8, 2.0)
+            end
+            v = fetch(Dagger.@spawn scope=rank_scope(owner) copy(c))
+            @test v == [1, 1, 1, 1, 2, 2, 2, 2, 7, 7, 7, 7]
+        end
+    end
+end
+
+@testset "cat" begin
+    # Misaligned inputs are copied into a new array whose tiles are
+    # round-robin across ranks, so the copies cross rank boundaries.
+    test_cat()
 end
 
 @testset "Sparse" begin
