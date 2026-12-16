@@ -1511,9 +1511,10 @@ this section verbatim). Each entry is one bullet starting with `- `.
    Float64 LU test passed on `headroom` and failed on its first `sagittarius`
    run. Read the host from the log's build path (or its `CPU:` line) before
    comparing two runs, and pick element types by lesson 119. Separately, the
-   oneAPI MPI job has segfaulted on every master build since at least
-   2026-10-13 (build 2288), on both hosts, during the GPU sparse Krylov
-   solves. The faulting frame is always NEO's
+   oneAPI MPI job has failed on every master build since at least 2026-10-13
+   (build 2288), on both hosts. Of 18 runs checked, 16 segfaulted during the
+   GPU sparse Krylov solves; one aborted (below), and one errored earlier in
+   the sparse testset, so its solvers never ran. The faulting frame is always NEO's
    `DrmCommandStreamReceiver::makeNonResident`, called from
    `CommandQueueHw::handleNonParentImmediateStream` in
    `zeCommandQueueExecuteCommandLists`; only the caller varies (oneMKL `dot`
