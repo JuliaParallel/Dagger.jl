@@ -115,7 +115,7 @@ end
 
 @testset "LU factorization" begin
     # Well-conditioned so unpivoted LU is stable; custom Enzyme rule for
-    # `generic_lufact!` drives the per-block factorization.
+    # `Dagger._lufact_nopivot!` drives the per-block factorization.
     A = rand(8, 8) + 8I
     fref(x) = (F = copy(x); LinearAlgebra.generic_lufact!(F, NoPivot(); check=false); sum(F))
     @test grad_matches_fd(x -> lu(x, NoPivot()), fref, A, Blocks(4, 4))

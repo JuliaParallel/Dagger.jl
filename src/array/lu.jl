@@ -24,6 +24,13 @@ function LinearAlgebra.lu(A::DMatrix{T}, ::LinearAlgebra.NoPivot; check::Bool = 
     A_copy = LinearAlgebra._lucopy(A, LinearAlgebra.lutype(T))
     return LinearAlgebra.lu!(A_copy, LinearAlgebra.NoPivot(); check)
 end
+
+# Unpivoted LU of one diagonal tile. A function of Dagger's own so that
+# autodiff's reverse rule for it (in EnzymeExt) applies to Dagger's tiled LU
+# only, and not to every `generic_lufact!` call in the session.
+_lufact_nopivot!(A; check::Bool=true) =
+    LinearAlgebra.generic_lufact!(A, LinearAlgebra.NoPivot(); check)
+
 function LinearAlgebra.lu!(A::DMatrix{T}, ::LinearAlgebra.NoPivot; check::Bool = true, allowsingular::Bool = false) where {T<:LinearAlgebra.BlasFloat}
     check && LinearAlgebra.LAPACK.chkfinite(A)
 
@@ -39,7 +46,7 @@ function LinearAlgebra.lu!(A::DMatrix{T}, ::LinearAlgebra.NoPivot; check::Bool =
 
         Dagger.spawn_datadeps() do
             for k in range(1, min(mt, nt))
-                Dagger.@spawn LinearAlgebra.generic_lufact!(InOut(Ac[k, k]), LinearAlgebra.NoPivot(); check)
+                Dagger.@spawn _lufact_nopivot!(InOut(Ac[k, k]); check)
                 Akk = lu_diag_factor(A, k)
                 for m in range(k+1, mt)
                     Dagger.@spawn BLAS.trsm!('R', 'U', 'N', 'N', zone, In(Akk), InOut(Ac[m, k]))

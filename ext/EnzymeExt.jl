@@ -78,7 +78,10 @@ const DArrayLike = Dagger.DArray
 # Custom Enzyme rule: reverse-mode VJP of the unpivoted LU panel kernel
 # -----------------------------------------------------------------------------
 # Dagger's tiled `lu(A, NoPivot())` factors each diagonal block with
-# `LinearAlgebra.generic_lufact!` and updates the rest with BLAS `trsm!`/`gemm!`.
+# `Dagger._lufact_nopivot!` (a call to `LinearAlgebra.generic_lufact!`) and
+# updates the rest with BLAS `trsm!`/`gemm!`. The rule is on Dagger's own
+# function, so other code calling `generic_lufact!` keeps Enzyme's own
+# handling.
 # Enzyme differentiates the BLAS kernels natively, but cannot differentiate
 # `generic_lufact!` (it hits an internal `invoke` during type analysis). We
 # supply the standard LU pullback (Seth Axen / ChainRules) for the square,
@@ -129,9 +132,9 @@ function _lu_factors_pullback(F::AbstractMatrix, Fbar::AbstractMatrix)
 end
 
 function EnzymeRules.augmented_primal(config::EnzymeRules.RevConfig,
-        func::Const{typeof(LinearAlgebra.generic_lufact!)},
-        ::Type{RT}, A::Duplicated, pivot::Const{LinearAlgebra.NoPivot}; kwargs...) where {RT}
-    res = func.val(A.val, pivot.val; kwargs...)
+        func::Const{typeof(Dagger._lufact_nopivot!)},
+        ::Type{RT}, A::Duplicated; kwargs...) where {RT}
+    res = func.val(A.val; kwargs...)
     tape = copy(A.val)   # the factored block (L/U), needed by the reverse pass
     primal = EnzymeRules.needs_primal(config) ? res : nothing
     shadow = EnzymeRules.needs_shadow(config) ? LU(A.dval, res.ipiv, res.info) : nothing
@@ -139,10 +142,10 @@ function EnzymeRules.augmented_primal(config::EnzymeRules.RevConfig,
 end
 
 function EnzymeRules.reverse(config::EnzymeRules.RevConfig,
-        func::Const{typeof(LinearAlgebra.generic_lufact!)},
-        ::Type{RT}, tape, A::Duplicated, pivot::Const{LinearAlgebra.NoPivot}; kwargs...) where {RT}
+        func::Const{typeof(Dagger._lufact_nopivot!)},
+        ::Type{RT}, tape, A::Duplicated; kwargs...) where {RT}
     A.dval .= _lu_factors_pullback(tape, A.dval)
-    return (nothing, nothing)
+    return (nothing,)
 end
 
 # -----------------------------------------------------------------------------
@@ -1230,7 +1233,7 @@ end
 # first (inside the VJP task): their snapshots may be shared with other VJPs.
 
 function emit_mutating_vjp!(q::EnzymeTaskQueue, e::TapeEntry, ks::Vector{Any})
-    # Keyword arguments (e.g. `check` for `generic_lufact!`) are passed through
+    # Keyword arguments (e.g. `check` for `_lufact_nopivot!`) are passed through
     # as constants; we keep them as kwargs so custom rules that dispatch on the
     # kwarg form still fire.
     kwpairs = Pair{Symbol,Any}[]
