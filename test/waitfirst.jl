@@ -392,23 +392,30 @@ end
     end
 end
 
-# Starts `waitfirst([a, b])` with `obj` bound to `sv` in the caller's scope,
-# and, once `a` (released here) has been chosen while the listener on `b` is
-# still waiting, returns the chosen task and a weak reference to `obj`
-@noinline function wf_scope_probe(sv, a, b, gate_a)
+# Binds a fresh object to `sv` and runs `waitfirst(ts)` in that scope. The
+# object is created and bound inside the waiter, so retaining the finished
+# waiter does not retain it through the waiter's inherited scope
+@noinline function wf_scoped_waitfirst(sv, ts, waitfn, wrs)
     obj = Ref(:caller_state)
-    wr = WeakRef(obj)
+    put!(wrs, WeakRef(obj))
+    return Dagger.with(() -> Dagger._waitfirst(ts, false, waitfn), sv => obj)
+end
+
+# Starts `waitfirst([a, b])` with a fresh object bound to `sv`, and, once `a`
+# (released here) has been chosen while the listener on `b` is still waiting,
+# returns the chosen task and a weak reference to that object. The binding is
+# made inside `waiter`, so that `waiter`, once finished, does not hold it
+@noinline function wf_scope_probe(sv, a, b, gate_a)
+    wrs = Channel{WeakRef}(1)
     entered = Channel{Nothing}(2)
     waitfn = t -> (put!(entered, nothing); wait(t))
-    waiter = Dagger.with(sv => obj) do
-        Threads.@spawn Dagger._waitfirst([a, b], false, waitfn)
-    end
+    waiter = Threads.@spawn wf_scoped_waitfirst(sv, [a, b], waitfn, wrs)
     for _ in 1:2
         wf_await(() -> isready(entered), "a listener to start")
         take!(entered)
     end
     put!(gate_a, true)
-    return wf_fetch(waiter), wr
+    return wf_fetch(waiter), take!(wrs)
 end
 
 @testset "listeners do not keep the caller's dynamic scope alive" begin
