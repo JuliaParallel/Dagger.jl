@@ -108,13 +108,18 @@ function LinearAlgebra.generic_matmatmul!(
     partC, partA, partB = _repartition_matmatmul(C, A, B, transA, transB)
 
     if all(in(('N', 'T', 'C')), (transA, transB))
-        if (transA == 'T' || transA == 'C') && transB == 'N' && A === B
-            return maybe_copy_buffered(C=>partC, A=>partA) do C, A
-                return syrk_dagger!(C, transA, A, alpha, beta)
-            end
-        elseif transA == 'N' && (transB == 'T' || transB == 'C') && A === B
-            return maybe_copy_buffered(C=>partC, A=>partA) do C, A
-                return syrk_dagger!(C, transA, A, alpha, beta)
+        if A === B && (transA == 'N') != (transB == 'N')
+            # A times its own (conjugate) transpose. `_repartition_matmatmul`
+            # gave A square tiles for this case and B is the same array, so
+            # only A is buffered, whichever kernel computes the product.
+            if _syrk_applies(T, transA, transB)
+                return maybe_copy_buffered(C=>partC, A=>partA) do C, A
+                    return syrk_dagger!(C, transA, A, alpha, beta)
+                end
+            else
+                return maybe_copy_buffered(C=>partC, A=>partA) do C, A
+                    return gemm_dagger!(C, transA, transB, A, A, alpha, beta)
+                end
             end
         else
             return maybe_copy_buffered(C=>partC, A=>partA, B=>partB) do C, A, B
@@ -291,6 +296,16 @@ function gemm_dagger!(
     end
 
     return C
+end
+
+# Whether `syrk_dagger!` computes exactly the product `generic_matmatmul!` was
+# asked for, `op(A) * op(A)'` with `A === B`. It mirrors C's upper triangle
+# into the lower one, conjugating it for complex `T`, so it can only compute a
+# Hermitian product there (`A * A'`, `A' * A`): the non-conjugating
+# `A * transpose(A)` of a complex `A` is symmetric, not Hermitian.
+function _syrk_applies(::Type{T}, transA::Char, transB::Char) where {T}
+    trans = transA == 'N' ? transB : transA
+    return !(T <: Complex) || trans == 'C'
 end
 
 """
