@@ -353,8 +353,9 @@ end
     T = Dagger.with_options(; scope) do
         fetch(Dagger.@spawn gpu_float_type(name))
     end
-    for (m, n, part) in ((6, 10, Blocks(4, 4)), (10, 6, Blocks(4, 4)),
-                         (9, 13, Blocks(4, 5)), (13, 9, Blocks(5, 4)))
+    # Name the type, so a result says which one the device ran
+    @testset "$T" for (m, n, part) in ((6, 10, Blocks(4, 4)), (10, 6, Blocks(4, 4)),
+                                       (9, 13, Blocks(4, 5)), (13, 9, Blocks(5, 4)))
         A = rand(T, m, n)
         DA = DArray(A, part)
         Fr = lu(A, RowMaximum())
