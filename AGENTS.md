@@ -1446,3 +1446,19 @@ this section verbatim). Each entry is one bullet starting with `- `.
    `MPIProcessor`s from its *own* children list, i.e. it assumes homogeneous
    ranks; do not add a collective to check it there, since `num_processors`
    may be called from rank-dependent code.
+
+130. **One passing rectangular factorization shape says little about the
+    next.** LU re-tiles non-square tiles into square ones, but a non-square
+    *matrix* still ends in a non-square diagonal tile whenever its final row
+    or column block is short. Its triangular solves threw `matrix is not
+    square` only when that tile also had a neighbor to solve against, i.e.
+    when the tile grid had more blocks along the longer dimension: 1009×1013
+    with 253-row tiles failed, while 250-row tiles passed. Square-matrix tests
+    cannot reach that tile at all. Compare against `lu(collect(A))` over tall,
+    wide, and short-final-block layouts, for both pivoting modes. Fix such a
+    tile by changing the *argument* (a view chosen while planning), never by
+    wrapping the BLAS call in a helper task function: GPU extensions get
+    device BLAS by translating the task function itself in `move`
+    (`BLAS.trsm!` becomes rocBLAS `trsm!`), so a wrapper sends device arrays
+    to host OpenBLAS, which segfaults on every tile, square ones included.
+    CPU tests cannot see this; run the GPU LU tests.
