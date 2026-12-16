@@ -1514,12 +1514,12 @@ this section verbatim). Each entry is one bullet starting with `- `.
    oneAPI MPI job has failed on every master build since at least 2026-10-13
    (build 2288), on both hosts. Of 18 runs checked, 16 segfaulted during the
    GPU sparse Krylov solves; one aborted (below), and one errored earlier in
-   the sparse testset, so its solvers never ran. The faulting frame is always NEO's
-   `DrmCommandStreamReceiver::makeNonResident`, called from
+   the sparse testset, so its solvers never ran. The faulting frame is always
+   NEO's `DrmCommandStreamReceiver::makeNonResident`, called from
    `CommandQueueHw::handleNonParentImmediateStream` in
-   `zeCommandQueueExecuteCommandLists`; only the caller varies (oneMKL `dot`
-   or `axpy` through SYCL, or, since #892, `record_end!`'s companion-queue
-   submission). That is the frame of intel/compute-runtime#976 (a freed
+   `zeCommandQueueExecuteCommandLists`; only the caller varies (a oneMKL
+   level-1 call through SYCL, `dot`/`axpy`/`axpby`/`scal`, or, since #892,
+   `record_end!`'s companion-queue submission). That is the frame of intel/compute-runtime#976 (a freed
    allocation reused under multi-threaded load on i915). One run aborted in
    NEO's free path instead (`handleFenceCompletion` under `zeMemFreeExt`, from
    a GC finalizer), which fits a free racing a submission. Do not blame
