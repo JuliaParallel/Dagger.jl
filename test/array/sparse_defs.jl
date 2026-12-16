@@ -79,10 +79,16 @@ function test_sparse_darray(; scope=nothing, check_tile=nothing, T=Float32)
         DC = zeros(Blocks(4, 4), T, 8, 8)
         mul!(DC, DD, DSA)
         @test collect(DC) ≈ D * SA
-        # `*` allocates its output from the second operand, so dense x sparse
-        # has a sparse-tiled output, formed out of place per tile.
-        @test collect(DD * DSA) ≈ D * SA
+        # Dense x sparse is dense, as in LinearAlgebra (only sparse x sparse is
+        # sparse), even though `*` takes its output from `similar` of the
+        # sparse second operand. Dense tiles let the result feed a further
+        # product through the dense kernels.
+        DDS = DD * DSA
+        @test !(Dagger.darray_tiletype(DDS) <: Dagger.DSparseArray)
+        @test collect(DDS) ≈ D * SA
         @test collect(DD' * DSA) ≈ D' * SA
+        @test collect(DDS * DD) ≈ D * SA * D
+        @test Dagger.darray_tiletype(DSA * DSB) <: Dagger.DSparseArray
         DC = zeros(Blocks(4, 4), T, 8, 8)
         mul!(DC, DSA, DD, T(2), T(0))
         @test collect(DC) ≈ 2 * SA * D

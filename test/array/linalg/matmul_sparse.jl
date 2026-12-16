@@ -227,11 +227,34 @@ end
     @test collect(distribute(Matrix(D'), Blocks(64, 64)) * DS) ≈ D' * S
 end
 
+# Dense x sparse is dense, as in LinearAlgebra, in every transpose combination:
+# `*` would otherwise take sparse tiles from `similar` of the sparse second
+# operand, holding dense storage that a further product can only multiply
+# through the generic scalar loop. Sparse x sparse stays sparse.
+@testset "Mixed product output is dense" begin
+    Random.seed!(1234)
+    S = sprand(Float64, 16, 16, 0.3)
+    D = rand(16, 16)
+    DS = distribute(S, Blocks(8, 8))
+    DD = distribute(D, Blocks(8, 8))
+    is_sparse_tiled(X) = Dagger.darray_tiletype(X) <: Dagger.DSparseArray
+    for (dX, X) in ((DD * DS, D * S), (DD' * DS, D' * S),
+                    (transpose(DD) * DS', transpose(D) * S'), (DS * DD, S * D))
+        @test !is_sparse_tiled(dX)
+        @test collect(dX) ≈ X
+        @test collect(dX * DD) ≈ X * D
+    end
+    @test is_sparse_tiled(DS * DS)
+    @test is_sparse_tiled(DS' * DS)
+    @test collect(DS' * DS) ≈ S' * S
+end
+
 # A product whose output is sparse-tiled is formed out of place on the generic
-# tile path, which must apply the operands' transposes itself. `*` takes its
-# output from `similar` of the *second* operand, so `D' * S` and `D * S'` are
-# sparse-tiled; they (and `mul!` into a sparse `C`) used to silently ignore the
-# transpose and return `D * S`-shaped garbage of the right size.
+# tile path, which must apply the operands' transposes itself. `mul!` into a
+# sparse `C` used to silently ignore the transpose and return `D * S`-shaped
+# garbage of the right size. (So did `D' * S` and `D * S'`, back when `*` gave
+# them sparse-tiled outputs; they are now dense, as in LinearAlgebra, and are
+# kept here as transposed mixed products.)
 @testset "Transposed products into a sparse output" begin
     Random.seed!(1234)
     @testset "T=$T" for T in (Float64, ComplexF64)

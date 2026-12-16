@@ -396,3 +396,38 @@ function allocate_tiled(::Type{<:DSparseArray}, ::Type{T}, part::Blocks{N}, dims
                       return_type=DSparseArray{T,N})
     return _to_darray(a)
 end
+
+# The destination of `A * B` for tiled operands. LinearAlgebra allocates it with
+# `similar(B)`, which keeps `B`'s tile type, so dense x sparse got sparse tiles
+# whose storage is the dense product (see `generic_tile_matmatmul!`). The next
+# product then cannot reach a dense kernel: it runs the generic scalar loop, a
+# scalar-indexing error on a GPU. Follow LinearAlgebra's rule for the result
+# instead: dense if either operand is dense, sparse only for sparse x sparse.
+const DMatrixOrAdjTrans = Union{DMatrix, Adjoint{<:Any,<:DMatrix}, Transpose{<:Any,<:DMatrix}}
+_tiled_parent(A::DMatrix) = A
+_tiled_parent(A::Union{Adjoint,Transpose}) = parent(A)
+_is_sparse_tiled(A) = darray_tiletype(_tiled_parent(A)) <: DSparseArray
+function darray_matprod_dest(A, B, ::Type{T}) where T
+    dims = (size(A, 1), size(B, 2))
+    if _is_sparse_tiled(B) && !_is_sparse_tiled(A)
+        # The partitioning `similar(B)` would have used.
+        return DArray{T}(undef, _tiled_parent(B).partitioning, dims)
+    end
+    return similar(B, T, dims)
+end
+# The hook `*` allocates through differs by Julia version; all are internal.
+@static if isdefined(LinearAlgebra, :matop_dest)
+    # Julia 1.14+
+    LinearAlgebra.matop_dest(::typeof(*), A::DMatrixOrAdjTrans, B::DMatrixOrAdjTrans) =
+        darray_matprod_dest(A, B, Base.promote_op(LinearAlgebra.matprod, eltype(A), eltype(B)))
+elseif isdefined(LinearAlgebra, :matprod_dest)
+    # Julia 1.11-1.13
+    LinearAlgebra.matprod_dest(A::DMatrixOrAdjTrans, B::DMatrixOrAdjTrans, ::Type{T}) where T =
+        darray_matprod_dest(A, B, T)
+else
+    # Julia 1.10: `mul` calls `similar(B, ...)` directly.
+    function LinearAlgebra.mul(A::DMatrixOrAdjTrans, B::DMatrixOrAdjTrans)
+        T = Base.promote_op(LinearAlgebra.matprod, eltype(A), eltype(B))
+        return LinearAlgebra.mul!(darray_matprod_dest(A, B, T), A, B)
+    end
+end
