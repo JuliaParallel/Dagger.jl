@@ -116,7 +116,9 @@ end
             @test argmax(X) == argmax(A)
             @test argmin(X) == argmin(A)
         end
-        @test_throws ArgumentError findmax(distribute(Float64[], Blocks(4)))
+        # Throws whatever `Base` throws (`MethodError` on Julia 1.10, `ArgumentError` later)
+        base_err = try findmax(Float64[]) catch e; typeof(e) end
+        @test_throws base_err findmax(distribute(Float64[], Blocks(4)))
     end
 end
 
