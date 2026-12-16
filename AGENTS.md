@@ -1444,3 +1444,22 @@ this section verbatim). Each entry is one bullet starting with `- `.
    (`has_dense_tile_kernels`), and the shared `test/array/sparse_defs.jl`
    bodies plus `matmul_finch.jl` are where a new mixed path must be tested:
    CPU SparseArrays tests alone cannot see any of the other storages.
+
+129. **`*` picks its result's tile type from the second operand, through a
+   hook that changes with every Julia version.** LinearAlgebra allocates
+   `A * B` with `similar(B)`, and `similar(::DArray)` keeps `B`'s tile type,
+   so `D * S` came out sparse-tiled with the dense product stuck inside each
+   `DSparseArray`. Everything downstream assumed a sparse tile holds sparse
+   storage. The next product took the generic scalar loop (1.89 s vs 0.006 s
+   for `(D*S)*D` at n=256 on CPU, a scalar-indexing error on ROCm). Moving
+   the tile between MPI ranks called `SparseMatrixCSC(::CLArray)` (OpenCL,
+   oneAPI, Metal) or had no method at all (CUDA, ROCm). Single-process GPU
+   runs never move a tile, so only MPI x GPU saw that (lesson 16). Dagger now
+   overrides the allocation hook so a mixed product is dense
+   (`darray_matprod_dest`). That hook is internal and differs by version:
+   `mul` on 1.10, `matprod_dest` on 1.11-1.13, `matop_dest(*, A, B)` on
+   1.14. Check the nightly when LinearAlgebra changes, and test the result's
+   *tile type*, not only its values: `collect` gives the right answer either
+   way. A `DSparseArray` can still hold dense storage after an explicit
+   `mul!` into a sparse-tiled output, so every `move` and product of one
+   must handle a dense `mat`.
