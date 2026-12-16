@@ -46,3 +46,22 @@ end
         end
     end
 end
+
+@testset "MPI rectangular LU with a non-square diagonal tile" begin
+    # Square-tile buffering leaves the last diagonal tile rectangular when the
+    # final row or column block is short; its solves take a view of the
+    # tile's leading square (see test/array/linalg/lu.jl). (39, 41) with
+    # (10, 11) tiles mirrors the 1009x1013 / (253, 254) layout.
+    for pivot in (NoPivot(), RowMaximum()),
+        (m, n, part) in ((39, 41, Blocks(10, 11)), (41, 39, Blocks(11, 10)),
+                         (30, 45, Blocks(8, 8)), (45, 30, Blocks(8, 8)))
+        A = rand(MersenneTwister(759), m, n)
+        for i in 1:min(m, n)
+            A[i, i] += max(m, n)
+        end
+        F = lu(DArray(A, part), pivot)
+        Fr = lu(A, pivot)
+        @test collect(F.factors) ≈ Fr.factors
+        @test collect(F.ipiv) == Fr.ipiv
+    end
+end

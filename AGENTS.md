@@ -1417,12 +1417,53 @@ this section verbatim). Each entry is one bullet starting with `- `.
    posted on (`cancelled_on`), which outlives `running_on` and is reset with
    `cancel_pending`. A test on worker 1 cannot catch this; pin one to a
    remote worker with nothing else running on it. (Delivering the interrupt
-   once found was a separate bug; see lesson 129.) Also,
+   once found was a separate bug; see lesson 132.) Also,
    when a test fixture blocks worker 1's first thread with gated tasks,
    create any unpinned task it needs first: the scheduler may queue it
    behind the gate, and the test then hangs in `fetch` with no error.
 
-128. **A pass that visits one processor at a time cannot see a task in
+128. **A `DArray`'s chunks are not always tasks.** They can be `DTask`s, but
+   `fetch(::DArray)` replaces each task with its `Chunk`, and `sort` builds
+   its result from plain computed arrays. `wait(::DArray)` called `wait` on
+   every chunk, so both `wait(sort(x))` and `wait(fetch(A))` threw a
+   `MethodError`. `collect` and `fetch` already accept all three kinds, which
+   is why nothing else failed. Code that walks `A.chunks` must handle a task,
+   a `Chunk`, and a plain value; test it on a fetched `DArray` as well as a
+   freshly computed one.
+
+129. **A processor query without the acceleration counts MPI processors
+   twice.** Under MPI the scheduler context holds this rank's `OSProc` next to
+   one `MPIOSProc` per rank, so `compatible_processors(scope)` returns the
+   rank's own `ThreadProc`s *and* the `MPIProcessor`s wrapping every rank's
+   copies of them; only the latter can be scheduled. `num_processors` used
+   that form and reported 6 processors for 2 ranks x 2 threads (10 for 4 x 2),
+   so `auto_blocks` gave every default-tiled MPI array more tiles than
+   processors. `A * B` re-tiles column strips to square tiles of the strip
+   width, so it ran 6^3 = 216 tile products instead of 4^3 = 64 and was 2-3x
+   slower at 2 ranks. Count or iterate schedulable processors through
+   `compatible_processors(accel, scope)` (or filter with `accel_matches_proc`).
+   The count is rank-uniform only because every rank builds every rank's
+   `MPIProcessor`s from its *own* children list, i.e. it assumes homogeneous
+   ranks; do not add a collective to check it there, since `num_processors`
+   may be called from rank-dependent code.
+
+130. **One passing rectangular factorization shape says little about the
+    next.** LU re-tiles non-square tiles into square ones, but a non-square
+    *matrix* still ends in a non-square diagonal tile whenever its final row
+    or column block is short. Its triangular solves threw `matrix is not
+    square` only when that tile also had a neighbor to solve against, i.e.
+    when the tile grid had more blocks along the longer dimension: 1009×1013
+    with 253-row tiles failed, while 250-row tiles passed. Square-matrix tests
+    cannot reach that tile at all. Compare against `lu(collect(A))` over tall,
+    wide, and short-final-block layouts, for both pivoting modes. Fix such a
+    tile by changing the *argument* (a view chosen while planning), never by
+    wrapping the BLAS call in a helper task function: GPU extensions get
+    device BLAS by translating the task function itself in `move`
+    (`BLAS.trsm!` becomes rocBLAS `trsm!`), so a wrapper sends device arrays
+    to host OpenBLAS, which segfaults on every tile, square ones included.
+    CPU tests cannot see this; run the GPU LU tests.
+
+131. **A pass that visits one processor at a time cannot see a task in
    flight between two of them.** `cancel!` searched each processor's queue
    and registration tables under that processor's lock. A runner takes a task
    out of a queue (its own, or another processor's when it steals) and
@@ -1448,7 +1489,7 @@ this section verbatim). Each entry is one bullet starting with `- `.
    then run the runner's admission step), not by hoping a stress test hits
    it: a 10,000-task storm reaches the second look only a few times.
 
-129. **`Base.throwto` cannot interrupt a task on another thread.** Forced
+132. **`Base.throwto` cannot interrupt a task on another thread.** Forced
    cancellation used `Threads.@spawn Base.throwto(task, InterruptException())`.
    `throwto` *switches* to the target from the calling task. For a sticky
    target (every task on a `ThreadProc`) bound to another thread, the switch
@@ -1473,7 +1514,7 @@ this section verbatim). Each entry is one bullet starting with `- `.
    a wait queue, so delivery there is best-effort, and the documentation of
    `force` says so.
 
-130. **Julia 1.15 parks waiters as wait entries, not as tasks in a queue.**
+133. **Julia 1.15 parks waiters as wait entries, not as tasks in a queue.**
    Forced delivery recognized a waiting task by `task.queue isa
    IntrusiveLinkedList{Task}`. On Julia master (1.15.0-DEV), `wait` registers
    a `WaitEntry` in the condition and points the task's atomic

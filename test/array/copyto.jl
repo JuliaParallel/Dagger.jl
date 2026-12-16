@@ -60,3 +60,15 @@ end
         @test collect(A) == reference
     end
 end
+
+@testset "Array destination of another shape" begin
+    A = rand(8, 8)
+    DA = distribute(A, Blocks(4, 4))
+    # Base copies linearly into the start of the destination
+    @testset "size $sz" for sz in ((64,), (80,), (4, 16), (9, 9), (8, 8))
+        B = fill(-1.0, sz)
+        @test copyto!(B, DA) === B
+        @test B == copyto!(fill(-1.0, sz), A)
+    end
+    @test_throws BoundsError copyto!(zeros(10), DA)
+end
