@@ -158,3 +158,31 @@ end
         end
     end
 end
+
+@testset "copytrito!" begin
+    # `LinearAlgebra.copytrito!` is new in Julia 1.11; the tiled copy behind
+    # it (`Dagger._copytrito!`) also serves `cholcopy` on 1.10.
+    copytri! = isdefined(LinearAlgebra, :copytrito!) ? LinearAlgebra.copytrito! : Dagger._copytrito!
+    @testset "$T $(sz) A=$(pa.blocksize) B=$(pb.blocksize) $uplo" for T in (Float64, ComplexF64),
+            (sz, pa, pb) in (((16, 16), Blocks(4, 4), Blocks(4, 4)),
+                             ((17, 17), Blocks(5, 3), Blocks(5, 3)),   # diagonal cuts tiles
+                             ((12, 20), Blocks(4, 5), Blocks(4, 5)),   # wide
+                             ((20, 12), Blocks(7, 4), Blocks(7, 4)),   # tall
+                             ((16, 16), Blocks(4, 4), Blocks(6, 5))),  # different blocking
+            uplo in ('L', 'U')
+        A = rand(T, sz...)
+        B0 = rand(T, sz...)
+        DB = distribute(B0, pb)
+        # Entries outside the triangle keep `B`'s values, as for a `Matrix`
+        Dagger.allowscalar(false) do
+            @test copytri!(DB, distribute(A, pa), uplo) === DB
+        end
+        @test collect(DB) == (uplo == 'L' ? tril(A) + triu(B0, 1) : triu(A) + tril(B0, -1))
+    end
+    # Reached through `cholcopy` by factorizations of `Hermitian`/`Symmetric`
+    A = rand(12, 12); SPD = A'A + 12I
+    for W in (Hermitian, Symmetric), uplo in (:L, :U)
+        @test collect(cholesky(W(distribute(SPD, Blocks(4, 4)), uplo)).L) ≈
+              cholesky(W(SPD, uplo)).L
+    end
+end

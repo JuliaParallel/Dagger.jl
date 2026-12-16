@@ -1,9 +1,21 @@
 function LinearAlgebra.norm2(A::DArray{T,N}) where {T,N}
     Ac = A.chunks
+    recording_tasks() && return _norm2_in_tasks(real(T), Ac)
     norms = [Dagger.@spawn mapreduce(LinearAlgebra.norm_sqr, +, chunk) for chunk in Ac]::Array{DTask,N}
     zeroRT = zero(real(T))
     return sqrt(sum(map(norm->fetch(norm)::real(T), norms); init=zeroRT))
 end
+# The last tile's task also adds up the other tiles' sums and takes the square
+# root, so the whole norm runs in tasks without an extra combining task.
+function _norm2_in_tasks(::Type{RT}, Ac) where RT
+    isempty(Ac) && return zero(RT)
+    partials = DTask[Dagger.@spawn _norm_sqr(RT, Ac[i]) for i in 1:length(Ac)-1]
+    return fetch(Dagger.@spawn _norm_finish(RT, Ac[end], partials...))::RT
+end
+# (No `init`: with one, `mapreduce` folds sequentially instead of pairwise.)
+_norm_sqr(::Type{RT}, x) where RT = RT(mapreduce(LinearAlgebra.norm_sqr, +, x))
+_norm_finish(::Type{RT}, x, partials...) where RT =
+    sqrt(_norm_sqr(RT, x) + sum(partials; init=zero(RT)))
 
 function _diag_chunk!(Bpart, Brange, Apart, row, col)
     Ainds = range(LinearIndices(Apart)[row, col]; step=size(Apart, 1)+1, length=length(Brange))
@@ -115,6 +127,68 @@ function LinearAlgebra.triu!(A::DMatrix{T}, k::Integer=0) where T
         end
     end
     return A
+end
+
+# `LinearAlgebra`'s generic `copytrito!` copies element by element through
+# scalar indexing, which for a `DArray` is one host round trip per element (and
+# work done outside Dagger tasks, which autodiff cannot see).
+# `cholesky(Hermitian(A, :L))` reaches it through `cholcopy`. Copy one tile per
+# task instead; entries of `B` outside the triangle are left as they were.
+# (`copytrito!` is new in Julia 1.11, so the tiled copy has its own name.)
+@static if isdefined(LinearAlgebra, :copytrito!)
+    function LinearAlgebra.copytrito!(B::DMatrix, A::DMatrix, uplo::AbstractChar)
+        # Different shapes (copying into a larger `B`) keep the generic method.
+        size(B) == size(A) || return invoke(LinearAlgebra.copytrito!,
+                                            Tuple{AbstractMatrix,AbstractMatrix,AbstractChar}, B, A, uplo)
+        return _copytrito!(B, A, uplo)
+    end
+end
+# `cholcopy` copies a `Hermitian`/`Symmetric` through `eigencopy_oftype`. Julia
+# 1.12+ copies only the stored triangle there, with `copytrito!` into
+# `similar(parent, S, size)` (which re-blocks a `DArray` to `auto_blocks`);
+# 1.10 and 1.11 copy the whole wrapper element by element. Copy the stored
+# triangle tile by tile on every version, keeping the parent's blocking.
+@static if isdefined(LinearAlgebra, :eigencopy_oftype)
+    for W in (:Hermitian, :Symmetric)
+        @eval LinearAlgebra.eigencopy_oftype(A::LinearAlgebra.$W{<:Any,<:DMatrix}, ::Type{S}) where {S} =
+            LinearAlgebra.$W(_copytrito!(similar(parent(A), S), parent(A), A.uplo), Symbol(A.uplo))
+    end
+end
+function _copytrito!(B::DMatrix, A::DMatrix, uplo::AbstractChar)
+    LinearAlgebra.BLAS.chkuplo(uplo)
+    size(B) == size(A) ||
+        throw(DimensionMismatch("B has size $(size(B)), A has size $(size(A))"))
+    # Different blocking: bring `A` to `B`'s, so tiles line up.
+    if B.partitioning != A.partitioning
+        A = repartition(A, B.partitioning)
+    end
+    Bsd = B.subdomains
+    Dagger.spawn_datadeps() do
+        for idx in CartesianIndices(B.chunks)
+            rows, cols = indexes(Bsd[idx])
+            # Local diagonal offset of the global main diagonal in this tile.
+            d = first(rows) - first(cols)
+            if uplo == 'L'
+                first(cols) - last(rows) > 0 && continue  # wholly above
+                Dagger.@spawn _copytri_tile!(InOut(B.chunks[idx]), In(A.chunks[idx]), 'L', d)
+            else
+                first(rows) - last(cols) > 0 && continue  # wholly below
+                Dagger.@spawn _copytri_tile!(InOut(B.chunks[idx]), In(A.chunks[idx]), 'U', d)
+            end
+        end
+    end
+    return B
+end
+# Copy the entries of `A` on or below (`'L'`) / above (`'U'`) its `d`-th
+# diagonal into `B`, keeping the rest of `B`. Whole-array operations only, so
+# this also runs on GPU arrays.
+function _copytri_tile!(B, A, uplo, d)
+    if uplo == 'L'
+        B .= LinearAlgebra.tril(A, d) .+ LinearAlgebra.triu(B, d + 1)
+    else
+        B .= LinearAlgebra.triu(A, d) .+ LinearAlgebra.tril(B, d - 1)
+    end
+    return B
 end
 
 # `Base`'s out-of-place `tril`/`triu` allocate the result with `similar`, which

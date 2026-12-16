@@ -762,7 +762,7 @@ this section verbatim). Each entry is one bullet starting with `- `.
    `gpu_synchronize(chunk.processor)` and copy under `with_context`, on the
    chunk's owner (as `collect` does via `_collect_host_tile`). IntelExt used
    to sync only the calling task's stream, which made this pattern fail on
-   oneAPI too; see lesson 128 for how its queues are ordered now.
+   oneAPI too; see lesson 131 for how its queues are ordered now.
 
 71. **Never unregister host memory from a finalizer that can block.**
    `CUDA.pin` unregisters in a GC finalizer that takes a `ReentrantLock`
@@ -1503,3 +1503,63 @@ this section verbatim). Each entry is one bullet starting with `- `.
    outlives the task that created it. LTS mode is a runtime setting, so it is
    read once in IntelExt's `__init__` (`USE_SLOTS`), not in the
    precompile-time version gate.
+
+132. **A task's recorded function and arguments may already be GPU-specific.**
+   Datadeps moves a task while planning, and moving a task to a GPU replaces
+   `BLAS.gemm!` (and every other BLAS/LAPACK `!` function) with the vendor's
+   function. Anything that records tasks after planning, as the Enzyme queue
+   does, therefore sees cuBLAS's `gemm!`, which has no host methods. Map it
+   back with `host_function` before running the work elsewhere. When checking
+   where a tile lives, inspect `chunktype(fetch(c; raw=true))`: a plain
+   `fetch` copies the tile to the caller, so it always looks like an `Array`.
+   And running a GPU task's work on the host is not enough to make the
+   kernels take their host paths. Dagger kernels branch on `task_processor()`,
+   so they must run in a task scheduled on a CPU processor.
+
+133. **Both ends of an MPI transfer must choose its protocol from the same
+   information.** `recv_yield!` decides from the *destination* buffer: raw
+   bytes into a dense isbits array, otherwise a serialized value. The sender
+   decided from its *own* value. `copyto!(D, x)` sends tiles that are views of
+   the host `x`, which are not dense, so they were serialized while a dense
+   device tile on the other rank waited for raw bytes ("expected 16 bytes, got
+   107"). CPU-only MPI never sees this, because there the destination slot is
+   not pre-allocated as a dense array. Decide from something both ranks know,
+   such as the destination chunk's type. One failed transfer also makes every
+   later test on both ranks fail the uniformity check, so read the *first*
+   error in an MPI log, not the most common one.
+
+134. **A GPU compiler crash can be a poisoned on-disk runtime cache.**
+   GPUCompiler caches each target's device runtime as
+   `~/.julia/scratchspaces/61eb1bfa-.../compiled/v<julia>/v<gpucompiler>/runtime_<target>.bc`.
+   The name covers the Julia and GPUCompiler versions and the target, nothing
+   else, and every environment and process shares it. During an MPI×ROCm run
+   one process wrote a runtime without AMD's device library (29 functions
+   instead of 42; every `__ockl_*` was missing). From then on, *every* AMDGPU
+   process segfaulted in `check_ir` on its first kernel, even a bare `sum` with
+   neither Dagger nor Enzyme loaded, until the file was deleted. Changing the
+   AMDGPU version, the LLVM backend, or loading Enzyme did not reproduce the
+   bad file in a single process. If a GPU kernel compile segfaults before any
+   Dagger code runs, move this file aside (it is rebuilt automatically) before
+   debugging anything else.
+
+135. **A crash at exit after oneMKL, and a hang in `return_type`, are both
+   upstream, and both reduce without Dagger.** On Intel GPUs, the first
+   *shared* (USM) allocation, which oneMKL's GEMM makes, makes the Level Zero
+   driver (NEO) install its own SIGSEGV handler in front of Julia's. Julia's
+   GC stops threads by making them fault on a safepoint page, and NEO's
+   handler forwards those faults using one counter shared by all threads, so
+   two threads faulting at once crash the process (intel/compute-runtime#1009).
+   Dagger hits it at exit, when MemPool's exit hook runs `GC.gc()` while the
+   scheduler's threads are still running. Reproduce with one
+   `oneArray{Float32,1,oneL0.SharedBuffer}` allocation and two threads
+   spinning through `GC.gc()`; a device buffer, or one spinning thread, does
+   not crash. NEO_jll 26.35.39758+1 fixes it, but needs oneAPI.jl 2.10 and
+   therefore KernelAbstractions 0.10, which NextLA 0.2's compat
+   (`0.9.34 - 0.9`) currently blocks for Dagger. Separately, Julia 1.12's
+   `Core.Compiler.return_type` (reached through `promote_op`) can deadlock
+   against another thread's compilation: it waits on the inference lock
+   while holding method reservations that the lock holder waits for
+   (JuliaLang/julia#65027; fixed on 1.14 by #61255, no 1.12/1.13 fix).
+   A two-rank MPI x oneAPI Cholesky hit it, but it needs no GPU: compare a
+   hang's stacks against `jl_engine_reserve` and `jl_type_infer` before
+   suspecting Dagger's own locking.

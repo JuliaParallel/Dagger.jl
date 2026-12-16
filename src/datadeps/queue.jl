@@ -110,6 +110,21 @@ function spawn_datadeps(f::Base.Callable; static::Bool=true,
         return result
     end
 end
+"""
+    spawn_enzyme(f; seed=nothing) -> (value, adjoints)
+
+Runs `f` as a reverse-mode differentiated region (see the "Automatic
+Differentiation" docs page): tasks spawned by `f` execute eagerly while being
+recorded, and are then differentiated with Enzyme. Returns the primal value of
+`f` and EnzymeExt's adjoint store, whose keys are internal to EnzymeExt.
+`seed` is the adjoint of `f`'s result: `nothing` seeds it with ones, a number
+seeds every output entry with that value, and anything else is used as given.
+Requires `Enzyme` and `DifferentiationInterface` to be loaded; call
+`DifferentiationInterface.value_and_gradient(f, AutoEnzyme(), x)` to get a
+gradient `DArray`.
+"""
+function spawn_enzyme end
+
 const DATADEPS_SCHEDULER = ScopedValue{Union{DataDepsScheduler,Nothing}}(nothing)
 const DATADEPS_LAUNCH_WAIT = ScopedValue{Union{Bool,Nothing}}(nothing)
 const DATADEPS_HIERARCHICAL = ScopedValue{Union{Bool,Nothing}}(nothing)
@@ -266,6 +281,30 @@ function written_positions(task_arg_ws, deps_vec)
         end
     end
     return something(writes, Int[])
+end
+
+# Per-argument accesses, for the `arg_accesses` option (see `ArgumentAccess`).
+# Arguments Datadeps doesn't track are recorded with neither a read nor a write
+# dependency; they are still passed to (and so read by) the task.
+function arg_accesses(task_arg_ws, deps_vec)
+    accesses = Vector{ArgumentAccess}(undef, length(task_arg_ws) - 1)
+    for idx in 2:length(task_arg_ws)
+        arg_ws = task_arg_ws[idx]
+        tracked = arg_ws.may_alias && arg_ws.inplace_move
+        readdep = !tracked || any(di->deps_vec[di].readdep, arg_deps_range(arg_ws))
+        writedep = tracked && any(di->deps_vec[di].writedep, arg_deps_range(arg_ws))
+        accesses[idx-1] = ArgumentAccess(raw_position(arg_ws.pos), readdep, writedep, arg_ws.arg)
+    end
+    return accesses
+end
+arg_access(options::Options, pos::ArgPosition) = arg_access(options, raw_position(pos))
+function arg_access(options::Options, pos::Union{Int,Symbol})
+    accesses = options.arg_accesses
+    accesses === nothing && return nothing
+    for acc in accesses
+        acc.pos == pos && return acc
+    end
+    return nothing
 end
 
 function distribute_task!(queue::DataDepsTaskQueue, state::DataDepsState, all_procs, all_scope, spec::DTaskSpec{typed}, task::DTask, fargs, proc_to_scope_lfu, write_num::Int; ownership=nothing) where typed
@@ -444,6 +483,9 @@ function distribute_task!(queue::DataDepsTaskQueue, state::DataDepsState, all_pr
     new_spec.options.scope = our_scope
     new_spec.options.exec_scope = our_scope
     new_spec.options.writes = written_positions(task_arg_ws, deps_vec)
+    if RECORD_ARG_ACCESSES[]
+        new_spec.options.arg_accesses = arg_accesses(task_arg_ws, deps_vec)
+    end
     if uniform
         new_spec.options.occupancy = Dict(Any=>0)
     end

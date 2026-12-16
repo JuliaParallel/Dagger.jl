@@ -198,25 +198,51 @@ _extrema_outer(x::Extrema, y::Extrema) =
 _mapped_type(f, ::typeof(_extrema_inner), ::Type{T}) where T =
     Extrema{Base._return_type(f, Tuple{T})}
 
-# Built from `sum`, so these run wherever `sum` does (GPU partitions included)
+# Built from `sum`, so these run wherever `sum` does (GPU partitions included).
+# While the task graph is being recorded (`recording_tasks`, i.e. under
+# autodiff), their final scaling runs in Dagger tasks on the reduction's lazy
+# result instead of on the host after fetching it, so it is part of the
+# recorded graph.
+_lazy_dims(dims::Union{Nothing,Colon}) = nothing
+_lazy_dims(dims::Int) = (dims,)
+_lazy_dims(dims) = Tuple(dims)
+_sum_lazy(f, x::DArray, dims) =
+    _to_darray(MapReduce(f, sum, Base.add_sum, x, _lazy_dims(dims), Base._InitialValue()))
+_scalar_or_array(r::DArray, dims) = dims isa Union{Nothing,Colon} ? only(collect(r)) : r
+
 mean(x::DArray; dims=nothing) = mean(identity, x; dims)
 function mean(f::Function, x::DArray; dims=nothing)
     n = dims isa Union{Nothing,Colon} ? length(x) : prod(d->size(x, d), dims)
-    return map(s->s / n, sum(f, x; dims))
+    recording_tasks() || return map(s->s / n, sum(f, x; dims))
+    return _scalar_or_array(map(s->s / n, _sum_lazy(f, x, dims)), dims)
 end
 
-var(x::DArray; dims=nothing) = var(identity, x; dims)
-function var(f::Function, x::DArray; dims=nothing)
+function _var(f, x::DArray, dims, lazy::Bool)
     n = dims isa Union{Nothing,Colon} ? length(x) : prod(d->size(x, d), dims)
     m = mean(f, x; dims)
-    # A scalar mean needs no temporary; per-slice means broadcast against `x`
-    ss = dims isa Union{Nothing,Colon} ? sum(y->abs2(f(y) - m), x) : sum(abs2, f.(x) .- m; dims)
+    # A scalar mean needs no temporary; per-slice means broadcast against `x`.
+    # (Under autodiff a host scalar `m` is invisible, but the derivative of the
+    # sum of squared deviations with respect to the mean is zero.)
+    ss = if !(dims isa Union{Nothing,Colon})
+        sum(abs2, f.(x) .- m; dims)
+    elseif lazy
+        _sum_lazy(y->abs2(f(y) - m), x, dims)
+    else
+        sum(y->abs2(f(y) - m), x)
+    end
     return map(s->s / (n - 1), ss)
+end
+var(x::DArray; dims=nothing) = var(identity, x; dims)
+function var(f::Function, x::DArray; dims=nothing)
+    recording_tasks() || return _var(f, x, dims, false)
+    return _scalar_or_array(_var(f, x, dims, true), dims)
 end
 
 std(x::DArray; dims=nothing) = std(identity, x; dims)
-std(f::Function, x::DArray; dims=nothing) =
-    map(sqrt, var(f, x; dims))
+function std(f::Function, x::DArray; dims=nothing)
+    recording_tasks() || return map(sqrt, _var(f, x, dims, false))
+    return _scalar_or_array(map(sqrt, _var(f, x, dims, true)), dims)
+end
 
 #### Accumulate
 

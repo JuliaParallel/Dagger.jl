@@ -52,6 +52,30 @@ end
 @testset "var" test_mapreduce(var, rand; zero_init=nothing, types=(Float32, Float64))
 @testset "std" test_mapreduce(std, rand; zero_init=nothing, types=(Float32, Float64))
 
+# While the task graph is being recorded (as autodiff does), these finish in a
+# Dagger task instead of on the host. The values must not change, and plain
+# task queues (`wait_all`, `spawn_sequential`) must keep the host finish.
+@testset "finish in tasks while recording" begin
+    A = rand(12, 10)
+    X = distribute(A, Blocks(4, 5))
+    @test !Dagger.recording_tasks()
+    Dagger.wait_all() do
+        @test !Dagger.recording_tasks()
+    end
+    Dagger.spawn_sequential() do
+        @test !Dagger.recording_tasks()
+    end
+    Dagger.with(Dagger.RECORD_ARG_ACCESSES => true) do
+        @test Dagger.recording_tasks()
+        for f in (mean, var, std, LinearAlgebra.norm)
+            @test f(X) ≈ f(A)
+        end
+        for f in (mean, var, std), dims in (1, 2)
+            @test collect(f(X; dims)) ≈ f(A; dims)
+        end
+    end
+end
+
 # The result type follows `f`, not only the input eltype
 function test_mapreduce_type(f, A; cmp=isapprox)
     X = distribute(A, Blocks(10, 10))
