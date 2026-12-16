@@ -506,14 +506,25 @@ function LinearAlgebra.ldiv!(A::Union{LowerTriangular{<:Any,<:DMatrix},UnitLower
 
     dB = B isa DVecOrMat ? B : (B isa AbstractMatrix ? view(B, A.data.partitioning) : view(B, AutoBlocks()))
 
+    # Both operands are re-tiled to square tiles of one edge (by default the
+    # smallest block edge involved). `la_retile_edge` chooses the matrix's tile
+    # edge, so it is asked only when the matrix itself needs re-tiling, not when
+    # only the right-hand side does.
     parent_A = parent(A)
+    n = size(parent_A, 1)
     if isa(B, AbstractVector)
         min_bsa = min(min(parent_A.partitioning.blocksize...), dB.partitioning.blocksize[1])
+        if parent_A.partitioning != Blocks(min_bsa, min_bsa)
+            min_bsa = la_retile_edge(:trsv, parent_A, (n, 1, 0), min_bsa)
+        end
         Dagger.maybe_copy_buffered(parent_A => Blocks(min_bsa, min_bsa), dB=>Blocks(min_bsa)) do parent_A, dB
             Dagger.trsv!(uplo, trans, diag, alpha, parent_A, dB)
         end
     elseif isa(B, AbstractMatrix)
         min_bsa = min(parent_A.partitioning.blocksize...)
+        if parent_A.partitioning != Blocks(min_bsa, min_bsa)
+            min_bsa = la_retile_edge(:trsm, parent_A, (n, size(B, 2), 0), min_bsa)
+        end
         Dagger.maybe_copy_buffered(parent_A => Blocks(min_bsa, min_bsa), dB=>Blocks(min_bsa, min_bsa)) do parent_A, dB
             Dagger.trsm!('L', uplo, trans, diag, alpha, parent_A, dB)
         end
@@ -551,7 +562,10 @@ function LinearAlgebra.ldiv!(C::Cholesky{T,<:DMatrix}, B::DVecOrMat) where T
 
     parent_A = factors
     dB = B isa DVecOrMat ? B : (B isa AbstractMatrix ? view(B, factors.partitioning) : view(B, AutoBlocks()))
-    min_bsa = min(parent_A.partitioning.blocksize...)
+    # The factor is re-tiled to square tiles if it does not have them (by
+    # default of edge `min(mb, nb)`), and `B` follows the factor's edge.
+    mb, nb = parent_A.partitioning.blocksize
+    min_bsa = mb == nb ? mb : la_retile_edge(:chol_solve, parent_A, (size(parent_A, 1), size(B, 2), 0), min(mb, nb))
     partB = Blocks(ntuple(_->min_bsa, ndims(B))...)
 
     if B isa DVector

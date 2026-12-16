@@ -844,7 +844,11 @@ function LinearAlgebra.qr!(A::DMatrix{T}; ib::Union{Int,Nothing}=nothing, p::Int
     # tiles first. If impossible, run the irregular hierarchical path.
     b = _largest_square_redistribution_block(A)
     if b !== nothing
-        part = Blocks(b, b)
+        # `b` divides both dimensions; `la_retile_edge` may pick another such
+        # edge, and by default keeps `b`.
+        m, n = size(A)
+        edge = la_retile_edge(:qr, A, (m, n, 0), b)
+        part = Blocks(edge, edge)
         return maybe_copy_buffered(A=>part) do Abuf
             _qr_impl!(Abuf; ib=ib, p=p)
         end
