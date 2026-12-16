@@ -2,6 +2,24 @@ LinearAlgebra.lu(A::DMatrix{T}, pivot::Union{LinearAlgebra.RowMaximum,LinearAlge
 
 LinearAlgebra.lu!(A::DMatrix{T}, pivot::Union{LinearAlgebra.RowMaximum,LinearAlgebra.NoPivot} = LinearAlgebra.RowMaximum(); check::Bool=true, allowsingular::Bool=false) where {T<:LinearAlgebra.BlasFloat} = LinearAlgebra.lu(A, pivot; check=check, allowsingular=allowsingular)
 
+# The argument for a triangular solve against factored diagonal tile `k`.
+# Square-tile buffering leaves every diagonal tile square except the last one
+# of a non-square matrix whose final row or column block is short: a wide
+# tile's unit-lower factor, or a tall tile's upper factor, then occupies only
+# its leading square, and `trsm!` rejects the whole rectangular tile. Only that
+# tile becomes a view; every other one is passed exactly as before.
+#
+# The solve must stay a `BLAS.trsm!` task, with the view chosen here rather
+# than inside a wrapper function: GPU extensions substitute their own BLAS by
+# moving the task function (`BLAS.trsm!` becomes rocBLAS/CUBLAS/oneMKL
+# `trsm!`). A wrapper would hide that call and hand device arrays to host BLAS.
+function lu_diag_factor(A::DMatrix, k::Int)
+    m, n = size(A.subdomains[k, k])
+    m == n && return A.chunks[k, k]
+    d = min(m, n)
+    return view(A.chunks[k, k], 1:d, 1:d)
+end
+
 function LinearAlgebra.lu(A::DMatrix{T}, ::LinearAlgebra.NoPivot; check::Bool = true, allowsingular::Bool = false) where {T<:LinearAlgebra.BlasFloat}
     A_copy = LinearAlgebra._lucopy(A, LinearAlgebra.lutype(T))
     return LinearAlgebra.lu!(A_copy, LinearAlgebra.NoPivot(); check)
@@ -22,11 +40,12 @@ function LinearAlgebra.lu!(A::DMatrix{T}, ::LinearAlgebra.NoPivot; check::Bool =
         Dagger.spawn_datadeps() do
             for k in range(1, min(mt, nt))
                 Dagger.@spawn LinearAlgebra.generic_lufact!(InOut(Ac[k, k]), LinearAlgebra.NoPivot(); check)
+                Akk = lu_diag_factor(A, k)
                 for m in range(k+1, mt)
-                    Dagger.@spawn BLAS.trsm!('R', 'U', 'N', 'N', zone, In(Ac[k, k]), InOut(Ac[m, k]))
+                    Dagger.@spawn BLAS.trsm!('R', 'U', 'N', 'N', zone, In(Akk), InOut(Ac[m, k]))
                 end
                 for n in range(k+1, nt)
-                    Dagger.@spawn BLAS.trsm!('L', 'L', 'N', 'U', zone, In(Ac[k, k]), InOut(Ac[k, n]))
+                    Dagger.@spawn BLAS.trsm!('L', 'L', 'N', 'U', zone, In(Akk), InOut(Ac[k, n]))
                     for m in range(k+1, mt)
                         Dagger.@spawn BLAS.gemm!('N', 'N', mzone, In(Ac[m, k]), In(Ac[k, n]), zone, InOut(Ac[m, n]))
                     end
@@ -355,10 +374,13 @@ function LinearAlgebra.lu!(A::DMatrix{T}, ::LinearAlgebra.RowMaximum; check::Boo
                 end
 
                 # TRSM and GEMM
-                for j in k+1:nt
-                    Dagger.@spawn BLAS.trsm!('L', 'L', 'N', 'U', zone, In(Ac[k, k]), InOut(Ac[k, j]))
-                    for i in k+1:mt
-                        Dagger.@spawn BLAS.gemm!('N', 'N', mzone, In(Ac[i, k]), In(Ac[k, j]), zone, InOut(Ac[i, j]))
+                if k < nt
+                    Akk = lu_diag_factor(A, k)
+                    for j in k+1:nt
+                        Dagger.@spawn BLAS.trsm!('L', 'L', 'N', 'U', zone, In(Akk), InOut(Ac[k, j]))
+                        for i in k+1:mt
+                            Dagger.@spawn BLAS.gemm!('N', 'N', mzone, In(Ac[i, k]), In(Ac[k, j]), zone, InOut(Ac[i, j]))
+                        end
                     end
                 end
             end
