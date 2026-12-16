@@ -181,6 +181,13 @@ own (on a GPU, the one running its host code), to which the interrupt is
 passed on, and the Dagger task waits for that task to finish. Device work the
 function already submitted runs to completion.
 
+On Julia 1.10–1.14, forcing a task that is not pinned to a thread (a GPU
+task's host code, or an MPI task) can, rarely, race that task's own wake-up
+and schedule it twice. Base's own `schedule(t, ex; error=true)` and
+`Base.throwto` have the same window. Julia 1.15 and later close it. Tasks on
+CPU threads, in a single process or with Distributed workers, are unaffected
+on every Julia version.
+
 `Dagger.cancel!` returns once the cancellation is requested. It first waits
 for the tasks already sent to the affected workers to arrive there; a worker
 too busy to take them (one in a loop that never yields) can delay the call for

@@ -353,8 +353,9 @@ end
         # An interrupt racing a `notify` of the same wait resumes the task
         # once: either the interrupt or the `notify` wins the first wait, and
         # the interrupt then arrives at the next one. (Only with the wake-claim
-        # protocol: before it, Base itself unlinks an interrupted waiter
-        # without the wait queue's lock.)
+        # protocol, Julia 1.15+: before it, an unpinned task can, rarely, be
+        # scheduled twice, as with Base's own interrupts. This is accepted and
+        # documented; see `force` in `cancel!`'s docstring and the manual.)
         if Dagger.HAS_WAKE_CLAIM && Threads.nthreads() > 1
             outcomes = Symbol[]
             for _ in 1:200
