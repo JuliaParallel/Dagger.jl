@@ -45,6 +45,17 @@ retile_test_square_chol(M) = cholesky!(retile_test_distribute(copy(M), Blocks(32
 
 retile_hook_allocs(A) = @allocated Dagger.la_retile_edge(:lu, A, (64, 32, 0), 7)
 
+# Packages add `Int64(::Integer)` methods: SentinelArrays, which test/logging.jl
+# loads through DataFrames, adds one. With more than `max_methods` (3) of them,
+# Julia 1.12 and later infer `Int(::Integer)` as `Any`, which used to make the
+# hook's own return type `Any`. Add one here, so that the inference check below
+# does not depend on which test files ran first in this process, and delete it
+# afterwards, so that later files see the method table they would have seen.
+struct RetileTestInt <: Integer
+    i::Int
+end
+Base.Int64(x::RetileTestInt) = x.i
+
 @testset "Default hook" begin
     A = DArray{Float64}(undef, Blocks(16, 8), (64, 32))
     for op in (:gemm, :syrk, :cholesky, :lu, :qr, :trsm, :trsv, :chol_solve)
@@ -54,6 +65,7 @@ retile_hook_allocs(A) = @allocated Dagger.la_retile_edge(:lu, A, (64, 32, 0), 7)
     @test retile_hook_allocs(A) == 0
     @test Dagger.LA_RETILE_OVERRIDE[] === nothing
 end
+Base.delete_method(which(Int64, (RetileTestInt,)))
 
 @testset "Override validation" begin
     A = DArray{Float64}(undef, Blocks(16, 8), (64, 32))

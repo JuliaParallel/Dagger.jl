@@ -50,7 +50,12 @@ Tests (and, later, an autotuner) can choose a different edge with
 function la_retile_edge(op::Symbol, @nospecialize(A::DArray), dims::NTuple{3,Int}, legacy::Int)
     override = LA_RETILE_OVERRIDE[]
     override === nothing && return legacy
-    return _la_retile_override(override, op, A, dims, legacy)
+    # The assertion keeps this function's inferred return type `Int` whatever
+    # inference concludes about the override path. Without it, that path's
+    # `Int(edge)` (`edge::Integer`) decides the result, and it infers as `Any`
+    # once a package adds a fourth `Int64(::Integer)` method (SentinelArrays,
+    # loaded by DataFrames, does) on Julia 1.12 and later.
+    return _la_retile_override(override, op, A, dims, legacy)::Int
 end
 
 # `nothing`, or a callable `(op, A, dims, legacy) -> Int` that replaces the
@@ -61,7 +66,7 @@ const LA_RETILE_OVERRIDE = Ref{Any}(nothing)
 @noinline function _la_retile_override(override, op::Symbol, @nospecialize(A::DArray), dims::NTuple{3,Int}, legacy::Int)
     edge = override(op, A, dims, legacy)
     edge isa Integer || throw(ArgumentError("LA re-tile override returned $(repr(edge)) for :$op, expected an Int"))
-    edge = Int(edge)
+    edge = Int(edge)::Int
     edge >= 1 || throw(ArgumentError("LA re-tile override returned edge $edge for :$op, expected >= 1"))
     if op === :qr && (dims[1] % edge != 0 || dims[2] % edge != 0)
         throw(ArgumentError("LA re-tile override returned edge $edge for :qr, which does not divide $(dims[1])×$(dims[2])"))
