@@ -437,10 +437,13 @@ function spawn_streaming(f::Base.Callable; teardown::Bool=true)
                 # Wait for any task to finish
                 waitany(dtasks)
 
-                # Cancel all tasks (routine teardown, not a user cancellation: no warning)
-                for task in dtasks
-                    cancel!(task; graceful=false, warn=false)
-                end
+                # Cancel all tasks (routine teardown, not a user cancellation:
+                # no warning), in one request to the scheduler. This is the
+                # same as cancelling them one at a time: a batch differs only
+                # for a task that depends on another task of the batch, and
+                # `finalize_streaming!` replaces each such dependency on a
+                # streaming task with a `Stream` handle.
+                cancel!(dtasks; graceful=false, warn=false)
             end)
         end
     end

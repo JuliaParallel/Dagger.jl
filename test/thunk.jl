@@ -7,6 +7,18 @@ import Dagger: Chunk
     # Blocks until something is put into `gate` (a `RemoteChannel`)
     wait_remote_gate(gate) = (wait(gate); 1)
 
+    # Sleeps for up to `secs`, unless interrupted first, which it reports
+    function sleep_until_interrupted(started, interrupted, secs)
+        put!(started, true)
+        try
+            sleep(secs)
+        catch err
+            err isa InterruptException || rethrow()
+            put!(interrupted, true)
+        end
+        return
+    end
+
     function dynamic_fib(n)
         n <= 1 && return n
         t = Dagger.@spawn dynamic_fib(n-1)
@@ -233,29 +245,240 @@ end
         @test all(is_interrupted, targets)
         @test all(t -> fetch(t) == 1, others)
     end
-    @testset "a forced cancellation reaches a gracefully cancelled task" begin
+    @testset "a forced cancellation reaches a gracefully cancelled task ($where)" for where in (:local, :remote, :every)
         # A graceful cancellation finishes the task in the scheduler but
         # leaves its Julia task running; a forced one must still find it,
-        # although its thunk no longer says where it runs. It is found by
-        # contacting every worker that runs some task, which always includes
-        # worker 1 (it runs the scheduler's root task), so this test pins the
-        # task there. On another worker whose only occupant is this Julia
-        # task, the escalation is neither delivered nor reported, as before
-        # targeted cancellation. And even when it is found, whether the
-        # deferred `throwto` lands in the sleeping task is up to the runtime.
-        started = Base.Event()
-        t = Dagger.spawn(Dagger.Options(; scope=Dagger.scope(worker=1))) do
-            notify(started)
-            try
-                sleep(5)
-            catch err
-                err isa InterruptException || rethrow()
+        # although its thunk no longer says where it runs. It used to be found
+        # only on a worker running some other task, which always includes
+        # worker 1 (it runs the scheduler's root task), and never on another
+        # worker whose only occupant is this Julia task. With `:every`, the
+        # forced cancellation is `cancel!()`.
+        wid = where === :local ? 1 : (1 in workers() ? 0 : first(workers()))
+        if wid == 0
+            @test_skip "needs a worker other than worker 1"
+        else
+            started = RemoteChannel(() -> Channel{Bool}(1))
+            interrupted = RemoteChannel(() -> Channel{Bool}(1))
+            t = Dagger.@spawn scope=Dagger.scope(worker=wid, thread=1) sleep_until_interrupted(started, interrupted, 30)
+            @test take!(started)
+            @test_logs (:warn, Regex("^Cancelled Dagger task $(Int(t.uid)) \\(`cancel!`\\)\$")) Dagger.cancel!(t)
+            @test is_interrupted(t)
+            if where === :every
+                @test_logs (:warn, r"^Cancelled every Dagger task \(`cancel!`\)$") Dagger.cancel!(; force=true)
+            else
+                @test_logs (:warn, Regex("^Cancelled Dagger task $(Int(t.uid)) \\(`cancel!`\\)\$")) Dagger.cancel!(t; force=true)
+            end
+            # ...and the interrupt arrives (it used to in about 1 of 4 trials)
+            @test timedwait(() -> isready(interrupted), 10) == :ok
+        end
+    end
+    @testset "a forced cancellation interrupts a running task ($where)" for where in (:local, :remote)
+        wid = where === :local ? 1 : (1 in workers() ? 0 : first(workers()))
+        if wid == 0
+            @test_skip "needs a worker other than worker 1"
+        else
+            # Repeated: a cross-thread `throwto` used to land only sometimes
+            for _ in 1:8
+                started = RemoteChannel(() -> Channel{Bool}(1))
+                interrupted = RemoteChannel(() -> Channel{Bool}(1))
+                t = Dagger.@spawn scope=Dagger.scope(worker=wid, thread=1) sleep_until_interrupted(started, interrupted, 30)
+                @test take!(started)
+                @test_logs (:warn, Regex("^Cancelled Dagger task $(Int(t.uid)) \\(`cancel!`\\)\$")) Dagger.cancel!(t; force=true)
+                @test is_interrupted(t)
+                @test timedwait(() -> isready(interrupted), 10) == :ok
             end
         end
-        wait(started)
-        @test_logs (:warn, Regex("^Cancelled Dagger task $(Int(t.uid)) \\(`cancel!`\\)\$")) Dagger.cancel!(t)
-        @test is_interrupted(t)
-        @test_logs (:warn, Regex("^Cancelled Dagger task $(Int(t.uid)) \\(`cancel!`\\)\$")) Dagger.cancel!(t; force=true)
+    end
+    @testset "forced interrupt delivery" begin
+        # A Julia task blocked on `ev` until interrupted; returns how it ended
+        function blocked_task(ev; sticky::Bool)
+            t = Task() do
+                try
+                    wait(ev)
+                    return :woken
+                catch err
+                    err isa InterruptException || rethrow()
+                    return :interrupted
+                end
+            end
+            if sticky
+                Dagger.set_task_tid!(t, Threads.threadid())
+            else
+                Dagger.set_task_migratable!(t)
+            end
+            schedule(t)
+            yield()
+            return t
+        end
+        # `fetch(t)` if `t` finishes within `secs`; otherwise `:timed_out`,
+        # after `wake()` (which must make `t` finish), so that a failed
+        # delivery fails its test instead of hanging the suite
+        function fetch_within(t, secs, wake)
+            timedwait(() -> istaskdone(t), secs; pollint=0.001) == :ok && return fetch(t)
+            wake()
+            timedwait(() -> istaskdone(t), 10)
+            return :timed_out
+        end
+        for sticky in (true, false)
+            # While its function runs, a blocked task is interrupted
+            ev = Base.Event()
+            t = blocked_task(ev; sticky)
+            token = Dagger.CancelToken()
+            Dagger.enter_interruptible!(token)
+            Dagger.interrupt_task!(t, token)
+            @test fetch_within(t, 10, () -> notify(ev)) === :interrupted
+
+            # Once its function has returned, the Julia task (a pooled one runs
+            # other Dagger tasks next) is left alone
+            ev = Base.Event()
+            t = blocked_task(ev; sticky)
+            token = Dagger.CancelToken()
+            Dagger.enter_interruptible!(token)
+            Dagger.leave_interruptible!(token)
+            Dagger.interrupt_task!(t, token)
+            @test timedwait(() -> istaskdone(t), 1) == :timed_out
+            notify(ev)
+            @test fetch_within(t, 10, () -> nothing) === :woken
+        end
+        # Before its function starts, the function never starts
+        ev = Base.Event()
+        t = blocked_task(ev; sticky=true)
+        token = Dagger.CancelToken()
+        Dagger.interrupt_task!(t, token)
+        @test timedwait(() -> (@atomic token.phase) == Dagger.PHASE_INTERRUPTED, 10) == :ok
+        @test_throws InterruptException Dagger.enter_interruptible!(token)
+        notify(ev)
+        @test fetch_within(t, 10, () -> nothing) === :woken
+
+        # An interrupt racing a `notify` of the same wait resumes the task
+        # once: either the interrupt or the `notify` wins the first wait, and
+        # the interrupt then arrives at the next one. (Only with the wake-claim
+        # protocol, Julia 1.15+: before it, an unpinned task can, rarely, be
+        # scheduled twice, as with Base's own interrupts. This is accepted and
+        # documented; see `force` in `cancel!`'s docstring and the manual.)
+        if Dagger.HAS_WAKE_CLAIM && Threads.nthreads() > 1
+            outcomes = Symbol[]
+            for _ in 1:200
+                ev1, ev2 = Base.Event(), Base.Event()
+                t = Task() do
+                    try
+                        wait(ev1)
+                    catch err
+                        err isa InterruptException || rethrow()
+                        return :first
+                    end
+                    try
+                        wait(ev2)
+                        return :neither
+                    catch err
+                        err isa InterruptException || rethrow()
+                        return :second
+                    end
+                end
+                Dagger.set_task_migratable!(t)
+                schedule(t)
+                timedwait(() -> (@atomic t.waiting_on) !== nothing, 10; pollint=0.001)
+                token = Dagger.CancelToken()
+                Dagger.enter_interruptible!(token)
+                notifier = Threads.@spawn notify(ev1)
+                Dagger.interrupt_task!(t, token)
+                wait(notifier)
+                push!(outcomes, fetch_within(t, 10, () -> notify(ev2)))
+            end
+            @test all(in((:first, :second)), outcomes)
+        end
+    end
+    @testset "an interrupt of a wrapping execute! reaches the function" begin
+        # A Dagger task not running on its processor's thread (such as one
+        # under MPI) runs its function in a second Julia task; the interrupt,
+        # delivered to the first, must be passed on
+        started = Base.Event()
+        ev = Base.Event()
+        seen = Ref{Any}(nothing)
+        f = () -> begin
+            notify(started)
+            try
+                wait(ev)
+                return :woken
+            catch err
+                seen[] = err
+                rethrow()
+            end
+        end
+        token = Dagger.CancelToken()
+        proc = Dagger.ThreadProc(myid(), 1)
+        outer = Task() do
+            Dagger.set_tls!(proc, UInt(0), nothing, nothing, token, false,
+                            Dagger.current_acceleration())
+            try
+                Dagger.execute!(proc, f)
+            catch err
+                err
+            end
+        end
+        Dagger.set_task_migratable!(outer)
+        schedule(outer)
+        @test timedwait(() -> started.set, 10) == :ok
+        Dagger.enter_interruptible!(token)
+        Dagger.interrupt_task!(outer, token)
+        if timedwait(() -> istaskdone(outer), 10) == :ok
+            err = fetch(outer)
+            @test err isa CapturedException && err.ex isa InterruptException
+            @test seen[] isa InterruptException
+        else
+            @test false
+            notify(ev)
+        end
+    end
+    @testset "fetch_inner_task forwards an interrupt and waits ($pinned)" for pinned in (false, true)
+        # A processor's `execute!` that runs the function in a Julia task of
+        # its own (GPU processors spawn an unpinned one) waits for it through
+        # `fetch_inner_task`. An interrupt of the waiting task must reach the
+        # function, and the call must not return before the function's task
+        # has finished (else it could go on submitting device work).
+        started = Base.Event()
+        ev = Base.Event()
+        seen = Ref{Any}(nothing)
+        token = Dagger.CancelToken()
+        outer = Task() do
+            body = () -> begin
+                notify(started)
+                try
+                    wait(ev)
+                    return :woken
+                catch err
+                    seen[] = err
+                    rethrow()
+                end
+            end
+            inner = if pinned
+                t = Task(body)
+                Dagger.set_task_tid!(t, Threads.threadid())
+                schedule(t)
+            else
+                Threads.@spawn body()
+            end
+            try
+                Dagger.fetch_inner_task(inner)
+                return (nothing, istaskdone(inner))
+            catch err
+                return (err, istaskdone(inner))
+            end
+        end
+        Dagger.set_task_migratable!(outer)
+        schedule(outer)
+        @test timedwait(() -> started.set, 10) == :ok
+        Dagger.enter_interruptible!(token)
+        Dagger.interrupt_task!(outer, token)
+        if timedwait(() -> istaskdone(outer), 10; pollint=0.01) == :ok
+            err, inner_done = fetch(outer)
+            @test err isa CapturedException && err.ex isa InterruptException
+            @test inner_done
+            @test seen[] isa InterruptException
+        else
+            @test false
+            notify(ev)
+        end
     end
     @testset "cancelling a batch of tasks" begin
         # (Finished before the gated tasks start: the scheduler may queue an
@@ -364,6 +587,222 @@ end
             @test all(t -> fetch(t) == 1, bystanders)
         else
             @test_skip "needs two workers other than worker 1"
+        end
+    end
+    # Cancellation bookkeeping of the current scheduler on worker `wid`:
+    # tasks marked for their runners, tasks recorded as cancelled while
+    # running, and tasks admitted to a processor queue and not yet finished
+    function cancel_bookkeeping(wid, uid)
+        return remotecall_fetch(wid, uid) do uid
+            states = Dagger.Sch.proc_states(uid)
+            pre = lock(() -> copy(states.pre_cancelled), states.pre_cancelled_lock)
+            cancelled = Int[]
+            Dagger.MemPool.lock_read(states.lock) do
+                for (_, ps) in states.dict
+                    lock(ps.state.queue) do _
+                        append!(cancelled, ps.state.cancelled)
+                    end
+                end
+            end
+            running = lock(() -> copy(Dagger.Sch.TASKS_RUNNING), Dagger.Sch.TASK_SYNC)
+            return (; pre, cancelled, running)
+        end
+    end
+    @testset "a task between its queue and its registration is cancelled ($where)" for where in (:local, :remote)
+        # A processor runner takes a task out of a queue (its own, or another
+        # processor's, when it steals) and only then registers it, under its
+        # processor's lock. `cancel!` looks at one processor at a time, so a
+        # task can be in neither place when it is looked for; about 1 in 10,000
+        # queued tasks escaped a batch cancellation that way. This holds one
+        # such task in that state: it is taken out of its queue here, as its
+        # runner would, and only registered after `cancel!` has returned.
+        wid = where === :local ? 1 : (1 in workers() ? 0 : first(workers()))
+        if wid == 0
+            @test_skip "needs a worker other than worker 1"
+        else
+        gate = RemoteChannel(() -> Channel{Bool}(1))
+        ran = RemoteChannel(() -> Channel{Int}(10))
+        # The first occupies the worker's first thread, the target is queued
+        blocker = Dagger.@spawn scope=Dagger.scope(worker=wid, thread=1) wait_remote_gate(gate)
+        target = Dagger.@spawn scope=Dagger.scope(worker=wid, thread=1) put!(ran, 1)
+        tid = Int(target.uid)
+        uid = Dagger.Sch.EAGER_STATE[].uid
+        @test timedwait(() -> is_fired(blocker) && is_fired(target), 60) == :ok
+        # Take the target out of its queue, as its runner does just before
+        # registering it
+        taken = remotecall_fetch(wid, uid, tid) do uid, tid
+            proc = Dagger.ThreadProc(myid(), 1)
+            probe = Dagger.Sch.TaskSpec()
+            probe.thunk_id = tid
+            # (A fired task may still be on its way to the worker)
+            queued() = (ps = Dagger.Sch.maybe_proc_state(uid, proc)) !== nothing &&
+                       lock(q -> haskey(q, probe), ps.state.queue)
+            timedwait(queued, 60) == :ok || return nothing
+            istate = Dagger.Sch.proc_state(uid, proc).state
+            return lock(istate.queue) do q
+                # (`q.xs`: its entries, unordered)
+                idx = findfirst(kv -> kv.first.thunk_id == tid, q.xs)
+                spec, occupancy = q.xs[idx]
+                delete!(q, probe)
+                return (spec, occupancy)
+            end
+        end
+        @test taken !== nothing
+        try
+            # Found nowhere, but still in flight: marked for its runner, and
+            # reported as cancelled
+            @test_logs (:warn, Regex("^Cancelled Dagger task $tid \\(`cancel!`\\)\$")) Dagger.cancel!(target)
+            @test tid in cancel_bookkeeping(wid, uid).pre
+            # A second cancellation does not report it again
+            @test_logs Dagger.cancel!(target)
+            # The runner's registration step refuses it, consuming the mark,
+            # and the runner reports the cancellation
+            admitted = remotecall_fetch(wid, uid, taken) do uid, (spec, occupancy)
+                proc = Dagger.ThreadProc(myid(), 1)
+                istate = Dagger.Sch.proc_state(uid, proc).state
+                states = Dagger.Sch.proc_states(uid)
+                admitted = Dagger.Sch.admit_dequeued_task!(istate, states, spec, occupancy, Dagger.CancelToken())
+                admitted || Dagger.Sch.skip_pre_cancelled_task!(istate.return_queue, proc, spec.thunk_id)
+                return admitted
+            end
+            @test !admitted
+            @test is_interrupted(target)
+        finally
+            put!(gate, true)
+        end
+        @test fetch(blocker) == 1
+        # The target never ran, and nothing is left behind
+        @test !isready(ran)
+        books = cancel_bookkeeping(wid, uid)
+        @test isempty(books.pre)
+        @test !(tid in books.running)
+        @test !(tid in books.cancelled)
+        end
+    end
+    @testset "cancel! waits for fires in transit to its targets' workers only" begin
+        # Before asking a worker, `cancel!` waits for the tasks fired to it to
+        # arrive (see `_wait_fires_admitted!`). A fire that never arrives (its
+        # worker is busy in a loop that never yields) used to hold up every
+        # `cancel!` by up to 30 s, with the scheduler's lock held, so that no
+        # task could be scheduled meanwhile. This makes such a fire to `wid`
+        # by hand.
+        wid = 1 in workers() ? 0 : first(workers())
+        if wid == 0
+            @test_skip "needs a worker other than worker 1"
+        else
+        @test fetch(Dagger.@spawn 1+1) == 2
+        state = Dagger.Sch.EAGER_STATE[]
+        uid = state.uid
+        stuck_fire() = (epoch = @lock state.lock Dagger.Sch.current_fire_epoch!(state, wid);
+                        Threads.atomic_add!(epoch.count, 1);
+                        epoch)
+        old_timeout = Dagger.CANCEL_ADMIT_TIMEOUT[]
+        Dagger.CANCEL_ADMIT_TIMEOUT[] = 20.0
+        epoch = stuck_fire()
+        released = false
+        gate = RemoteChannel(() -> Channel{Bool}(1))
+        try
+            # A task on another worker is cancelled at once
+            t = Dagger.@spawn scope=Dagger.scope(worker=1, thread=1) sleep(30)
+            @test timedwait(() -> is_fired(t), 60) == :ok
+            # (Forced, so that no Julia task sleeps on after the suite)
+            @test (@elapsed Dagger.cancel!(t; force=true, warn=false)) < 10
+            @test is_interrupted(t)
+
+            # A task on `wid` waits for that fire, while tasks are scheduled
+            t = Dagger.@spawn scope=Dagger.scope(worker=wid, thread=1) sleep(30)
+            @test timedwait(() -> is_fired(t), 60) == :ok
+            canceller = Threads.@spawn Dagger.cancel!(t; force=true, warn=false)
+            sleep(1)
+            @test (@elapsed fetch(Dagger.@spawn scope=Dagger.scope(worker=1) 1+1)) < 10
+            @test !istaskdone(canceller)
+            Threads.atomic_sub!(epoch.count, 1)
+            released = true
+            @test timedwait(() -> istaskdone(canceller), 10) == :ok
+            @test is_interrupted(t)
+
+            # If the fire still has not arrived after `CANCEL_ADMIT_TIMEOUT[]`,
+            # a task the worker cannot find (here, taken out of its queue) is
+            # cancelled from the scheduler alone; should it then run, its own
+            # result is discarded
+            ran = RemoteChannel(() -> Channel{Int}(10))
+            blocker = Dagger.@spawn scope=Dagger.scope(worker=wid, thread=1) wait_remote_gate(gate)
+            target = Dagger.@spawn scope=Dagger.scope(worker=wid, thread=1) put!(ran, 1)
+            tid = Int(target.uid)
+            @test timedwait(() -> is_fired(blocker) && is_fired(target), 60) == :ok
+            taken = remotecall_fetch(wid, uid, tid) do uid, tid
+                proc = Dagger.ThreadProc(myid(), 1)
+                probe = Dagger.Sch.TaskSpec()
+                probe.thunk_id = tid
+                queued() = (ps = Dagger.Sch.maybe_proc_state(uid, proc)) !== nothing &&
+                           lock(q -> haskey(q, probe), ps.state.queue)
+                timedwait(queued, 60) == :ok || return nothing
+                istate = Dagger.Sch.proc_state(uid, proc).state
+                return lock(istate.queue) do q
+                    idx = findfirst(kv -> kv.first.thunk_id == tid, q.xs)
+                    spec, occupancy = q.xs[idx]
+                    delete!(q, probe)
+                    return (spec, occupancy)
+                end
+            end
+            @test taken !== nothing
+            epoch = stuck_fire()
+            released = false
+            Dagger.CANCEL_ADMIT_TIMEOUT[] = 2.0
+            elapsed = @elapsed Dagger.cancel!(target; warn=false)
+            @test 2.0 <= elapsed < 15
+            Threads.atomic_sub!(epoch.count, 1)
+            released = true
+            @test is_interrupted(target)
+            @test !(tid in cancel_bookkeeping(wid, uid).pre)
+            # Hand it back to its queue: it runs, and its result is discarded
+            remotecall_fetch(wid, uid, taken) do uid, (spec, occupancy)
+                istate = Dagger.Sch.proc_state(uid, Dagger.ThreadProc(myid(), 1)).state
+                lock(q -> push!(q, spec => occupancy), istate.queue)
+                notify(istate.reschedule)
+            end
+            put!(gate, true)
+            @test fetch(blocker) == 1
+            @test timedwait(() -> isready(ran), 30) == :ok
+            @test is_interrupted(target)
+        finally
+            released || Threads.atomic_sub!(epoch.count, 1)
+            Dagger.CANCEL_ADMIT_TIMEOUT[] = old_timeout
+            isready(gate) || put!(gate, true)
+        end
+        end
+    end
+    @testset "cancelling a finished task leaves no mark" begin
+        # A task asked about that is found nowhere, and is no longer admitted,
+        # has finished: its mark is removed again at once
+        t = Dagger.@spawn 1+1
+        @test fetch(t) == 2
+        uid = Dagger.Sch.EAGER_STATE[].uid
+        acted, handled, unaccounted = Dagger._cancel_on_worker([Int(t.uid)], false, uid, false, true, true)
+        @test !acted
+        @test isempty(handled)
+        @test isempty(unaccounted)
+        @test isempty(cancel_bookkeeping(1, uid).pre)
+    end
+    @testset "a cancellation storm leaves no bookkeeping behind" begin
+        # Many queued tasks on every thread of every worker, cancelled as a
+        # batch and released at once: each must be cancelled, and every entry
+        # cancellation added along the way must have been removed again
+        gate = RemoteChannel(() -> Channel{Bool}(1))
+        ts = [Dagger.@spawn wait_remote_gate(gate) for _ in 1:2000]
+        uid = Dagger.Sch.EAGER_STATE[].uid
+        @test timedwait(() -> all(is_fired, ts), 120) == :ok
+        Dagger.cancel!(ts; warn=false)
+        put!(gate, true)
+        @test all(is_interrupted, ts)
+        ids = Set(Int(t.uid) for t in ts)
+        for wid in procs()
+            # Running tasks unregister after their results were posted
+            drained = timedwait(120) do
+                books = cancel_bookkeeping(wid, uid)
+                isempty(books.pre) && isempty(books.cancelled) && isdisjoint(books.running, ids)
+            end
+            @test drained == :ok
         end
     end
     @testset "per-call" begin

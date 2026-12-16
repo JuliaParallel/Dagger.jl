@@ -372,13 +372,7 @@ function Dagger.execute!(proc::CLArrayDeviceProc, f, args...; kwargs...)
         return result
     end
 
-    try
-        fetch(task)
-    catch err
-        stk = current_exceptions(task)
-        err, frames = stk[1]
-        rethrow(CapturedException(err, frames))
-    end
+    return Dagger.fetch_inner_task(task)
 end
 
 # Adapt RefValue

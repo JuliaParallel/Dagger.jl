@@ -177,6 +177,27 @@ function compatible_processors_ordered(accel, scope, procs::Vector{<:Processor})
     return ordered
 end
 
+"""
+    FireEpoch
+
+Counts the fires (`FireTaskSpec`s) to one worker whose `do_tasks` has not
+returned yet: tasks that may still be in transit to that worker's processor
+queues, where no table on the worker can find them. `cancel!` waits for them to
+arrive (see `Dagger._cancel!`).
+
+New fires are counted in the worker's current epoch. To wait for the fires
+issued so far without also waiting for those issued meanwhile, `cancel!`
+replaces the current epoch (`take_fire_epochs!`) and waits for the old one,
+which no fire is ever added to again, to drain. `prev` links an epoch to
+older ones still in flight, so that a later `cancel!` waits for those too.
+"""
+mutable struct FireEpoch
+    const count::Threads.Atomic{Int}
+    # Accessed under `ComputeState.lock`
+    prev::Union{FireEpoch,Nothing}
+end
+FireEpoch(prev::Union{FireEpoch,Nothing}=nothing) = FireEpoch(Threads.Atomic{Int}(0), prev)
+
 # N.B. `mutable` (with no field ever assigned) so the 23-field struct has a
 # stable heap identity and is passed by pointer; as an immutable struct it was
 # stored inline in closures and re-boxed (~200B) on every dynamic call.
@@ -204,6 +225,10 @@ mutable struct ComputeState
     # futures with an `InterruptException` (reflecting the cancellation) rather
     # than the generic `SchedulingException` used for other scheduler exits.
     halt_cancelled::Threads.Atomic{Bool}
+    # Per worker, the `FireTaskSpec`s issued by `fire_tasks!` whose `do_tasks`
+    # has not yet returned, i.e. fired tasks that may not have reached their
+    # processor queue yet (see `FireEpoch`). Accessed under `lock`.
+    fires_inflight::Dict{Int,FireEpoch}
     lock::ReentrantLock
     thunks_to_delete::Set{Thunk}
     chan::RemoteChannel{Channel{AnyTaskResult}}
@@ -269,6 +294,7 @@ function start_state(deps::Dict, node_order, chan, ctx::Context, sch_options::Sc
                          LockedObject(Dict{Int,Tuple{Threads.Atomic{UInt64},UInt64}}()),
                          Base.Event(),
                          Threads.Atomic{Bool}(false),
+                         Dict{Int,FireEpoch}(),
                          ReentrantLock(),
                          Set{Thunk}(),
                          chan,
@@ -904,8 +930,13 @@ function schedule_one_guarded!(state, task::Thunk, procs)
             else
                 # `CapturedException` keeps the backtrace attached, so the
                 # `DTaskFailedException` a `fetch`er sees shows where the
-                # scheduling actually broke.
-                set_failed!(state, task; ex=CapturedException(err, bt))
+                # scheduling actually broke. A task submitted while
+                # `cancel!(; halt_sch=true)` halts the scheduler is not broken
+                # but cancelled, as is every task still pending at that halt
+                # (see `scheduler_exit`).
+                ex = err isa SchedulerHaltedException && state.halt_cancelled[] ?
+                     InterruptException() : CapturedException(err, bt)
+                set_failed!(state, task; ex)
                 # Release the `running_count` credit `task` received when it
                 # entered `ready_out` (see the `set_failed!` call sites in
                 # `schedule_one!` for why this is necessary).
@@ -1542,14 +1573,18 @@ end
     # until planning finishes. Letting them migrate is what allows execution to
     # overlap submission.
     if !isempty(to_send)
-        if root_worker_id(gproc) == myid()
-            @reusable_tasks :fire_tasks!_task_cache 32 Dagger.set_task_migratable! "fire_tasks!" FireTaskSpec(proc, state.chan, to_send)
+        wid = root_worker_id(gproc)
+        epoch = current_fire_epoch!(state, wid)
+        if wid == myid()
+            Threads.atomic_add!(epoch.count, 1)
+            @reusable_tasks :fire_tasks!_task_cache 32 Dagger.set_task_migratable! "fire_tasks!" FireTaskSpec(proc, state.chan, to_send, epoch)
         else
             # N.B. We don't batch these because we might get a deserialization
             # error due to something not being defined on the worker, and then we don't
             # know which task failed.
             for task_spec in to_send
-                @reusable_tasks :fire_tasks!_task_cache 32 Dagger.set_task_migratable! "fire_tasks!" FireTaskSpec(proc, state.chan, task_spec)
+                Threads.atomic_add!(epoch.count, 1)
+                @reusable_tasks :fire_tasks!_task_cache 32 Dagger.set_task_migratable! "fire_tasks!" FireTaskSpec(proc, state.chan, task_spec, epoch)
             end
         end
     end
@@ -1570,13 +1605,53 @@ end
     empty!(to_send)
 end
 
+# Of the destination worker's fires, the epoch this one was counted in; released
+# once `do_tasks` has returned
 struct FireTaskSpec
     init_proc::Processor
     return_chan::RemoteChannel
     tasks::Vector{TaskSpec}
+    epoch::FireEpoch
 end
-FireTaskSpec(init_proc::Processor, return_chan::RemoteChannel, task::TaskSpec) =
-    FireTaskSpec(init_proc, return_chan, [task])
+FireTaskSpec(init_proc::Processor, return_chan::RemoteChannel, task::TaskSpec, epoch::FireEpoch) =
+    FireTaskSpec(init_proc, return_chan, [task], epoch)
+# The epoch new fires to worker `wid` are counted in. Called under `state.lock`.
+function current_fire_epoch!(state, wid::Int)
+    epoch = get(state.fires_inflight, wid, nothing)
+    if epoch === nothing
+        epoch = FireEpoch()
+        state.fires_inflight[wid] = epoch
+    end
+    return epoch
+end
+
+# Pushes to `out` every epoch of fires to worker `wid` still in flight, and
+# counts fires issued from now on in a new epoch, so that waiting for `out` to
+# drain waits only for the fires issued so far. Called under `state.lock`.
+function take_fire_epochs!(out::Vector{FireEpoch}, state, wid::Int)
+    epoch = get(state.fires_inflight, wid, nothing)
+    epoch === nothing && return out
+    # Forget drained epochs: no fire is added to an epoch once it was replaced
+    node = epoch
+    while true
+        prev = node.prev
+        while prev !== nothing && prev.count[] == 0
+            prev = prev.prev
+        end
+        node.prev = prev
+        prev === nothing && break
+        node = prev
+    end
+    epoch.count[] == 0 && epoch.prev === nothing && return out
+    state.fires_inflight[wid] = FireEpoch(epoch)
+    node = epoch
+    while node !== nothing
+        push!(out, node)
+        node = node.prev
+    end
+    return out
+end
+
 function (ets::FireTaskSpec)()
     tasks = ets.tasks
     first_task = first(tasks)
@@ -1603,6 +1678,8 @@ function (ets::FireTaskSpec)()
             put!(chan, TaskResult(pid, proc, thunk_id, CapturedException(err, bt), nothing))
         end
     finally
+        # `do_tasks` has queued (or rejected) every task of this batch
+        Threads.atomic_sub!(ets.epoch.count, 1)
         @logfinish ctx LogFire LogFireId(uid, pid) nothing
     end
     return
@@ -1700,13 +1777,21 @@ struct ProcessorStateDict
     # Bumped on every insert into `dict`; lets hot paths (steal/kick loops)
     # cache a values snapshot and re-collect only when membership changed
     version::Threads.Atomic{Int}
-    # Thunk IDs cancelled by the fallback before do_tasks ran.
-    # do_tasks and the proc runner check this set and skip the task
-    # (without incrementing proc_occupancy) if the ID is present.
+    # Ids of tasks that `cancel!` could not find on any processor of this
+    # worker while they were in flight inside a processor runner: dequeued
+    # (possibly stolen from another processor's queue), but not yet registered
+    # in `cancel_tokens`. The runner checks this set in the same critical
+    # section in which it registers a task, and skips (and reports as
+    # cancelled) a task found here. Every entry is removed again, either by
+    # that runner or by `cancel!` itself (see `_cancel_on_worker`).
     pre_cancelled::Set{Int}
     pre_cancelled_lock::ReentrantLock
+    # `length(pre_cancelled)`, written under `pre_cancelled_lock`, so that the
+    # runner takes that lock only while a cancellation is in progress
+    pre_cancelled_count::Threads.Atomic{Int}
     ProcessorStateDict() = new(MemPool.ReadWriteLock(), Dict{Processor,ProcessorState}(),
-                               Threads.Atomic{Int}(0), Set{Int}(), ReentrantLock())
+                               Threads.Atomic{Int}(0), Set{Int}(), ReentrantLock(),
+                               Threads.Atomic{Int}(0))
 end
 const PROCESSOR_TASK_STATE = Dict{UInt64,ProcessorStateDict}()
 
@@ -1795,6 +1880,72 @@ stealing_permitted(proc::Dagger.ThreadProc) = proc.owner != 1 || proc.tid != 1
 proc_has_occupancy(proc_occupancy, task_occupancy) =
     UInt64(task_occupancy) + UInt64(proc_occupancy) <= typemax(UInt32)
 
+"""
+    admit_dequeued_task!(istate, states, task, occupancy, cancel_token) -> Bool
+
+Registers `task`, just dequeued (or stolen) by the runner of `istate`, with that
+processor: its cancel token, its spec, and its occupancy and time pressure.
+Returns `false` instead, registering nothing, if `cancel!` marked the task in
+`states.pre_cancelled` (consuming the mark); the runner must then skip it with
+`skip_pre_cancelled_task!`.
+
+Checking and registering in one critical section is what makes cancellation
+complete: `cancel!` marks a task it could not find before it looks for its
+registration again, so either it finds the registration, or this check finds
+the mark (see `_cancel_on_worker`). `task_specs` is populated here (same lock as
+`cancel_tokens` and `proc_occupancy`) so that the pre-running cancel path can
+look up `est_occupancy`/`est_time_util` to correctly decrement `proc_occupancy`
+even before the task is recorded in `istate.tasks`.
+"""
+function admit_dequeued_task!(istate::ProcessorInternalState, states::ProcessorStateDict,
+                              task::TaskSpec, occupancy::UInt32, cancel_token::Dagger.CancelToken)
+    thunk_id = task.thunk_id
+    lock(istate.queue)
+    try
+        if states.pre_cancelled_count[] > 0 && consume_pre_cancelled!(states, thunk_id)
+            return false
+        end
+        istate.cancel_tokens[thunk_id] = cancel_token
+        istate.task_specs[thunk_id] = task
+        istate.proc_occupancy[] += occupancy
+        istate.time_pressure[] += task.est_time_util
+        return true
+    finally
+        unlock(istate.queue)
+    end
+end
+
+"""
+    skip_pre_cancelled_task!(return_queue, to_proc, thunk_id)
+
+Drops a task that `admit_dequeued_task!` refused, and reports its cancellation,
+which `cancel!` left to the runner holding it.
+"""
+function skip_pre_cancelled_task!(return_queue::RemoteChannel, to_proc::Processor, thunk_id::Int)
+    @dagdebug thunk_id :processor "Skipping pre-cancelled task in proc runner"
+    lock(TASK_SYNC) do
+        pop!(TASKS_RUNNING, thunk_id, nothing)
+    end
+    try
+        put!(return_queue, TaskResult(myid(), to_proc, thunk_id, InterruptException(), nothing))
+    catch err
+        unwrap_nested_exception(err) isa InvalidStateException || !isopen(return_queue) || rethrow()
+    end
+    return
+end
+
+# Removes `thunk_id` from `states.pre_cancelled`, returning whether it was there
+function consume_pre_cancelled!(states::ProcessorStateDict, thunk_id::Int)
+    return lock(states.pre_cancelled_lock) do
+        found = thunk_id in states.pre_cancelled
+        if found
+            delete!(states.pre_cancelled, thunk_id)
+            states.pre_cancelled_count[] = length(states.pre_cancelled)
+        end
+        return found
+    end
+end
+
 function start_processor_runner!(istate::ProcessorInternalState, uid::UInt64, return_queue::RemoteChannel, start_event::Base.Event)
     to_proc = istate.proc
     proc_run_task = @task begin
@@ -1803,7 +1954,7 @@ function start_processor_runner!(istate::ProcessorInternalState, uid::UInt64, re
 
         tasks = istate.tasks
         proc_occupancy = istate.proc_occupancy
-        time_pressure = istate.time_pressure
+        states_ref = proc_states(uid)
 
         wid = root_worker_id(to_proc)
         work_to_do = false
@@ -1871,7 +2022,7 @@ function start_processor_runner!(istate::ProcessorInternalState, uid::UInt64, re
                 # from a random start over a version-cached snapshot: fair
                 # enough, and allocation-free per attempt)
                 # TODO: Prioritize stealing from busiest processors
-                states_vec = states_snapshot!(STATES_CACHE_TLV[], proc_states(uid))
+                states_vec = states_snapshot!(STATES_CACHE_TLV[], states_ref)
                 nstates = length(states_vec)
                 start_idx = nstates <= 1 ? 1 : rand(1:nstates)
                 for state_offset in 0:(nstates-1)
@@ -1919,48 +2070,17 @@ function start_processor_runner!(istate::ProcessorInternalState, uid::UInt64, re
             @label execute
             task, task_occupancy = task_and_occupancy
             thunk_id = task.thunk_id
-            time_util = task.est_time_util
             @logfinish ctx LogProcRunFetch LogProcRunFetchId(uid, wid, to_proc) (;thunk_id, proc_occupancy=proc_occupancy[], task_occupancy)
             @dagdebug thunk_id :processor "Dequeued task"
 
-            # Skip tasks cancelled by the fallback (which may have fired
-            # after do_tasks enqueued the task but before the proc runner reached
-            # here). Checking here — before proc_occupancy is incremented — ensures
-            # we never hold occupancy for a task that already finished.
-            let states_ref = proc_states(uid)
-                is_pre_cancelled = lock(states_ref.pre_cancelled_lock) do
-                    if thunk_id in states_ref.pre_cancelled
-                        delete!(states_ref.pre_cancelled, thunk_id)
-                        true
-                    else
-                        false
-                    end
-                end
-                if is_pre_cancelled
-                    @dagdebug thunk_id :processor "Skipping pre-cancelled task in proc runner"
-                    # Clean up TASKS_RUNNING so the ID doesn't leak
-                    # (do_tasks may have added it before the fallback fired).
-                    lock(TASK_SYNC) do
-                        pop!(TASKS_RUNNING, thunk_id, nothing)
-                    end
-                    # Re-check for more work immediately instead of waiting on the doorbell.
-                    work_to_do = true
-                    continue
-                end
-            end
-
-            # Set up cancellation and update task accounting.
-            # task_specs is populated here (same lock as cancel_tokens and
-            # proc_occupancy) so that the pre-running cancel path in
-            # cancellation.jl can look up est_occupancy/est_time_util to
-            # correctly decrement proc_occupancy even before the task is
-            # recorded in istate.tasks at step 5.
+            # Set up cancellation and update task accounting, unless `cancel!`
+            # missed this task while it was in flight between a queue and here
             cancel_token = Dagger.CancelToken()
-            lock(istate.queue) do _
-                istate.cancel_tokens[thunk_id] = cancel_token
-                istate.task_specs[thunk_id] = task
-                proc_occupancy[] += task_occupancy
-                time_pressure[] += time_util
+            if !admit_dequeued_task!(istate, states_ref, task, task_occupancy, cancel_token)
+                skip_pre_cancelled_task!(return_queue, to_proc, thunk_id)
+                # Re-check for more work immediately instead of waiting on the doorbell.
+                work_to_do = true
+                continue
             end
 
             # Launch the task
@@ -2047,7 +2167,18 @@ function (dts::DoTaskSpec)()
     # recycle path doesn't need a second `maybe_proc_state` lookup
     recycle_istate = nothing
     result, metadata = try
-        do_task(to_proc, task)
+        if Dagger.is_cancelled(dts.cancel_token)
+            # Cancelled after its runner registered it, but before it started
+            # (`cancel!` already posted its result): never start it
+            @dagdebug tid :execute "Not starting cancelled task"
+            lock(TASK_SYNC) do
+                pop!(TASKS_RUNNING, tid, nothing)
+                notify(TASK_SYNC)
+            end
+            (InterruptException(), nothing)
+        else
+            do_task(to_proc, task)
+        end
     catch err
         bt = catch_backtrace()
         (CapturedException(err, bt), nothing)
@@ -2190,28 +2321,11 @@ function do_tasks(to_proc, return_queue, tasks)
     if istate.ctx !== ctx
         istate.ctx = ctx
     end
-    states = proc_states(uid)
     lock(istate.queue) do queue
         for task in tasks
             thunk_id = task.thunk_id
             occupancy = task.est_occupancy
             @logstart ctx LogEnqueue LogEnqueueId(uid, to_proc, thunk_id) nothing
-
-            # Skip tasks cancelled by the fallback before do_tasks ran.
-            # The fallback marks thunk IDs in states.pre_cancelled so we don't
-            # increment proc_occupancy for an already-finished task.
-            is_pre_cancelled = lock(states.pre_cancelled_lock) do
-                if thunk_id in states.pre_cancelled
-                    delete!(states.pre_cancelled, thunk_id)
-                    true
-                else
-                    false
-                end
-            end
-            if is_pre_cancelled
-                @dagdebug thunk_id :processor "Skipping pre-cancelled task in do_tasks"
-                continue
-            end
 
             should_launch = lock(TASK_SYNC) do
                 # Already running; don't try to re-launch
@@ -2506,18 +2620,25 @@ Executes a single task specified by `task` on `to_proc`.
 
     result_meta = try
         # Set TLS variables (positional form: no NamedTuple per task)
+        cancel_token = Dagger.DTASK_CANCEL_TOKEN[]
         Dagger.set_tls!(to_proc, task.sch_uid, task.sch_handle::SchedulerHandle, task,
-                        Dagger.DTASK_CANCEL_TOKEN[], logging_enabled,
+                        cancel_token, logging_enabled,
                         Dagger.current_acceleration())
 
         result = Dagger.with_options(propagated) do
-            # Execute
-            # N.B. Splatting an empty kwargs Vector still materializes a
-            # NamedTuple via merge; skip it in the common no-kwargs case
-            if isempty(fetched_kwargs)
-                execute!(to_proc, f, fetched_args...)
-            else
-                execute!(to_proc, f, fetched_args...; fetched_kwargs...)
+            # Execute, interruptibly by a forced cancellation (see
+            # `Dagger.interrupt_task!`)
+            cancel_token === nothing || Dagger.enter_interruptible!(cancel_token)
+            try
+                # N.B. Splatting an empty kwargs Vector still materializes a
+                # NamedTuple via merge; skip it in the common no-kwargs case
+                if isempty(fetched_kwargs)
+                    execute!(to_proc, f, fetched_args...)
+                else
+                    execute!(to_proc, f, fetched_args...; fetched_kwargs...)
+                end
+            finally
+                cancel_token === nothing || Dagger.leave_interruptible!(cancel_token)
             end
         end
 

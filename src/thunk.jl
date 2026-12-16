@@ -125,6 +125,7 @@ mutable struct Thunk
     @atomic running::Bool          # true while a worker is executing this thunk
     cancel_pending::Bool           # cancellation result queued, guarded by the scheduler lock
     running_on::Union{Processor,Nothing}  # which (gproc) Processor is running this thunk (an OSProc, or e.g. MPIOSProc under MPI)
+    cancelled_on::Int              # worker its cancellation was posted on (0 if none); outlives `running_on`, guarded by the scheduler lock
     @atomic futures_head::Union{FutureNode,Nothing,Sealed}  # Treiber list of waiting futures
     @atomic pending_deps::Int      # count of unresolved upstream dependencies (dataflow counter)
     @atomic dependents_head::Union{DepNode,Nothing,Sealed}  # Treiber list of downstream dependents
@@ -134,7 +135,7 @@ mutable struct Thunk
                    spec.cache_ref,
                    spec.options,
                    true, true, false,
-                   false, false, false, false, nothing,
+                   false, false, false, false, nothing, 0,
                    nothing,
                    0, nothing, nothing)
     end
@@ -238,6 +239,7 @@ function take_pooled_thunk!(spec::ThunkSpec)
     @atomic t.running = false
     t.cancel_pending = false
     t.running_on = nothing
+    t.cancelled_on = 0
     @atomic t.futures_head = nothing
     @atomic t.pending_deps = 0
     @atomic t.dependents_head = nothing
@@ -257,6 +259,7 @@ function recycle_thunk!(t::Thunk)
     opts === nothing || recycle_options!(opts)
     t.options = nothing
     t.running_on = nothing
+    t.cancelled_on = 0
     t.sig = nothing
     @atomic t.futures_head = SEALED
     @atomic t.dependents_head = SEALED

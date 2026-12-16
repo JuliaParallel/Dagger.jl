@@ -169,7 +169,29 @@ task to stop; instead, Dagger will simply "abandon" the task and allow it to
 finish on its own in the background, and it will not block the execution of
 other `DTask`s that are queued to run. It is possible to force-cancel a task by
 doing `Dagger.cancel!(t; force=true)`, but this is generally discouraged, as it
-can cause memory leaks, hangs, and segfaults.
+can cause memory leaks, hangs, and segfaults. A forced cancellation throws an
+`InterruptException` inside the task's running function, which arrives only
+where that function waits or yields (such as `sleep`, `wait`, `fetch`, or
+I/O): Julia tasks are not preemptive, so a function that computes without
+yielding is interrupted only when it next waits, if it ever does. For a task
+on a CPU thread, in a single process or with Distributed workers, the
+interrupt is always delivered at that point. Elsewhere delivery is
+best-effort: under MPI and on GPUs, the function runs in a Julia task of its
+own (on a GPU, the one running its host code), to which the interrupt is
+passed on, and the Dagger task waits for that task to finish. Device work the
+function already submitted runs to completion.
+
+On Julia 1.10–1.14, forcing a task that is not pinned to a thread (a GPU
+task's host code, or an MPI task) can, rarely, race that task's own wake-up
+and schedule it twice. Base's own `schedule(t, ex; error=true)` and
+`Base.throwto` have the same window. Julia 1.15 and later close it. Tasks on
+CPU threads, in a single process or with Distributed workers, are unaffected
+on every Julia version.
+
+`Dagger.cancel!` returns once the cancellation is requested. It first waits
+for the tasks already sent to the affected workers to arrive there; a worker
+too busy to take them (one in a loop that never yields) can delay the call for
+up to `Dagger.CANCEL_ADMIT_TIMEOUT[]` seconds (30 by default).
 
 To cancel many tasks, such as every task of a large job, pass them all to
 `Dagger.cancel!` at once, as a vector. This takes the same keyword arguments,

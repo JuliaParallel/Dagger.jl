@@ -1406,21 +1406,21 @@ this section verbatim). Each entry is one bullet starting with `- `.
    not matter. Count visited entries with an opt-in `@opcounter` to test
    scaling without timing anything.
 
-127. **Escalating a graceful cancellation to `force=true` is not
-   deterministic, in two ways.** First, it must find the task: a graceful
-   cancellation finishes the thunk, which clears `running_on`, while its
-   Julia task keeps running. `cancel!` then contacts every worker running
+127. **A cancelled task's Julia task outlives its thunk's record of where it
+   runs.** A graceful cancellation finishes the thunk, which clears
+   `running_on`, while its Julia task keeps running; a forced cancellation
+   must still reach it. `cancel!` used to look on every worker running
    *some* task. That always includes worker 1, which runs the eager root
    thunk, but misses a remote worker whose only occupant is the cancelled
-   Julia task; there the escalation is neither delivered nor reported (as of
-   PR #879, and on master before it). Second, even once found, it is a
-   cross-thread `Base.throwto` from a spawned task, which interrupted a
-   sleeping task in only 1 of 4 trials on master. A test on worker 1 can
-   assert that the escalation is *reported* (by the warning), not that the
-   interrupt arrives; do not generalize it to other workers. Also, when a
-   test fixture blocks worker 1's first thread with gated tasks, create any
-   unpinned task it needs first: the scheduler may queue it behind the gate,
-   and the test then hangs in `fetch` with no error.
+   Julia task, where the escalation was neither delivered nor reported
+   (through PR #879). The thunk now records the worker its cancellation was
+   posted on (`cancelled_on`), which outlives `running_on` and is reset with
+   `cancel_pending`. A test on worker 1 cannot catch this; pin one to a
+   remote worker with nothing else running on it. (Delivering the interrupt
+   once found was a separate bug; see lesson 132.) Also,
+   when a test fixture blocks worker 1's first thread with gated tasks,
+   create any unpinned task it needs first: the scheduler may queue it
+   behind the gate, and the test then hangs in `fetch` with no error.
 
 128. **A `DArray`'s chunks are not always tasks.** They can be `DTask`s, but
    `fetch(::DArray)` replaces each task with its `Chunk`, and `sort` builds
@@ -1462,3 +1462,71 @@ this section verbatim). Each entry is one bullet starting with `- `.
     (`BLAS.trsm!` becomes rocBLAS `trsm!`), so a wrapper sends device arrays
     to host OpenBLAS, which segfaults on every tile, square ones included.
     CPU tests cannot see this; run the GPU LU tests.
+
+131. **A pass that visits one processor at a time cannot see a task in
+   flight between two of them.** `cancel!` searched each processor's queue
+   and registration tables under that processor's lock. A runner takes a task
+   out of a queue (its own, or another processor's when it steals) and
+   registers it later, under its own lock, so a task could move from a queue
+   not yet visited into a runner already visited and be found nowhere: about
+   1 in 10,000 queued tasks escaped a batch cancellation and finished
+   normally. Taking more locks during the pass does not close this; a
+   handshake does. Mark each task not found, *then* look for its registration
+   again, and have the runner check for the mark in the same critical
+   section in which it registers (`admit_dequeued_task!`): either the second
+   look finds the registration or the runner finds the mark. A mark also
+   needs a guaranteed consumer. A worker cannot tell a task that has not
+   arrived yet from one that already finished (both are in no table and not
+   in `TASKS_RUNNING`), so `cancel!` first waits for in-flight fires, and
+   then removes the mark itself for a task found neither registered nor
+   admitted. Scope that wait to the workers holding a target, take it per
+   worker and per epoch (`FireEpoch`), and release `state.lock` while
+   waiting: one worker busy in a loop that never yields cannot take its
+   fires, and a global wait under the lock made every `cancel!` and all
+   scheduling wait the full timeout. The old scheduler-side marks had neither
+   property and leaked one entry per running task cancelled. Test the window
+   by holding a task in it (take it out of its queue in the test, cancel,
+   then run the runner's admission step), not by hoping a stress test hits
+   it: a 10,000-task storm reaches the second look only a few times.
+
+132. **`Base.throwto` cannot interrupt a task on another thread.** Forced
+   cancellation used `Threads.@spawn Base.throwto(task, InterruptException())`.
+   `throwto` *switches* to the target from the calling task. For a sticky
+   target (every task on a `ThreadProc`) bound to another thread, the switch
+   fails with "cannot switch to task running on another thread", inside a
+   spawned task nobody fetches, so nothing is reported (lesson 9); it worked
+   only when the spawned task happened to land on the target's thread, about
+   1 in 4 trials with 4 threads. Even then the calling task is never
+   rescheduled, and for an unpinned target the switch can run it while it is
+   also queued elsewhere. Deliver from the target's own thread instead: a
+   task pinned there runs only while the target is off the CPU, so it can
+   take the target out of the wait queue it is parked in (`schedule(t, ex;
+   error=true)`) and reschedule it with the exception. Take it out of its
+   run queue only if its wake carries no value (`t.result === nothing`): an
+   unbuffered `Channel` hands its value over in the wake, and replacing that
+   wake loses the value. Two more traps: a pooled Julia task runs one Dagger task
+   after another, so an interrupt meant for one function must be fenced to
+   that function (`CancelToken.phase`, set around `execute!`), or it lands
+   in cleanup or in the next task; and an interrupt that arrives before the
+   function starts must stop it from starting, which a compare-and-swap on
+   the same phase does. A task that is not sticky can be running on any
+   thread with nothing saying so; it is interrupted only once it is seen in
+   a wait queue, so delivery there is best-effort, and the documentation of
+   `force` says so.
+
+133. **Julia 1.15 parks waiters as wait entries, not as tasks in a queue.**
+   Forced delivery recognized a waiting task by `task.queue isa
+   IntrusiveLinkedList{Task}`. On Julia master (1.15.0-DEV), `wait` registers
+   a `WaitEntry` in the condition and points the task's atomic
+   `Task.waiting_on` field at it, so `task.queue` stays `nothing` and the
+   interrupter polled forever. The nightly CI jobs then hung for 2-3 hours,
+   because the test fetched the never-interrupted task without a timeout. On
+   1.15, claim the wake as `notify` does, with a compare-and-swap of
+   `waiting_on` from the entry to `nothing`, then resume through
+   `Base.deliver_claimed_wake!`. Exactly one of the two claims wins, so an
+   interrupt can no longer race a concurrent `notify` (before 1.15 it can,
+   and Base's own interrupts race the same way). Detect the protocol by
+   feature (`hasfield(Task, :waiting_on)`), not by version number, and give
+   every test that waits for a delivery a timeout and a way to wake the
+   target when the timeout expires. A standalone copy of the old code still
+   delivered on 1.14-DEV, so only a real nightly run shows this.
