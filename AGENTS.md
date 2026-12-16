@@ -1503,3 +1503,26 @@ this section verbatim). Each entry is one bullet starting with `- `.
    outlives the task that created it. LTS mode is a runtime setting, so it is
    read once in IntelExt's `__init__` (`USE_SLOTS`), not in the
    precompile-time version gate.
+132. **The oneAPI CI queue is two different machines, and the oneAPI MPI
+   crash is a driver bug on both.** Buildkite's `oneapi` agents are
+   `headroom` (Xeon host, Data Center GPU Max, `XeHpcCoreFamily`, Linux 5.15)
+   and `sagittarius` (i7-1165G7 laptop, Iris Xe, `Gen12LpFamily`, which has no
+   Float64). A green oneAPI job says nothing about the other host: #885's
+   Float64 LU test passed on `headroom` and failed on its first `sagittarius`
+   run. Read the host from the log's build path (or its `CPU:` line) before
+   comparing two runs, and pick element types by lesson 119. Separately, the
+   oneAPI MPI job has segfaulted on every master build since at least
+   2026-10-13 (build 2288), on both hosts, during the GPU sparse Krylov
+   solves. The faulting frame is always NEO's
+   `DrmCommandStreamReceiver::makeNonResident`, called from
+   `CommandQueueHw::handleNonParentImmediateStream` in
+   `zeCommandQueueExecuteCommandLists`; only the caller varies (oneMKL `dot`
+   or `axpy` through SYCL, or, since #892, `record_end!`'s companion-queue
+   submission). That is the frame of intel/compute-runtime#976 (a freed
+   allocation reused under multi-threaded load on i915). One run aborted in
+   NEO's free path instead (`handleFenceCompletion` under `zeMemFreeExt`, from
+   a GC finalizer), which fits a free racing a submission. Do not blame
+   whichever Dagger change is the caller in the latest stack. Do not expect
+   the Arc Pro B60 on `aurora` to reproduce it either: it runs the `xe` kernel
+   driver and passes the same suite with the same NEO 26.18 and oneAPI.jl
+   2.9.3.
