@@ -323,7 +323,10 @@ function syrk_dagger!(
     beta = T(_beta)
 
     uplo = 'U'
-    if Ant != Cmt
+    # C is op(A) * op(A)': A's row blocks for 'N' (A * A'), its column blocks
+    # for 'T'/'C' (A' * A).
+    A_outer = trans == 'N' ? Amt : Ant
+    if A_outer != Cmt || Cmt != Cnt
         throw(DimensionMismatch(lazy"A has number of blocks ($Amt,$Ant) but C has number of blocks ($Cmt,$Cnt)"))
     end
 
