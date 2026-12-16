@@ -164,6 +164,19 @@ Base.prod(x::DArray; dims=nothing, init=Base._InitialValue()) =
 Base.prod(f::Function, x::DArray; dims=nothing, init=Base._InitialValue()) =
     _mapreduce_maybesync(f, prod, Base.mul_prod, x, dims, init)
 
+# `Base` reduces a whole array with an elementwise, short-circuiting loop, which
+# scalar-indexes a `DArray`. Reduce each partition locally instead, and combine
+# the results with `|`/`&`, which also propagate `missing` as `any`/`all` do.
+# An empty array has no partitions to reduce, so it keeps `Base`'s answer.
+Base.any(x::DArray; dims=:) = any(identity, x; dims)
+Base.any(f::Function, x::DArray; dims=:) =
+    dims isa Colon && isempty(x) ? false :
+    _mapreduce_maybesync(f, any, |, x, dims, Base._InitialValue())
+Base.all(x::DArray; dims=:) = all(identity, x; dims)
+Base.all(f::Function, x::DArray; dims=:) =
+    dims isa Colon && isempty(x) ? true :
+    _mapreduce_maybesync(f, all, &, x, dims, Base._InitialValue())
+
 Base.extrema(x::DArray; dims=nothing, init=Base._InitialValue()) =
     extrema(identity, x; dims, init)
 function Base.extrema(f::Function, x::DArray; dims=nothing, init=Base._InitialValue())
