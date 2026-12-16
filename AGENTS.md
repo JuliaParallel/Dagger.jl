@@ -1462,3 +1462,18 @@ this section verbatim). Each entry is one bullet starting with `- `.
     (`BLAS.trsm!` becomes rocBLAS `trsm!`), so a wrapper sends device arrays
     to host OpenBLAS, which segfaults on every tile, square ones included.
     CPU tests cannot see this; run the GPU LU tests.
+132. **On Julia 1.12+, another package's method can make Dagger's own code
+    infer `Any`, and an `@inferred` test run alone will not see it.**
+    `la_retile_edge`'s override path called `Int(edge)` with `edge::Integer`.
+    Base has three `Int64(::Integer)` methods, exactly `max_methods`.
+    SentinelArrays (loaded through DataFrames by `test/logging.jl`) adds
+    `(::Type{T})(::ChainedVectorIndex) where T<:Union{Signed,Unsigned}`, a
+    fourth. Julia 1.10/1.11's method lookup does not count the match that
+    another one fully covers, so it still sees three and infers `Int`; 1.12
+    and later count all four, give up, and infer `Any`, which then became the
+    hook's return type. So `--test array/linalg/retile` passed on 1.12 while
+    the full suite failed it on every 1.12+ job. Where a return type must be
+    concrete, assert it at the boundary (`f(...)::Int`) instead of relying on
+    what a call on an abstract argument infers. To test it, add a method that
+    triggers the condition before the check (and `Base.delete_method` it
+    afterwards), so the result does not depend on which test files ran first.
