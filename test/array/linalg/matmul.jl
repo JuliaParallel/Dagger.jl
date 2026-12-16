@@ -15,6 +15,63 @@ end
     @test norm(collect(X4) - (X * X)) < tol
 end
 
+# `A === B` products with one side (conjugate-)transposed reach `syrk_dagger!`
+# when it computes the requested product, and `gemm_dagger!` otherwise.
+@testset "A * op(A) (syrk path)" begin
+    # Which products the symmetric kernel may compute
+    @test Dagger._syrk_applies(Float64, 'N', 'T', 1, 0)
+    @test Dagger._syrk_applies(Float64, 'C', 'N', 2.0, 0.0)
+    @test Dagger._syrk_applies(ComplexF64, 'N', 'C', 1, 0)
+    @test Dagger._syrk_applies(ComplexF64, 'C', 'N', 2.0 + 0im, 0)
+    @test !Dagger._syrk_applies(ComplexF64, 'N', 'T', 1, 0)
+    @test !Dagger._syrk_applies(ComplexF64, 'T', 'N', 1, 0)
+    @test !Dagger._syrk_applies(ComplexF64, 'N', 'C', 2im, 0)
+    @test !Dagger._syrk_applies(Float64, 'T', 'N', 1, 1)
+    @test !Dagger._syrk_applies(ComplexF64, 'C', 'N', 1, 0.5)
+
+    # Tall and wide, with and without partial edge tiles
+    sizes = [(96, 64), (64, 96), (100, 70), (70, 100)]
+    # (name, sides of the product for a given matrix)
+    prods = [
+        ("A*A'", X -> (X, X')),
+        ("A'*A", X -> (X', X)),
+        ("A*transpose(A)", X -> (X, transpose(X))),
+        ("transpose(A)*A", X -> (transpose(X), X)),
+    ]
+    @testset "T=$T" for T in (Float32, Float64, ComplexF64)
+        @testset "size=$sz" for sz in sizes
+            A = rand(T, sz...)
+            DA = distribute(A, Blocks(32, 32))
+
+            # The kernel itself, for both shapes of a non-square A
+            DC = zeros(Blocks(32, 32), T, sz[1], sz[1])
+            Dagger.syrk_dagger!(DC, 'N', DA, one(T), zero(T))
+            @test collect(DC) ≈ A * A'
+            DC = zeros(Blocks(32, 32), T, sz[2], sz[2])
+            Dagger.syrk_dagger!(DC, T <: Complex ? 'C' : 'T', DA, one(T), zero(T))
+            @test collect(DC) ≈ A' * A
+
+            alphabetas = Any[(one(T), zero(T)), (T(2), zero(T)), (T(2), T(3))]
+            if T <: Complex
+                append!(alphabetas, [(2im, 0), (1 + 2im, 0.5 - 1im), (2, 0.5im)])
+            end
+            @testset "$name" for (name, sides) in prods
+                L, R = sides(A)
+                DL, DR = sides(DA)
+                @test collect(DL * DR) ≈ L * R
+
+                n = size(L, 1)
+                C0 = rand(T, n, n)  # Not symmetric
+                @testset "mul!(C, ..., $alpha, $beta)" for (alpha, beta) in alphabetas
+                    DC = distribute(C0, Blocks(32, 32))
+                    mul!(DC, DL, DR, alpha, beta)
+                    @test collect(DC) ≈ mul!(copy(C0), L, R, alpha, beta)
+                end
+            end
+        end
+    end
+end
+
 @testset "Powers" begin
     x = rand(Blocks(4,4), 16, 16)
     @test collect(x^1) == collect(x)
