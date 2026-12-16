@@ -94,6 +94,30 @@ end
     end
 end
 
+# Mismatched blocks make broadcast re-cut an operand into the result's tiles.
+# That re-cut used to `collect` each new tile, which moves a device array to
+# the host, and the broadcast kernel then failed to compile for the mixed
+# device/host arguments. Check values and that every result tile stays on
+# the device.
+@testset "DArray broadcast with mismatched blocks ($name)" for (name, scope) in GPU_SCOPES
+    on_device(D) = all(c -> Dagger.chunktype(fetch(c; raw=true)) <: Dagger.GPUArraysCore.AbstractGPUArray, D.chunks)
+    a = reshape(collect(Float32, 1:120), 10, 12)
+    v = collect(Float32, 1:10)
+    Dagger.with_options(; scope) do
+        A = distribute(a, Blocks(4, 5))
+        B = distribute(a, Blocks(3, 7))
+        V = distribute(v, Blocks(3))
+        for (C, ref) in ((A .+ B, a .+ a), (A .+ V, a .+ v), (V .+ A, v .+ a),
+                         (A .* V .+ 1f0, a .* v .+ 1f0))
+            @test on_device(C)
+            @test collect(C) == ref
+        end
+        dest = distribute(zeros(Float32, 10, 12), Blocks(5, 6))
+        dest .= A .+ V
+        @test collect(dest) == a .+ v
+    end
+end
+
 @everywhere begin
     gpu_accumulate_init(properties, mask) = (properties.flags & mask) == mask ? 0.0 : 0f0
     function gpu_accumulate_init(name::Symbol)
@@ -103,6 +127,18 @@ end
             return gpu_accumulate_init(properties, oneAPI.oneL0.ZE_DEVICE_MODULE_FLAG_FP64)
         end
         return 0.0
+    end
+end
+
+@testset "rand! and randn! ($name)" for (name, scope) in GPU_SCOPES
+    Dagger.with_options(; scope) do
+        DA = zeros(Blocks(4, 4), Float32, 16, 16)
+        rand!(DA)
+        A = collect(DA)
+        @test all(x -> 0 <= x < 1, A)
+        @test A[1:4, 1:4] != A[5:8, 1:4]
+        randn!(DA)
+        @test any(<(0), collect(DA))
     end
 end
 
@@ -245,6 +281,26 @@ end
       (!USE_ROCM || Dagger.gpu_can_compute(:ROC)) &&
       (!USE_ONEAPI || Dagger.gpu_can_compute(:oneAPI)) &&
       (!USE_METAL || Dagger.gpu_can_compute(:Metal))
+
+# A rectangular matrix whose final diagonal tile is not square solves against
+# a view of that tile's leading square, which must still reach device BLAS.
+# Pivoted only (NoPivot LU scalar-indexes device tiles); Metal and OpenCL do
+# not run GPU LU.
+@testset "Rectangular LU with a non-square diagonal tile ($name)" for (name, scope) in GPU_SCOPES
+    name in (:CUDA, :ROCm, :oneAPI) || continue
+    for (m, n, part) in ((6, 10, Blocks(4, 4)), (10, 6, Blocks(4, 4)),
+                         (9, 13, Blocks(4, 5)), (13, 9, Blocks(5, 4)))
+        A = rand(m, n)
+        DA = DArray(A, part)
+        Fr = lu(A, RowMaximum())
+        Dagger.with_options(; scope) do
+            F = lu(DA, RowMaximum())
+            @test collect(F.L) ≈ Fr.L
+            @test collect(F.U) ≈ Fr.U
+            @test F.p == Fr.p
+        end
+    end
+end
 
 @testset "CPU" begin
     @testset "KernelAbstractions" begin
