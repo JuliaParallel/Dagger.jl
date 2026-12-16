@@ -116,10 +116,12 @@ end
 Runs `f` as a reverse-mode differentiated region (see the "Automatic
 Differentiation" docs page): tasks spawned by `f` execute eagerly while being
 recorded, and are then differentiated with Enzyme. Returns the primal value of
-`f` and an `IdDict` mapping each recorded value (the `Chunk` behind a `DTask`)
-to its adjoint. Requires `Enzyme` and `DifferentiationInterface` to be loaded;
-most users should call `DifferentiationInterface.value_and_gradient(f,
-AutoEnzyme(), x)` instead.
+`f` and EnzymeExt's adjoint store, whose keys are internal to EnzymeExt.
+`seed` is the adjoint of `f`'s result: `nothing` seeds it with ones, a number
+seeds every output entry with that value, and anything else is used as given.
+Requires `Enzyme` and `DifferentiationInterface` to be loaded; call
+`DifferentiationInterface.value_and_gradient(f, AutoEnzyme(), x)` to get a
+gradient `DArray`.
 """
 function spawn_enzyme end
 

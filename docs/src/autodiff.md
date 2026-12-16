@@ -96,7 +96,9 @@ Enzyme directly.
 
 Under MPI (`Dagger.accelerate!(:mpi)`), call `value_and_gradient` on every rank,
 as with any other Dagger operation; every rank gets the same value and gradient.
-The operations above are tested on 2 ranks with uniformity checks enabled.
+`test/mpi/enzyme.jl` checks a subset of the operations above on 2 ranks, with
+uniformity checks enabled: `sum`, `map`, broadcasts, GEMM, LU (pivoted and
+unpivoted), Cholesky, solves, and tasks on overlapping views of one chunk.
 
 ### GPUs
 
@@ -106,13 +108,16 @@ on the GPU as usual, and the gradient comes back on the GPU, tiled like `x`.
 The reverse pass, however, runs on the CPU threads of the GPUs' workers: Enzyme
 cannot yet reliably differentiate device kernels (or vendor BLAS/LAPACK), while
 every Dagger tile kernel also runs on the host. This is correct but costs a
-device-host round trip per reverse task. The operations above except unpivoted
-LU (whose forward pass doesn't yet run on GPUs) are tested on CUDA, ROCm and
-oneAPI (`test/enzyme_gpu.jl`), and under MPI with CUDA and ROCm
-(`test/mpi/enzyme_gpu.jl`, 2 ranks sharing one GPU). Under MPI, the reverse
-pass runs on each rank's CPU threads. On Metal (single process), reductions,
-`map`, broadcasts, matrix products and stencils are tested; LU, Cholesky and
-solves are not, because Dagger can't yet run those on Metal tiles at all.
+device-host round trip per reverse task. On GPUs the tests
+(`test/enzyme_gpu_defs.jl`) cover `sum`, `sum(abs2, x)`, `map`, broadcasts,
+GEMM, GEMV, pivoted LU, Cholesky, solves and stencils, on CUDA, ROCm and oneAPI
+(`test/enzyme_gpu.jl`), and under MPI with CUDA and ROCm
+(`test/mpi/enzyme_gpu.jl`, 2 ranks sharing one GPU). Unpivoted LU is not
+covered, because its forward pass doesn't yet run on GPUs. Under MPI, the
+reverse pass runs on each rank's CPU threads. On Metal (single process), the
+same cases except LU, Cholesky and solves are tested; Dagger can't yet run
+those three on Metal tiles at all. The other operations listed above are
+checked on CPUs only.
 
 ### Limitations
 
@@ -159,17 +164,21 @@ Datadeps, and no separate "AD-enabled" algorithm variants are needed.
 
 ### Lower-level entry point
 
-For finer control you can use `Dagger.spawn_enzyme` directly. It runs a closure
-as a differentiated region and returns the primal value alongside the raw
-adjoint map (an `IdDict` from each taped value to its adjoint):
+`Dagger.spawn_enzyme` runs a closure as a differentiated region and returns
+the primal value alongside EnzymeExt's raw adjoint store:
 
 ```julia
 value, adjoints = Dagger.spawn_enzyme(() -> sum(abs2, x); seed=nothing)
 ```
 
-`value_and_gradient` is a thin wrapper over `spawn_enzyme` that assembles the
-adjoints into a gradient `DArray` matching the input's blocking. Most users
-should prefer the `value_and_gradient` interface.
+`seed` is the adjoint of the closure's result: `nothing` seeds it with ones
+(the gradient of a scalar result, or of the sum of an array result's entries),
+a number seeds every output entry with that value, and anything else is used
+as the output adjoint as given. The adjoint store's keys are internal to
+EnzymeExt, so it is not meant to be inspected directly;
+`value_and_gradient` is a thin wrapper over `spawn_enzyme` that assembles it
+into a gradient `DArray` matching the input's blocking, and is the interface
+to use.
 
 ## Other DifferentiationInterface backends
 
