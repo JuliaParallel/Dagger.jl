@@ -33,6 +33,38 @@ function Dagger._gather_sparse(::Type{T}, tiles, row_offsets, col_offsets, m, n)
     return SparseArrays.sparse(Is, Js, Vs, m, n)
 end
 
+# Re-tiling copy between CSC tiles (`repartition`, and every `mul!` whose
+# operands are tiled differently). The generic `_sparse_copyto_view!` is
+# `copyto!(view(::SparseMatrixCSC), view(::DSparseArray))`, which visits every
+# *element* of the region, zero or not: a scalar `getindex` (through the
+# wrapper's untyped `mat`, so also a dynamic dispatch) and a scalar `setindex!`
+# that shifts the CSC storage on each insert. For a 10⁴×625 tile with ~6000
+# nonzeros that is 6.25M lookups. Slicing and block-assigning CSC cost O(nnz).
+function Dagger._sparse_copyto_view!(mat::SparseMatrixCSC, Brange::CartesianIndices{2},
+                                     src::SubArray{<:Any,2,<:DSparseMatrix})
+    # Function barrier: `parent(src).mat` is untyped.
+    return _csc_copyto_view!(mat, Brange.indices, parent(src).mat, parentindices(src), src)
+end
+function _csc_copyto_view!(mat::SparseMatrixCSC{Tv,Ti},
+                           (I, J)::Tuple{AbstractUnitRange,AbstractUnitRange},
+                           A::SparseMatrixCSC,
+                           (AI, AJ)::Tuple{AbstractUnitRange,AbstractUnitRange},
+                           _) where {Tv,Ti}
+    slice = A[AI, AJ]
+    if I == axes(mat, 1) && J == axes(mat, 2)
+        # The whole destination tile: replace its storage outright (the caller
+        # stores our return value into the `DSparseArray`).
+        return convert(SparseMatrixCSC{Tv,Ti}, slice)
+    end
+    mat[I, J] = slice
+    return mat
+end
+# Any other source storage or index shape keeps the generic element-wise copy.
+function _csc_copyto_view!(mat, Bidx, _, _, src)
+    copyto!(view(mat, Bidx...), src)
+    return mat
+end
+
 # Dense → sparse for Stage-4c Schur complements (fill-in is expected).
 Dagger._sparse_copy_of(S::AbstractMatrix) = SparseArrays.sparse(S)
 Dagger._sparse_copy_of(S::SparseMatrixCSC) = S
@@ -196,6 +228,27 @@ function Dagger.matmatmul!(
     return C
 end
 
+# Sparse x dense and dense x sparse tile kernels into a dense `C`. Without these
+# the generic `matmatmul!` calls `LinearAlgebra.generic_matmatmul!`, which
+# SparseArrays does not specialize: it is a dense triple loop of scalar
+# `getindex` calls on the CSC tile (0.43 s vs 0.3 ms for a 4096x256 tile at
+# 0.1% density times 256x64). `mul!` dispatches to SparseArrays' CSC kernels,
+# including for transposed and adjoint operands. Restricted to CPU `Matrix`
+# tiles, as the dense BLAS method in `array/mul.jl` is. A CSC tile met by any
+# other dense tile type gets the generic path with the bare CSC, which is no
+# worse than through the wrapper (`SparseMatrixCSC` is an `AbstractMatrix`).
+Dagger.has_dense_tile_kernels(::SparseMatrixCSC) = true
+function Dagger.matmatmul!(C::Matrix, transA::Char, transB::Char,
+                           A::SparseMatrixCSC, B::Matrix, alpha, beta)
+    LinearAlgebra.mul!(C, _apply_trans(A, transA), _apply_trans(B, transB), alpha, beta)
+    return C
+end
+function Dagger.matmatmul!(C::Matrix, transA::Char, transB::Char,
+                           A::Matrix, B::SparseMatrixCSC, alpha, beta)
+    LinearAlgebra.mul!(C, _apply_trans(A, transA), _apply_trans(B, transB), alpha, beta)
+    return C
+end
+
 # Sparse matrix-vector multiply tile kernel: `C = alpha*op(A)*B + beta*C` with a
 # `SparseMatrixCSC` `A` and dense vectors `B`/`C`. SparseArrays provides an
 # efficient 5-arg `mul!` (SpMV) into a dense output, including for transposed and
@@ -204,6 +257,30 @@ function Dagger.matvecmul!(C::AbstractVector, transA::Char, A::SparseMatrixCSC, 
     LinearAlgebra.mul!(C, _apply_trans(A, transA), B, alpha, beta)
     return C
 end
+
+# DeviceSparseMatrixCSC x dense (OpenCL / Metal / oneAPI): host fallback, as
+# for SpMV below. These backends have no vendor sparse library, and left
+# wrapped, the generic tile path indexes the device storage element by element
+# (scalar device indexing, which their arrays refuse). Gathers the tile pair to
+# the host, multiplies there, and copies the dense result back into `C`. The
+# dense operands are `DenseMatrix` (host `Matrix` or any GPU array); a sparse
+# `C` keeps the generic path, which updates it by reassigning its storage.
+Dagger.has_dense_tile_kernels(::Dagger.DeviceSparseMatrixCSC) = true
+function _device_sparse_matmatmul!(C, transA, transB, A, B, alpha, beta)
+    Ch = Array(C)
+    LinearAlgebra.mul!(Ch, _apply_trans(_host_tile(A), transA),
+                       _apply_trans(_host_tile(B), transB), alpha, beta)
+    copyto!(C, Ch)
+    return C
+end
+_host_tile(X::Dagger.DeviceSparseMatrixCSC) = SparseMatrixCSC(X)
+_host_tile(X) = Array(X)
+Dagger.matmatmul!(C::DenseMatrix, transA::Char, transB::Char,
+                  A::Dagger.DeviceSparseMatrixCSC, B::DenseMatrix, alpha, beta) =
+    _device_sparse_matmatmul!(C, transA, transB, A, B, alpha, beta)
+Dagger.matmatmul!(C::DenseMatrix, transA::Char, transB::Char,
+                  A::DenseMatrix, B::Dagger.DeviceSparseMatrixCSC, alpha, beta) =
+    _device_sparse_matmatmul!(C, transA, transB, A, B, alpha, beta)
 
 # DeviceSparseMatrixCSC SpMV: host fallback (works for any dense vector type
 # that supports Array(::)/copyto!).

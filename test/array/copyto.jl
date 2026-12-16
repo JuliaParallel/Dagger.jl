@@ -61,6 +61,33 @@ end
     end
 end
 
+@testset "copy buffering re-tiles only mismatched arguments" begin
+    A = rand(16, 16)
+    x = rand(16)
+    DA = distribute(A, Blocks(16, 4))
+    Dx = distribute(x, Blocks(4))
+    # `DA` and `Dx` are already tiled as requested and must be passed through as
+    # themselves; only `Dy` needs a buffer. Buffering a matching argument copies
+    # the whole array in and back out for nothing, which for a sparse operator
+    # is two full re-tiling copies per call.
+    Dy = distribute(zeros(16), Blocks(4))
+    seen = Dagger.maybe_copy_buffered(Dy => Blocks(16), DA => Blocks(16, 4), Dx => Blocks(4)) do y, a, b
+        @test y !== Dy
+        @test y.partitioning == Blocks(16)
+        @test a === DA
+        @test b === Dx
+        mul!(y, a, b)
+        return y
+    end
+    # The written buffer is copied back, and the result maps to the original.
+    @test seen === Dy
+    @test Dy.partitioning == Blocks(4)
+    @test collect(Dy) ≈ A * x
+    # A passed-through argument is never freed with the buffers.
+    @test collect(DA) == A
+    @test collect(Dx) == x
+end
+
 @testset "Array destination of another shape" begin
     A = rand(8, 8)
     DA = distribute(A, Blocks(4, 4))

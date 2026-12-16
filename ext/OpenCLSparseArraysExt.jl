@@ -42,37 +42,41 @@ function Dagger.move(from_proc::CPUProc, to_proc::CLArrayDeviceProc, x::SparseVe
     # Keep SparseVector on host (wrapped); OpenCL SpMV host-falls-back anyway.
     return Dagger.DSparseArray(copy(x))
 end
+
+# A `DSparseArray`'s storage, converted for the host or for this device. The
+# storage is not always sparse: a mixed sparse/dense tile product written into
+# a sparse-tiled output stores its dense result (see
+# `generic_tile_matmatmul!`), so a dense device array must move as a dense
+# array. `SparseMatrixCSC` of one is scalar indexing.
+_host_storage(mat::Dagger.DeviceSparseMatrixCSC) = SparseMatrixCSC(mat)
+_host_storage(mat::CLArray) = Array(mat)
+_host_storage(mat) = copy(mat)
+_device_storage(mat::SparseMatrixCSC) = Dagger.device_sparse_from_host(CLArray, mat)
+_device_storage(mat::Array) = CLArray(mat)
+_device_storage(mat) = Dagger.device_sparse_from_host(CLArray, SparseMatrixCSC(mat))
+
 function Dagger.move(from_proc::CPUProc, to_proc::CLArrayDeviceProc, x::Dagger.DSparseArray)
     Dagger.with_context(to_proc) do
-        mat = x.mat
-        if mat isa SparseMatrixCSC
-            return Dagger.DSparseArray(Dagger.device_sparse_from_host(CLArray, mat))
-        elseif mat isa Dagger.DeviceSparseMatrixCSC
-            return Dagger.DSparseArray(Dagger.device_sparse_from_host(CLArray, SparseMatrixCSC(mat)))
-        else
-            return Dagger.DSparseArray(Dagger.device_sparse_from_host(CLArray, SparseMatrixCSC(mat)))
-        end
+        return Dagger.DSparseArray(_device_storage(x.mat))
     end
 end
 function Dagger.move(from_proc::CLArrayDeviceProc, to_proc::CPUProc, x::Dagger.DSparseArray)
     Dagger.with_context(from_proc) do
         OpenCL.cl.finish(OpenCL.cl.queue())
-        mat = x.mat
-        if mat isa Dagger.DeviceSparseMatrixCSC
-            return Dagger.DSparseArray(SparseMatrixCSC(mat))
-        else
-            return Dagger.DSparseArray(copy(mat))
-        end
+        return Dagger.DSparseArray(_host_storage(x.mat))
     end
 end
 function Dagger.move(from_proc::CLArrayDeviceProc, to_proc::CLArrayDeviceProc, x::Dagger.DSparseArray)
     if from_proc == to_proc
         return x
     end
+    # Stage through the host: read on the source device, upload on the target.
+    host = Dagger.with_context(from_proc) do
+        OpenCL.cl.finish(OpenCL.cl.queue())
+        return _host_storage(x.mat)
+    end
     Dagger.with_context(to_proc) do
-        mat = x.mat
-        S = mat isa Dagger.DeviceSparseMatrixCSC ? SparseMatrixCSC(mat) : SparseMatrixCSC(mat)
-        return Dagger.DSparseArray(Dagger.device_sparse_from_host(CLArray, S))
+        return Dagger.DSparseArray(_device_storage(host))
     end
 end
 

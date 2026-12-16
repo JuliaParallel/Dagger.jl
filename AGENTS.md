@@ -1462,3 +1462,46 @@ this section verbatim). Each entry is one bullet starting with `- `.
     (`BLAS.trsm!` becomes rocBLAS `trsm!`), so a wrapper sends device arrays
     to host OpenBLAS, which segfaults on every tile, square ones included.
     CPU tests cannot see this; run the GPU LU tests.
+
+131. **A sparse tile is an `AbstractMatrix`, so a missing method is a scalar
+   loop, not an error.** `DSparseArray` forwards `getindex`, so any generic
+   `AbstractArray` path accepts it and runs element by element: a
+   `copyto!` between views visits every entry of the region, zero or not,
+   and `LinearAlgebra.generic_matmatmul!` is a dense triple loop (SparseArrays
+   does not specialize it, even for a bare `SparseMatrixCSC`). Each lookup is
+   also a dynamic dispatch and a boxed result through the untyped `mat`.
+   Results stay correct, so tests at test sizes pass; at 10⁴ a SpMV took
+   seconds, all of it in re-tiling copies. Profile before reading code: a
+   flat profile names the fallback (`copyto_unaliased!`, `getindex(::DSparseArray,
+   ::Int, ::Int)`) directly. When adding a sparse operation, give the tile
+   kernel and the re-tiling copy CSC-aware methods, and bound their
+   allocations in tests: the scalar path allocates once per entry. Also note
+   that `copy_buffered` used to buffer *every* argument once any needed
+   re-tiling, so an already-matching sparse operator paid two full copies;
+   an O(n) vector re-tile must not drag the O(nnz) matrix along. The cure
+   has its own trap: unwrapping a `DSparseArray` to reach a backend kernel
+   assumes the backend *has* one. A Finch tensor is not an `AbstractArray`,
+   so unwrapped it cannot take the generic path at all (`collect` throws),
+   where wrapped it was merely slow. Backends opt in per storage type
+   (`has_dense_tile_kernels`), and the shared `test/array/sparse_defs.jl`
+   bodies plus `matmul_finch.jl` are where a new mixed path must be tested:
+   CPU SparseArrays tests alone cannot see any of the other storages.
+
+132. **`*` picks its result's tile type from the second operand, through a
+   hook that changes with every Julia version.** LinearAlgebra allocates
+   `A * B` with `similar(B)`, and `similar(::DArray)` keeps `B`'s tile type,
+   so `D * S` came out sparse-tiled with the dense product stuck inside each
+   `DSparseArray`. Everything downstream assumed a sparse tile holds sparse
+   storage. The next product took the generic scalar loop (1.89 s vs 0.006 s
+   for `(D*S)*D` at n=256 on CPU, a scalar-indexing error on ROCm). Moving
+   the tile between MPI ranks called `SparseMatrixCSC(::CLArray)` (OpenCL,
+   oneAPI, Metal) or had no method at all (CUDA, ROCm). Single-process GPU
+   runs never move a tile, so only MPI x GPU saw that (lesson 16). Dagger now
+   overrides the allocation hook so a mixed product is dense
+   (`darray_matprod_dest`). That hook is internal and differs by version:
+   `mul` on 1.10, `matprod_dest` on 1.11-1.13, `matop_dest(*, A, B)` on
+   1.14. Check the nightly when LinearAlgebra changes, and test the result's
+   *tile type*, not only its values: `collect` gives the right answer either
+   way. A `DSparseArray` can still hold dense storage after an explicit
+   `mul!` into a sparse-tiled output, so every `move` and product of one
+   must handle a dense `mat`.

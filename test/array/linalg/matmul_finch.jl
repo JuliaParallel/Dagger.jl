@@ -73,6 +73,35 @@ else
         end
     end
 
+    # Finch x dense and dense x Finch. Finch tensors are not `AbstractArray`s,
+    # and FinchExt has no mixed kernel, so these must keep the `DSparseArray`
+    # wrapper on the generic tile path (see `Dagger.has_dense_tile_kernels`):
+    # handed the raw tensor, that path calls `collect` on it and throws.
+    function test_finch_dense_mixed!(T, n, part)
+        DSA = Finch.fsprand(part, T, (n, n), FINCH_DENSITY)
+        A = collect(DSA)
+        D = rand(T, n, n)
+        DD = distribute(D, part)
+        @test collect(DSA * DD) ≈ A * D
+        @test collect(DD * DSA) ≈ D * A
+        DC = distribute(zeros(T, n, n), part)
+        mul!(DC, DSA, DD)
+        @test collect(DC) ≈ A * D
+        DC = distribute(zeros(T, n, n), part)
+        mul!(DC, DD, DSA)
+        @test collect(DC) ≈ D * A
+        # Sparse-tiled outputs (`*` allocates from the second operand), which
+        # must apply the transposes on the generic tile path.
+        @test collect(DD' * DSA) ≈ D' * A
+        @test collect(DD * DSA') ≈ D * A'
+    end
+
+    @testset "Finch x dense (quick)" begin
+        @testset "T=$T" for T in (Float64, ComplexF64)
+            test_finch_dense_mixed!(T, 8, Blocks(4, 4))
+        end
+    end
+
     # Sparse matrix-vector multiply (SpMV): Finch sparse matrix tiles, dense vectors.
     function test_finch_spmv!(T, n, part)
         bs = part.blocksize[1]
