@@ -125,15 +125,19 @@ end
 end
 
 @everywhere begin
-    gpu_accumulate_init(properties, mask) = (properties.flags & mask) == mask ? 0.0 : 0f0
-    function gpu_accumulate_init(name::Symbol)
+    # The widest float type the selected device supports: Float64 where it
+    # can, Float32 elsewhere (some oneAPI devices lack Float64; lesson 119)
+    gpu_float_type(properties, mask) = (properties.flags & mask) == mask ? Float64 : Float32
+    function gpu_float_type(name::Symbol)
         if name == :oneAPI
             # This runs in the selected GPU scope, so query that task's device.
             properties = oneAPI.oneL0.module_properties(oneAPI.device())
-            return gpu_accumulate_init(properties, oneAPI.oneL0.ZE_DEVICE_MODULE_FLAG_FP64)
+            return gpu_float_type(properties, oneAPI.oneL0.ZE_DEVICE_MODULE_FLAG_FP64)
         end
-        return 0.0
+        return Float64
     end
+    gpu_accumulate_init(properties, mask) = zero(gpu_float_type(properties, mask))
+    gpu_accumulate_init(name::Symbol) = zero(gpu_float_type(name))
 end
 
 @testset "rand! and randn! ($name)" for (name, scope) in GPU_SCOPES
@@ -343,12 +347,15 @@ end
 # A rectangular matrix whose final diagonal tile is not square solves against
 # a view of that tile's leading square, which must still reach device BLAS.
 # Pivoted only (NoPivot LU scalar-indexes device tiles); Metal and OpenCL do
-# not run GPU LU.
+# not run GPU LU. Float64 where the device supports it, else Float32.
 @testset "Rectangular LU with a non-square diagonal tile ($name)" for (name, scope) in GPU_SCOPES
     name in (:CUDA, :ROCm, :oneAPI) || continue
+    T = Dagger.with_options(; scope) do
+        fetch(Dagger.@spawn gpu_float_type(name))
+    end
     for (m, n, part) in ((6, 10, Blocks(4, 4)), (10, 6, Blocks(4, 4)),
                          (9, 13, Blocks(4, 5)), (13, 9, Blocks(5, 4)))
-        A = rand(m, n)
+        A = rand(T, m, n)
         DA = DArray(A, part)
         Fr = lu(A, RowMaximum())
         Dagger.with_options(; scope) do
