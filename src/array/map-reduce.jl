@@ -199,10 +199,10 @@ _mapped_type(f, ::typeof(_extrema_inner), ::Type{T}) where T =
     Extrema{Base._return_type(f, Tuple{T})}
 
 # Built from `sum`, so these run wherever `sum` does (GPU partitions included).
-# When a non-default queue collects the tasks (`tasks_collected`, e.g. under
+# While the task graph is being recorded (`recording_tasks`, i.e. under
 # autodiff), their final scaling runs in Dagger tasks on the reduction's lazy
-# result instead of on the host after fetching it, so it is part of the task
-# graph.
+# result instead of on the host after fetching it, so it is part of the
+# recorded graph.
 _lazy_dims(dims::Union{Nothing,Colon}) = nothing
 _lazy_dims(dims::Int) = (dims,)
 _lazy_dims(dims) = Tuple(dims)
@@ -213,7 +213,7 @@ _scalar_or_array(r::DArray, dims) = dims isa Union{Nothing,Colon} ? only(collect
 mean(x::DArray; dims=nothing) = mean(identity, x; dims)
 function mean(f::Function, x::DArray; dims=nothing)
     n = dims isa Union{Nothing,Colon} ? length(x) : prod(d->size(x, d), dims)
-    tasks_collected() || return map(s->s / n, sum(f, x; dims))
+    recording_tasks() || return map(s->s / n, sum(f, x; dims))
     return _scalar_or_array(map(s->s / n, _sum_lazy(f, x, dims)), dims)
 end
 
@@ -234,13 +234,13 @@ function _var(f, x::DArray, dims, lazy::Bool)
 end
 var(x::DArray; dims=nothing) = var(identity, x; dims)
 function var(f::Function, x::DArray; dims=nothing)
-    tasks_collected() || return _var(f, x, dims, false)
+    recording_tasks() || return _var(f, x, dims, false)
     return _scalar_or_array(_var(f, x, dims, true), dims)
 end
 
 std(x::DArray; dims=nothing) = std(identity, x; dims)
 function std(f::Function, x::DArray; dims=nothing)
-    tasks_collected() || return map(sqrt, _var(f, x, dims, false))
+    recording_tasks() || return map(sqrt, _var(f, x, dims, false))
     return _scalar_or_array(map(sqrt, _var(f, x, dims, true)), dims)
 end
 

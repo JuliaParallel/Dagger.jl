@@ -30,11 +30,19 @@ end
 """
     RECORD_ARG_ACCESSES::ScopedValue{Bool}
 
-When `true`, Datadeps stamps every task it forwards with its resolved per-argument
-accesses (the `arg_accesses` option, see `ArgumentAccess`). Off by
-default; set by consumers that need it, such as `EnzymeExt.spawn_enzyme`.
+When `true`, a consumer is recording the task graph (`EnzymeExt.spawn_enzyme`
+sets it for its forward pass). Datadeps then stamps every task it forwards with
+its resolved per-argument accesses (the `arg_accesses` option, see
+`ArgumentAccess`), and operations that would otherwise finish on the host after
+fetching a result (`norm`, `mean`, `var`, `std`) finish in a task instead, so the
+recording sees the whole computation (`recording_tasks`). Off by default.
 """
 const RECORD_ARG_ACCESSES = ScopedValue{Bool}(false)
+
+# Whether the task graph is being recorded (see `RECORD_ARG_ACCESSES`).
+# Recording needs every step of a computation to run in a task; everything else
+# keeps the cheaper host finish.
+recording_tasks() = RECORD_ARG_ACCESSES[]
 
 """
     arg_access(options::Options, pos) -> Union{ArgumentAccess,Nothing}

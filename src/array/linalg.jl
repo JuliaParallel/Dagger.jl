@@ -1,6 +1,6 @@
 function LinearAlgebra.norm2(A::DArray{T,N}) where {T,N}
     Ac = A.chunks
-    tasks_collected() && return _norm2_in_tasks(real(T), Ac)
+    recording_tasks() && return _norm2_in_tasks(real(T), Ac)
     norms = [Dagger.@spawn mapreduce(LinearAlgebra.norm_sqr, +, chunk) for chunk in Ac]::Array{DTask,N}
     zeroRT = zero(real(T))
     return sqrt(sum(map(norm->fetch(norm)::real(T), norms); init=zeroRT))
