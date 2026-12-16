@@ -116,6 +116,30 @@ end
     x = ones(10)
     y = distribute(x, Blocks(3))
     @test_broken map(x->length(collect(x)), sort(y).chunks) == [3,3,3,1]
+
+    # `sort` builds its result from already-computed values rather than
+    # tasks, and `wait` used to call `wait` on each of those values.
+    x = rand(1000)
+    for X in (distribute(x, Blocks(100)), distribute(x, Blocks(1000)))
+        S = sort(X)
+        @test S isa DArray
+        @test (wait(S); true)
+        @test collect(S) == sort(x)
+        @test collect(fetch(S)) == sort(x)
+        S = sort(X; rev=true)
+        @test (wait(S); true)
+        @test collect(S) == sort(x; rev=true)
+    end
+end
+
+@testset "wait on resolved chunks" begin
+    # `fetch(::DArray)` replaces each task with its `Chunk`; waiting on the
+    # result must not require the chunks to still be tasks.
+    x = rand(20)
+    X = fetch(distribute(x, Blocks(5)) .+ 1)
+    @test all(c -> c isa Dagger.Chunk, X.chunks)
+    @test (wait(X); true)
+    @test collect(X) == x .+ 1
 end
 
 using MemPool

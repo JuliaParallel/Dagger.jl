@@ -1,5 +1,14 @@
-Random.rand!(dm::DArray{T}) where T = map!(_ -> rand(T), dm)
-Random.randn!(dm::DArray{T}) where T = map!(_ -> randn(T), dm)
+# Fill each chunk with one call, so that a GPU chunk is filled on its device
+function fill_chunks!(f!, A::DArray)
+    Dagger.spawn_datadeps() do
+        for Ac in chunks(A)
+            Dagger.@spawn f!(InOut(Ac))
+        end
+    end
+    return A
+end
+Random.rand!(A::DArray) = fill_chunks!(rand!, A)
+Random.randn!(A::DArray) = fill_chunks!(randn!, A)
 
 randfork(rng::R, n::Integer) where {R<:AbstractRNG} =
     R(abs(rand(copy(rng), Int) + n))

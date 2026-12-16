@@ -434,6 +434,7 @@ function LinearAlgebra.ldiv!(A::LU{<:Any,<:DMatrix}, B::AbstractVecOrMat)
     LinearAlgebra._apply_ipiv_rows!(A, B)
     LinearAlgebra.ldiv!(UnitLowerTriangular(A.factors), B)
     LinearAlgebra.ldiv!(UpperTriangular(A.factors), B)
+    return B
 end
 
 # The generic (Base) `_apply_ipiv_rows!` swaps rows one at a time via scalar
@@ -517,6 +518,10 @@ function LinearAlgebra.ldiv!(A::Union{LowerTriangular{<:Any,<:DMatrix},UnitLower
             Dagger.trsm!('L', uplo, trans, diag, alpha, parent_A, dB)
         end
     end
+    # `ldiv!` returns its solved argument. The solve above wrote into `B`
+    # (through `dB`), but the `maybe_copy_buffered` block evaluates to the
+    # kernel's return value (`nothing`), so it must not be the result.
+    return B
 end
 
 function LinearAlgebra.ldiv!(Y::DArray, A::DMatrix, B::DArray)
@@ -528,6 +533,7 @@ function LinearAlgebra.ldiv!(A::DMatrix, B::DArray)
     LinearAlgebra.ldiv!(F, B)
     unsafe_free!(F.factors)
     unsafe_free!(F.ipiv)
+    return B
 end
 
 function LinearAlgebra.ldiv!(C::DVecOrMat, A::Union{LowerTriangular{<:Any,<:DMatrix},UnitLowerTriangular{<:Any,<:DMatrix},UpperTriangular{<:Any,<:DMatrix},UnitUpperTriangular{<:Any,<:DMatrix}}, B::DVecOrMat)

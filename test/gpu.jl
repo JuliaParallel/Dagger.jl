@@ -94,6 +94,30 @@ end
     end
 end
 
+# Mismatched blocks make broadcast re-cut an operand into the result's tiles.
+# That re-cut used to `collect` each new tile, which moves a device array to
+# the host, and the broadcast kernel then failed to compile for the mixed
+# device/host arguments. Check values and that every result tile stays on
+# the device.
+@testset "DArray broadcast with mismatched blocks ($name)" for (name, scope) in GPU_SCOPES
+    on_device(D) = all(c -> Dagger.chunktype(fetch(c; raw=true)) <: Dagger.GPUArraysCore.AbstractGPUArray, D.chunks)
+    a = reshape(collect(Float32, 1:120), 10, 12)
+    v = collect(Float32, 1:10)
+    Dagger.with_options(; scope) do
+        A = distribute(a, Blocks(4, 5))
+        B = distribute(a, Blocks(3, 7))
+        V = distribute(v, Blocks(3))
+        for (C, ref) in ((A .+ B, a .+ a), (A .+ V, a .+ v), (V .+ A, v .+ a),
+                         (A .* V .+ 1f0, a .* v .+ 1f0))
+            @test on_device(C)
+            @test collect(C) == ref
+        end
+        dest = distribute(zeros(Float32, 10, 12), Blocks(5, 6))
+        dest .= A .+ V
+        @test collect(dest) == a .+ v
+    end
+end
+
 @everywhere begin
     gpu_accumulate_init(properties, mask) = (properties.flags & mask) == mask ? 0.0 : 0f0
     function gpu_accumulate_init(name::Symbol)
@@ -103,6 +127,18 @@ end
             return gpu_accumulate_init(properties, oneAPI.oneL0.ZE_DEVICE_MODULE_FLAG_FP64)
         end
         return 0.0
+    end
+end
+
+@testset "rand! and randn! ($name)" for (name, scope) in GPU_SCOPES
+    Dagger.with_options(; scope) do
+        DA = zeros(Blocks(4, 4), Float32, 16, 16)
+        rand!(DA)
+        A = collect(DA)
+        @test all(x -> 0 <= x < 1, A)
+        @test A[1:4, 1:4] != A[5:8, 1:4]
+        randn!(DA)
+        @test any(<(0), collect(DA))
     end
 end
 
