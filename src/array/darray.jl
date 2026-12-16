@@ -662,6 +662,12 @@ struct AutoBlocks end
 function auto_blocks(dims::Dims{N}) where N
     # TODO: Allow other partitioning schemes
     np = num_processors()
+    if N > 0 && np == 0
+        # The compute scope admits no processor that the current acceleration
+        # can schedule onto (e.g. a Distributed-style `scope(worker=1)` under
+        # MPI); say so rather than dividing by zero
+        throw(Sch.SchedulingException("No processors available, try widening scope"))
+    end
     p = N > 0 ? cld(dims[end], np) : 1
     return Blocks(ntuple(i->i == N ? p : dims[i], N))
 end

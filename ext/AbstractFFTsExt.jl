@@ -97,7 +97,7 @@ end
 ## 2D
 function _fft!(output::DMatrix{T}, input::DMatrix{T}, dims=(1, 2)) where T
     N = size(input, 1)
-    np = length(Dagger.compatible_processors())
+    np = Dagger.num_processors()
     A = zeros(Blocks(N, cld(N, np)), T, size(input))
     copyto!(A, input)
     B = zeros(Blocks(cld(N, np), N), T, size(input))
@@ -107,7 +107,7 @@ function _fft!(output::DMatrix{T}, input::DMatrix{T}, dims=(1, 2)) where T
 end
 function _ifft!(output::DMatrix{T}, input::DMatrix{T}, dims=(1, 2)) where T
     N = size(input, 1)
-    np = length(Dagger.compatible_processors())
+    np = Dagger.num_processors()
     A = zeros(Blocks(N, cld(N, np)), T, size(input))
     copyto!(A, input)
     B = zeros(Blocks(cld(N, np), N), T, size(input))
@@ -119,7 +119,7 @@ end
 ## 3D
 function _fft!(output::DArray{T,3}, input::DArray{T,3}, dims=(1, 2, 3); decomp::Decomposition=Pencil()) where T
     N = size(input, 1)
-    np = length(Dagger.compatible_processors())
+    np = Dagger.num_processors()
     if decomp isa Pencil
         A = zeros(Blocks(N, cld(N, np), cld(N, np)), T, size(input))
         B = zeros(Blocks(cld(N, np), N, cld(N, np)), T, size(input))
@@ -141,7 +141,7 @@ function _fft!(output::DArray{T,3}, input::DArray{T,3}, dims=(1, 2, 3); decomp::
 end
 function _ifft!(output::DArray{T,3}, input::DArray{T,3}, dims=(1, 2, 3); decomp::Decomposition=Pencil()) where T
     N = size(input, 1)
-    np = length(Dagger.compatible_processors())
+    np = Dagger.num_processors()
     if decomp isa Pencil
         A = zeros(Blocks(cld(N, np), cld(N, np), N), T, size(input))
         B = zeros(Blocks(cld(N, np), N, cld(N, np)), T, size(input))

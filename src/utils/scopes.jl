@@ -79,18 +79,31 @@ function compatible_processors(scope::AbstractScope, procs::Vector{<:Processor})
 end
 
 """
-    num_processors(scope::AbstractScope=DefaultScope(), all::Bool=false) -> Int
+    num_processors(scope::AbstractScope=get_compute_scope(); all::Bool=false) -> Int
 
 Returns the number of processors available to Dagger by default, or if
 specified, according to `scope`. If `all=true`, instead returns the number of
 processors known to Dagger, whether or not they've been disabled by the user.
 Most users will want to use `num_processors()`.
+
+Only processors that the current acceleration schedules onto are counted.
+Under MPI acceleration, that is every rank's processors (one `MPIProcessor`
+per processor per rank), so every rank gets the same count; the calling rank's
+own `ThreadProc`s are not counted a second time.
 """
 function num_processors(scope::AbstractScope=get_compute_scope();
                         all::Bool=false)
+    accel = current_acceleration()
     if all
-        return length(all_processors())
+        # `all_processors` lists the processors of every process in the
+        # scheduler context, which under MPI includes this rank's own
+        # `ThreadProc`s next to the `MPIProcessor`s that wrap them.
+        n = 0
+        for proc in all_processors()
+            accel_matches_proc(accel, proc) && (n += 1)
+        end
+        return n
     else
-        return length(compatible_processors(scope))
+        return length(compatible_processors(accel, scope))
     end
 end

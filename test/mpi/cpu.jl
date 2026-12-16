@@ -170,6 +170,37 @@ end
     MPI.Barrier(comm)
 end
 
+@testset "num_processors and AutoBlocks" begin
+    # Every rank lists every rank's processors as `MPIProcessor`s, next to its
+    # own `ThreadProc`s. Only the former are schedulable under MPI, so the
+    # count is the CPU processors of all ranks, and the same on every rank.
+    local_cpus = count(p -> p isa Dagger.ThreadProc, Dagger.get_processors(Dagger.OSProc()))
+    np = Dagger.num_processors()
+    @test np == nranks * local_cpus
+    @test allequal(MPI.Allgather(np, comm))
+    @test np == length(MPIExt.uniform_mpi_processors(accel))
+    @test Dagger.num_processors(Dagger.scope(mpi_rank=0)) == local_cpus
+    np_all = Dagger.num_processors(; all=true)
+    @test np_all == count(p -> p isa MPIExt.MPIProcessor, Dagger.all_processors())
+    @test allequal(MPI.Allgather(np_all, comm))
+
+    # AutoBlocks splits the last dimension into one block per processor
+    for dims in ((1000,), (100, 1000), (10, 10, 1000))
+        N = length(dims)
+        bs = cld(1000, nranks * local_cpus)
+        A = rand(Dagger.AutoBlocks(), dims...)
+        @test A.partitioning.blocksize == ntuple(i -> i == N ? bs : dims[i], N)
+        @test length(A.chunks) == cld(1000, bs)
+    end
+
+    # A Distributed-style scope names no MPI processor, so there is nothing to
+    # tile over; that is a scheduling error, not a division by zero
+    Dagger.with_options(scope=Dagger.scope(worker=1)) do
+        @test Dagger.num_processors() == 0
+        @test_throws Dagger.Sch.SchedulingException rand(Dagger.AutoBlocks(), 10, 10)
+    end
+end
+
 include("spawn.jl")
 include("noaliasing_args.jl")
 include("nonconcrete_fields.jl")

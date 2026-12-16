@@ -1430,3 +1430,19 @@ this section verbatim). Each entry is one bullet starting with `- `.
    is why nothing else failed. Code that walks `A.chunks` must handle a task,
    a `Chunk`, and a plain value; test it on a fetched `DArray` as well as a
    freshly computed one.
+
+129. **A processor query without the acceleration counts MPI processors
+   twice.** Under MPI the scheduler context holds this rank's `OSProc` next to
+   one `MPIOSProc` per rank, so `compatible_processors(scope)` returns the
+   rank's own `ThreadProc`s *and* the `MPIProcessor`s wrapping every rank's
+   copies of them; only the latter can be scheduled. `num_processors` used
+   that form and reported 6 processors for 2 ranks x 2 threads (10 for 4 x 2),
+   so `auto_blocks` gave every default-tiled MPI array more tiles than
+   processors. `A * B` re-tiles column strips to square tiles of the strip
+   width, so it ran 6^3 = 216 tile products instead of 4^3 = 64 and was 2-3x
+   slower at 2 ranks. Count or iterate schedulable processors through
+   `compatible_processors(accel, scope)` (or filter with `accel_matches_proc`).
+   The count is rank-uniform only because every rank builds every rank's
+   `MPIProcessor`s from its *own* children list, i.e. it assumes homogeneous
+   ranks; do not add a collective to check it there, since `num_processors`
+   may be called from rank-dependent code.
