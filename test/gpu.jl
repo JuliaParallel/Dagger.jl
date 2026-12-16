@@ -125,15 +125,20 @@ end
 end
 
 @everywhere begin
-    gpu_accumulate_init(properties, mask) = (properties.flags & mask) == mask ? 0.0 : 0f0
-    function gpu_accumulate_init(name::Symbol)
+    gpu_supports_fp64(properties, mask) = (properties.flags & mask) == mask
+    # Call from a task in the selected GPU scope, so the query sees that
+    # task's device: one backend can expose both FP64-capable and incapable
+    # devices (see AGENTS.md lesson 119).
+    function gpu_supports_fp64(name::Symbol)
         if name == :oneAPI
-            # This runs in the selected GPU scope, so query that task's device.
             properties = oneAPI.oneL0.module_properties(oneAPI.device())
-            return gpu_accumulate_init(properties, oneAPI.oneL0.ZE_DEVICE_MODULE_FLAG_FP64)
+            return gpu_supports_fp64(properties, oneAPI.oneL0.ZE_DEVICE_MODULE_FLAG_FP64)
         end
-        return 0.0
+        # Metal has no Float64; OpenCL is not queried by any caller yet.
+        return name != :Metal
     end
+    gpu_accumulate_init(properties, mask) = gpu_supports_fp64(properties, mask) ? 0.0 : 0f0
+    gpu_accumulate_init(name::Symbol) = gpu_supports_fp64(name) ? 0.0 : 0f0
 end
 
 @testset "rand! and randn! ($name)" for (name, scope) in GPU_SCOPES
@@ -343,12 +348,16 @@ end
 # A rectangular matrix whose final diagonal tile is not square solves against
 # a view of that tile's leading square, which must still reach device BLAS.
 # Pivoted only (NoPivot LU scalar-indexes device tiles); Metal and OpenCL do
-# not run GPU LU.
+# not run GPU LU. Some Intel GPUs lack Float64, so the element type follows the
+# selected device; the reference factorization uses the same type.
 @testset "Rectangular LU with a non-square diagonal tile ($name)" for (name, scope) in GPU_SCOPES
     name in (:CUDA, :ROCm, :oneAPI) || continue
+    T = Dagger.with_options(; scope) do
+        fetch(Dagger.@spawn gpu_supports_fp64(name)) ? Float64 : Float32
+    end
     for (m, n, part) in ((6, 10, Blocks(4, 4)), (10, 6, Blocks(4, 4)),
                          (9, 13, Blocks(4, 5)), (13, 9, Blocks(5, 4)))
-        A = rand(m, n)
+        A = rand(T, m, n)
         DA = DArray(A, part)
         Fr = lu(A, RowMaximum())
         Dagger.with_options(; scope) do
