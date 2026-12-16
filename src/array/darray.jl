@@ -337,7 +337,15 @@ _collect_host_tile_value(x) =
 
 Array{T,N}(A::DArray{S,N}) where {T,N,S} = convert(Array{T,N}, collect(A))
 
-Base.wait(A::DArray) = foreach(wait, A.chunks)
+# Only a task chunk can still be pending. `fetch(::DArray)` replaces tasks
+# with their `Chunk`s, and `sort` builds its result from computed values;
+# both are already complete, and neither has a `wait` method.
+function Base.wait(A::DArray)
+    for c in A.chunks
+        istask(c) && wait(c)
+    end
+    return
+end
 
 ### show
 

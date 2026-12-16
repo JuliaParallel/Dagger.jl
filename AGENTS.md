@@ -1421,3 +1421,12 @@ this section verbatim). Each entry is one bullet starting with `- `.
    test fixture blocks worker 1's first thread with gated tasks, create any
    unpinned task it needs first: the scheduler may queue it behind the gate,
    and the test then hangs in `fetch` with no error.
+
+128. **A `DArray`'s chunks are not always tasks.** They can be `DTask`s, but
+   `fetch(::DArray)` replaces each task with its `Chunk`, and `sort` builds
+   its result from plain computed arrays. `wait(::DArray)` called `wait` on
+   every chunk, so both `wait(sort(x))` and `wait(fetch(A))` threw a
+   `MethodError`. `collect` and `fetch` already accept all three kinds, which
+   is why nothing else failed. Code that walks `A.chunks` must handle a task,
+   a `Chunk`, and a plain value; test it on a fetched `DArray` as well as a
+   freshly computed one.
