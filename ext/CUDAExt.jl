@@ -138,6 +138,7 @@ function sync_with_context(x::Union{Dagger.Processor,Dagger.MemorySpace})
 end
 
 # Allocations
+Dagger.supports_lapack_panel(::CuArrayDeviceProc) = true
 Dagger.allocate_array_func(::CuArrayDeviceProc, ::typeof(rand)) = CUDA.rand
 Dagger.allocate_array_func(::CuArrayDeviceProc, ::typeof(randn)) = CUDA.randn
 Dagger.allocate_array_func(::CuArrayDeviceProc, ::typeof(ones)) = CUDA.ones
