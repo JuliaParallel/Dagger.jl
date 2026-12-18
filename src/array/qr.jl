@@ -844,10 +844,12 @@ function LinearAlgebra.qr!(A::DMatrix{T}; ib::Union{Int,Nothing}=nothing, p::Int
     # tiles first. If impossible, run the irregular hierarchical path.
     b = _largest_square_redistribution_block(A)
     if b !== nothing
-        part = Blocks(b, b)
-        return maybe_copy_buffered(A=>part) do Abuf
-            _qr_impl!(Abuf; ib=ib, p=p)
-        end
+        # N.B. `repartition`, not `maybe_copy_buffered`: the latter frees its
+        # buffer, and the returned factorization holds on to the re-tiled array.
+        Abuf = repartition(A, Blocks(b, b))
+        F = _qr_impl!(Abuf; ib=ib, p=p)
+        copyto!(A, Abuf)
+        return F
     end
 
     return _qr_impl!(A; ib=ib, p=1)
