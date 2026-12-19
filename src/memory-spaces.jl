@@ -436,6 +436,7 @@ function Base.push!(lookup::AliasingLookup, ainfo::AliasingWrapper)
     self_spaces_set = Set{Int}()
     spans = SmallDict{Int,Vector{LocalMemorySpan}}()
     for span in memory_spans(ainfo)
+        isempty(span) && continue
         space = span.ptr.space
         if !in(space, spaces_set)
             push!(spaces_set, space)
@@ -468,7 +469,7 @@ function Base.push!(lookup::AliasingLookup, ainfo::AliasingWrapper)
         space_spans = spans[space_idx]
         bound_start = minimum(span_start, space_spans)
         bound_end = maximum(span_end, space_spans)
-        bounding_span = LocalMemorySpan(bound_start, bound_end - bound_start)
+        bounding_span = LocalMemorySpan(bound_start, bound_end - bound_start + 1)
         bounding_spans[space_idx] = bounding_span
         insert!(lookup.bounding_spans_tree[space_idx], LocatorMemorySpan(bounding_span, ainfo_idx))
     end
