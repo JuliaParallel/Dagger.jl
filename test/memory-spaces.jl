@@ -82,6 +82,83 @@
             Dagger.kernel_lock_processor(x) === Dagger.task_processor()
         @test fetch(Dagger.@spawn kernel_lock_proc_is_task_proc(1.0))
     end
+
+    @testset "AliasingLookup bounding spans" begin
+        v = zeros(UInt8, 4)
+        for (x, expected_len) in (
+            (Ref{UInt8}(0x01), UInt(1)),
+            (Ref{Int8}(1), UInt(1)),
+            (Ref{Bool}(true), UInt(1)),
+            (UInt8[1], UInt(1)),
+            (view(v, 4:4), UInt(1)),
+            (v, UInt(4)),
+        )
+            lookup = Dagger.AliasingLookup()
+            aw = Dagger.AliasingWrapper(Dagger.aliasing(x))
+            idx = push!(lookup, aw)
+            bspan = only(values(lookup.bounding_spans[idx]))
+            @test bspan.len == expected_len
+            @test length(lookup.bounding_spans_tree[1]) == 1
+            @test length(collect(intersect(lookup, aw; ainfo_idx=idx))) == 1
+        end
+
+        # Both directions must see overlap on the last byte of a byte vector.
+        let lookup = Dagger.AliasingLookup()
+            aw_vec = Dagger.AliasingWrapper(Dagger.aliasing(v))
+            aw_last = Dagger.AliasingWrapper(Dagger.aliasing(view(v, 4:4)))
+            idx_vec = push!(lookup, aw_vec)
+            idx_last = push!(lookup, aw_last)
+            @test aw_last in collect(intersect(lookup, aw_vec; ainfo_idx=idx_vec))
+            @test aw_vec in collect(intersect(lookup, aw_last; ainfo_idx=idx_last))
+        end
+
+        # Empty spans must be skipped rather than promoted to 1-byte entries
+        # or allowed to widen a combined bounding span.
+        let lookup = Dagger.AliasingLookup()
+            empty_view = view(v, 1:0)
+            aw_empty = Dagger.AliasingWrapper(Dagger.aliasing(empty_view))
+            idx_empty = push!(lookup, aw_empty)
+            @test isempty(lookup.bounding_spans[idx_empty])
+            @test isempty(lookup.bounding_spans_tree)
+            @test isempty(collect(intersect(lookup, aw_empty; ainfo_idx=idx_empty)))
+
+            mixed = Dagger.CombinedAliasing([Dagger.aliasing(empty_view),
+                                             Dagger.aliasing(view(v, 3:4))])
+            aw_mixed = Dagger.AliasingWrapper(mixed)
+            idx_mixed = push!(lookup, aw_mixed)
+            bspan = only(values(lookup.bounding_spans[idx_mixed]))
+            @test bspan.ptr == UInt(pointer(v, 3))
+            @test bspan.len == UInt(2)
+        end
+
+        # UnknownAliasing covers [0, typemax(UInt)-1] inclusive -> length typemax(UInt).
+        let lookup = Dagger.AliasingLookup()
+            aw_unk = Dagger.AliasingWrapper(Dagger.UnknownAliasing())
+            idx_unk = push!(lookup, aw_unk)
+            bspan = only(values(lookup.bounding_spans[idx_unk]))
+            @test bspan.ptr == UInt(0)
+            @test bspan.len == typemax(UInt)
+        end
+
+        # End-to-end RAW ordering between a UInt8 vector and its final-byte view.
+        if Threads.nthreads() >= 2
+            local_scope = Dagger.scope(worker=1)
+            for hierarchical in (false, true)
+                violations = 0
+                for _ in 1:20
+                    buf = zeros(UInt8, 4)
+                    last_elem = view(buf, 4:4)
+                    obs = Ref{UInt8}(0xff)
+                    Dagger.spawn_datadeps(; hierarchical) do
+                        Dagger.@spawn scope=local_scope (x -> (sleep(0.005); x[4] = UInt8(99)))(InOut(buf))
+                        Dagger.@spawn scope=local_scope ((x, o) -> (o[] = x[1]))(In(last_elem), Out(obs))
+                    end
+                    obs[] != UInt8(99) && (violations += 1)
+                end
+                @test violations == 0
+            end
+        end
+    end
 end
 
 include("span-copy-address.jl")
