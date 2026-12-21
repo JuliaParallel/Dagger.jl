@@ -140,3 +140,31 @@ end
     @test_throws ArgumentError cumsum(Dv; dims=0)
     @test_throws ArgumentError accumulate(+, Dv; foo=1)
 end
+
+# Searching the whole array must not scalar-index it
+@testset "findfirst/findlast/findall without scalar indexing" begin
+    # The first `true` in element order is at (5, 1) and the last is at (5, 9),
+    # each in a different partition than the other `true`. The elementwise
+    # min/max of those indices, (2, 1) and (7, 9), would be wrong.
+    B = falses(7, 9); B[5, 1] = B[2, 5] = B[7, 8] = B[5, 9] = true
+    Dagger.allowscalar(false) do
+        @testset "$name" for (name, A, blocks) in (("Bool matrix", B, Blocks(3, 4)),
+                                                   ("vector", rand(13), Blocks(4)),
+                                                   ("3-D", rand(6, 5, 4), Blocks(4, 2, 3)),
+                                                   ("no matches", zeros(10), Blocks(3)),
+                                                   ("empty", Float64[], Blocks(4)))
+            X = distribute(A, blocks)
+            p = >(0.5)
+            @test findfirst(p, X) === findfirst(p, A)
+            @test findlast(p, X) === findlast(p, A)
+            @test findall(p, X) == findall(p, A)
+            @test typeof(findall(p, X)) == typeof(findall(p, A))
+            @test findall(in((0.0, 1.0)), X) == findall(in((0.0, 1.0)), A)
+            if eltype(A) == Bool
+                @test findfirst(X) === findfirst(A)
+                @test findlast(X) === findlast(A)
+                @test findall(X) == findall(A)
+            end
+        end
+    end
+end

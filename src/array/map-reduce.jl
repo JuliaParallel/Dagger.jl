@@ -286,3 +286,49 @@ Base.cumsum(A::DArray; dims::Integer) = accumulate(Base.add_sum, A; dims)
 Base.cumsum(A::DVector) = cumsum(A; dims=1)
 Base.cumprod(A::DArray; dims::Integer) = accumulate(Base.mul_prod, A; dims)
 Base.cumprod(A::DVector) = cumprod(A; dims=1)
+
+# `Base` searches a whole array with an elementwise loop, which scalar-indexes a
+# `DArray`. Search each partition locally instead, then map the hits back to
+# indices of the whole array. A partition is a block of the array, so its own
+# column-major order agrees with the array's, and `CartesianIndex`es compare in
+# that same order.
+function _global_index(A::DArray, i, local_idx)
+    offset = first.(indexes(A.subdomains[i])) .- 1
+    return CartesianIndex(offset .+ Tuple(local_idx))
+end
+_array_index(A::DArray, idx::CartesianIndex) = ndims(A) == 1 ? only(Tuple(idx)) : idx
+
+# `pick` is `first` for `findfirst` and `last` for `findlast`. (`minimum` and
+# `maximum` would be wrong: they take the elementwise extremes of the indices.)
+function _findfirstlast(find, pick, A::DArray, f...)
+    # An empty array has no partitions; let `Base` give its usual answer
+    isempty(A) && return find(f..., Array{eltype(A)}(undef, size(A)))
+    parts = [Dagger.@spawn find(f..., c) for c in A.chunks]
+    hits = CartesianIndex{ndims(A)}[]
+    for i in eachindex(parts)
+        local_idx = fetch(parts[i])
+        local_idx === nothing || push!(hits, _global_index(A, i, local_idx))
+    end
+    return isempty(hits) ? nothing : _array_index(A, pick(sort!(hits)))
+end
+Base.findfirst(A::DArray) = _findfirstlast(findfirst, first, A)
+Base.findfirst(f::Function, A::DArray) = _findfirstlast(findfirst, first, A, f)
+Base.findlast(A::DArray) = _findfirstlast(findlast, last, A)
+Base.findlast(f::Function, A::DArray) = _findfirstlast(findlast, last, A, f)
+
+function _findall(A::DArray, f...)
+    isempty(A) && return findall(f..., Array{eltype(A)}(undef, size(A)))
+    parts = [Dagger.@spawn findall(f..., c) for c in A.chunks]
+    hits = CartesianIndex{ndims(A)}[]
+    for i in eachindex(parts), local_idx in fetch(parts[i])
+        push!(hits, _global_index(A, i, local_idx))
+    end
+    sort!(hits)
+    return ndims(A) == 1 ? Int[only(Tuple(idx)) for idx in hits] : hits
+end
+# `Base` also has `findall` methods for `Bool` arrays and for `in` predicates,
+# so these are spelled out to keep the calls unambiguous
+Base.findall(A::DArray) = _findall(A)
+Base.findall(A::DArray{Bool}) = _findall(A)
+Base.findall(f::Function, A::DArray) = _findall(A, f)
+Base.findall(f::Base.Fix2{typeof(in)}, A::DArray) = _findall(A, f)
