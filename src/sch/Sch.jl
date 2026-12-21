@@ -1164,7 +1164,21 @@ concurrently across threads.
     # above), which forced a Core.Box for each per call.
     lock(state.lock)
     try
-        if scheduled
+        if scheduled && has_result(state, task)
+            # `task` finished after Phase 1 released `state.lock` (a `cancel!`
+            # can fail it in that window). It must not be fired, and it will
+            # never reach `finish_task!`, so release the pressure reserved for
+            # it in Phase 2 and its `running_count` credit, as Phase 1 does for
+            # a task that already has a result.
+            entry = lock(state.running_pressure_refs) do rpr
+                pop!(rpr, task.id, nothing)
+            end
+            if entry !== nothing
+                counter_ref, est = entry
+                Threads.atomic_sub!(counter_ref, est)
+            end
+            Threads.atomic_sub!(state.running_count, 1)
+        elseif scheduled
             fire_tasks!(ctx, best_loc, [best_spec], state, restore_ready)
         else
             ex = SchedulingException("No processors available, try widening scope" * no_proc_diag)

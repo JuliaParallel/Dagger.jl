@@ -868,6 +868,90 @@ end
     istaskdone(b) && @test fetch(b) == 42
 end
 
+@everywhere begin
+    # Pauses `schedule_one!` in Phase 2, where it constrains the task's scope
+    # without holding `state.lock`, the first time it is called after being armed
+    const PHASE2_ARMED = Threads.Atomic{Bool}(false)
+    const PHASE2_ENTERED = Channel{Nothing}(1)
+    const PHASE2_RELEASE = Channel{Nothing}(1)
+    struct Phase2GateScope <: Dagger.AbstractScope end
+    function Dagger.constrain(::Phase2GateScope, ::Dagger.AnyScope)
+        if Threads.atomic_cas!(PHASE2_ARMED, true, false)
+            put!(PHASE2_ENTERED, nothing)
+            take!(PHASE2_RELEASE)
+        end
+        return Dagger.ProcessScope(1)
+    end
+    const PHASE2_CALLS = Threads.Atomic{Int}(0)
+    phase2_add(x) = (Threads.atomic_add!(PHASE2_CALLS, 1); x + 2)
+end
+
+@testset "Cancelling a task between its scheduling phases" begin
+    # Regression (#894): a task cancelled after `schedule_one!` checked it in
+    # Phase 1, but before Phase 3, was still fired. `fire_tasks!` then failed
+    # its `!has_result` assertion, which was only logged, leaving the task's
+    # `running_count` credit and its time-pressure reservation in place.
+    state = Dagger.Sch.EAGER_STATE[]
+    pressure_reserved(id) = lock(rpr -> haskey(rpr, id), state.running_pressure_refs)
+    total_pressure() = lock(state.worker_time_pressure) do wtp
+        sum(c[] for m in values(wtp) for c in values(m); init=UInt64(0))
+    end
+    # Without cancelling, the same pause must not change the outcome
+    for cancel in (true, false)
+        # Start from an idle scheduler, where only its root task holds a
+        # credit: an earlier task's future is filled before its running
+        # credit is released
+        @test timedwait(()->state.running_count[] == 1, 60) == :ok
+        count0, pressure0, calls0 = state.running_count[], total_pressure(), PHASE2_CALLS[]
+        settled(id) = !pressure_reserved(id) && state.running_count[] == count0 &&
+                      total_pressure() == pressure0
+        go = RemoteChannel(()->Channel{Int}(1))
+        upstream = Dagger.@spawn scope=Dagger.scope(worker=1) wait_for_go(go)
+        dependent = Dagger.@spawn scope=Phase2GateScope() phase2_add(upstream)
+        entered = released = false
+        try
+            PHASE2_ARMED[] = true
+            put!(go, 1)
+            # `upstream` finishes, and scheduling `dependent` pauses in Phase 2
+            entered = timedwait(()->isready(PHASE2_ENTERED), 60) == :ok
+            @test entered
+            entered || continue
+            take!(PHASE2_ENTERED)
+            if cancel
+                Dagger.cancel!(dependent; warn=false)
+                @test isready(dependent)
+            end
+            put!(PHASE2_RELEASE, nothing)
+            released = true
+            @test timedwait(()->settled(Int(dependent.uid)), 60) == :ok
+            # And stays released after further scheduling
+            probe = Dagger.@spawn 1 + 1
+            @test timedwait(()->isready(probe), 60) == :ok
+            isready(probe) && @test fetch(probe) == 2
+            @test timedwait(()->settled(Int(dependent.uid)), 60) == :ok
+            @test fetch(upstream) == 40
+            @test timedwait(()->isready(dependent), 60) == :ok
+            isready(dependent) || continue
+            if cancel
+                @test_throws_unwrap (Dagger.DTaskFailedException, InterruptException) fetch(dependent)
+                @test PHASE2_CALLS[] == calls0
+            else
+                @test fetch(dependent) == 42
+                @test PHASE2_CALLS[] == calls0 + 1
+            end
+        finally
+            # Never leave the scheduler paused: if the gate was claimed (it may
+            # be just after the wait above gave up), collect it and release it
+            if !Threads.atomic_cas!(PHASE2_ARMED, true, false)
+                if !entered && timedwait(()->isready(PHASE2_ENTERED), 60) == :ok
+                    take!(PHASE2_ENTERED)
+                end
+                released || put!(PHASE2_RELEASE, nothing)
+            end
+        end
+    end
+end
+
 @testset "Load balancing across workers" begin
     # Issue #663: without per-processor pressure in the task cost, every
     # default-scope task lands on the scheduler's own worker ([1 => 40]);
