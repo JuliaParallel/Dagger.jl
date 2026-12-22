@@ -15,8 +15,11 @@ import Reactant
 
 import LinearAlgebra
 
+include("ReactantIR.jl")
+
 function __init__()
     Dagger.REACTANT_LOADED[] = true
+    Dagger.REACTANT_IRDL_AVAILABLE[] = has_irdl_loader()
     return
 end
 

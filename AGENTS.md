@@ -1483,3 +1483,15 @@ this section verbatim). Each entry is one bullet starting with `- `.
     Record the known producer edge and keep the consumer separate until
     execution can resolve its storage. A failed external producer makes a
     useful regression test because an accidental fetch fails immediately.
+
+135. **Reactant keeps the current MLIR context and insertion block separately.**
+    A private graph exporter must activate its own context *and* its module's
+    body. Otherwise `IR.create_operation` can insert operations into a caller's
+    active trace. Verify and print before disposing the module, unwind both
+    scopes even on failure, and register the IRDL schema in each fresh context.
+
+136. **Compare dense MLIR attributes directly in Reactant 0.2.314.** Its
+    attribute iterator passes Julia's one-based indices to a zero-based C
+    getter. Iterating a dense array skips the first entry and can read past
+    the last one. Compare with a parsed attribute in the same context, or
+    use the native getter with indices from zero through length minus one.
