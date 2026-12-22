@@ -1475,3 +1475,11 @@ this section verbatim). Each entry is one bullet starting with `- `.
     uncached ones; look for `Uncacheable`, `Core.Box` fields, or float values
     in the key. A test that a program is cached *and* correct when reused with
     fresh data proves that the data was not baked in.
+
+134. **A planner that just inspects a graph must skip even started task
+    arguments.** `istaskstarted(::DTask)` means the producer was submitted.
+    The normal Datadeps prescan can fetch its chunk for aliasing, which can
+    block or propagate a failure. Inspection has no right to do either.
+    Record the known producer edge and keep the consumer separate until
+    execution can resolve its storage. A failed external producer makes a
+    useful regression test because an accidental fetch fails immediately.
