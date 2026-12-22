@@ -10,12 +10,14 @@ Datadeps. `alias_dag` records the argument conflicts, `syncdeps` records known
 explicit predecessors, and each task's `value_deps` records known argument
 producers. `dag` is the union of those edges.
 
-An argument supplied by a task has unknown aliasing at inspection time. The
-IR records its producer edge when the producer belongs to the submission
-and marks the consumer as a barrier. External dependencies and opaque
-effects also mark barriers. A missing edge involving a barrier gives no
-information about ordering and the IR alone cannot be used to execute or
-reorder such tasks.
+The IR marks tasks with unresolved argument storage or external dependencies
+as barriers. It records a producer edge for a direct task argument when the
+producer belongs to the submission. Unknown aliasing, potentially aliasing
+arguments without in-place moves, writes without known storage, meta tasks and
+checkpoint or restore callbacks also mark barriers. A missing edge involving
+a barrier gives no information about ordering. Tasks without a barrier can
+still have effects outside Datadeps' annotations, such as `println`. A rewrite
+needs independent knowledge of the task's effects.
 """
 struct DataDepsIR
     tasks::Vector{HierarchicalTaskMeta}
@@ -47,17 +49,19 @@ function datadeps_ir(f::Base.Callable; options...)
 end
 
 function datadeps_ir(pairs::Vector{DTaskPair})
-    if CHUNK_AINFO_MEMO[] === nothing
-        return with(CHUNK_AINFO_MEMO => ChunkAinfoMemo()) do
-            _datadeps_ir(pairs)
-        end
+    # Inspection deliberately leaves task-result aliasing unresolved. Its
+    # answers must stay out of any enclosing runtime planner's memo.
+    return with(ALIASING_INSPECTION => true, CHUNK_AINFO_MEMO => ChunkAinfoMemo()) do
+        _datadeps_ir(pairs)
     end
-    return _datadeps_ir(pairs)
 end
+
+_inspect_aliasing_batch(args::Vector{ArgumentWrapper}) =
+    _with_aliasing_inspection(_compute_aliasing_batch, args)
 
 function _datadeps_ir(pairs::Vector{DTaskPair})
     tasks, unique_args = collect_aliased_args(pairs, Val(true))
-    lookup, overlaps, arg_to_ainfo = build_aliasing_parallel(unique_args)
+    lookup, overlaps, arg_to_ainfo = build_aliasing_parallel(unique_args, Val(true))
     alias_dag = build_dependency_dag(tasks, arg_to_ainfo, overlaps, Val(false))
     dag = copy(alias_dag)
     syncdeps = [Int[] for _ in tasks]
@@ -118,22 +122,25 @@ function _ir_task_barrier!(spec::DTaskSpec, value_deps::Vector{Int}, syncdeps::V
     end
 
     for farg in spec.fargs
-        arg, deps = unwrap_inout(value(farg))
-        if istask(arg)
-            barrier = true
-            # The alias prescan already recorded same-region DTask arguments.
-            if !(arg isa DTask)
-                pred = get(task_to_idx, _ir_task_id(arg), 0)
-                pred == 0 || push!(value_deps, pred)
-            end
-        elseif type_may_alias(typeof(arg))
-            barrier |= !supports_inplace_move(arg)
-        elseif any(last, deps)
-            barrier = true
-        end
+        barrier |= _ir_arg_barrier!(value(farg), value_deps, task_to_idx)
     end
     unique!(sort!(value_deps))
     return barrier
+end
+
+function _ir_arg_barrier!(arg_with_deps, value_deps::Vector{Int}, task_to_idx::Dict{UInt,Int})
+    arg, deps = unwrap_inout(arg_with_deps)
+    if istask(arg)
+        # The alias prescan already recorded same-region DTask arguments.
+        if !(arg isa DTask)
+            pred = get(task_to_idx, _ir_task_id(arg), 0)
+            pred == 0 || push!(value_deps, pred)
+        end
+        return true
+    elseif type_may_alias(typeof(arg))
+        return !supports_inplace_move(arg)
+    end
+    return any(last, deps)
 end
 
 """

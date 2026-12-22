@@ -1483,6 +1483,10 @@ this section verbatim). Each entry is one bullet starting with `- `.
     Record the known producer edge and keep the consumer separate until
     execution can resolve its storage. A failed external producer makes a
     useful regression test because an accidental fetch fails immediately.
+    Check nested arguments too. The alias walk can reach `aliasing(::DTask)`
+    through a reference or a field, including on another worker. Propagate
+    the inspection setting across owner calls and keep the resulting unknown
+    aliases out of the runtime planner's memo.
 
 135. **Reactant keeps the current MLIR context and insertion block separately.**
     A private graph exporter must activate its own context *and* its module's

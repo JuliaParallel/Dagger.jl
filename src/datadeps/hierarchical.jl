@@ -852,7 +852,8 @@ parallel. On each worker, threads are used to compute aliasing info for local
 data. Results are gathered and reduced into a single `AliasingLookup` with
 overlap information.
 """
-function build_aliasing_parallel(unique_arg_ws::Dict{ArgumentWrapper, ArgumentWrapper})
+function build_aliasing_parallel(unique_arg_ws::Dict{ArgumentWrapper, ArgumentWrapper},
+                                 ::Val{inspect_only}=Val(false)) where {inspect_only}
     arg_ws_vec = collect(values(unique_arg_ws))
 
     by_worker = Dict{Int, Vector{ArgumentWrapper}}()
@@ -863,6 +864,7 @@ function build_aliasing_parallel(unique_arg_ws::Dict{ArgumentWrapper, ArgumentWr
     end
 
     arg_to_ainfo = Dict{ArgumentWrapper, AliasingWrapper}()
+    remote_batch = inspect_only ? _inspect_aliasing_batch : _compute_aliasing_batch
 
     # PERF(hier-3): this is the one phase that genuinely scales out -- each
     # worker computes aliasing for its own data. Phase 4 does not yet do the
@@ -874,7 +876,7 @@ function build_aliasing_parallel(unique_arg_ws::Dict{ArgumentWrapper, ArgumentWr
         # are enough args to make it worthwhile.
         wid, worker_args = only(by_worker)
         results = wid == myid() ? batch_aliasing(current_acceleration(), worker_args) :
-                                   remotecall_fetch(_compute_aliasing_batch, wid, worker_args)
+                                   remotecall_fetch(remote_batch, wid, worker_args)
         _record_aliasing_batch!(arg_to_ainfo, worker_args, results, wid)
     else
         all_results_lock = ReentrantLock()
@@ -893,7 +895,7 @@ function build_aliasing_parallel(unique_arg_ws::Dict{ArgumentWrapper, ArgumentWr
                 results = if wid == myid()
                     batch_aliasing(current_acceleration(), worker_args)
                 else
-                    remotecall_fetch(_compute_aliasing_batch, wid, worker_args)
+                    remotecall_fetch(remote_batch, wid, worker_args)
                 end
                 @lock all_results_lock begin
                     _record_aliasing_batch!(arg_to_ainfo, worker_args, results, wid)
@@ -908,6 +910,13 @@ function build_aliasing_parallel(unique_arg_ws::Dict{ArgumentWrapper, ArgumentWr
     for arg_w in arg_ws_vec
         ainfo = arg_to_ainfo[arg_w]
         if haskey(ainfos_overlaps, ainfo)
+            continue
+        end
+        if inspect_only && _ir_unknown_aliasing(ainfo.inner)
+            # Keep the opaque description for barrier detection. Its synthetic
+            # spans have no known owner or address space and cannot participate
+            # in the overlap index alongside real spans.
+            ainfos_overlaps[ainfo] = Set{AliasingWrapper}()
             continue
         end
 

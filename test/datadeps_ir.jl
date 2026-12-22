@@ -5,6 +5,10 @@ using Test
 mutable struct IRUnknownTile end
 Dagger.aliasing(::IRUnknownTile) = Dagger.UnknownAliasing()
 
+struct IRDynamicTaskWrapper
+    task::Any
+end
+
 @testset "Datadeps IR capture and effects" begin
     tile = Dagger.tochunk(zeros(8))
     left, right, overlap = view(tile, 1:4), view(tile, 5:8), view(tile, 3:4)
@@ -56,6 +60,52 @@ Dagger.aliasing(::IRUnknownTile) = Dagger.UnknownAliasing()
     @test Dagger.ir_groups(ir, [1, 1, 1, 2, 2, 2, 2]) == [1:3, 4:5, 6:6, 7:7]
     @test Dagger.ir_groups(ir, [1, nothing, 1, 1, 1, 1, 1]) == [1:1, 2:2, 3:5, 6:6, 7:7]
     @test_throws DimensionMismatch Dagger.ir_groups(ir, [1])
+end
+
+@testset "Datadeps IR task handles in aliased arguments" begin
+    queue = Dagger.LazyTaskQueue()
+    failed = Dagger.with_options(; task_queue=queue) do
+        Dagger.spawn(identity, 1)
+    end
+    Dagger.complete_unlaunched!(failed, ErrorException("external failure"); error=true)
+
+    runtime_memo = Dagger.ChunkAinfoMemo()
+    ir = Dagger.with(Dagger.CHUNK_AINFO_MEMO => runtime_memo) do
+        Dagger.datadeps_ir() do
+            Dagger.spawn(identity, In(Ref(failed)))
+            Dagger.spawn(identity, Deps(Ref(failed), In(:x)))
+        end
+    end
+    @test all(ir.barriers)
+    @test isempty(runtime_memo.entries)
+    @test !Dagger.ALIASING_INSPECTION[]
+    for task in ir.tasks
+        ainfo = ir.arg_to_ainfo[only(task.deps).arg_w]
+        @test Dagger._ir_unknown_aliasing(ainfo.inner)
+        @test !(ainfo in ir.lookup.ainfos)
+    end
+
+    n = Dagger.COLLECT_ALIASED_ARGS_MIN_CHUNK
+    batch_size = Dagger.COMPUTE_ALIASING_BATCH_MIN_PARALLEL
+    threaded = Dagger.datadeps_ir() do
+        for _ in 1:n
+            Dagger.spawn(identity, 0)
+        end
+        # These arguments fall in the second slice at two or more threads.
+        Dagger.spawn(identity, In(failed))
+        Dagger.spawn(identity, In(IRDynamicTaskWrapper(failed)))
+        for _ in 1:batch_size
+            Dagger.spawn(identity, In(Ref(failed)))
+        end
+    end
+    @test nv(threaded.dag) == n + 2 + batch_size
+    @test !any(threaded.barriers[1:n])
+    @test all(threaded.barriers[n+1:end])
+
+    effectful = Dagger.datadeps_ir() do
+        Dagger.spawn(println, "a visible side effect")
+    end
+    @test !only(effectful.barriers)
 end
 
 @testset "Datadeps IR barriers and submitted options" begin
@@ -147,5 +197,20 @@ if length(Dagger.procs()) > 1
         @test Dagger.root_worker_id(Dagger.memory_space(read_source)) == owner
         @test has_edge(ir.alias_dag, 1, 2)
         @test fetch(chunk) == zeros(8)
+
+        nested = Dagger.remotecall_fetch(owner) do
+            queue = Dagger.LazyTaskQueue()
+            failed = Dagger.with_options(; task_queue=queue) do
+                Dagger.spawn(identity, 1)
+            end
+            Dagger.complete_unlaunched!(failed, ErrorException("remote failure"); error=true)
+            Dagger.tochunk(Ref(failed))
+        end
+        unresolved = Dagger.datadeps_ir() do
+            Dagger.spawn(identity, In(nested))
+            Dagger.spawn(identity, In(Ref(nested)))
+        end
+        @test all(unresolved.barriers)
+        @test all(Dagger._ir_unknown_aliasing(info.inner) for info in values(unresolved.arg_to_ainfo))
     end
 end
