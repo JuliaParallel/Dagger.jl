@@ -134,8 +134,9 @@ function _datadeps_region(fill_queue!;
         if launch_wait
             result = spawn_bulk() do
                 queue = DataDepsTaskQueue(get_options(:task_queue); scheduler)
-                fill_queue!(queue)
+                region_result = fill_queue!(queue)
                 run_distribute(queue)
+                return region_result
             end
         else
             queue = DataDepsTaskQueue(get_options(:task_queue); scheduler)

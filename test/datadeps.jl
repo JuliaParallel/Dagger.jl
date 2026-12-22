@@ -3,6 +3,14 @@ import Dagger: aliasing, memory_space
 using LinearAlgebra, Graphs
 using SparseArrays
 
+@testset "Datadeps launch_wait preserves the region result" begin
+    result = Dagger.spawn_datadeps(; launch_wait=true) do
+        Dagger.spawn(identity, 42)
+    end
+    @test result isa Dagger.DTask
+    @test fetch(result) == 42
+end
+
 @testset "Dependency memo stores a single variant without a vector" begin
     state = Dagger.DataDepsState()
     A = Dagger.tochunk(zeros(8, 8))
