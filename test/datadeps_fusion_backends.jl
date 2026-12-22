@@ -1,6 +1,6 @@
 # Shared by the Distributed and MPI CPU and GPU suites. Each tile gets a
 # distinct value range so cross-owner copies cannot accidentally swap tiles.
-function test_datadeps_fusion_backends(owners; gpu=false)
+function test_datadeps_fusion_backends(owners; gpu=false, rebuild_scope=nothing)
     @testset "Fused Datadeps tile placement and writeback" begin
         scope = Dagger.UnionScope(map(Dagger.ExactScope, owners))
         Dagger.with_options(; scope) do
@@ -26,16 +26,29 @@ function test_datadeps_fusion_backends(owners; gpu=false)
             end
             queue = Dagger.spawn_datadeps_fused() do
                 for (i, (tile, proc)) in enumerate(zip(tiles, destinations))
-                    Dagger.with_options(; scope=Dagger.ExactScope(proc)) do
-                        Dagger.fusible_map!(abs2, tile)
-                        Dagger.fusible_map!(-, tile)
-                        push!(readers, Dagger.@spawn matches_tile(Dagger.In(tile), i, gpu))
+                    destination = Dagger.ExactScope(proc)
+                    first_scope = rebuild_scope === nothing ? destination :
+                                  Dagger.ProcessorTypeScope(typeof(proc), destination)
+                    second_scope = rebuild_scope === true ?
+                                   Dagger.ProcessorTypeScope(typeof(proc), destination) : first_scope
+                    if rebuild_scope !== nothing
+                        @test (first_scope === second_scope) == !rebuild_scope
                     end
+                    Dagger.with_options(; scope=first_scope) do
+                        Dagger.fusible_map!(abs2, tile)
+                    end
+                    Dagger.with_options(; scope=second_scope) do
+                        Dagger.fusible_map!(-, tile)
+                    end
+                    push!(readers, Dagger.@spawn scope=destination matches_tile(Dagger.In(tile), i, gpu))
                 end
                 Dagger.get_options(:task_queue)
             end
             @test length(queue.seen_tasks) == 2ntiles # one fused map and one reader per tile
-            for (reader, proc) in zip(readers, destinations)
+            writers = @view queue.seen_tasks[1:2:end]
+            for (writer, reader, proc) in zip(writers, readers, destinations)
+                @test Dagger.value(first(writer.spec.fargs)) isa Dagger.DatadepsMapChain
+                @test Dagger.processor(fetch(writer.task; raw=true)) == proc
                 @test Dagger.processor(fetch(reader; raw=true)) == proc
                 @test fetch(reader)
             end

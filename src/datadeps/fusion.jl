@@ -86,14 +86,22 @@ function spawn_datadeps_fused(f::Base.Callable; scheduler=nothing, launch_wait=n
         result = with(DATADEPS_FUSION_QUEUE => queue) do
             with_options(f; task_queue=queue)
         end
-        pairs = fuse_datadeps_maps(queue.seen_tasks)
-        if pairs !== queue.seen_tasks
-            empty!(queue.seen_tasks)
-            append!(queue.seen_tasks, pairs)
-        end
+        fuse_datadeps_maps(queue.seen_tasks)
         return result
     end
 end
+
+"""
+    datadeps_fusion_storage(::Type{Tile}) -> Bool
+
+Whether a whole tile of type `Tile` supports fusing independent scalar
+broadcasts into one in-place traversal. Backends may specialize this predicate
+for their storage types. The answer must depend only on the type and agree
+across ranks under uniform execution.
+"""
+datadeps_fusion_storage(::Type) = false
+datadeps_fusion_storage(T::Type{<:Union{Array,GPUArraysCore.AbstractGPUArray}}) =
+    isbitstype(eltype(T))
 
 function datadeps_map_placement(spec::DTaskSpec)
     fargs = spec.fargs
@@ -104,7 +112,7 @@ function datadeps_map_placement(spec::DTaskSpec)
     arg isa InOut{<:Chunk} || return nothing
     tile = arg.x
     T = chunktype(tile)
-    T <: Union{Array,GPUArraysCore.AbstractGPUArray} && isbitstype(eltype(T)) || return nothing
+    datadeps_fusion_storage(T) && supports_inplace_move(T) && type_may_alias(T) || return nothing
 
     # Everything outside this allowlist can affect an individual task's
     # execution, e.g. a restore callback, explicit syncdeps or a message tag.
@@ -114,15 +122,59 @@ function datadeps_map_placement(spec::DTaskSpec)
         getfield(opts, field) === nothing || return nothing
     end
     (opts.reactant === nothing || opts.reactant isa ReactantInner) || return nothing
-    # Compare the storage handle and the metadata that can affect scheduling
-    # or movement. Whether two Chunk wrappers are the same Julia object is
-    # immaterial and need not agree across MPI ranks.
-    return (tile.handle, (typeof(tile), tile.domain, tile.processor, tile.scope, tile.space,
-                          opts.scope, opts.compute_scope, opts.acceleration, opts.reactant))
+    return tile
 end
 
-same_datadeps_map_placement(a, b) = false
-same_datadeps_map_placement(a::Tuple, b::Tuple) = isequal(a[1], b[1]) && a[2] === b[2]
+"""
+    same_datadeps_fusion_scope(a, b) -> Bool
+
+Whether two scopes impose the same scheduling constraints for fusion. A
+backend may specialize this for its scope types. Under uniform execution the
+answer must agree across ranks, even when only some ranks share scope objects.
+Unknown scopes are ineligible.
+"""
+same_datadeps_fusion_scope(a, b) = false
+same_datadeps_fusion_scope(::Nothing, ::Nothing) = true
+same_datadeps_fusion_scope(::AnyScope, ::AnyScope) = true
+same_datadeps_fusion_scope(a::NodeScope, b::NodeScope) = a == b
+same_datadeps_fusion_scope(a::ProcessScope, b::ProcessScope) = a == b
+same_datadeps_fusion_scope(a::ExactScope, b::ExactScope) =
+    a === b || (a.parent == b.parent && a.processor == b.processor)
+
+function same_datadeps_fusion_scope(a::TaintScope, b::TaintScope)
+    return (a.taints === b.taints || a.taints == b.taints) &&
+           all(t -> t isa Union{DefaultEnabledTaint,ProcessorTypeTaint}, a.taints) &&
+           same_datadeps_fusion_scope(a.scope, b.scope)
+end
+
+function same_datadeps_fusion_scope(a::UnionScope, b::UnionScope)
+    if a === b
+        return all(scope -> same_datadeps_fusion_scope(scope, scope), a.scopes)
+    end
+    if length(a.scopes) == length(b.scopes) &&
+       all(pair -> same_datadeps_fusion_scope(pair[1], pair[2]), zip(a.scopes, b.scopes))
+        return true
+    end
+    # UnionScope stores its members in set iteration order. Check both
+    # directions because distinct wrappers can encode equivalent members.
+    return all(x -> any(y -> same_datadeps_fusion_scope(x, y), b.scopes), a.scopes) &&
+           all(y -> any(x -> same_datadeps_fusion_scope(x, y), a.scopes), b.scopes)
+end
+
+function same_datadeps_map_placement(a::Chunk, aopts::Options, b::Chunk, bopts::Options)
+    if a !== b
+        typeof(a) === typeof(b) && isequal(a.handle, b.handle) &&
+            isequal(a.domain, b.domain) && isequal(a.processor, b.processor) &&
+            isequal(a.space, b.space) || return false
+    end
+    isequal(aopts.acceleration, bopts.acceleration) && aopts.reactant === bopts.reactant || return false
+    same_datadeps_fusion_scope(a.scope, b.scope) &&
+        same_datadeps_fusion_scope(aopts.scope, bopts.scope) || return false
+    if aopts.compute_scope === aopts.scope && bopts.compute_scope === bopts.scope
+        return true
+    end
+    return same_datadeps_fusion_scope(aopts.compute_scope, bopts.compute_scope)
+end
 
 # A tuple of scalar functions generates a specialized broadcast kernel. Bound
 # its size so long chains do not create arbitrarily large compilation units.
@@ -130,35 +182,35 @@ const DATADEPS_MAX_FUSED_MAPS = 16
 
 function fuse_datadeps_maps(pairs::Vector{DTaskPair})
     length(pairs) >= 2 || return pairs
-    placements = map(pair -> datadeps_map_placement(pair.spec), pairs)
-    any(i -> same_datadeps_map_placement(placements[i], placements[i+1]),
-        1:length(pairs)-1) || return pairs
-    ir = datadeps_ir(pairs)
-    fused = DTaskPair[]
-    for group in ir_groups(ir, placements)
-        start = first(group)
-        while start <= last(group)
-            stop = start
-            while stop < last(group) && stop - start + 1 < DATADEPS_MAX_FUSED_MAPS &&
-                  same_datadeps_map_placement(placements[stop], placements[stop+1]) &&
-                  only_datadeps_neighbor(outneighbors(ir.dag, stop), stop + 1) &&
-                  only_datadeps_neighbor(inneighbors(ir.dag, stop + 1), stop)
-                stop += 1
-            end
-            pair = pairs[start]
-            if stop == start
-                push!(fused, pair)
-            else
-                stages = ntuple(stop - start + 1) do i
-                    value(pairs[start+i-1].spec.fargs[1]).f
-                end
-                fargs = with_fargs(pair.spec, 1, DatadepsMapChain(stages))
-                push!(fused, DTaskPair(DTaskSpec(fargs, pair.spec.options), pair.task))
-            end
-            start = stop + 1
+    # Adjacent private maps have no intervening observers, exposed handles or
+    # explicit syncdeps. One InOut on the same whole tile preserves all the
+    # dependencies to surrounding tasks when Datadeps plans the region.
+    start = write = 1
+    while start <= length(pairs)
+        stop = start
+        first_spec = pairs[start].spec
+        tile = datadeps_map_placement(first_spec)
+        while tile !== nothing && stop < length(pairs) &&
+              stop - start + 1 < DATADEPS_MAX_FUSED_MAPS
+            next_spec = pairs[stop+1].spec
+            next_tile = datadeps_map_placement(next_spec)
+            next_tile !== nothing &&
+                same_datadeps_map_placement(tile, first_spec.options, next_tile, next_spec.options) || break
+            stop += 1
         end
+        pairs[write] = stop == start ? pairs[start] : fused_datadeps_map_pair(pairs, start, stop)
+        write += 1
+        start = stop + 1
     end
-    return length(fused) == length(pairs) ? pairs : fused
+    resize!(pairs, write - 1)
+    return pairs
 end
 
-only_datadeps_neighbor(neighbors, idx) = length(neighbors) == 1 && only(neighbors) == idx
+function fused_datadeps_map_pair(pairs::Vector{DTaskPair}, start::Int, stop::Int)
+    stages = ntuple(stop - start + 1) do i
+        value(pairs[start+i-1].spec.fargs[1]).f
+    end
+    pair = pairs[start]
+    fargs = with_fargs(pair.spec, 1, DatadepsMapChain(stages))
+    return DTaskPair(DTaskSpec(fargs, pair.spec.options), pair.task)
+end

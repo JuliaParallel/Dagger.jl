@@ -1505,3 +1505,11 @@ this section verbatim). Each entry is one bullet starting with `- `.
     task before enabling logging, then count events per worker. Otherwise a
     two-stage fusion test can report two launches for a single fused task
     when run in isolation and pass after another test started the scheduler.
+
+138. **A replicated rewrite cannot rely on scope object identity.** An MPI
+    rank can reuse a processor-type scope while another constructs an equal
+    one for each map. Its taints live in a mutable set. An identity test made
+    those submissions yield one task and two tasks respectively, which can
+    diverge at the next collective. Test both constructions together and
+    include reordered union members. Use identity only as a fast path for a
+    comparison that would give the same answer by value.

@@ -458,6 +458,9 @@ struct MPIProcessScope <: Dagger.AbstractScope
     rank::Int
 end
 
+Dagger.same_datadeps_fusion_scope(a::MPIProcessScope, b::MPIProcessScope) =
+    a.rank == b.rank && a.comm == b.comm
+
 Base.isless(::MPIProcessScope, ::MPIProcessScope) = false
 Base.isless(::MPIProcessScope, ::Dagger.ProcessScope) = true
 Base.isless(::MPIProcessScope, ::Dagger.NodeScope) = true

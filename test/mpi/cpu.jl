@@ -178,7 +178,9 @@ include("nonconcrete_fields.jl")
 @testset "Datadeps" begin
 
 include("threads.jl")
-test_datadeps_fusion_backends(proc_for_rank.(0:nranks-1))
+# Equivalent scopes must give a uniform fusion plan despite rank-local identity.
+test_datadeps_fusion_backends(proc_for_rank.(0:nranks-1);
+                             rebuild_scope=nranks > 1 ? rank == 1 : nothing)
 
 @testset "Uniform chunk creation" begin
     Random.seed!(1)

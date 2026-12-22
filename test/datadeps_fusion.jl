@@ -12,6 +12,8 @@ function datadeps_fusion_task_count(f)
     end
 end
 
+struct OpaqueDatadepsFusionScope <: Dagger.AbstractScope end
+
 @testset "Datadeps map fusion" begin
     scope = Dagger.ExactScope(Dagger.ThreadProc(Dagger.myid(), 1))
     # Starting the eager scheduler can add an unrelated compute event.
@@ -113,6 +115,41 @@ end
     end
     @test tasks == 2
     @test collect(tile) == fill(nstages, 4)
+
+    @testset "Equivalent and distinct scopes" begin
+        first_scope = Dagger.ProcessorTypeScope(Dagger.ThreadProc, scope)
+        equal_scope = Dagger.ProcessorTypeScope(Dagger.ThreadProc, scope)
+        other_scope = Dagger.ProcessorTypeScope(Dagger.ThreadProc, Dagger.ProcessScope(Dagger.myid()))
+        @test first_scope !== equal_scope
+        @test Dagger.same_datadeps_fusion_scope(first_scope, equal_scope)
+        @test !Dagger.same_datadeps_fusion_scope(first_scope, other_scope)
+
+        # The same union can be constructed from different scope objects and
+        # in a different order. A different admissible member is significant.
+        first_union = Dagger.UnionScope(first_scope, Dagger.NodeScope())
+        equal_union = Dagger.UnionScope(Dagger.NodeScope(), equal_scope)
+        other_union = Dagger.UnionScope(Dagger.NodeScope(), other_scope)
+        @test Dagger.same_datadeps_fusion_scope(first_union, equal_union)
+        @test !Dagger.same_datadeps_fusion_scope(first_union, other_union)
+        opaque = OpaqueDatadepsFusionScope()
+        @test !Dagger.same_datadeps_fusion_scope(opaque, opaque)
+
+        for (second_scope, expected_tasks) in ((equal_scope, 1), (other_scope, 2))
+            tile = Dagger.tochunk(fill(-2.0, 4))
+            _, tasks = datadeps_fusion_task_count() do
+                Dagger.spawn_datadeps_fused() do
+                    Dagger.with_options(; scope=first_scope) do
+                        Dagger.fusible_map!(abs2, tile)
+                    end
+                    Dagger.with_options(; scope=second_scope) do
+                        Dagger.fusible_map!(-, tile)
+                    end
+                end
+            end
+            @test tasks == expected_tasks
+            @test collect(tile) == fill(-4.0, 4)
+        end
+    end
 end
 
 include("datadeps_fusion_queues.jl")

@@ -87,14 +87,26 @@ Fewer launches do not guarantee a faster kernel. A sequence of scalar
 transcendental functions can vectorize differently when fused. Compare
 both forms for each tile size and target before choosing a cost model.
 
-`ir_groups` proposes contiguous ranges with equal placement keys.
-`src/datadeps/fusion.jl` checks the chain, eligibility and options before
-contracting it. A proposal alone grants no permission to fuse. Arbitrary
-`@spawn` calls keep their original task handles. A recording or ordering
-queue above the region must see the original tasks. The ordinary planner
-still selects processors, moves inputs, publishes writes and frees temporary
-buffers. Reactant's `:inner` mode can compile the resulting task on its
-worker. Selecting `:full` retains whole-region behavior.
+This first rewrite runs directly on the captured task list in
+`src/datadeps/fusion.jl`, before building the dependency graph. Two adjacent
+maps with matching options and the same whole-tile `InOut` access present
+the same read and write footprint to every surrounding task. No intervening
+task can see the intermediate value, and no caller holds the private task
+handles. This local proof lets the planner query storage owners just once.
+Arbitrary `@spawn` calls keep their original task handles. A recording
+or ordering queue above the region must see the original tasks.
+
+The ordinary planner selects processors, moves inputs, publishes writes
+and frees temporary buffers. Reactant's `:inner` mode can compile the
+resulting task on its worker. Selecting `:full` retains whole-region
+behavior. For broader optimizations, `ir_groups(ir, placements)` proposes
+contiguous ranges with equal placement keys and splits at barriers.
+The optimizer must still prove that each replacement preserves effects.
+
+On MPI, two ranks may construct equivalent scopes differently. A rank
+that reuses one processor-type scope and a rank that builds a fresh
+scope for each call must produce the same plan. If only one rank fuses,
+even the number of task tags and communication steps can diverge.
 
 ### Inspect the same graph in MLIR
 
