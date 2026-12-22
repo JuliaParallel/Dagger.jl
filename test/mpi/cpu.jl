@@ -44,6 +44,7 @@ const MPIExt = Base.get_extension(Dagger, :MPIExt)
 include(joinpath(@__DIR__, "..", "util.jl"))
 include(joinpath(@__DIR__, "..", "array", "stencil_defs.jl"))
 include(joinpath(@__DIR__, "..", "array", "sparse_defs.jl"))
+include(joinpath(@__DIR__, "..", "datadeps_fusion_backends.jl"))
 
 Dagger.accelerate!(:mpi)
 Dagger.check_uniformity!(true)
@@ -177,6 +178,7 @@ include("nonconcrete_fields.jl")
 @testset "Datadeps" begin
 
 include("threads.jl")
+test_datadeps_fusion_backends(proc_for_rank.(0:nranks-1))
 
 @testset "Uniform chunk creation" begin
     Random.seed!(1)

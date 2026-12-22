@@ -1495,3 +1495,9 @@ this section verbatim). Each entry is one bullet starting with `- `.
     getter. Iterating a dense array skips the first entry and can read past
     the last one. Compare with a parsed attribute in the same context, or
     use the native getter with indices from zero through length minus one.
+
+137. **Prime the eager scheduler before counting task launches.** Its first
+    submission can contribute an extra `:compute` start event. Await a small
+    task before enabling logging, then count events per worker. Otherwise a
+    two-stage fusion test can report two launches for a single fused task
+    when run in isolation and pass after another test started the scheduler.

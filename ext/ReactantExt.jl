@@ -534,6 +534,7 @@ struct CaptureQueue <: Dagger.AbstractTaskQueue
 end
 Dagger.enqueue!(queue::CaptureQueue, pair::DTaskPair) = push!(queue.pairs, pair)
 Dagger.enqueue!(queue::CaptureQueue, pairs::Vector{DTaskPair}) = append!(queue.pairs, pairs)
+Dagger.datadeps_map_queue(::CaptureQueue) = true
 
 """
     RegionUnsupported(reason)

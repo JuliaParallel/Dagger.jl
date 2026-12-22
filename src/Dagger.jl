@@ -110,6 +110,7 @@ include("datadeps/scheduling.jl")
 include("datadeps/queue.jl")
 include("datadeps/hierarchical.jl")
 include("datadeps/ir.jl")
+include("datadeps/fusion.jl")
 
 # Stencils
 include("utils/haloarray.jl")

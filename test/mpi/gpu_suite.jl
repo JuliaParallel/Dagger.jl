@@ -40,6 +40,7 @@ include(joinpath(@__DIR__, "..", "util.jl"))
 include(joinpath(@__DIR__, "..", "array", "stencil_defs.jl"))
 include(joinpath(@__DIR__, "..", "array", "sparse_defs.jl"))
 include(joinpath(@__DIR__, "..", "array", "linalg", "matvec_defs.jl"))
+include(joinpath(@__DIR__, "..", "datadeps_fusion_backends.jl"))
 
 # Broadcast-only mutation helpers (scalar indexing is illegal on GPU arrays)
 add1!(X) = (X .+= 1; nothing)
@@ -114,6 +115,8 @@ function run_mpi_gpu_suite(cfg)
         reduce(union, (scope_procs(sub) for sub in s.scopes); init=Set{Dagger.Processor}())
 
 @testset "MPI $(cfg.name) Datadeps" begin
+
+test_datadeps_fusion_backends(gpu_proc_for_rank.(0:nranks-1); gpu=true)
 
 @testset "GPU processors visible per rank" begin
     for r in 0:nranks-1
