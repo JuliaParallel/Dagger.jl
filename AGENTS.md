@@ -1475,3 +1475,41 @@ this section verbatim). Each entry is one bullet starting with `- `.
     uncached ones; look for `Uncacheable`, `Core.Box` fields, or float values
     in the key. A test that a program is cached *and* correct when reused with
     fresh data proves that the data was not baked in.
+
+134. **A planner that just inspects a graph must skip even started task
+    arguments.** `istaskstarted(::DTask)` means the producer was submitted.
+    The normal Datadeps prescan can fetch its chunk for aliasing, which can
+    block or propagate a failure. Inspection has no right to do either.
+    Record the known producer edge and keep the consumer separate until
+    execution can resolve its storage. A failed external producer makes a
+    useful regression test because an accidental fetch fails immediately.
+    Check nested arguments too. The alias walk can reach `aliasing(::DTask)`
+    through a reference or a field, including on another worker. Propagate
+    the inspection setting across owner calls and keep the resulting unknown
+    aliases out of the runtime planner's memo.
+
+135. **Reactant keeps the current MLIR context and insertion block separately.**
+    A private graph exporter must activate its own context *and* its module's
+    body. Otherwise `IR.create_operation` can insert operations into a caller's
+    active trace. Verify and print before disposing the module, unwind both
+    scopes even on failure, and register the IRDL schema in each fresh context.
+
+136. **Compare dense MLIR attributes directly in Reactant 0.2.314.** Its
+    attribute iterator passes Julia's one-based indices to a zero-based C
+    getter. Iterating a dense array skips the first entry and can read past
+    the last one. Compare with a parsed attribute in the same context, or
+    use the native getter with indices from zero through length minus one.
+
+137. **Prime the eager scheduler before counting task launches.** Its first
+    submission can contribute an extra `:compute` start event. Await a small
+    task before enabling logging, then count events per worker. Otherwise a
+    two-stage fusion test can report two launches for a single fused task
+    when run in isolation and pass after another test started the scheduler.
+
+138. **A replicated rewrite cannot rely on scope object identity.** An MPI
+    rank can reuse a processor-type scope while another constructs an equal
+    one for each map. Its taints live in a mutable set. An identity test made
+    those submissions yield one task and two tasks respectively, which can
+    diverge at the next collective. Test both constructions together and
+    include reordered union members. Use identity only as a fast path for a
+    comparison that would give the same answer by value.

@@ -72,6 +72,9 @@ that a region which Reactant cannot trace is run by Dagger instead (see
 Tasks launched outside of a Datadeps region are unaffected by `mode=:full`; use
 `mode=:inner` for those.
 
+For the experimental work on preserving placement across compiled tasks, see
+[Compiling distributed DAGs](devdocs/dagger-ir.md).
+
 ## Falling back
 
 Reactant cannot compile everything, and Dagger treats that as a fact of life

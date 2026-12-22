@@ -23,6 +23,9 @@ end
 
 @testset "Running without Reactant" begin
     @test !Dagger.reactant_available()
+    @test !Dagger.datadeps_mlir_available()
+    ir = Dagger.datadeps_ir(() -> nothing)
+    @test_throws ArgumentError("Load Reactant.jl to lower a Datadeps graph to MLIR") Dagger.datadeps_mlir(ir)
 
     A = rand(8, 8)
     B = rand(8, 8)

@@ -50,6 +50,10 @@ makedocs(;
         "Benchmarking" => "benchmarking.md",
         "Dynamic Scheduler Control" => "dynamic.md",
         "Scheduler Internals" => "scheduler-internals.md",
+        "Developer Notes" => [
+            "Compiling distributed DAGs" => "devdocs/dagger-ir.md",
+            "Planning streaming DAGs" => "devdocs/streaming-ir.md",
+        ],
         "Dagger API" => [
             "Types" => "api-dagger/types.md",
             "Functions and Macros" => "api-dagger/functions.md",

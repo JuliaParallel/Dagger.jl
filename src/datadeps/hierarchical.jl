@@ -639,7 +639,8 @@ end
 Pre-scans all tasks to collect per-task dependency metadata and the set of
 unique `ArgumentWrapper`s that need aliasing analysis. This mirrors the logic
 in `populate_task_info!` but only inspects arguments without modifying any
-scheduling state.
+scheduling state. For IR inspection, `Val(true)` skips task arguments' alias
+analysis even when their producer has launched.
 
 For large batches of tasks (the common case for e.g. panel-factorization
 algorithms which submit many small tasks per `spawn_datadeps` region), the
@@ -652,7 +653,7 @@ while sharing (lock-protected) caches for `Chunk`-wrapping and
 `supports_inplace_move`, ensuring a single canonical `Chunk` identity per
 raw argument regardless of which thread first observes it.
 """
-function collect_aliased_args(seen_tasks::Vector{DTaskPair})
+function collect_aliased_args(seen_tasks::Vector{DTaskPair}, inspect_only::Val=Val(false))
     n = length(seen_tasks)
     task_metas = Vector{HierarchicalTaskMeta}(undef, n)
     n == 0 && return task_metas, Dict{ArgumentWrapper,ArgumentWrapper}()
@@ -684,7 +685,8 @@ function collect_aliased_args(seen_tasks::Vector{DTaskPair})
     if nchunks <= 1
         unique_arg_ws = Dict{ArgumentWrapper, ArgumentWrapper}()
         _collect_aliased_args_range!(task_metas, unique_arg_ws, seen_tasks, 1:n,
-                                      supports_cache, raw_arg_cache, nothing, task_to_idx)
+                                      supports_cache, raw_arg_cache, nothing, task_to_idx,
+                                      inspect_only)
         return task_metas, unique_arg_ws
     end
 
@@ -702,7 +704,8 @@ function collect_aliased_args(seen_tasks::Vector{DTaskPair})
             set_task_acceleration!(parent_accel)
             local_arg_ws = Dict{ArgumentWrapper,ArgumentWrapper}()
             _collect_aliased_args_range!(task_metas, local_arg_ws, seen_tasks, range,
-                                          supports_cache, raw_arg_cache, cache_lock, task_to_idx)
+                                          supports_cache, raw_arg_cache, cache_lock, task_to_idx,
+                                          inspect_only)
             per_chunk_arg_ws[ci] = local_arg_ws
         end
     end
@@ -722,13 +725,13 @@ function _collect_aliased_args_range!(task_metas::Vector{HierarchicalTaskMeta},
                                       supports_cache::IdDict{Any,Bool},
                                       raw_arg_cache::IdDict{Any,Any},
                                       cache_lock::Union{ReentrantLock,Nothing},
-                                      task_to_idx::IdDict{DTask,Int})
+                                      task_to_idx::IdDict{DTask,Int}, inspect_only::Val)
     for task_idx in range
         pair = seen_tasks[task_idx]
         # One dispatch onto the concrete spec type per task (see `eager_launch!`)
         task_metas[task_idx] = _collect_task_meta!(
             pair.spec, pair, task_idx, unique_arg_ws, supports_cache, raw_arg_cache,
-            cache_lock, task_to_idx)
+            cache_lock, task_to_idx, inspect_only)
     end
 end
 function _collect_task_meta!(spec::DTaskSpec, pair::DTaskPair, task_idx::Int,
@@ -736,7 +739,7 @@ function _collect_task_meta!(spec::DTaskSpec, pair::DTaskPair, task_idx::Int,
                              supports_cache::IdDict{Any,Bool},
                              raw_arg_cache::IdDict{Any,Any},
                              cache_lock::Union{ReentrantLock,Nothing},
-                             task_to_idx::IdDict{DTask,Int})
+                             task_to_idx::IdDict{DTask,Int}, inspect_only::Val)
     task = pair.task
     fargs = spec.fargs
 
@@ -754,7 +757,7 @@ function _collect_task_meta!(spec::DTaskSpec, pair::DTaskPair, task_idx::Int,
         # task, on the serial (MPI) pre-pass. See `_populate_one_arg!`.
         arg_chunk = _collect_arg_meta!(all_deps, value_deps, unique_arg_ws,
                                        supports_cache, raw_arg_cache, cache_lock,
-                                       task_to_idx, task_idx, fargs[arg_idx])
+                                       task_to_idx, task_idx, fargs[arg_idx], inspect_only)
         if arg_chunk !== nothing && first_chunk === nothing
             first_chunk = arg_chunk
             task_may_alias = true
@@ -773,7 +776,8 @@ function _collect_arg_meta!(all_deps::Vector{HierarchicalTaskInfo}, value_deps::
                             unique_arg_ws::Dict{ArgumentWrapper,ArgumentWrapper},
                             supports_cache::IdDict{Any,Bool}, raw_arg_cache::IdDict{Any,Any},
                             cache_lock::Union{ReentrantLock,Nothing},
-                            task_to_idx::IdDict{DTask,Int}, task_idx::Int, _arg)
+                            task_to_idx::IdDict{DTask,Int}, task_idx::Int, _arg,
+                            ::Val{inspect_only}) where {inspect_only}
     _arg_with_deps = value(_arg)
     arg_pre_unwrap, deps = unwrap_inout(_arg_with_deps)
 
@@ -792,9 +796,9 @@ function _collect_arg_meta!(all_deps::Vector{HierarchicalTaskInfo}, value_deps::
     # Handling this needs the pre-scan to be able to wait on out-of-region
     # producers.
     if arg_pre_unwrap isa DTask
-        if !istaskstarted(arg_pre_unwrap)
+        if inspect_only || !istaskstarted(arg_pre_unwrap)
             pred_idx = get(task_to_idx, arg_pre_unwrap, 0)
-            if pred_idx != 0 && pred_idx != task_idx
+            if pred_idx != 0 && (inspect_only || pred_idx != task_idx)
                 push!(value_deps, pred_idx)
             end
             return nothing
@@ -802,6 +806,8 @@ function _collect_arg_meta!(all_deps::Vector{HierarchicalTaskInfo}, value_deps::
         # The fetched value's type is unknown; the barrier below specializes on it.
         return _collect_arg_value!(all_deps, unique_arg_ws, supports_cache, raw_arg_cache,
                                    cache_lock, fetch(arg_pre_unwrap; raw=true), deps)
+    elseif inspect_only && istask(arg_pre_unwrap)
+        return nothing
     end
     return _collect_arg_value!(all_deps, unique_arg_ws, supports_cache, raw_arg_cache,
                                cache_lock, arg_pre_unwrap, deps)
@@ -846,7 +852,8 @@ parallel. On each worker, threads are used to compute aliasing info for local
 data. Results are gathered and reduced into a single `AliasingLookup` with
 overlap information.
 """
-function build_aliasing_parallel(unique_arg_ws::Dict{ArgumentWrapper, ArgumentWrapper})
+function build_aliasing_parallel(unique_arg_ws::Dict{ArgumentWrapper, ArgumentWrapper},
+                                 ::Val{inspect_only}=Val(false)) where {inspect_only}
     arg_ws_vec = collect(values(unique_arg_ws))
 
     by_worker = Dict{Int, Vector{ArgumentWrapper}}()
@@ -857,6 +864,7 @@ function build_aliasing_parallel(unique_arg_ws::Dict{ArgumentWrapper, ArgumentWr
     end
 
     arg_to_ainfo = Dict{ArgumentWrapper, AliasingWrapper}()
+    remote_batch = inspect_only ? _inspect_aliasing_batch : _compute_aliasing_batch
 
     # PERF(hier-3): this is the one phase that genuinely scales out -- each
     # worker computes aliasing for its own data. Phase 4 does not yet do the
@@ -868,7 +876,7 @@ function build_aliasing_parallel(unique_arg_ws::Dict{ArgumentWrapper, ArgumentWr
         # are enough args to make it worthwhile.
         wid, worker_args = only(by_worker)
         results = wid == myid() ? batch_aliasing(current_acceleration(), worker_args) :
-                                   remotecall_fetch(_compute_aliasing_batch, wid, worker_args)
+                                   remotecall_fetch(remote_batch, wid, worker_args)
         _record_aliasing_batch!(arg_to_ainfo, worker_args, results, wid)
     else
         all_results_lock = ReentrantLock()
@@ -887,7 +895,7 @@ function build_aliasing_parallel(unique_arg_ws::Dict{ArgumentWrapper, ArgumentWr
                 results = if wid == myid()
                     batch_aliasing(current_acceleration(), worker_args)
                 else
-                    remotecall_fetch(_compute_aliasing_batch, wid, worker_args)
+                    remotecall_fetch(remote_batch, wid, worker_args)
                 end
                 @lock all_results_lock begin
                     _record_aliasing_batch!(arg_to_ainfo, worker_args, results, wid)
@@ -902,6 +910,13 @@ function build_aliasing_parallel(unique_arg_ws::Dict{ArgumentWrapper, ArgumentWr
     for arg_w in arg_ws_vec
         ainfo = arg_to_ainfo[arg_w]
         if haskey(ainfos_overlaps, ainfo)
+            continue
+        end
+        if inspect_only && _ir_unknown_aliasing(ainfo.inner)
+            # Keep the opaque description for barrier detection. Its synthetic
+            # spans have no known owner or address space and cannot participate
+            # in the overlap index alongside real spans.
+            ainfos_overlaps[ainfo] = Set{AliasingWrapper}()
             continue
         end
 
@@ -1034,7 +1049,8 @@ carried forward across vertices in submission order. Cheap next to Phases 1 and
 """
 function build_dependency_dag(task_metas::Vector{HierarchicalTaskMeta},
                               arg_to_ainfo::Dict{ArgumentWrapper, AliasingWrapper},
-                              ainfos_overlaps::Dict{AliasingWrapper, Set{AliasingWrapper}})
+                              ainfos_overlaps::Dict{AliasingWrapper, Set{AliasingWrapper}},
+                              ::Val{include_values}=Val(true)) where {include_values}
     n = length(task_metas)
     dag = SimpleDiGraph(n)
 
@@ -1047,9 +1063,11 @@ function build_dependency_dag(task_metas::Vector{HierarchicalTaskMeta},
 
         # Hard edges from same-region DTask value arguments (producer must
         # be launched before we can fetch its result in distribute_task!).
-        for pred_v in meta.value_deps
-            if pred_v != v
-                add_edge!(dag, pred_v, v)
+        if include_values
+            for pred_v in meta.value_deps
+                if pred_v != v
+                    add_edge!(dag, pred_v, v)
+                end
             end
         end
 

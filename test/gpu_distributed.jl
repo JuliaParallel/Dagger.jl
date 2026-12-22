@@ -2,6 +2,10 @@
 # this exercises inter-process transfers even on agents with just one GPU.
 using .Distributed, Dagger, LinearAlgebra, Test
 
+if !isdefined(@__MODULE__, :test_datadeps_fusion_backends)
+    include("datadeps_fusion_backends.jl")
+end
+
 @everywhere begin
     function distributed_gpu_add!(A)
         A .+= 1f0
@@ -35,6 +39,8 @@ function test_distributed_gpu(kind, gpu_key)
     @test p1 isa Dagger.gpu_processor(kind)
     @test p2 isa Dagger.gpu_processor(kind)
     scope = Dagger.UnionScope(s1, s2)
+
+    test_datadeps_fusion_backends([p1, p2]; gpu=true)
 
     @testset "GPU chunk transfers" begin
         # Include a size above the IPC threshold as well as small arrays.

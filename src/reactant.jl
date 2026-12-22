@@ -117,6 +117,26 @@ end
 
 "Set by ReactantExt when Reactant.jl is loaded into this process."
 const REACTANT_LOADED = Ref(false)
+const REACTANT_IRDL_AVAILABLE = Ref(false)
+
+"""
+    Dagger.datadeps_mlir_available() -> Bool
+
+Return whether the loaded Reactant version exposes the MLIR IRDL loader.
+"""
+datadeps_mlir_available() = REACTANT_IRDL_AVAILABLE[]
+
+"""
+    Dagger.datadeps_mlir(ir) -> String
+
+Lower a captured Datadeps graph to the experimental `dagger` MLIR dialect and
+return the verified module as text. Each task carries its submission index,
+known predecessors, tracked read and write regions, barrier flag, requested
+scope, and storage affinity when available. Completion tokens carry the union
+of the known dependencies. The module is intended for inspection and IR
+experiments.
+"""
+datadeps_mlir(ir) = throw(ArgumentError("Load Reactant.jl to lower a Datadeps graph to MLIR"))
 
 """
     Dagger.reactant_available() -> Bool

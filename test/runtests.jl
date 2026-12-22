@@ -33,6 +33,8 @@ tests = [
     ("Task Affinity", "task-affinity.jl"),
     ("Thread Pinning", "threadpinning.jl"),
     ("Datadeps", "datadeps.jl"),
+    ("Datadeps IR", "datadeps_ir.jl"),
+    ("Datadeps fusion", "datadeps_fusion.jl"),
     ("Reactant", "reactant.jl"),
     ("Streaming", "streaming.jl"),
     ("Domain Utilities", "domain.jl"),

@@ -722,6 +722,21 @@ a worker boundary first would copy it and silently change the result.
 aliasing_unwrapped(x) = aliasing(aliasing_root(x))
 aliasing_unwrapped(x, dep_mod) = aliasing(aliasing_root(x), dep_mod)
 
+# Inspection can reach a DTask through an argument's fields or dependency
+# modifier. Propagate this scope across owner RPCs, which start fresh tasks.
+const ALIASING_INSPECTION = ScopedValue{Bool}(false)
+function _with_aliasing_inspection(f, args...)
+    return with(ALIASING_INSPECTION => true) do
+        f(args...)
+    end
+end
+@inline function _remotecall_fetch_aliasing(f, owner, args...)
+    if ALIASING_INSPECTION[]
+        return remotecall_fetch(_with_aliasing_inspection, owner, f, args...)
+    end
+    return remotecall_fetch(f, owner, args...)
+end
+
 function aliasing(x::Chunk, T)
     return memoized_chunk_aliasing(x, T) do
         # Under uniform execution (MPI), `root_worker_id` is always `myid()` and is
@@ -735,14 +750,20 @@ function aliasing(x::Chunk, T)
             return aliasing_unwrapped(unwrap(x), T)
         end
         @assert x.handle isa DRef
-        return remotecall_fetch(root_worker_id(x.processor), x, T) do x, T
+        return _remotecall_fetch_aliasing(root_worker_id(x.processor), x, T) do x, T
             aliasing_unwrapped(unwrap(x), T)
         end
     end
 end
 aliasing(x::Chunk) = aliasing(x, identity)
-aliasing(x::DTask, T) = aliasing(fetch(x; move_value=false, unwrap=false), T)
-aliasing(x::DTask) = aliasing(fetch(x; move_value=false, unwrap=false))
+function aliasing(x::DTask, T)
+    ALIASING_INSPECTION[] && return UnknownAliasing()
+    return aliasing(fetch(x; move_value=false, unwrap=false), T)
+end
+function aliasing(x::DTask)
+    ALIASING_INSPECTION[] && return UnknownAliasing()
+    return aliasing(fetch(x; move_value=false, unwrap=false))
+end
 
 function aliasing(x::Base.RefValue{T}) where T
     addr = UInt(Base.pointer_from_objref(x) + fieldoffset(typeof(x), 1))
