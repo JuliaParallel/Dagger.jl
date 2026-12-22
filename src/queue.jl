@@ -90,7 +90,8 @@ enqueue!(pairs::Vector{DTaskPair}) =
 
 struct LazyTaskQueue <: AbstractTaskQueue
     tasks::Vector{DTaskPair}
-    LazyTaskQueue() = new(DTaskPair[])
+    accepts_datadeps_maps::Bool
+    LazyTaskQueue(accepts_datadeps_maps::Bool=false) = new(DTaskPair[], accepts_datadeps_maps)
 end
 function enqueue!(queue::LazyTaskQueue, pair::DTaskPair)
     push!(queue.tasks, pair)
@@ -99,10 +100,11 @@ function enqueue!(queue::LazyTaskQueue, pairs::Vector{DTaskPair})
     append!(queue.tasks, pairs)
 end
 function spawn_bulk(f::Base.Callable)
-    queue = LazyTaskQueue()
+    upper = get_options(:task_queue, DefaultTaskQueue())
+    queue = LazyTaskQueue(datadeps_map_queue(upper)::Bool)
     result = with_options(f; task_queue=queue)
     if length(queue.tasks) > 0
-        enqueue!(queue.tasks)
+        enqueue!(upper, queue.tasks)
     end
     return result
 end
@@ -149,6 +151,23 @@ struct WaitAllQueue <: AbstractTaskQueue
     upper_queue::AbstractTaskQueue
     tasks::Vector{DTask}
 end
+
+"""
+    may_bypass_task_queue(queue::AbstractTaskQueue) -> Bool
+
+Whether a Datadeps region can omit or replace its original task submissions
+to `queue` when the region itself waits for execution and reports failures.
+Full-region Reactant tracing completes its captured tasks without enqueueing
+them. Datadeps fusion can replace a group of tasks with one scheduled task.
+The default queue only launches tasks. A `WaitAllQueue` can also be bypassed
+if its parent can be bypassed, since the region already waits for its tasks.
+Other queues may need the original submissions for ordering, recording, or
+other bookkeeping.
+"""
+may_bypass_task_queue(@nospecialize(queue::AbstractTaskQueue)) = false
+may_bypass_task_queue(::DefaultTaskQueue) = true
+may_bypass_task_queue(queue::WaitAllQueue) = may_bypass_task_queue(queue.upper_queue)
+
 function enqueue!(queue::WaitAllQueue, pair::DTaskPair)
     push!(queue.tasks, pair.task)
     enqueue!(queue.upper_queue, pair)

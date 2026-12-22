@@ -967,29 +967,11 @@ function compiled_region(program::RegionProgram, inputs::Tuple)
     end
 end
 
-"""
-    may_bypass(queue::AbstractTaskQueue) -> Bool
-
-Whether a full-mode region may run its tasks without enqueueing them in `queue`,
-the task queue that the region was launched within. Full mode captures a
-region's tasks and completes them itself, so no queue above the region ever sees
-them. That is harmless for Dagger's default queue, and for a `WaitAllQueue`
-(whose only job is to wait for its tasks, which are complete once the region
-returns), but not for a queue that records the tasks it is given (as Enzyme's
-autodiff queue does: it would compute gradients without them), or that orders
-them against other tasks (`spawn_sequential`, `spawn_bulk`, an enclosing
-Datadeps region). Queues are therefore assumed to need their tasks unless they
-are known not to.
-"""
-may_bypass(@nospecialize(queue::Dagger.AbstractTaskQueue)) = false
-may_bypass(::Dagger.DefaultTaskQueue) = true
-may_bypass(queue::Dagger.WaitAllQueue) = may_bypass(queue.upper_queue)
-
 function Dagger.reactant_spawn_datadeps(mode::ReactantFull, f; kwargs...)
     # A nested region is already part of the enclosing region's program
     FULL_ACTIVE[] && return f()
     upper = Dagger.get_options(:task_queue, Dagger.DefaultTaskQueue())
-    if !may_bypass(upper)
+    if !Dagger.may_bypass_task_queue(upper)
         err = RegionUnsupported("the region was launched within a $(nameof(typeof(upper))), which would not see its tasks under full mode")
         mode.must_opt && throw(ReactantOptimizationError("a Datadeps region", err))
         # Not a warning: this is how full mode is meant to behave under such a

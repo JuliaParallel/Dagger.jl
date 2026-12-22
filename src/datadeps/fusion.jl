@@ -32,9 +32,18 @@ end
 
 const DATADEPS_FUSION_QUEUE = ScopedValue{Union{Nothing,DataDepsTaskQueue}}(nothing)
 
+"""
+    datadeps_map_queue(queue) -> Bool
+
+Whether a `fusible_map!` submission through `queue` will reach a Datadeps
+planner or a Datadeps region capture before it can execute. A forwarding
+queue can use its parent's answer. Accepting maps still gives the queue
+each submitted task. `may_bypass_task_queue` governs whether a region can
+elide submissions to the queue above it.
+"""
 datadeps_map_queue(::Any) = false
 datadeps_map_queue(::DataDepsTaskQueue) = true
-datadeps_map_queue(::LazyTaskQueue) = DATADEPS_FUSION_QUEUE[] !== nothing
+datadeps_map_queue(queue::LazyTaskQueue) = queue.accepts_datadeps_maps
 datadeps_map_queue(queue::InOrderTaskQueue) = datadeps_map_queue(queue.upper_queue)
 datadeps_map_queue(queue::WaitAllQueue) = datadeps_map_queue(queue.upper_queue)
 
@@ -57,10 +66,6 @@ function fusible_map!(f, tile::Chunk)
     return nothing
 end
 
-datadeps_fusion_queue(::AbstractTaskQueue) = false
-datadeps_fusion_queue(::DefaultTaskQueue) = true
-datadeps_fusion_queue(queue::WaitAllQueue) = datadeps_fusion_queue(queue.upper_queue)
-
 """
     Dagger.spawn_datadeps_fused(f; scheduler=nothing, launch_wait=nothing, hierarchical=nothing)
 
@@ -73,7 +78,7 @@ mode can compile the resulting task and `:full` mode uses whole-region tracing.
 function spawn_datadeps_fused(f::Base.Callable; scheduler=nothing, launch_wait=nothing,
                               hierarchical=nothing)
     upper = get_options(:task_queue, DefaultTaskQueue())
-    if get_options(:reactant, nothing) isa ReactantFull || !datadeps_fusion_queue(upper)
+    if get_options(:reactant, nothing) isa ReactantFull || !may_bypass_task_queue(upper)
         return spawn_datadeps(f; scheduler, launch_wait, hierarchical)
     end
 

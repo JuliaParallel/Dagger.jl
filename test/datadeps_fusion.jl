@@ -115,6 +115,7 @@ end
     @test collect(tile) == fill(nstages, 4)
 end
 
+include("datadeps_fusion_queues.jl")
 include("datadeps_fusion_backends.jl")
 let pids = Dagger.procs()
     test_datadeps_fusion_backends([Dagger.ThreadProc(pid, 1) for pid in pids[1:min(2, end)]])
