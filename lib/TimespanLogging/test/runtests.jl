@@ -265,8 +265,50 @@ end
             TimespanLogging.push_event!(list, i)
         end
         @test list.dropped == CHUNK_CAPACITY
-        open, pub = TimespanLogging.steal!(list)
+        open, pub, dropped = TimespanLogging.steal!(list)
         @test TimespanLogging.event_count(open, pub) == CHUNK_CAPACITY + 10
+        @test dropped == CHUNK_CAPACITY
+        @test list.dropped == 0
+    end
+
+    @testset "Dropped events warn when logs are fetched" begin
+        N = CHUNK_CAPACITY * 2 + 10
+        warning = (:warn, Regex("^$CHUNK_CAPACITY log events were lost"))
+        ctx = Ctx(LocalEventLog(), false)
+
+        # Swap in small buffers so that `N` events overflow them.
+        function fill_legacy()
+            reset!()
+            enable!()
+            tid = Threads.threadid()
+            states = TimespanLogging._ensure_thread_states!(tid)
+            states[tid] = TimespanLogging.ThreadState(
+                tid, TimespanLogging.ChunkList{LegacyEvent}(1), Any[nothing for _ in 1:64])
+            for i in 1:N
+                timespan_start(ctx, :overflow, i, nothing)
+            end
+        end
+        function fill_typed()
+            reset!()
+            enable!(categories=[BenchTick])
+            st = TimespanLogging.thread_state()
+            st.typed[Int(category_id(BenchTick)) + 1] =
+                TimespanLogging.ChunkList{TimespanLogging.event_type(BenchTick)}(1)
+            for i in 1:N
+                @logstart BenchTick BenchTickId(i) nothing
+            end
+        end
+
+        for (fill!, fetch) in ((fill_legacy, steal_legacy),
+                               (fill_legacy, steal_all_old_events),
+                               (fill_typed, () -> steal_typed(BenchTick)),
+                               (fill_typed, steal_all_old_events))
+            fill!()
+            evs = @test_logs warning fetch()
+            @test length(evs) == N - CHUNK_CAPACITY
+            @test isempty(@test_logs fetch())
+        end
+        reset!()
     end
 
     @testset "as_old_event projection" begin
