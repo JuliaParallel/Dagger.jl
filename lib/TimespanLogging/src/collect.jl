@@ -16,17 +16,25 @@ function as_old_event(ev::EventRecord{C}) where C <: LogCategory
                         EMPTY_PROF)
 end
 
+function _warn_dropped(dropped::Int)
+    dropped == 0 && return
+    @warn """$dropped log events were lost because a per-thread log buffer was full.
+             Fetch logs more often, or raise TimespanLogging's `max_chunks` preference (see `TimespanLogging.MAX_CHUNKS`)."""
+    return
+end
+
+# Returns the number of events dropped from `buf` since the last steal.
 function _steal_typed!(olds::Vector{Event}, buf::ChunkList{E}) where E
-    open, pub = steal!(buf)
+    open, pub, dropped = steal!(buf)
     n = event_count(open, pub)
-    n == 0 && return olds
+    n == 0 && return dropped
     recs = Vector{E}(undef, n)
     empty!(recs)
     collect_events!(recs, open, pub)
     for ev in recs
         push!(olds, as_old_event(ev))
     end
-    return olds
+    return dropped
 end
 
 """
@@ -37,11 +45,13 @@ them into the legacy `Event` shape, sorted by timestamp.
 """
 function steal_all_old_events()
     olds = Event[]
+    dropped = 0
     states = THREAD_STATES[]
     for i in 1:length(states)
         s = states[i]
         s === nothing && continue
-        open, pub = steal!(s.legacy)
+        open, pub, ndropped = steal!(s.legacy)
+        dropped += ndropped
         if event_count(open, pub) > 0
             recs = LegacyEvent[]
             collect_events!(recs, open, pub)
@@ -53,9 +63,10 @@ function steal_all_old_events()
             isassigned(s.typed, j) || continue
             buf = s.typed[j]
             buf === nothing && continue
-            _steal_typed!(olds, buf)
+            dropped += _steal_typed!(olds, buf)::Int
         end
     end
+    _warn_dropped(dropped)
     sort!(olds, by=e -> e.timestamp)
     return olds
 end
@@ -68,6 +79,7 @@ Steal only category `C` from every thread (tests / typed consumers).
 function steal_typed(::Type{C}) where C <: LogCategory
     E = event_type(C)
     out = E[]
+    dropped = 0
     states = THREAD_STATES[]
     for i in 1:length(states)
         s = states[i]
@@ -77,22 +89,27 @@ function steal_typed(::Type{C}) where C <: LogCategory
         isassigned(s.typed, id) || continue
         buf = s.typed[id]
         buf === nothing && continue
-        open, pub = steal!(buf::ChunkList{E})
+        open, pub, ndropped = steal!(buf::ChunkList{E})
+        dropped += ndropped
         collect_events!(out, open, pub)
     end
+    _warn_dropped(dropped)
     sort!(out, by=e -> e.timestamp)
     return out
 end
 
 function steal_legacy()
     out = LegacyEvent[]
+    dropped = 0
     states = THREAD_STATES[]
     for i in 1:length(states)
         s = states[i]
         s === nothing && continue
-        open, pub = steal!(s.legacy)
+        open, pub, ndropped = steal!(s.legacy)
+        dropped += ndropped
         collect_events!(out, open, pub)
     end
+    _warn_dropped(dropped)
     sort!(out, by=e -> e.timestamp)
     return out
 end

@@ -10,7 +10,8 @@ Default hard cap on published slabs per `ChunkList` (preference
 `max_chunks`, default 1024). Override one category with
 `max_chunks_<symbol>` (e.g. `max_chunks_compute = 4096`).
 1024 × 256 = 262144 events per thread per list; further events overwrite
-the open chunk and increment `dropped`.
+the open chunk and increment `dropped`, which is reported by a warning when
+the logs are fetched.
 """
 const MAX_CHUNKS = Int(@load_preference("max_chunks", 1024))
 
@@ -76,10 +77,11 @@ end
 end
 
 """
-    steal!(list) -> (open, published)
+    steal!(list) -> (open, published, dropped)
 
 Detach the current chain in O(1) (plus a new empty open chunk) so the
-writer can continue. `published` is newest-first.
+writer can continue. `published` is newest-first. `dropped` is the number of
+events lost to the `max_chunks` cap since the last steal.
 """
 function steal!(list::ChunkList{E}) where E
     @lock list.lock begin
@@ -88,7 +90,9 @@ function steal!(list::ChunkList{E}) where E
         list.published = nothing
         list.npublished = 0
         list.open = LogChunk{E}()
-        return (open, pub)
+        dropped = list.dropped
+        list.dropped = 0
+        return (open, pub, dropped)
     end
 end
 
