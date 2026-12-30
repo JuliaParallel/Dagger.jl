@@ -675,13 +675,26 @@ function Dagger.move(from_proc::CuArrayDeviceProc, to_proc::CPUProc, x::CuArray{
     end
 end
 
+# Tasks on a device share its stream, so a same-device move needs no host wait;
+# data last written on another stream is ordered with an event wait instead.
+function _order_same_device!(proc::CuArrayDeviceProc, x::CuArray)
+    dev = proc.device
+    managed = x.data[]
+    stream = STREAMS[dev]
+    if managed.dirty && managed.stream != stream
+        ev = _record_on(dev, managed.stream)
+        context!(CONTEXTS[dev]) do
+            CUDADRV.cuStreamWaitEvent(stream, ev, 0)
+        end
+    end
+    return x
+end
+
 # Out-of-place DtoD
 function Dagger.move(from_proc::CuArrayDeviceProc, to_proc::CuArrayDeviceProc, x::Dagger.Chunk{T}) where T<:CuArray
     if from_proc == to_proc
         # Same process and GPU, no change
-        arr = unwrap(x)
-        with_context(CUDA.synchronize, from_proc)
-        return arr
+        return _order_same_device!(to_proc, unwrap(x))
     elseif Dagger.root_worker_id(from_proc) == Dagger.root_worker_id(to_proc)
         # Same process but different GPUs, use DtoD copy
         return _peer_copy_out(to_proc, from_proc, unwrap(x))
@@ -727,8 +740,7 @@ end
 
 function Dagger.move(from_proc::CuArrayDeviceProc, to_proc::CuArrayDeviceProc, x::CuArray)
     if from_proc == to_proc
-        with_context(CUDA.synchronize, from_proc)
-        return x
+        return _order_same_device!(to_proc, x)
     elseif Dagger.root_worker_id(from_proc) == Dagger.root_worker_id(to_proc)
         return _peer_copy_out(to_proc, from_proc, x)
     else
